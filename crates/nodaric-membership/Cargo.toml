@@ -1,0 +1,13 @@
+[package]
+name = "nodaric-membership"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+nodaric-core = { path = "../nodaric-core" }
+serde.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+ed25519-dalek.workspace = true
