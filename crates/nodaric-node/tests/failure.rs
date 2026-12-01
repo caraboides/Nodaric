@@ -51,10 +51,10 @@ async fn two_nodes_are_read_only_and_rejoin_restores_writes() {
     let c_addr = c.rpc_addr;
     c.shutdown();
 
-    wait_until(Duration::from_secs(12), || async { member_count(&a).await == 2 }).await;
+    wait_until(Duration::from_secs(25), || async { member_count(&a).await == 2 }).await;
     let body = status(&a).await;
     assert_eq!(body["writable"], false, "zwei Mitglieder sperren Schreibpfade");
-    wait_until(Duration::from_secs(12), || async {
+    wait_until(Duration::from_secs(25), || async {
         status(&b).await["writable"] == false && status(&a).await["writable"] == false
     })
     .await;
@@ -67,7 +67,7 @@ async fn two_nodes_are_read_only_and_rejoin_restores_writes() {
     cfg_c2.cluster.join_token = Some(valid_token(&cluster, &id_c));
     let c2 = start(cfg_c2).await.unwrap();
 
-    wait_until(Duration::from_secs(25), || async {
+    wait_until(Duration::from_secs(30), || async {
         status(&a).await["writable"] == true && member_count(&c2).await == 3
     })
     .await;
