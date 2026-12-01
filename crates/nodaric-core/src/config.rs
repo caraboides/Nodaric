@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -15,7 +15,7 @@ pub enum ConfigError {
 
 /// Anteil der Kapazität, den ein Node für Metadaten bzw. Daten bereitstellt.
 /// Werte in Basispunkten, Summe muss 10000 sein.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Weights {
     pub metadata: u16,
     pub data: u16,
