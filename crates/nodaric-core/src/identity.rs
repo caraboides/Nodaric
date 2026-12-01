@@ -3,7 +3,7 @@
 use std::fs;
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
@@ -12,13 +12,12 @@ use sha2::{Digest, Sha256};
 #[derive(Debug, Clone)]
 pub struct NodeIdentity {
     key: SigningKey,
-    path: Option<PathBuf>,
 }
 
 impl NodeIdentity {
     /// Erzeugt eine frische, nur im Speicher vorhandene Identität.
     pub fn generate() -> Self {
-        Self { key: SigningKey::from_bytes(&rand_seed()), path: None }
+        Self { key: SigningKey::from_bytes(&rand_seed()) }
     }
 
     /// Liest den Seed aus `path`; erzeugt ihn mit Rechten 0600, falls die Datei fehlt.
@@ -28,11 +27,11 @@ impl NodeIdentity {
             let seed: [u8; 32] = bytes
                 .try_into()
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "identity.key muss 32 Bytes haben"))?;
-            return Ok(Self { key: SigningKey::from_bytes(&seed), path: Some(path.to_path_buf()) });
+            return Ok(Self { key: SigningKey::from_bytes(&seed) });
         }
         let seed = rand_seed();
         write_seed_atomic(path, &seed)?;
-        Ok(Self { key: SigningKey::from_bytes(&seed), path: Some(path.to_path_buf()) })
+        Ok(Self { key: SigningKey::from_bytes(&seed) })
     }
 
     pub fn public_key(&self) -> VerifyingKey {

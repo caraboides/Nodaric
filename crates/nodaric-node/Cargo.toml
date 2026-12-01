@@ -1,0 +1,23 @@
+[package]
+name = "nodaric-node"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+nodaric-core = { path = "../nodaric-core" }
+nodaric-membership = { path = "../nodaric-membership" }
+axum.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+shaku.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+hyper.workspace = true
+tempfile.workspace = true
+tower.workspace = true
