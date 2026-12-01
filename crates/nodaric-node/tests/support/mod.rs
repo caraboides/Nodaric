@@ -2,6 +2,8 @@
 
 #![allow(dead_code)]
 
+pub mod process_cluster;
+
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nodaric_core::config::{ClusterSection, NodeConfig, NodeSection, Weights};
