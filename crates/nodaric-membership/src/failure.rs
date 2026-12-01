@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use nodaric_core::identity::NodeId;
 
+use crate::view::PeerEntry;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerState {
     Alive,
@@ -63,11 +65,11 @@ impl FailureDetector {
     }
 }
 
-/// FIFO-Cache toter Nodes mit fester Größe; Periodik für erneute Kontakte.
+/// FIFO-Cache toter Nodes (vollständiger Eintrag für spätere Wiederbelebung).
 #[derive(Debug)]
 pub struct DeadNodeCache {
     capacity: usize,
-    order: VecDeque<(NodeId, Instant)>,
+    order: VecDeque<(PeerEntry, Instant)>,
     seen: HashMap<NodeId, Instant>,
 }
 
@@ -77,28 +79,33 @@ impl DeadNodeCache {
     }
 
     /// Merkt einen toten Node (erneuter Eintrag hält die Einfügereihenfolge).
-    pub fn push(&mut self, id: NodeId, now: Instant) {
+    pub fn push(&mut self, entry: PeerEntry, now: Instant) {
+        let id = entry.node_id;
         if self.seen.contains_key(&id) {
             self.seen.insert(id, now);
+            if let Some(slot) = self.order.iter_mut().find(|(e, _)| e.node_id == id) {
+                slot.0 = entry;
+                slot.1 = now;
+            }
             return;
         }
         if self.order.len() == self.capacity {
             if let Some((evicted, _)) = self.order.pop_front() {
-                self.seen.remove(&evicted);
+                self.seen.remove(&evicted.node_id);
             }
         }
-        self.order.push_back((id, now));
+        self.order.push_back((entry, now));
         self.seen.insert(id, now);
     }
 
     /// Nodes, deren nächste Prüfung ansteht; setzt deren Zeitmarke auf `now`.
-    pub fn due(&mut self, now: Instant, interval: Duration) -> Vec<NodeId> {
+    pub fn due(&mut self, now: Instant, interval: Duration) -> Vec<PeerEntry> {
         let mut out = Vec::new();
-        for (id, last) in self.order.iter_mut() {
+        for (entry, last) in self.order.iter_mut() {
             if now.duration_since(*last) >= interval {
                 *last = now;
-                self.seen.insert(*id, now);
-                out.push(*id);
+                self.seen.insert(entry.node_id, now);
+                out.push(entry.clone());
             }
         }
         out
@@ -106,7 +113,7 @@ impl DeadNodeCache {
 
     /// Node lebt wieder: aus dem Cache entfernen.
     pub fn remove(&mut self, id: &NodeId) {
-        self.order.retain(|(candidate, _)| candidate != id);
+        self.order.retain(|(entry, _)| entry.node_id != *id);
         self.seen.remove(id);
     }
 
@@ -151,27 +158,40 @@ mod tests {
         assert_eq!(fd.state(&a), PeerState::Suspect);
     }
 
+    fn entry(byte: u8) -> PeerEntry {
+        PeerEntry {
+            node_id: id(byte),
+            public_key: "k".into(),
+            addr: format!("127.0.0.1:{}", 9000 + byte as u16).parse().unwrap(),
+            weights: nodaric_core::config::Weights { metadata: 5000, data: 5000 },
+            generation: 1,
+        }
+    }
+
     #[test]
     fn dead_node_cache_is_fifo_and_bounded() {
         let now = Instant::now();
         let mut cache = DeadNodeCache::new(10);
         for i in 0..12u8 {
-            cache.push(id(i), now);
+            cache.push(entry(i), now);
         }
         assert_eq!(cache.len(), 10);
         // die ersten beiden sind verdrängt
-        assert_eq!(cache.due(now, Duration::ZERO).len(), 10);
-        assert!(!cache.due(now, Duration::from_secs(60)).contains(&id(9)));
+        let due = cache.due(now, Duration::ZERO);
+        assert_eq!(due.len(), 10);
+        assert!(!due.iter().any(|e| e.node_id == id(1)));
+        // frisch geprüft -> erst nach Interval wieder fällig
+        assert!(cache.due(now, Duration::from_secs(60)).is_empty());
     }
 
     #[test]
     fn remove_drops_from_cache() {
         let now = Instant::now();
         let mut cache = DeadNodeCache::new(4);
-        cache.push(id(1), now);
-        cache.push(id(2), now);
+        cache.push(entry(1), now);
+        cache.push(entry(2), now);
         cache.remove(&id(1));
         assert_eq!(cache.len(), 1);
-        assert_eq!(cache.due(now, Duration::ZERO), vec![id(2)]);
+        assert_eq!(cache.due(now, Duration::ZERO), vec![entry(2)]);
     }
 }

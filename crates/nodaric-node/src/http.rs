@@ -56,7 +56,7 @@ pub struct JoinRequest {
     pub token: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct JoinResponse {
     pub members: Vec<PeerEntry>,
 }

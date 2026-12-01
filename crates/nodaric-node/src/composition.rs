@@ -23,11 +23,11 @@ pub trait ViewStore: Interface {
     fn writable(&self) -> bool;
     fn state_of(&self, id: &NodeId) -> PeerState;
     fn record_success(&self, id: &NodeId);
-    /// true, wenn der Node dadurch auf Dead wechselt.
-    fn record_failure(&self, id: &NodeId) -> bool;
+    /// true, wenn der Node dadurch auf Dead wechselt; er wird aus der View entfernt.
+    fn record_failure(&self, entry: &PeerEntry) -> bool;
     /// Zu überprüfende tote Nodes; setzt ihre Zeitmarke auf jetzt.
-    fn due_dead_nodes(&self) -> Vec<NodeId>;
-    fn revive_dead_node(&self, id: &NodeId);
+    fn due_dead_nodes(&self) -> Vec<PeerEntry>;
+    fn revive_dead_node(&self, entry: PeerEntry);
 }
 
 #[derive(Debug, Component)]
@@ -133,20 +133,27 @@ impl ViewStore for SharedView {
         self.dead.write().unwrap().remove(id);
     }
 
-    fn record_failure(&self, id: &NodeId) -> bool {
-        let dead = self.detector.write().unwrap().record_failure(id, Instant::now());
+    fn record_failure(&self, entry: &PeerEntry) -> bool {
+        let dead = self
+            .detector
+            .write()
+            .unwrap()
+            .record_failure(&entry.node_id, Instant::now());
         if dead {
-            self.dead.write().unwrap().push(*id, Instant::now());
+            self.dead.write().unwrap().push(entry.clone(), Instant::now());
+            self.view.write().unwrap().remove(&entry.node_id);
         }
         dead
     }
 
-    fn due_dead_nodes(&self) -> Vec<NodeId> {
+    fn due_dead_nodes(&self) -> Vec<PeerEntry> {
         self.dead.write().unwrap().due(Instant::now(), Duration::ZERO)
     }
 
-    fn revive_dead_node(&self, id: &NodeId) {
-        self.record_success(id);
+    fn revive_dead_node(&self, entry: PeerEntry) {
+        self.detector.write().unwrap().record_success(&entry.node_id);
+        self.dead.write().unwrap().remove(&entry.node_id);
+        self.view.write().unwrap().merge(vec![entry]);
     }
 }
 

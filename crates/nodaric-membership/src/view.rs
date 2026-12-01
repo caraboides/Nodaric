@@ -77,6 +77,11 @@ impl PeerView {
         self.peers.len()
     }
 
+    /// Entfernt einen Node aus der View (z. B. nach Dead-Erklärung).
+    pub fn remove(&mut self, id: &NodeId) {
+        self.peers.remove(id);
+    }
+
     pub fn is_empty(&self) -> bool {
         self.peers.is_empty()
     }
