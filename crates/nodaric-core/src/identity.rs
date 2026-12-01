@@ -108,6 +108,11 @@ impl ClusterKey {
 pub struct NodeId([u8; 16]);
 
 impl NodeId {
+    /// Konstruktur aus rohen Bytes (Tests, Rekonstruktion aus Textform).
+    pub fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
     pub fn from_public_key(key: &VerifyingKey) -> Self {
         let digest = Sha256::digest(key.as_bytes());
         let mut id = [0u8; 16];
