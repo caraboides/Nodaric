@@ -1,0 +1,309 @@
+//! HTTP-API des Nodes: Join, Shuffle, Status.
+//!
+//! Die Absender-Adresse kommt aus `ConnectInfo`, nie aus dem Body — sonst kann
+//! fremden Views jede beliebige Adresse untergeschoben werden.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::extract::connect_info::ConnectInfo;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+
+use nodaric_core::config::NodeConfig;
+use nodaric_core::join::JoinToken;
+use nodaric_membership::failure::PeerState;
+use nodaric_membership::view::{PeerEntry, ShuffleRequest, ShuffleResponse};
+
+use crate::composition::{SharedView, ViewStore};
+
+pub struct AppState {
+    pub config: NodeConfig,
+    pub self_entry: PeerEntry,
+    pub view: Arc<SharedView>,
+    pub started: Instant,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MemberInfo {
+    pub node_id: String,
+    pub addr: String,
+    pub state: String,
+    pub metadata_weight: u16,
+    pub data_weight: u16,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StatusResponse {
+    pub node_id: String,
+    pub cluster_id: String,
+    pub version: String,
+    pub uptime_s: u64,
+    pub writable: bool,
+    /// folgen mit Metadaten-/Chunk-Plan; bewusst null statt 0
+    pub buckets: Option<u64>,
+    pub objects: Option<u64>,
+    pub members: Vec<MemberInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct JoinRequest {
+    pub token: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct JoinResponse {
+    pub members: Vec<PeerEntry>,
+}
+
+pub fn router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/v1/status", get(status))
+        .route("/api/v1/status", get(status))
+        .route("/v1/join", post(join))
+        .route("/v1/gossip/shuffle", post(shuffle))
+        .with_state(state)
+}
+
+fn state_name(store: &SharedView, id: &nodaric_core::identity::NodeId) -> &'static str {
+    match store.state_of(id) {
+        PeerState::Alive => "alive",
+        PeerState::Suspect => "suspect",
+        PeerState::Dead => "dead",
+    }
+}
+
+async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
+    let members: Vec<MemberInfo> = state
+        .view
+        .snapshot()
+        .into_iter()
+        .map(|p| MemberInfo {
+            node_id: p.node_id.to_string(),
+            addr: p.addr.to_string(),
+            state: state_name(&state.view, &p.node_id).to_string(),
+            metadata_weight: p.weights.metadata,
+            data_weight: p.weights.data,
+        })
+        .collect();
+    Json(StatusResponse {
+        node_id: state.self_entry.node_id.to_string(),
+        cluster_id: state.config.cluster.id.clone(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        uptime_s: state.started.elapsed().as_secs(),
+        writable: state.view.writable(),
+        buckets: None,
+        objects: None,
+        members,
+    })
+}
+
+async fn join(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<JoinRequest>,
+) -> impl IntoResponse {
+    let key = match decode_cluster_key(&state.config.cluster.public_key) {
+        Ok(k) => k,
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "cluster_key"}))).into_response(),
+    };
+    let claims = match JoinToken::verify(&req.token, &key, &state.config.cluster.id) {
+        Ok(c) => c,
+        Err(_) => return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "invalid_token"}))).into_response(),
+    };
+    let entry = PeerEntry {
+        node_id: claims.node_id,
+        public_key: claims.public_key,
+        addr,
+        weights: claims.weights,
+        generation: 1,
+    };
+    state.view.merge(vec![entry]);
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(JoinResponse { members: state.view.snapshot() }).unwrap()),
+    )
+        .into_response()
+}
+
+async fn shuffle(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<ShuffleRequest>,
+) -> Json<ShuffleResponse> {
+    let mut sender = req.sender;
+    sender.addr = addr;
+    state.view.shuffle_in(sender, req.sample);
+    Json(ShuffleResponse { sample: state.view.snapshot() })
+}
+
+fn decode_cluster_key(b64: &str) -> Result<ed25519_dalek::VerifyingKey, ()> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|_| ())?;
+    let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| ())?;
+    ed25519_dalek::VerifyingKey::from_bytes(&arr).map_err(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::extract::connect_info::MockConnectInfo;
+    use axum::http::Request;
+    use base64::Engine;
+    use nodaric_core::config::{ClusterSection, NodeSection, Weights};
+    use nodaric_core::identity::{ClusterKey, NodeIdentity};
+    use tower::ServiceExt;
+
+    fn test_state() -> Arc<AppState> {
+        let identity = NodeIdentity::generate();
+        let cluster = ClusterKey::generate();
+        let config = NodeConfig {
+            node: NodeSection {
+                name: "a".into(),
+                listen: "127.0.0.1:0".parse().unwrap(),
+                ui_listen: "127.0.0.1:0".parse().unwrap(),
+                advertise_addr: "127.0.0.1:9001".parse().unwrap(),
+                data_dir: "/tmp/nodaric-test".into(),
+                ui_dir: "ui/dist".into(),
+                identity_path: "/tmp/nodaric-test/identity.key".into(),
+            },
+            cluster: ClusterSection {
+                id: "test".into(),
+                public_key: base64::engine::general_purpose::STANDARD
+                    .encode(cluster.verifying_key().as_bytes()),
+                seed: vec![],
+                join_token: None,
+            },
+            weights: Weights { metadata: 5000, data: 5000 },
+        };
+        let self_entry = PeerEntry {
+            node_id: identity.node_id(),
+            public_key: "k".into(),
+            addr: "127.0.0.1:9001".parse().unwrap(),
+            weights: config.weights,
+            generation: 1,
+        };
+        let view = SharedView::new(8, self_entry.clone());
+        Arc::new(AppState {
+            config,
+            self_entry,
+            view: Arc::new(view),
+            started: Instant::now(),
+        })
+    }
+
+    fn app(state: Arc<AppState>) -> Router {
+        router(state).layer(MockConnectInfo(SocketAddr::from(
+            ([127, 0, 0, 1], 5555),
+        )))
+    }
+
+    #[tokio::test]
+    async fn status_lists_self_and_members() {
+        let state = test_state();
+        let res = app(state)
+            .oneshot(Request::get("/v1/status").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["members"].as_array().unwrap().len(), 1);
+        assert_eq!(body["writable"], false);
+        assert_eq!(body["buckets"], serde_json::Value::Null);
+    }
+
+    #[tokio::test]
+    async fn join_with_invalid_token_is_forbidden() {
+        let state = test_state();
+        let res = app(state)
+            .oneshot(
+                Request::post("/v1/join")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"token":"garbage"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn join_with_valid_token_adds_member() {
+        let cluster = ClusterKey::generate();
+        let self_identity = NodeIdentity::generate();
+        let joiner = NodeIdentity::generate();
+        let mut cfg = test_state().config.clone();
+        cfg.cluster.public_key =
+            base64::engine::general_purpose::STANDARD.encode(cluster.verifying_key().as_bytes());
+        let claims = nodaric_core::join::JoinClaims {
+            cluster_id: "test".into(),
+            node_id: joiner.node_id(),
+            public_key: base64::engine::general_purpose::STANDARD
+                .encode(joiner.public_key().as_bytes()),
+            weights: Weights { metadata: 3000, data: 7000 },
+            exp: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + 60,
+        };
+        let token = JoinToken::issue(&cluster, &claims).unwrap();
+        let self_entry = PeerEntry {
+            node_id: self_identity.node_id(),
+            public_key: "k".into(),
+            addr: "127.0.0.1:9001".parse().unwrap(),
+            weights: cfg.weights,
+            generation: 1,
+        };
+        let view = Arc::new(SharedView::new(8, self_entry.clone()));
+        let state = Arc::new(AppState {
+            config: cfg,
+            self_entry,
+            view,
+            started: Instant::now(),
+        });
+        let res = app(state.clone())
+            .oneshot(
+                Request::post("/v1/join")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::json!({ "token": token }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(state.view.snapshot().len(), 2);
+    }
+
+    fn NodeId_via_bytes(bytes: [u8; 16]) -> nodaric_core::identity::NodeId {
+        nodaric_core::identity::NodeId::from_bytes(bytes)
+    }
+
+    #[tokio::test]
+    async fn shuffle_merges_peer_views() {
+        let state = test_state();
+        let other = PeerEntry {
+            node_id: NodeId_via_bytes([9u8; 16]),
+            ..state.self_entry.clone()
+        };
+        let req = ShuffleRequest { sender: other.clone(), sample: vec![other] };
+        let res = app(state.clone())
+            .oneshot(
+                Request::post("/v1/gossip/shuffle")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(state.view.snapshot().len(), 2);
+    }
+}

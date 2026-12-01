@@ -501,6 +501,8 @@ name = "nodaric-node"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64",
+ "ed25519-dalek",
  "hyper",
  "nodaric-core",
  "nodaric-membership",

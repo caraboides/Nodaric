@@ -17,6 +17,7 @@ pub trait Clock: Interface {
 pub trait ViewStore: Interface {
     fn snapshot(&self) -> Vec<PeerEntry>;
     fn merge(&self, incoming: Vec<PeerEntry>);
+    fn shuffle_in(&self, sender: PeerEntry, incoming: Vec<PeerEntry>);
     /// In Plan 1: beschreibbar ab 3 Mitgliedern. Später ersetzt durch
     /// Replikat-Health je Shard (Plan 2/3).
     fn writable(&self) -> bool;
@@ -113,6 +114,10 @@ impl ViewStore for SharedView {
 
     fn merge(&self, incoming: Vec<PeerEntry>) {
         self.view.write().unwrap().merge(incoming);
+    }
+
+    fn shuffle_in(&self, sender: PeerEntry, incoming: Vec<PeerEntry>) {
+        self.view.write().unwrap().shuffle_in(sender, incoming);
     }
 
     fn writable(&self) -> bool {
