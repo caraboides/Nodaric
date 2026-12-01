@@ -14,7 +14,7 @@ use rand::RngExt;
 use tokio::task::JoinHandle;
 
 use crate::composition::{SharedView, ViewStore};
-use crate::http::{AppState, JoinResponse, router};
+use crate::http::{ui_app, AppState, JoinResponse, router};
 
 pub const CYCLON_INTERVAL: Duration = Duration::from_millis(4900);
 pub const DEAD_CHECK_INTERVAL: Duration = Duration::from_secs(10);
@@ -122,7 +122,7 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
 
     let rpc_app = router(state.clone())
         .into_make_service_with_connect_info::<SocketAddr>();
-    let ui_app = router(state.clone())
+    let ui_app = ui_app(state.clone())
         .into_make_service_with_connect_info::<SocketAddr>();
 
     let mut tasks = Vec::new();

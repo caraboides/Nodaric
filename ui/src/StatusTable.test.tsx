@@ -1,0 +1,37 @@
+import { render, screen } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import { StatusTable } from "./StatusTable";
+import type { StatusResponse } from "./types";
+
+const sample: StatusResponse = {
+  node_id: "aaaa",
+  cluster_id: "test",
+  version: "0.1.0",
+  uptime_s: 12,
+  writable: false,
+  buckets: null,
+  objects: null,
+  members: [
+    { node_id: "aaaa", addr: "127.0.0.1:9001", state: "alive", metadata_weight: 5000, data_weight: 5000 },
+    { node_id: "bbbb", addr: "127.0.0.1:9002", state: "alive", metadata_weight: 5000, data_weight: 5000 },
+    { node_id: "cccc", addr: "127.0.0.1:9003", state: "suspect", metadata_weight: 5000, data_weight: 5000 },
+  ],
+};
+
+describe("StatusTable", () => {
+  it("renders one row per member plus header", () => {
+    render(<StatusTable status={sample} />);
+    expect(screen.getAllByRole("row")).toHaveLength(4);
+  });
+
+  it("shows the write lock when not writable", () => {
+    render(<StatusTable status={sample} />);
+    expect(screen.getByText("Schreiben gesperrt")).toBeInTheDocument();
+  });
+
+  it("shows member count and peer states", () => {
+    render(<StatusTable status={sample} />);
+    expect(screen.getByText("cccc")).toBeInTheDocument();
+    expect(screen.getByText("suspect")).toBeInTheDocument();
+  });
+});

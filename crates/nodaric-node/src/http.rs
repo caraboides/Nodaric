@@ -142,6 +142,24 @@ async fn shuffle(
     Json(ShuffleResponse { sample: state.view.snapshot() })
 }
 
+/// UI-Port: API-Endpunkte plus ausgelieferte SPA; ohne Build-Ordner 503-Hinweis.
+pub fn ui_app(state: Arc<AppState>) -> Router {
+    use tower_http::services::{ServeDir, ServeFile};
+    let ui_dir = state.config.node.ui_dir.clone();
+    let index = ui_dir.join("index.html");
+    let api = router(state);
+    if index.is_file() {
+        api.fallback_service(ServeDir::new(ui_dir).fallback(ServeFile::new(index)))
+    } else {
+        api.fallback(|| async {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "UI nicht gebaut: cd ui && npm run build",
+            )
+        })
+    }
+}
+
 fn decode_cluster_key(b64: &str) -> Result<ed25519_dalek::VerifyingKey, ()> {
     use base64::Engine;
     let bytes = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|_| ())?;
@@ -280,6 +298,33 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(state.view.snapshot().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn ui_falls_back_to_build_hint_when_missing() {
+        let mut state = test_state();
+        let dir = tempfile::tempdir().unwrap();
+        Arc::get_mut(&mut state).unwrap().config.node.ui_dir = dir.path().to_path_buf();
+        let res = ui_app(state)
+            .oneshot(Request::get("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn ui_serves_index_when_built() {
+        let mut state = test_state();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("index.html"), "<html>spa</html>").unwrap();
+        Arc::get_mut(&mut state).unwrap().config.node.ui_dir = dir.path().to_path_buf();
+        let res = ui_app(state)
+            .oneshot(Request::get("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        assert!(std::str::from_utf8(&bytes).unwrap().contains("spa"));
     }
 
     fn NodeId_via_bytes(bytes: [u8; 16]) -> nodaric_core::identity::NodeId {
