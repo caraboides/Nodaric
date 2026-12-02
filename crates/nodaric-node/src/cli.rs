@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use base64::Engine;
 use clap::{Parser, Subcommand};
 use nodaric_core::config::NodeConfig;
-use nodaric_core::identity::{ClusterKey, NodeId};
+use nodaric_core::identity::{ClusterKey, NodeIdentity};
 use nodaric_core::join::{JoinClaims, JoinToken};
 
 #[derive(Debug, Parser)]
@@ -22,6 +22,11 @@ pub enum Command {
         #[arg(long)]
         config: PathBuf,
     },
+    /// Cluster-Schlüsselverwaltung
+    Cluster {
+        #[command(subcommand)]
+        action: ClusterAction,
+    },
     /// Join-Token für einen Node ausstellen
     Token {
         #[command(subcommand)]
@@ -35,14 +40,24 @@ pub enum Command {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum ClusterAction {
+    /// Neuen Cluster-Schlüssel erzeugen; Public Key (base64) auf stdout
+    Keygen {
+        /// Zieldatei für den 32-Byte-Seed (wird nicht überschrieben, wenn vorhanden)
+        #[arg(long)]
+        out: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum TokenAction {
     Create {
         /// Datei mit dem 32-Byte-Seed des Cluster-Schlüssels
         #[arg(long)]
         cluster_key: PathBuf,
-        /// Base64 des Ed25519-Public-Keys des beitreenden Nodes
+        /// Datei mit dem 32-Byte-Seed des beitreenden Nodes (wird erzeugt, falls fehlend)
         #[arg(long)]
-        public_key: String,
+        identity: PathBuf,
         /// Metadaten-Gewicht in Basispunkten
         #[arg(long, default_value_t = 5000)]
         metadata: u16,
@@ -69,23 +84,29 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
             handle.shutdown();
             Ok(())
         }
-        Command::Token { action: TokenAction::Create { cluster_key, public_key, metadata, data, ttl, cluster_id } } => {
+        Command::Cluster { action: ClusterAction::Keygen { out } } => {
+            // Seed-Datei im identischen Format wie identity.key; vorhanden -> erhalten.
+            let identity = NodeIdentity::load_or_create(&out)?;
+            let pk = base64::engine::general_purpose::STANDARD
+                .encode(identity.public_key().as_bytes());
+            println!("{pk}");
+            Ok(())
+        }
+        Command::Token {
+            action:
+                TokenAction::Create { cluster_key, identity, metadata, data, ttl, cluster_id },
+        } => {
             let seed: [u8; 32] = std::fs::read(&cluster_key)?
                 .as_slice()
                 .try_into()
                 .map_err(|_| "cluster_key Datei muss 32 Bytes sein")?;
             let key = ClusterKey::from_seed(seed);
-            let pk = base64::engine::general_purpose::STANDARD.decode(&public_key)?;
-            let arr: [u8; 32] = pk
-                .as_slice()
-                .try_into()
-                .map_err(|_| "public_key muss 32 Bytes (base64) sein")?;
-            let vk = ed25519_dalek::VerifyingKey::from_bytes(&arr)
-                .map_err(|_| "public_key ungültig")?;
+            let node = NodeIdentity::load_or_create(&identity)?;
             let claims = JoinClaims {
                 cluster_id,
-                node_id: NodeId::from_public_key(&vk),
-                public_key,
+                node_id: node.node_id(),
+                public_key: base64::engine::general_purpose::STANDARD
+                    .encode(node.public_key().as_bytes()),
                 weights: nodaric_core::config::Weights { metadata, data },
                 exp: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)?
@@ -141,8 +162,8 @@ mod tests {
             "create",
             "--cluster-key",
             "cluster.key",
-            "--public-key",
-            "AAAA",
+            "--identity",
+            "node/identity.key",
         ])
         .unwrap();
         let Command::Token { action: TokenAction::Create { ttl, metadata, data, .. } } = cli.command else {
