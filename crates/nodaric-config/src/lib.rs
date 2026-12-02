@@ -273,28 +273,33 @@ impl StateMachineData {
                     ));
                 }
                 let (end, epoch) = (prev.end.clone(), prev.epoch + 1);
+                // Rechtes Kind: neue ID aus der Split-Grenze (kann mit dem
+                // Ueberlapp-Schutz gueltiger Sequenzen nicht kollidieren;
+                // der Check ist nur die Verteidigung) — VOR der Mutter-
+                // Aenderung, damit ein abgelehnter Split nichts veraendert.
+                let right_id = group_id_for_range(split_key);
+                if self.shards.contains_key(&right_id) {
+                    return Err(format!("shard {} existiert bereits", right_id.0));
+                }
                 // Linkes Kind = Mutter: ID bleibt, Range verengt, epoch +1.
                 let left = self.shards.get_mut(old).expect("just looked up");
                 left.end = split_key.clone();
                 left.epoch = epoch;
-                // Rechtes Kind: neue ID aus der Split-Grenze (kann mit dem
-                // Ueberlapp-Schutz gueltiger Sequenzen nicht kollidieren;
-                // der ID-Check unten ist nur die Verteidigung).
                 let right = ShardWire {
-                    id: group_id_for_range(split_key),
+                    id: right_id,
                     start: split_key.clone(),
                     end,
                     replicas: *right_replicas,
                     epoch,
                 };
-                if self.shards.contains_key(&right.id) {
-                    return Err(format!("shard {} existiert bereits", right.id.0));
-                }
                 self.shards.insert(right.id, right);
                 Ok(())
             }
             ConfigCmd::DropShard { id } => {
-                self.shards.remove(id);
+                // Konsistent mit RemoveBucket: fehlender Eintrag -> ok=false.
+                if self.shards.remove(id).is_none() {
+                    return Err(format!("shard {} fehlt", id.0));
+                }
                 Ok(())
             }
             ConfigCmd::AddBucket {
@@ -950,6 +955,11 @@ mod tests {
         let map = sm.shard_map();
         assert_eq!(map.shards.len(), 1);
         assert_eq!(map.shard_for(b"abc"), None);
+        // Unbekannter DropShard -> abgelehnt (konsistent mit RemoveBucket).
+        assert!(sm
+            .apply(&ConfigCmd::DropShard { id: GroupId(999) })
+            .is_err());
+        assert_eq!(sm.shard_map().shards.len(), 1);
     }
 
     #[test]
@@ -977,6 +987,62 @@ mod tests {
             shard: shard(b"z", b"", 1),
         })
         .expect("offenes Ende schliesst an");
+    }
+
+    #[test]
+    fn add_shard_duplicate_id_rejected_without_overlap() {
+        // Der ID-Check zindet auch ohne Range-Ueberlapp (BLAKE3-Praefix-
+        // Kollision nachgestellt: gleiche GroupId, disjunkte Range).
+        let mut sm = StateMachineData::default();
+        sm.apply(&ConfigCmd::AddShard {
+            shard: shard(b"a", b"m", 1),
+        })
+        .unwrap();
+        let err = sm
+            .apply(&ConfigCmd::AddShard {
+                shard: ShardWire {
+                    id: group_id_for_range(b"a"),
+                    start: b"z".to_vec(),
+                    end: b"zz".to_vec(),
+                    replicas: rep(1),
+                    epoch: 1,
+                },
+            })
+            .expect_err("doppelte Shard-ID muss ablehnen");
+        assert!(err.contains("existiert bereits"), "Grund: {err}");
+        assert_eq!(sm.shards.len(), 1);
+    }
+
+    #[test]
+    fn split_collision_rejects_without_touching_mother() {
+        // Apply-Vertrag: Err = keine Zustandsaenderung. Gesaete Kollision auf
+        // der Rechten-ID (id == group_id_for_range(split_key)) darf die
+        // Mutter nicht verengt/gebumpt hinterlassen.
+        let mut sm = StateMachineData::default();
+        let mother = shard(b"", b"", 1);
+        sm.apply(&ConfigCmd::AddShard {
+            shard: mother.clone(),
+        })
+        .unwrap();
+        // Seed direkt ins Feld: Range-ueberlappende Waise mit der Rechten-ID.
+        sm.shards
+            .insert(group_id_for_range(b"m"), shard(b"m", b"n", 1));
+        let err = sm
+            .apply(&ConfigCmd::SplitShard {
+                old: mother.id,
+                split_key: b"m".to_vec(),
+                right_replicas: rep(7),
+            })
+            .expect_err("Rechten-ID-Kollision muss ablehnen");
+        assert!(err.contains("existiert bereits"), "Grund: {err}");
+        let left = &sm.shards[&mother.id];
+        assert_eq!(
+            (left.start.as_slice(), left.end.as_slice()),
+            (&b""[..], &b""[..]),
+            "Mutter-Range unveraendert"
+        );
+        assert_eq!(left.epoch, 1, "epoch nicht angehoben");
+        assert_eq!(sm.shards.len(), 2, "kein rechtes Kind eingefuegt");
     }
 
     #[test]
