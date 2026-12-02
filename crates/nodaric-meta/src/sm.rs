@@ -95,10 +95,10 @@ pub struct ListEntry {
 struct SmInner {
     last_applied: Option<LogIdOf<MetaTypeConfig>>,
     last_membership: StoredMembershipOf<MetaTypeConfig>,
-    /// Zuletzt gebaut/instalierte Snapshot-Daten (RAM-Cache).
-    /// shortcut: nach Restart kein Snapshot bis zum naechsten build_snapshot —
-    /// Upgrade auf persistierten Snapshot-Zeiger, sobald Learner-Fanglauf davon
-    /// abhaengt (Task 13).
+    /// Zuletzt gebaut/instalierte Snapshot-Daten (RAM-Cache). Nach Restart ist
+    /// er leer; `get_current_snapshot` baut den Snapshot dann faul aus redb
+    /// nach (kein persistierter Snapshot-Zeiger — fuer Task 13/18 genuegt der
+    /// Nachbau, sonst auf Dateiablage hochziehen).
     snapshot: Option<(SnapshotMetaOf<MetaTypeConfig>, Vec<u8>)>,
 }
 
@@ -530,14 +530,19 @@ impl RaftStateMachine<MetaTypeConfig> for MetaStateMachine {
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<SnapshotOf<MetaTypeConfig, SnapshotData>>, io::Error> {
-        let inner = self.inner.lock().await;
-        Ok(inner
-            .snapshot
-            .as_ref()
-            .map(|(meta, data)| SnapshotOf::<MetaTypeConfig, SnapshotData> {
-                meta: meta.clone(),
-                snapshot: SnapshotBytes::new(data.clone()),
-            }))
+        let cached = self.inner.lock().await.snapshot.clone();
+        if let Some((meta, data)) = cached {
+            return Ok(Some(SnapshotOf::<MetaTypeConfig, SnapshotData> {
+                meta,
+                snapshot: SnapshotBytes::new(data),
+            }));
+        }
+        // Cache-Fehlanzeige (Restart: RAM-Cache leer) -> faul aus redb nachbauen.
+        // Ein None waere hier giftig: openraft 0.10.2 waehlt einen zurueckgebliebe-
+        // nen Follower ohne Snapshot und ohne Log mit StorageError->Fatal aus dem
+        // Haupt-Loop — die Gruppe waere tot. Kein verschachtelter Lock: das obere
+        // Guard ist gefallen, ehe build_snapshot (wie ueblich) selbst lockt.
+        self.build_snapshot().await.map(Some)
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
@@ -770,13 +775,71 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn get_current_snapshot_rebuilds_after_restart() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("meta.redb");
+        let before;
+        {
+            let store = Arc::new(Store::open(&path).unwrap());
+            let mut a = MetaStateMachine::open(store.clone(), GroupId(30)).unwrap();
+            apply_batch(
+                &mut a,
+                1,
+                &[
+                    (1, put(b"k1", b"eins")),
+                    (2, put(b"k2", b"zwei")),
+                    (3, del(b"k1")),
+                ],
+            )
+            .await;
+            before = a.build_snapshot().await.unwrap();
+        }
+        // Neustart: RAM-Cache leer — get_current_snapshot muss faul aus redb
+        // nachbauen (None waere fuer nachziehende Follower ein Gruppen-Konter).
+        let store = Arc::new(Store::open(&path).unwrap());
+        let mut a = MetaStateMachine::open(store.clone(), GroupId(30)).unwrap();
+        let after = a
+            .get_current_snapshot()
+            .await
+            .unwrap()
+            .expect("Snapshot wird nach Restart nachgebaut");
+        assert_eq!(after.meta.last_log_id, before.meta.last_log_id);
+        let rebuilt = after.snapshot.into_inner();
+        assert_eq!(
+            rebuilt,
+            before.snapshot.clone().into_inner(),
+            "Nachbau ist inhaltsgleich (Schluessel+Versionen)"
+        );
+        let rows = parse_snapshot(&rebuilt).unwrap();
+        assert_eq!(
+            rows.iter().map(|(k, _)| k.as_slice()).collect::<Vec<_>>(),
+            vec![b"k2"],
+            "k1 blieb geloescht, k2 mit Version aus Log-Index"
+        );
+        assert_eq!(a.get(b"k2").unwrap().map(|v| v.version), Some(2));
+        // Nach dem Nachbau laufen Apply + erneuter Build weiter wie ueblich.
+        apply_batch(&mut a, 2, &[(4, put(b"k3", b"drei"))]).await;
+        let next = a.build_snapshot().await.unwrap();
+        assert_eq!(next.meta.last_log_id.as_ref(), Some(&log_id(2, 4)));
+        assert_eq!(
+            parse_snapshot(&next.snapshot.into_inner()).unwrap().len(),
+            2
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn group_isolation_meta_rows() {
         let dir = TempDir::new().unwrap();
         let store = test_store(&dir);
         let mut a = MetaStateMachine::open(store.clone(), GroupId(1)).unwrap();
         let mut b = MetaStateMachine::open(store.clone(), GroupId(2)).unwrap();
         apply_batch(&mut a, 1, &[(1, put(b"k", b"in-a"))]).await;
-        apply_batch(&mut b, 1, &[(1, put(b"anderer", b"in-b"))]).await;
+        apply_batch(
+            &mut b,
+            1,
+            &[(1, put(b"anderer", b"in-b")), (2, put(b"zweite", b"marke"))],
+        )
+        .await;
 
         assert_eq!(
             a.get(b"k").unwrap().map(|v| v.value),
@@ -797,14 +860,17 @@ mod tests {
         let snap_b = b.build_snapshot().await.unwrap().snapshot.into_inner();
         assert!(!snap_b.windows(4).any(|w| w == b"in-a"));
 
-        // Marker-Zeilen (SM_STATE_TABLE) bleiben ebenfalls getrennt.
+        // Marker-Zeilen (SM_STATE_TABLE) bleiben getrennt: B stehen zwei
+        // Eintraege zu, A einer — gleiche Praefix-Laenge, unterschiedlicher Inhalt.
         assert_eq!(
             b.applied_state().await.unwrap().0.as_ref(),
-            Some(&log_id(1, 1))
+            Some(&log_id(1, 2)),
+            "Marker der Gruppe 2 = deren eigener letzter Eintrag"
         );
         assert_eq!(
             a.applied_state().await.unwrap().0.as_ref(),
-            Some(&log_id(1, 1))
+            Some(&log_id(1, 1)),
+            "Marker der Gruppe 1 von Gruppe-2-Anwendung unberuehrt"
         );
     }
 
@@ -840,6 +906,13 @@ mod tests {
         assert_eq!(
             lim.iter().map(|e| e.key.clone()).collect::<Vec<_>>(),
             vec![b"b\x00b"]
+        );
+        // Cursor lexikalisch UNTERHALB des Praefix: Scan beginnt am Praefix-Kopf.
+        let below = a.list(b"c\x00", Some(b"b\x00b"), 10).unwrap();
+        assert_eq!(
+            below.iter().map(|e| e.key.clone()).collect::<Vec<_>>(),
+            vec![b"c\x00a"],
+            "Cursor unterhalb des Praefix wird ignoriert (Praefixkopf gewinnt)"
         );
         assert!(a.list(b"", None, 0).unwrap().is_empty(), "limit 0 = leer");
     }
