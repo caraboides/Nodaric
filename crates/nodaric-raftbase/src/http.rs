@@ -1,8 +1,10 @@
 //! Eingehende Raft-Routes: dyn-Brücke `RaftHttp` + axum-Router.
 //!
 //! Pfade: `/raft/{group_key}/vote|pre_vote|append|snapshot|transfer_leader`
-//! mit `group_key` als String (`"config"`, `"meta-<u64>"`). Leib und Seele
-//! sind JSON; das spiegelbildliche Gegenstück (outgoing) ist `crate::network`.
+//! (POST) und `/raft/{group_key}/applied` (GET — lokaler Apply-Zeiger für den
+//! all-applied-Ack der Meta-API, Task 9) mit `group_key` als String
+//! (`"config"`, `"meta-<u64>"`). Leib und Seele sind JSON; das
+//! spiegelbildliche Gegenstück (outgoing) ist `crate::network`.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -15,8 +17,9 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{header::CONTENT_TYPE, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::Router;
+use openraft::async_runtime::WatchReceiver;
 use openraft::raft::{
     AppendEntriesRequest, AppendResult, StreamAppendError, TransferLeaderRequest, VoteRequest,
 };
@@ -26,6 +29,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use crate::network::{SnapshotEnvelope, WireConfig};
+use crate::types::NodeId;
 
 /// Boxierte Future für die object-sichere (`dyn`-taugliche) RaftHttp-Brücke.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -42,6 +46,22 @@ pub trait RaftHttp: Send + Sync {
     fn handle_append(&self, body: Vec<u8>) -> BoxFuture<'_, HttpOutcome>;
     fn handle_snapshot(&self, body: Vec<u8>) -> BoxFuture<'_, HttpOutcome>;
     fn handle_transfer_leader(&self, body: Vec<u8>) -> BoxFuture<'_, HttpOutcome>;
+    /// Lokaler Apply-Zeiger dieser Gruppe (Task 9, all-applied-Ack der
+    /// Meta-API): GEFRAGT wird der SM-Zeiger `last_applied` — ausdrücklich
+    /// NICHT `local_committed`/`cluster_committed` (Commit: vom Quorum
+    /// bestaetigt, aber moeglicherweise noch nicht fsynciert angewandt) und
+    /// NICHT die leader-seitige `replication`-Map (Match-Index: was der
+    /// Follower im Log hat, nicht was er anwendet). Nur der Apply-Zeiger
+    /// beweist den persistierten Zustand, den die Meta-API garantiert.
+    fn handle_applied(&self) -> BoxFuture<'_, HttpOutcome>;
+}
+
+/// Antwort auf `GET /raft/{group}/applied`: der lokale Applied-Zeiger des
+/// angefragten Nodes fuer diese Gruppe (0 = noch nichts angewandt).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AppliedReport {
+    pub node: NodeId,
+    pub applied_index: u64,
 }
 
 /// Dünner Wrapper, der ein generisches `openraft::Raft` auf das
@@ -119,6 +139,22 @@ where
                 .await
                 .map_err(raft_unavailable)?;
             to_json(&resp)
+        })
+    }
+
+    fn handle_applied(&self) -> BoxFuture<'_, HttpOutcome> {
+        let raft = self.0.clone();
+        Box::pin(async move {
+            // Der Metrik-Zeiger `last_applied` wird vom State-Machine-Worker
+            // nach jedem angewandten (bei uns: fsyncierten) Batch gesetzt — er
+            // ist der SM-Applied-Pointer, nicht Commit oder Match (siehe
+            // Trait-Doku zu `handle_applied`).
+            let m = raft.metrics().borrow_watched().clone();
+            let applied = m.last_applied.map(|id| id.index()).unwrap_or(0);
+            to_json(&AppliedReport {
+                node: *raft.node_id(),
+                applied_index: applied,
+            })
         })
     }
 }
@@ -235,6 +271,7 @@ pub fn raft_router(state: RaftHttpState) -> Router {
         .route("/raft/{group_key}/append", post(append_route))
         .route("/raft/{group_key}/snapshot", post(snapshot_route))
         .route("/raft/{group_key}/transfer_leader", post(transfer_route))
+        .route("/raft/{group_key}/applied", get(applied_route))
         .with_state(state)
         .layer(DefaultBodyLimit::max(MAX_BODY))
 }
@@ -330,17 +367,39 @@ async fn transfer_route(
     dispatch(s, p, h, b, |h, b| h.handle_transfer_leader(b)).await
 }
 
+async fn applied_route(
+    s: State<RaftHttpState>,
+    p: Path<String>,
+    h: axum::http::HeaderMap,
+) -> Response {
+    dispatch(s, p, h, Bytes::new(), |h, _| h.handle_applied()).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use base64::prelude::BASE64_STANDARD;
     use base64::Engine as _;
-    use openraft::raft::{SnapshotResponse, VoteResponse};
-    use openraft::Vote;
+    use futures::stream::TryStreamExt;
+    use nodaric_store::Store;
+    use openraft::entry::RaftEntry;
+    use openraft::errors::{RPCError, ReplicationClosed, StreamingError, Unreachable};
+    use openraft::network::{RPCOption, RaftNetworkFactory, RaftNetworkV2};
+    use openraft::raft::{
+        AppendEntriesRequest, AppendResult, SnapshotResponse, VoteRequest, VoteResponse,
+    };
+    use openraft::storage::{EntryResponder, RaftSnapshotBuilder};
+    use openraft::type_config::alias::{
+        LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf,
+    };
+    use openraft::{Config, ServerState, StoredMembership, Vote};
 
-    use crate::types::{NodeId, NodeInfo};
+    use crate::log_store::LogStore;
+    use crate::types::{GroupId, NodeInfo};
 
     openraft::declare_raft_types!(
         TestConfig:
@@ -363,10 +422,24 @@ mod tests {
     }
 
     /// Stub-Handle: antwortet auf vote/pre_vote mit festem JSON; snapshot
-    /// zählt successful installs. append/transfer_leader => 501.
+    /// zählt erfolgreiche Installs; applied liefert einen schaltbaren Wert und
+    /// zählt Handler-Kontakte (G1-Reihenfolge). append/transfer_leader => 501.
     struct Stub {
         canned_vote: Vec<u8>,
         installs: Arc<AtomicUsize>,
+        applied: Arc<AtomicU64>,
+        applied_calls: Arc<AtomicUsize>,
+    }
+
+    impl Stub {
+        fn new() -> Self {
+            Self {
+                canned_vote: vec![],
+                installs: Arc::new(AtomicUsize::new(0)),
+                applied: Arc::new(AtomicU64::new(0)),
+                applied_calls: Arc::new(AtomicUsize::new(0)),
+            }
+        }
     }
 
     impl RaftHttp for Stub {
@@ -399,6 +472,17 @@ mod tests {
         fn handle_transfer_leader(&self, _body: Vec<u8>) -> BoxFuture<'_, HttpOutcome> {
             Box::pin(async { Err((501, b"stub".to_vec())) })
         }
+
+        fn handle_applied(&self) -> BoxFuture<'_, HttpOutcome> {
+            let v = self.applied.load(Ordering::Relaxed);
+            self.applied_calls.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async move {
+                to_json(&AppliedReport {
+                    node: nid(1),
+                    applied_index: v,
+                })
+            })
+        }
     }
 
     async fn serve(stub: Stub) -> (String, Arc<AtomicUsize>) {
@@ -417,11 +501,7 @@ mod tests {
     async fn raft_router_requires_secret() {
         // G1: alle /raft/*-Routes brauchen den Secret-Header; 401 erreicht nie den
         // Raft-Handler (Körper-Müll => 401 statt 400 belegt die Reihenfolge).
-        let (base, _) = serve(Stub {
-            canned_vote: vec![],
-            installs: Arc::new(AtomicUsize::new(0)),
-        })
-        .await;
+        let (base, _) = serve(Stub::new()).await;
         let client = reqwest::Client::new();
 
         let resp = client
@@ -460,7 +540,7 @@ mod tests {
         .unwrap();
         let (base, _installs) = serve(Stub {
             canned_vote: canned,
-            installs: Arc::new(AtomicUsize::new(0)),
+            ..Stub::new()
         })
         .await;
         let client = reqwest::Client::new();
@@ -496,11 +576,7 @@ mod tests {
 
     #[tokio::test]
     async fn snapshot_envelope_rejects_truncated() {
-        let (base, installs) = serve(Stub {
-            canned_vote: vec![],
-            installs: Arc::new(AtomicUsize::new(0)),
-        })
-        .await;
+        let (base, installs) = serve(Stub::new()).await;
         let client = reqwest::Client::new();
 
         let good = SnapshotEnvelope::<TestConfig> {
@@ -531,7 +607,7 @@ mod tests {
         assert!(resp.status().is_client_error(), "status {}", resp.status());
         assert_eq!(installs.load(Ordering::Relaxed), 1);
 
-        // Komplett Müll-Body -> 4xx, weiterhin kein weiterer Install.
+        // Komplett Muell-Body -> 4xx, weiterhin kein weiterer Install.
         let resp = authed(&client, format!("{base}/raft/config/snapshot"))
             .body(vec![0u8, 155, 255])
             .send()
@@ -539,5 +615,309 @@ mod tests {
             .unwrap();
         assert!(resp.status().is_client_error(), "status {}", resp.status());
         assert_eq!(installs.load(Ordering::Relaxed), 1);
+    }
+
+    /// applied-Route hinter G1: ohne/falsches Secret antwortet der Router 401,
+    /// OHNE den Handler zu kontaktieren; mit Secret kommt der lokale
+    /// Applied-Wert (pro Request frisch gelesen); unbekannte Gruppe -> 404.
+    #[tokio::test]
+    async fn applied_route_requires_secret_and_is_never_cached() {
+        let stub = Stub::new();
+        let applied = stub.applied.clone();
+        let calls = stub.applied_calls.clone();
+        let (base, _) = serve(stub).await;
+        let client = reqwest::Client::new();
+        let url = format!("{base}/raft/config/applied");
+
+        let res = client.get(&url).send().await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let res = client
+            .get(&url)
+            .header(RAFT_AUTH_HEADER, "00".repeat(32))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            0,
+            "401 erreicht nie den Handler"
+        );
+
+        applied.store(4, Ordering::Relaxed);
+        let res = client
+            .get(&url)
+            .header(RAFT_AUTH_HEADER, raft_secret_hex(&TEST_SECRET))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let rep: AppliedReport = res.json().await.unwrap();
+        assert_eq!(rep.applied_index, 4);
+        assert_eq!(rep.node, nid(1));
+
+        // Wert steigt mit dem Apply-Fortschritt — der naechste Request sieht ihn.
+        applied.store(9, Ordering::Relaxed);
+        let res = client
+            .get(&url)
+            .header(RAFT_AUTH_HEADER, raft_secret_hex(&TEST_SECRET))
+            .send()
+            .await
+            .unwrap();
+        let rep: AppliedReport = res.json().await.unwrap();
+        assert_eq!(rep.applied_index, 9);
+
+        let res = client
+            .get(format!("{base}/raft/nope/applied"))
+            .header(RAFT_AUTH_HEADER, raft_secret_hex(&TEST_SECRET))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    // -----------------------------------------------------------------------
+    // Echte Raft-Instanz (1-Knoten-Gruppe): der applied-Endpoint meldet den
+    // SM-Zeiger und steigt nach Apply — Abgrenzung zu Commit/Match:
+    // Commit (local_committed) und Match (leader-seitige replication-Map)
+    // laufen dem Apply voraus; gemeldet wird nur, was die SM fsynciert hat.
+    // -----------------------------------------------------------------------
+
+    #[derive(Debug, Default)]
+    struct SmInner {
+        last_applied: Option<LogIdOf<TestConfig>>,
+        last_membership: StoredMembershipOf<TestConfig>,
+    }
+
+    #[derive(Clone, Default)]
+    struct MemSM(Arc<tokio::sync::Mutex<SmInner>>);
+
+    impl RaftSnapshotBuilder<TestConfig> for MemSM {
+        type SnapshotData = SnapshotBytes;
+
+        async fn build_snapshot(
+            &mut self,
+        ) -> Result<SnapshotOf<TestConfig, SnapshotBytes>, std::io::Error> {
+            let inner = self.0.lock().await;
+            let meta = SnapshotMetaOf::<TestConfig> {
+                last_log_id: inner.last_applied,
+                last_membership: inner.last_membership.clone(),
+            };
+            Ok(SnapshotOf::<TestConfig, SnapshotBytes> {
+                meta,
+                snapshot: SnapshotBytes::new(Vec::new()),
+            })
+        }
+    }
+
+    impl RaftStateMachine<TestConfig> for MemSM {
+        type SnapshotData = SnapshotBytes;
+        type SnapshotBuilder = Self;
+
+        async fn applied_state(
+            &mut self,
+        ) -> Result<(Option<LogIdOf<TestConfig>>, StoredMembershipOf<TestConfig>), std::io::Error>
+        {
+            let inner = self.0.lock().await;
+            Ok((inner.last_applied, inner.last_membership.clone()))
+        }
+
+        async fn apply<Strm>(&mut self, mut entries: Strm) -> Result<(), std::io::Error>
+        where
+            Strm: futures::Stream<Item = Result<EntryResponder<TestConfig>, std::io::Error>>
+                + Unpin
+                + OptionalSend,
+        {
+            let mut inner = self.0.lock().await;
+            while let Some((entry, responder)) = entries.try_next().await? {
+                let log_id = entry.log_id();
+                inner.last_applied = Some(log_id);
+                if let openraft::EntryPayload::Membership(m) = entry.payload {
+                    inner.last_membership = StoredMembership::new(Some(log_id), m);
+                }
+                if let Some(r) = responder {
+                    r.send(String::new());
+                }
+            }
+            Ok(())
+        }
+
+        async fn install_snapshot(
+            &mut self,
+            meta: &SnapshotMetaOf<TestConfig>,
+            _snapshot: SnapshotBytes,
+        ) -> Result<(), std::io::Error> {
+            let mut inner = self.0.lock().await;
+            inner.last_applied = meta.last_log_id;
+            inner.last_membership = meta.last_membership.clone();
+            Ok(())
+        }
+
+        async fn get_current_snapshot(
+            &mut self,
+        ) -> Result<Option<SnapshotOf<TestConfig, SnapshotBytes>>, std::io::Error> {
+            Ok(None)
+        }
+
+        async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
+            self.clone()
+        }
+    }
+
+    /// Netzwerk-Attrappe: eine 1-Knoten-Gruppe verschickt keine RPCs; jeder
+    /// Aufruf waere ein Testfehler und antwortet wie ein nicht erreichbarer Peer.
+    struct DeadFactory;
+    struct DeadNet;
+
+    impl RaftNetworkFactory<TestConfig> for DeadFactory {
+        type Network = DeadNet;
+
+        async fn new_client(&mut self, _target: NodeId, _node: &NodeInfo) -> Self::Network {
+            DeadNet
+        }
+    }
+
+    impl RaftNetworkV2<TestConfig> for DeadNet {
+        type SnapshotData = SnapshotBytes;
+
+        async fn append_entries(
+            &mut self,
+            _rpc: AppendEntriesRequest<TestConfig>,
+            _option: RPCOption,
+        ) -> Result<AppendResult<TestConfig>, RPCError<TestConfig>> {
+            Err(RPCError::Unreachable(Unreachable::from_string("dead")))
+        }
+
+        async fn vote(
+            &mut self,
+            _rpc: VoteRequest<TestConfig>,
+            _option: RPCOption,
+        ) -> Result<VoteResponse<TestConfig>, RPCError<TestConfig>> {
+            Err(RPCError::Unreachable(Unreachable::from_string("dead")))
+        }
+
+        async fn full_snapshot(
+            &mut self,
+            _vote: VoteOf<TestConfig>,
+            _snapshot: SnapshotOf<TestConfig, SnapshotBytes>,
+            // Die Signatur verlangt einen konkreten Future-Typ (kein dyn) — hier
+            // lebt die Attrappe, also keine weitere Einschraenkung noetig.
+            _cancel: impl std::future::Future<Output = ReplicationClosed> + OptionalSend + 'static,
+            _option: RPCOption,
+        ) -> Result<SnapshotResponse<TestConfig>, StreamingError<TestConfig>> {
+            Err(StreamingError::Unreachable(Unreachable::from_string(
+                "dead",
+            )))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn applied_endpoint_advances_after_real_apply() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("raft.redb")).unwrap());
+        let log = LogStore::<TestConfig>::new(store.clone(), GroupId(3));
+        let sm = MemSM::default();
+        let raft = Arc::new(
+            Raft::<TestConfig, MemSM>::new(
+                nid(1),
+                Arc::new(Config::default()),
+                DeadFactory,
+                log,
+                sm.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+        let mut members = BTreeMap::new();
+        members.insert(
+            nid(1),
+            NodeInfo {
+                addr: "127.0.0.1:9".into(),
+            },
+        );
+        raft.initialize(members).await.unwrap();
+        raft.wait(Some(Duration::from_secs(10)))
+            .state(ServerState::Leader, "einziger Voter wird Leader")
+            .await
+            .unwrap();
+
+        // Handle am echten Router mounten (G1 gilt auch fuer applied).
+        let state = RaftHttpState::new(TEST_SECRET);
+        state.register("meta-3", Arc::new(RaftInstance::new(raft.clone())));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, raft_router(state)).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+        let get_applied = || {
+            client
+                .get(format!("{base}/raft/meta-3/applied"))
+                .header(RAFT_AUTH_HEADER, raft_secret_hex(&TEST_SECRET))
+                .send()
+        };
+
+        // Nach initialize ist die Membership-Zeile schon angewandt (Index >= 1);
+        // gemessen wird der FORTSCHRITT, nicht die absolute Lage (Log-Layout ist
+        // openraft-intern).
+        let after_init = get_applied()
+            .await
+            .unwrap()
+            .json::<AppliedReport>()
+            .await
+            .unwrap();
+        assert!(
+            after_init.applied_index >= 1,
+            "membership-eintrag ist angewandt: {:?}",
+            after_init
+        );
+        assert_eq!(after_init.node, nid(1));
+
+        raft.write_blank().await.unwrap();
+        raft.wait(Some(Duration::from_secs(10)))
+            .applied_index_at_least(Some(after_init.applied_index + 1), "blankeintrag angewandt")
+            .await
+            .unwrap();
+        let rep = get_applied()
+            .await
+            .unwrap()
+            .json::<AppliedReport>()
+            .await
+            .unwrap();
+        assert_eq!(
+            rep.applied_index,
+            after_init.applied_index + 1,
+            "Endpoint folgt dem SM-Zeiger"
+        );
+        assert_eq!(rep.node, nid(1));
+
+        // Weiterer Apply -> erneuter Fortschritt (pro Request frisch gelesen).
+        raft.write_blank().await.unwrap();
+        raft.wait(Some(Duration::from_secs(10)))
+            .applied_index_at_least(
+                Some(after_init.applied_index + 2),
+                "zweiter Eintrag angewandt",
+            )
+            .await
+            .unwrap();
+        let rep = get_applied()
+            .await
+            .unwrap()
+            .json::<AppliedReport>()
+            .await
+            .unwrap();
+        assert_eq!(rep.applied_index, after_init.applied_index + 2);
+
+        // Formale Abgrenzung: der gemeldete Wert ist der Applied-Zeiger der SM
+        // (metrics.last_applied == inner.last_applied), nicht Commit/Match.
+        let m = raft.metrics().borrow_watched().clone();
+        assert_eq!(rep.applied_index, m.last_applied.unwrap().index());
+        assert_eq!(
+            sm.0.lock().await.last_applied.unwrap().index(),
+            rep.applied_index,
+            "Endpoint liest genau den SM-Zeiger"
+        );
+
+        raft.shutdown().await.unwrap();
     }
 }

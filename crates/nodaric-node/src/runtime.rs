@@ -70,6 +70,13 @@ impl NodeHandle {
             }
         }
     }
+
+    /// Lokale Rolle der Config-Gruppe (None ohne `[raft]`). Naht fuer Tests
+    /// und spaetere Admin-Pfade: T9-e2e committet damit einen Shard von Hand
+    /// (der automatische Init-Shard ist Task 11).
+    pub fn config_role(&self) -> Option<&ConfigRole> {
+        self.raft.as_ref().map(|p| &p.role)
+    }
 }
 
 pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
@@ -336,7 +343,7 @@ fn spawn_dead_check(client: reqwest::Client, state: Arc<AppState>) -> JoinHandle
 /// dazu die geteilte Route-Registry und die HTTP-Leseansicht.
 struct RaftPlane {
     role: ConfigRole,
-    meta: MetaService,
+    meta: Arc<MetaService>,
     view: Arc<RaftView>,
     store: Arc<Store>,
 }
@@ -390,7 +397,13 @@ impl RaftPlane {
         );
         // MetaService zuerst: sein RaftHttpState ist die gemeinsame Registry,
         // in die sich auch die Config-Gruppe einträgt (ein Router, ein Port).
-        let meta = MetaService::new(self_node, self_addr, store.clone(), secret);
+        // Arc, damit die `/v1/meta`-API denselben Dienst teilen (Task 9).
+        let meta = Arc::new(MetaService::new(
+            self_node,
+            self_addr,
+            store.clone(),
+            secret,
+        ));
         let http = meta.http_state();
         let sm = StateMachineStore::open(store.clone(), config_group())
             .map_err(|e| NodeError::Raft(e.to_string()))?;
@@ -416,7 +429,7 @@ impl RaftPlane {
         role.maybe_bootstrap(true)
             .await
             .map_err(|e| NodeError::Raft(format!("bootstrap: {e}")))?;
-        let view = Arc::new(RaftView::new(http));
+        let view = Arc::new(RaftView::new(http, meta.clone()));
         Ok(Self {
             role,
             meta,

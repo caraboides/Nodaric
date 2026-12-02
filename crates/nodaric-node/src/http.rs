@@ -40,6 +40,8 @@ pub struct AppState {
 /// updates the snapshot every 2 s.
 pub struct RaftView {
     pub http: RaftHttpState,
+    /// Der Gruppen-Lebenszyklus-Dienst hinter der `/v1/meta`-API (Task 9).
+    pub(crate) meta: Arc<nodaric_meta::MetaService>,
     pub(crate) state: std::sync::RwLock<ConfigView>,
     /// Der Endpoint sendet den verifizierten Eintrag an den Runtime-Konsumenten,
     /// der ihn an der eigenen Rolle committet (Leader hier -> OK, sonst 503).
@@ -60,10 +62,11 @@ pub(crate) struct ConfigView {
 }
 
 impl RaftView {
-    pub fn new(http: RaftHttpState) -> Self {
+    pub fn new(http: RaftHttpState, meta: Arc<nodaric_meta::MetaService>) -> Self {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
             http,
+            meta,
             state: std::sync::RwLock::new(ConfigView::default()),
             join_tx: tx,
             join_rx: tokio::sync::Mutex::new(rx),
@@ -139,31 +142,22 @@ pub fn router(state: Arc<AppState>) -> Router {
 
 /// RPC-Listener-App (ein Port fuer alles): Gossip-Routen plus — nur mit
 /// konfigurierter `[raft]`-Ebene — die Raft-Routes beider Gruppentypen hinter
-/// G1 und der Meta-API-Platzhalter. UI-Port bleibt bei `router`.
+/// G1 und die client-seitige Meta-API unter `/v1/meta` (ohne G1: internes
+/// Netzwerk laut Spec; Details in `nodaric_meta::api`). UI-Port bleibt bei
+/// `router`.
 pub fn rpc_app(state: Arc<AppState>) -> Router {
     let raft = state.raft.clone();
     match &raft {
         None => router(state),
         Some(view) => router(state.clone())
             .merge(raft_router(view.http.clone()))
-            .nest("/v1/meta", meta_placeholder())
+            .nest("/v1/meta", nodaric_meta::api::router(view.meta.clone()))
             .merge(
                 Router::new()
                     .route("/v1/config/join", post(config_join))
                     .with_state(state),
             ),
     }
-}
-
-/// Platzhalter bis Task 9: jedes `/v1/meta/*` antwortet 503 (absichtsvoll
-/// OTHER-statt NOT_FOUND — die API kommt, sie ist nur noch nicht verdrahtet).
-fn meta_placeholder() -> Router {
-    Router::new().fallback(|| async {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "meta-API noch nicht bereit (Task 9)",
-        )
-    })
 }
 
 fn state_name(store: &SharedView, id: &nodaric_core::identity::NodeId) -> &'static str {

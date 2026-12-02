@@ -1,0 +1,303 @@
+//! Task 9 e2e: die Meta-API auf einem echten 3-Node-Cluster (in-process).
+//!
+//! Abgedeckt: put mit all-applied-Ack und sofortigem Punkt-Leseerfolg an ALLEN
+//! drei Nodes, Loeschen (204 -> 404), Idempotenz des gleichen PUTs, Leader-
+//! Routing mit genau einem Forward (Hop-Regel) und die 400-Grenze fuer
+//! NUL-Byte in Bucket/Pfad. Der Shard wird von Hand gesettet — der automatische
+//! Init-Shard kommt erst mit dem Planner (Task 11).
+
+mod support;
+
+use std::time::Duration;
+
+use nodaric_config::{ConfigCmd, ShardWire};
+use nodaric_core::identity::ClusterKey;
+use nodaric_node::runtime::{start, NodeHandle};
+use nodaric_raftbase::{group_id_for_range, NodeId as RaftNodeId};
+use serde_json::{json, Value};
+use support::{config_version, members_of, plan_node, raft_node_config, status, wait_until};
+
+/// Drei [raft]-Nodes, Config-Gruppe mit drei committeten Mitgliedern, ein
+/// Shard ueber den ganzen Keyspace auf allen dreien — bereit fuer Meta-API.
+async fn cluster_with_shard() -> (tempfile::TempDir, Vec<NodeHandle>) {
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = ClusterKey::generate();
+    let nodes = [
+        plan_node(dir.path(), "m1"),
+        plan_node(dir.path(), "m2"),
+        plan_node(dir.path(), "m3"),
+    ];
+    let members = members_of(&nodes);
+    let a = start(raft_node_config(
+        &nodes[0],
+        dir.path(),
+        &cluster,
+        &members,
+        vec![],
+    ))
+    .await
+    .unwrap();
+    let b = start(raft_node_config(
+        &nodes[1],
+        dir.path(),
+        &cluster,
+        &members,
+        vec![a.rpc_addr],
+    ))
+    .await
+    .unwrap();
+    let c = start(raft_node_config(
+        &nodes[2],
+        dir.path(),
+        &cluster,
+        &members,
+        vec![a.rpc_addr],
+    ))
+    .await
+    .unwrap();
+    let handles = vec![a, b, c];
+
+    // Config-Gruppe oben: alle drei Mitglieder committet (Muster aus T8).
+    wait_until(Duration::from_secs(30), || async {
+        config_version(&handles[0]).await == 3
+            && config_version(&handles[1]).await == 3
+            && config_version(&handles[2]).await == 3
+    })
+    .await;
+
+    // Shard von Hand setzen: ganzer Keyspace, alle drei Nodes als Replikate,
+    // direkter Commit an der Config-Leader-Rolle (Planner-Automatik = T11).
+    let replicas = [
+        RaftNodeId::from(&handles[0].node_id),
+        RaftNodeId::from(&handles[1].node_id),
+        RaftNodeId::from(&handles[2].node_id),
+    ];
+    let shard = ShardWire {
+        id: group_id_for_range(b""),
+        start: vec![],
+        end: vec![],
+        replicas,
+        epoch: 1,
+    };
+    wait_until(Duration::from_secs(30), || async {
+        for h in handles.iter() {
+            let Some(role) = h.config_role() else {
+                continue;
+            };
+            if !role.is_leader().await {
+                continue;
+            }
+            match role
+                .execute(ConfigCmd::AddShard {
+                    shard: shard.clone(),
+                })
+                .await
+            {
+                // Ein Doppel-Add wird mit "existiert bereits" abgewiesen —
+                // dann ist der Seed-Zustand ebenfalls erreicht.
+                Ok(r) if r.ok || r.reason.as_deref().unwrap_or("").contains("bereits") => {
+                    return true
+                }
+                _ => return false,
+            }
+        }
+        false
+    })
+    .await;
+
+    //Watcher-Sicht: jeder Node hat den Shard in der Map (status-Feld shards=1),
+    //die Meta-Gruppen starten mit demselben Takt.
+    wait_until(Duration::from_secs(20), || async {
+        for h in handles.iter() {
+            if status(h).await["shards"] != json!(1) {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+    (dir, handles)
+}
+
+fn url(h: &NodeHandle, path: &str) -> String {
+    format!("http://{}{}", h.rpc_addr, path)
+}
+
+async fn put_raw(h: &NodeHandle, body: &Value, hop: bool) -> reqwest::Response {
+    let mut req = reqwest::Client::new()
+        .post(url(h, "/v1/meta/put"))
+        .json(body);
+    if hop {
+        req = req.header("x-nodar-meta-hop", "1");
+    }
+    req.send().await.expect("node antwortet")
+}
+
+async fn get_raw(h: &NodeHandle, bucket: &str, path: &str) -> reqwest::Response {
+    reqwest::Client::new()
+        .get(url(h, "/v1/meta/get"))
+        .query(&[("bucket", bucket), ("path", path)])
+        .send()
+        .await
+        .expect("node antwortet")
+}
+
+async fn delete_raw(h: &NodeHandle, bucket: &str, path: &str, hop: bool) -> reqwest::Response {
+    let mut req = reqwest::Client::new()
+        .delete(url(h, "/v1/meta/delete"))
+        .query(&[("bucket", bucket), ("path", path)]);
+    if hop {
+        req = req.header("x-nodar-meta-hop", "1");
+    }
+    req.send().await.expect("node antwortet")
+}
+
+/// PUT bis 200 — die Meta-Gruppe laeuft erst nach ein paar Watcher-Takten
+/// (Bootstrap + Wahl); der identische Retry ist idempotent (Review-Focus #1).
+async fn put_ok(h: &NodeHandle, bucket: &str, path: &str, etag: &str) -> Value {
+    let body = json!({
+        "bucket": bucket,
+        "path": path,
+        "etag": etag,
+        "size": 42,
+        "meta_json": { "x-test": "wert" }
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let res = put_raw(h, &body, false).await;
+        let status = res.status();
+        if status == 200 {
+            return res.json().await.unwrap();
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let text = res.text().await.unwrap_or_default();
+            panic!("put {bucket}/{path}: kein 200, letzter status {status} — {text}");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Kernzusage: 200 auf PUT bedeutet angewandt auf ALLEN Replikaten — sofortige
+/// GETs an allen drei Nodes sehen denselben Wert; DELETE nimmt ihn überall.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn put_then_get_on_all_three_nodes() {
+    let (_dir, handles) = cluster_with_shard().await;
+
+    // NUL an der API-Grenze -> 400 (verschmelzende Bucket-Praefixe).
+    let res = put_raw(
+        &handles[0],
+        &json!({ "bucket": "a\u{0}b", "path": "p" }),
+        false,
+    )
+    .await;
+    assert_eq!(res.status(), 400, "NUL im bucket");
+    let res = put_raw(
+        &handles[0],
+        &json!({ "bucket": "ok", "path": "p\u{0}q" }),
+        false,
+    )
+    .await;
+    assert_eq!(res.status(), 400, "NUL im pfad");
+
+    // PUT an node1 (beliebiger Einstieg — Leader-Routing ist intern).
+    let v = put_ok(&handles[0], "medien", "fotos/2026.jpg", "\"e1\"").await;
+    let version = v["version"].as_u64().expect("version im response");
+    assert!(version >= 1, "version = log-index: {version}");
+
+    // Sofortige Punkt-Lesungen an allen drei Nodes: derselbe Wert (der Ack hat
+    // applied >= version auf allen Replikaten bewiesen; die GETs selbst
+    // linearisiert der Leader).
+    for h in handles.iter() {
+        let res = get_raw(h, "medien", "fotos/2026.jpg").await;
+        assert_eq!(res.status(), 200, "get an {}: all-applied-Ack", h.rpc_addr);
+        let body: Value = res.json().await.unwrap();
+        assert_eq!(body["bucket"], "medien");
+        assert_eq!(body["path"], "fotos/2026.jpg");
+        assert_eq!(body["version"], version);
+        assert_eq!(body["etag"], "\"e1\"");
+        assert_eq!(body["size"], 42);
+        assert_eq!(body["meta_json"]["x-test"], "wert");
+    }
+
+    // Idempotenter Retry (gleicher Key/Wert) -> wieder 200, gleicher Inhalt.
+    let v2 = put_ok(&handles[0], "medien", "fotos/2026.jpg", "\"e1\"").await;
+    assert!(v2["version"].as_u64().unwrap() >= version);
+    let body: Value = get_raw(&handles[1], "medien", "fotos/2026.jpg")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["etag"], "\"e1\"");
+
+    // DELETE -> 204, danach 404 an jedem Node; zweites DELETE -> 404.
+    let d = delete_raw(&handles[0], "medien", "fotos/2026.jpg", false).await;
+    assert_eq!(d.status(), 204);
+    for h in handles.iter() {
+        let res = get_raw(h, "medien", "fotos/2026.jpg").await;
+        assert_eq!(res.status(), 404, "get nach delete an {}", h.rpc_addr);
+    }
+    let d2 = delete_raw(&handles[0], "medien", "fotos/2026.jpg", false).await;
+    assert_eq!(d2.status(), 404, "delete eines fehlenden schluessels");
+
+    for h in handles {
+        h.shutdown().await;
+    }
+}
+
+/// Leader-Routing: ein Request am Follow wird GENAU EINMAL zum Leader
+/// weitergeleitet (Hop-Header). Ein bereits markierter Request darf nie erneut
+/// weiterleiten — am Follow bedeutet das 503, am Leader normale Bedienung.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn write_auf_follow_wird_einmal_geforwardet() {
+    let (_dir, handles) = cluster_with_shard().await;
+    // Warmup: bringt die Meta-Gruppen sicher in den Lauf (Wahl + Bootstrap).
+    put_ok(&handles[0], "warmup", "k", "\"w\"").await;
+
+    // Leader-Bestimmung ueber die Hop-Regel: PUT mit Hop-Header am Leader ->
+    // 200 (dient selbst), am Follow -> 503 (kein zweiter Forward erlaubt).
+    let mut leader: Option<usize> = None;
+    let mut followers: Vec<usize> = Vec::new();
+    for (i, h) in handles.iter().enumerate() {
+        let res = put_raw(
+            h,
+            &json!({ "bucket": "hop", "path": format!("p{i}"), "etag": "\"h\"" }),
+            true,
+        )
+        .await;
+        match res.status().as_u16() {
+            200 => {
+                assert!(leader.is_none(), "genau ein leader dient hop-markiert");
+                leader = Some(i);
+            }
+            503 => followers.push(i),
+            s => panic!("hop-put an node {i}: unerwarteter status {s}"),
+        }
+    }
+    assert_eq!(followers.len(), 2, "zwei followers, ein leader");
+
+    // Regulärer PUT am Follow: lokaler Versuch scheitert mit ForwardToLeader,
+    // einmaliger Forward an den Leader -> 200 (Ack laeuft dort).
+    let follow = &handles[followers[0]];
+    let v = put_ok(follow, "fw", "x/y", "\"e2\"").await;
+    assert!(v["version"].as_u64().unwrap() >= 1);
+
+    // Read-your-writes am selben Follow (Spec Review-Focus): GET forwardet
+    // ebenfalls einmal und sieht den Wert.
+    let res = get_raw(follow, "fw", "x/y").await;
+    assert_eq!(res.status(), 200);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["etag"], "\"e2\"");
+    assert_eq!(body["version"], v["version"].as_u64().unwrap());
+
+    // DELETE am Follow -> 204 (ein Forward).
+    let d = delete_raw(follow, "fw", "x/y", false).await;
+    assert_eq!(d.status(), 204);
+
+    // Hop-markierter Request an einem Follow: 503, nie ein zweiter Forward.
+    let d2 = delete_raw(follow, "fw", "egal", true).await;
+    assert_eq!(d2.status(), 503, "hop-limit am follow");
+
+    for h in handles {
+        h.shutdown().await;
+    }
+}

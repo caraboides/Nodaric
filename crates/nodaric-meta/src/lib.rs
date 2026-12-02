@@ -8,6 +8,7 @@
 //! Prefix-Listing (Task 10). Task 8 ergänzt den Gruppen-Lebenszyklus
 //! (`MetaService`).
 
+pub mod api;
 pub mod service;
 pub mod sm;
 

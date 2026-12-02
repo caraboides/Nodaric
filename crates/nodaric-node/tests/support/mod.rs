@@ -82,3 +82,90 @@ pub async fn wait_until(max: Duration, f: impl AsyncFn() -> bool) {
     }
     panic!("Bedingung nicht erfüllt innerhalb {max:?}");
 }
+
+// ---------------------------------------------------------------------------
+// [raft]-Cluster-Helfer (T8/T9-e2e): statische Member-Liste, feste RPC-Ports
+// ---------------------------------------------------------------------------
+
+use nodaric_core::config::RaftSection;
+
+/// Cluster-Raft-Secret (G1-Header) der In-Process-Tests.
+pub const SECRET: &str = "0707070707070707070707070707070707070707070707070707070707070707";
+
+/// Port reservieren (binden, lesen, fallen lassen) — Muster wie im
+/// Prozess-Helfer, damit die statischen [raft]-Member-Adressen feststehen.
+pub fn reserve_port() -> std::net::SocketAddr {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let a = l.local_addr().unwrap();
+    drop(l);
+    a
+}
+
+pub struct Planned {
+    pub name: &'static str,
+    pub id_hex: String,
+    pub rpc: std::net::SocketAddr,
+}
+
+/// Identitaet vorab erzeugen (Identity-Datei im spaeteren data_dir) und RPC-Port
+/// reservieren, damit die Node-IDs der drei Mitglieder bekannt sind, bevor der
+/// erste Node mit statischer Member-Liste bootet.
+pub fn plan_node(dir: &std::path::Path, name: &'static str) -> Planned {
+    let data = dir.join(name);
+    std::fs::create_dir_all(&data).unwrap();
+    let identity = NodeIdentity::load_or_create(&data.join("identity.key")).unwrap();
+    Planned {
+        name,
+        id_hex: identity.node_id().to_string(),
+        rpc: reserve_port(),
+    }
+}
+
+pub fn members_of(nodes: &[Planned]) -> Vec<String> {
+    nodes
+        .iter()
+        .map(|n| format!("{}:{}", n.id_hex, n.rpc))
+        .collect()
+}
+
+pub fn raft_node_config(
+    p: &Planned,
+    dir: &std::path::Path,
+    cluster: &ClusterKey,
+    members: &[String],
+    seed: Vec<std::net::SocketAddr>,
+) -> NodeConfig {
+    let mut cfg = base_config(p.name, dir, cluster);
+    cfg.node.listen = p.rpc;
+    // UI-Port braucht keine Reservierung (nichts advertiset ihn) — weniger
+    // Bind-Rennen mit parallel laufenden Test-Binaries.
+    cfg.node.ui_listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.advertise_addr = p.rpc;
+    cfg.raft = Some(RaftSection {
+        secret: SECRET.into(),
+        store_dir: None,
+        members: members.to_vec(),
+    });
+    // [raft]-Nodes brauchen ein Token: der Config-Join laeuft ueber den Leader
+    // (Spec §4); ohne Seed ist der erste Node selbst moeglicher Leader.
+    let identity = NodeIdentity::load_or_create(&cfg.node.identity_path).unwrap();
+    cfg.cluster.join_token = Some(valid_token(cluster, &identity));
+    cfg.cluster.seed = seed;
+    cfg
+}
+
+pub async fn status(h: &NodeHandle) -> serde_json::Value {
+    reqwest::get(format!("http://{}/v1/status", h.rpc_addr))
+        .await
+        .expect("node antwortet")
+        .json()
+        .await
+        .unwrap()
+}
+
+/// Gesamtzahl der Eintraege in der committeten Config-Map (Sicht des Nodes).
+pub async fn config_version(h: &NodeHandle) -> u64 {
+    status(h).await["shard_map_version"]
+        .as_u64()
+        .unwrap_or(u64::MAX)
+}

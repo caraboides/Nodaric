@@ -8,97 +8,17 @@
 
 mod support;
 
-use std::net::SocketAddr;
-use std::path::Path;
 use std::time::Duration;
 
-use nodaric_core::config::{NodeConfig, RaftSection};
 use nodaric_core::identity::{ClusterKey, NodeIdentity};
 use nodaric_node::runtime::{start, NodeError, NodeHandle};
-use support::{base_config, member_count, valid_token, wait_until};
+use support::{
+    base_config, config_version, member_count, members_of, plan_node, raft_node_config, status,
+    valid_token, wait_until, SECRET,
+};
 
-/// Cluster-Raft-Secret (G1-Header) aller Tests hier.
-const SECRET: &str = "0707070707070707070707070707070707070707070707070707070707070707";
 /// Ein falsch herum probiertes Secret ( gleicher Aufbau, anderer Wert ).
 const WRONG_SECRET: &str = "0808080808080808080808080808080808080808080808080808080808080808";
-
-/// Port reservieren (binden, lesen, fallen lassen) — Muster wie im
-/// Prozess-Helfer, damit die statischen [raft]-Member-Adressen feststehen.
-fn reserve_port() -> SocketAddr {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let a = l.local_addr().unwrap();
-    drop(l);
-    a
-}
-
-struct Planned {
-    name: &'static str,
-    id_hex: String,
-    rpc: SocketAddr,
-}
-
-/// Identitaet vorab erzeugen (Identity-Datei im spaeteren data_dir) und RPC-Port
-/// reservieren, damit die Node-IDs der drei Mitglieder bekannt sind, bevor der
-/// erste Node mit statischer Member-Liste bootet.
-fn plan_node(dir: &Path, name: &'static str) -> Planned {
-    let data = dir.join(name);
-    std::fs::create_dir_all(&data).unwrap();
-    let identity = NodeIdentity::load_or_create(&data.join("identity.key")).unwrap();
-    Planned {
-        name,
-        id_hex: identity.node_id().to_string(),
-        rpc: reserve_port(),
-    }
-}
-
-fn members_of(nodes: &[Planned]) -> Vec<String> {
-    nodes
-        .iter()
-        .map(|n| format!("{}:{}", n.id_hex, n.rpc))
-        .collect()
-}
-
-fn raft_node_config(
-    p: &Planned,
-    dir: &Path,
-    cluster: &ClusterKey,
-    members: &[String],
-    seed: Vec<SocketAddr>,
-) -> NodeConfig {
-    let mut cfg = base_config(p.name, dir, cluster);
-    cfg.node.listen = p.rpc;
-    // UI-Port braucht keine Reservierung (nichts advertiset ihn) — weniger
-    // Bind-Rennen mit parallel laufenden Test-Binaries.
-    cfg.node.ui_listen = "127.0.0.1:0".parse().unwrap();
-    cfg.node.advertise_addr = p.rpc;
-    cfg.raft = Some(RaftSection {
-        secret: SECRET.into(),
-        store_dir: None,
-        members: members.to_vec(),
-    });
-    // [raft]-Nodes brauchen ein Token: der Config-Join laeuft ueber den Leader
-    // (Spec §4); ohne Seed ist der erste Node selbst moeglicher Leader.
-    let identity = NodeIdentity::load_or_create(&cfg.node.identity_path).unwrap();
-    cfg.cluster.join_token = Some(valid_token(cluster, &identity));
-    cfg.cluster.seed = seed;
-    cfg
-}
-
-async fn status(h: &NodeHandle) -> serde_json::Value {
-    reqwest::get(format!("http://{}/v1/status", h.rpc_addr))
-        .await
-        .expect("node antwortet")
-        .json()
-        .await
-        .unwrap()
-}
-
-/// Gesamtzahl der Eintraege in der committeten Config-Map (Sicht des Nodes).
-async fn config_version(h: &NodeHandle) -> u64 {
-    status(h).await["shard_map_version"]
-        .as_u64()
-        .unwrap_or(u64::MAX)
-}
 
 /// Ohne `[raft]` bleibt alles beim Plan-1-Zustand: Gossip-Cluster bildet sich,
 /// Status meldet Shards null, und die Raft-Routes sind GAR nicht gemountet
@@ -254,7 +174,8 @@ async fn runtime_boots_raft_role_and_config_group() {
 
 /// G1 am echten Node-Router: ohne (oder mit falschem) Secret-Header antwortet
 /// der Knoten 401, bevor ein Raft-Handler jemals angefasst wird — fuer
-/// Config- UND Meta-Gruppenpfade. Der Meta-API-Platzhalter dienet 503.
+/// Config- UND Meta-Gruppenpfade. Die Meta-API (T9, ohne G1) dient ohne
+/// einsatzfaehige Gruppe 503.
 #[tokio::test]
 async fn meta_mount_requires_secret() {
     let dir = tempfile::tempdir().unwrap();
@@ -305,11 +226,12 @@ async fn meta_mount_requires_secret() {
         assert_eq!(res.status(), ok_status, "korrektes Secret: {url}");
     }
 
-    // Meta-API: Platzhalter-Router (echte Handler kommen in Task 9).
+    // Meta-API: echt verdrahtet (T9), aber ohne committeten Shard und ohne
+    // Konfig-Mehrheit antwortet der Einzelknoten mit 503 (kein Leader/Gruppe).
     let res = reqwest::get(format!("http://{}/v1/meta/get?bucket=b&path=p", a.rpc_addr))
         .await
         .unwrap();
-    assert_eq!(res.status(), 503, "meta-API bis T9 nicht bereit");
+    assert_eq!(res.status(), 503, "ohne shard/leader: 503 statt 404");
 
     a.shutdown().await;
 }

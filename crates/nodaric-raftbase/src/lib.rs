@@ -8,7 +8,8 @@ pub mod network;
 pub mod types;
 
 pub use http::{
-    raft_router, raft_secret_hex, RaftHttp, RaftHttpState, RaftInstance, SnapshotBytes,
+    raft_router, raft_secret_hex, AppliedReport, RaftHttp, RaftHttpState, RaftInstance,
+    SnapshotBytes,
 };
 pub use log_store::LogStore;
 pub use network::{authenticated_client, HttpFactory, SnapshotEnvelope};

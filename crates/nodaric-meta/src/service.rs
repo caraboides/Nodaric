@@ -98,6 +98,36 @@ impl MetaService {
         self.groups.lock().await.get(&id).cloned()
     }
 
+    /// Shard-Eintrag der zuletzt committeten Map (T9: Replikat-Liste fuer den
+    /// all-applied-Ack).
+    pub fn shard(&self, id: GroupId) -> Option<nodaric_config::ShardWire> {
+        self.map
+            .read()
+            .expect("MetaService map lock")
+            .shards
+            .get(&id)
+            .cloned()
+    }
+
+    /// RPC-Adresse eines Config-Mitglieds aus der synchronisierten Map
+    /// (dieselbe Quelle wie `ConfigRole::nodes()`, Watcher-Sicht <= 2 s).
+    /// Unbekannt -> None; der Aufrufer (T9) behandelt das als nicht erreichbar.
+    pub fn member_addr(&self, id: NodeId) -> Option<String> {
+        self.map
+            .read()
+            .expect("MetaService map lock")
+            .members
+            .values()
+            .find(|m| m.node_id == id.to_string())
+            .map(|m| m.addr.clone())
+    }
+
+    /// Der authenticated Client (G1-Header) — fuer T9s Applied-Abfragen auf
+    /// `/raft/{group}/applied` bei allen Replikaten.
+    pub fn raft_client(&self) -> &reqwest::Client {
+        &self.client
+    }
+
     pub async fn groups(&self) -> BTreeMap<GroupId, Arc<MetaRaft>> {
         self.groups.lock().await.clone()
     }
