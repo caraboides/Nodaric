@@ -19,8 +19,8 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use nodaric_config::{ConfigCmd, ConfigError, ConfigRole, PeerWire};
-use nodaric_raftbase::{NodeId, NodeInfo};
+use nodaric_config::{ConfigCmd, ConfigError, ConfigRole, PeerWire, ShardMap, ShardWire};
+use nodaric_raftbase::{group_id_for_range, NodeId, NodeInfo};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 
@@ -225,6 +225,19 @@ impl Cluster {
                 Instant::now() < deadline,
                 "Rolle {i}: tag {tag} present={present} nie erreicht"
             );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Wartet, bis die lokal angewandte Sicht von Rolle `i` dem Prädikat
+    /// genügt (für Shard-/Bucket-Einträge nach Commits).
+    async fn wait_map(&self, i: usize, msg: &str, pred: impl Fn(&ShardMap) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if pred(&self.role(i).local_shard_map().await) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "Rolle {i}: {msg} nie erreicht");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
@@ -466,4 +479,104 @@ async fn non_leader_write_redirects_to_leader() {
     );
     // Leader selbst: Ok.
     assert!(c.role(l).shard_map().await.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shard_and_bucket_writes_replicate_over_http() {
+    // Task 6: die neuen Kommandos und Typen uberleben den echten Draht
+    // (Serde in beide Richtungen) und sind nach Commit auf allen drei
+    // Rollen sichtbar.
+    let c = Cluster::start().await;
+    let l = c.wait_leader().await;
+
+    let whole = ShardWire {
+        id: group_id_for_range(b""),
+        start: vec![],
+        end: vec![],
+        replicas: [c.ids[0], c.ids[1], c.ids[2]],
+        epoch: 1,
+    };
+    let resp = c
+        .role(l)
+        .execute(ConfigCmd::AddShard {
+            shard: whole.clone(),
+        })
+        .await
+        .expect("add shard am Leader");
+    assert!(resp.ok, "erster AddShard: {resp:?}");
+
+    // Ueberlappende Range -> abgelehntes Flag, Map enthaelt nur den Ganzen.
+    let resp = c
+        .role(l)
+        .execute(ConfigCmd::AddShard {
+            shard: ShardWire {
+                id: group_id_for_range(b"a"),
+                start: b"a".to_vec(),
+                end: b"z".to_vec(),
+                replicas: whole.replicas,
+                epoch: 1,
+            },
+        })
+        .await
+        .expect("overlap write");
+    assert!(!resp.ok, "overlap muss abgelehnt sein: {resp:?}");
+
+    let resp = c
+        .role(l)
+        .execute(ConfigCmd::AddBucket {
+            name: "medien".into(),
+            owner: "alice".into(),
+            created_at: 7,
+        })
+        .await
+        .expect("add bucket");
+    assert!(resp.ok);
+    let resp = c
+        .role(l)
+        .execute(ConfigCmd::AddBucket {
+            name: "medien".into(),
+            owner: "bob".into(),
+            created_at: 9,
+        })
+        .await
+        .expect("dup bucket");
+    assert!(!resp.ok, "Duplikat muss abgelehnt sein: {resp:?}");
+
+    for i in 0..3 {
+        let id = whole.id;
+        c.wait_map(i, "shard sichtbar", |m| {
+            m.shards.len() == 1 && m.shards.contains_key(&id)
+        })
+        .await;
+        c.wait_map(i, "bucket sichtbar", |m| m.contains_bucket("medien"))
+            .await;
+    }
+    // Lokale Sicht auch auf Followers routingt nach Range.
+    let f = c.follower_of(l);
+    let map = c.role(f).local_shard_map().await;
+    assert_eq!(map.shard_for(b"irgendein-key").unwrap().id, whole.id);
+    assert_eq!(map.buckets["medien"].owner, "alice");
+
+    // Split durch den Leader: Mutter verengt, rechtes Kind mit neuer ID.
+    let resp = c
+        .role(l)
+        .execute(ConfigCmd::SplitShard {
+            old: whole.id,
+            split_key: b"m".to_vec(),
+            right_replicas: [c.ids[2], c.ids[0], c.ids[1]],
+        })
+        .await
+        .expect("split am Leader");
+    assert!(resp.ok, "Split: {resp:?}");
+    let right_id = group_id_for_range(b"m");
+    for i in 0..3 {
+        c.wait_map(i, "split angewandt", |m| {
+            m.shards.len() == 2
+                && m.shard_for(b"az")
+                    .is_some_and(|s| s.id == whole.id && s.epoch == 2)
+                && m.shard_for(b"mz")
+                    .is_some_and(|s| s.id == right_id && s.epoch == 2)
+        })
+        .await;
+    }
 }

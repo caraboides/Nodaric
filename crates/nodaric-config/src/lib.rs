@@ -70,28 +70,130 @@ pub struct PeerWire {
     pub generation: u64,
 }
 
+/// Range-Eintrag der Shard-Map (Spec §5): halboffen `[start, end)`; ein leeres
+/// `end` bedeutet unbounded (Keyspace-Ende), damit der initiale Ganz-Keypace-
+/// Shard `{start: [], end: []}` darstellbar ist. `id` ist die Gruppe der
+/// Range-START-Grenze (`group_id_for_range`); `epoch` steigt mit jedem Split
+/// dieser Range (Fencing, Spec §5).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ShardWire {
+    pub id: GroupId,
+    pub start: Vec<u8>,
+    /// Exklusive obere Grenze; leer = unbounded.
+    pub end: Vec<u8>,
+    pub replicas: [NodeId; 3],
+    pub epoch: u64,
+}
+
+impl ShardWire {
+    /// Liegt `key` in dieser Range ([start, end), leeres end = unbounded)?
+    pub fn contains(&self, key: &[u8]) -> bool {
+        self.start.as_slice() <= key && (self.end.is_empty() || key < self.end.as_slice())
+    }
+
+    /// Überlappen sich zwei halboffene Ranges? Leeres `end` zählt als +∞;
+    /// bloßes Grenzberühren ([a,m) und [m,z)) ist kein Überlapp.
+    fn overlaps(&self, other: &ShardWire) -> bool {
+        (other.end.is_empty() || self.start.as_slice() < other.end.as_slice())
+            && (self.end.is_empty() || other.start.as_slice() < self.end.as_slice())
+    }
+}
+
+/// Eintrag im Bucket-Register (Spec §7). Die Leere-Regel für Delete (S3: 409
+/// bei nicht leerem Bucket) kann DIESE State-Machine nicht prüfen — die
+/// Emptiness lebt in der META-Gruppe (anderes Keyspace-Gebiet). T9/API fragt
+/// vor `RemoveBucket` die Meta-Ebene ab und nutzt `contains_bucket` für 404.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BucketInfo {
+    pub owner: String,
+    pub created_at: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub enum ConfigCmd {
     #[error("Join({node_id})", node_id = .0.node_id)]
     Join(PeerWire),
     #[error("Remove({node_id})")]
     Remove { node_id: String },
+    #[error("AddShard({})", shard.id.0)]
+    AddShard { shard: ShardWire },
+    #[error("SplitShard({})", old.0)]
+    SplitShard {
+        old: GroupId,
+        split_key: Vec<u8>,
+        right_replicas: [NodeId; 3],
+    },
+    #[error("DropShard({})", id.0)]
+    DropShard { id: GroupId },
+    #[error("AddBucket({name})")]
+    AddBucket {
+        name: String,
+        owner: String,
+        created_at: u64,
+    },
+    #[error("RemoveBucket({name})")]
+    RemoveBucket { name: String },
 }
 
+/// Antwort auf jeden client_write: `ok=false` bei abgelehnter Apply (z. B.
+/// Range-Overlap, Bucket-Duplikat) mit Grund — der Eintrag wurde NICHT
+/// geändert, aber committet (Raft-Log behält das Kommando; Ablehnung ist ein
+/// legitimer, wiederholbarer Zustand, kein Fehler des Konsenses).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConfigResponse;
+pub struct ConfigResponse {
+    pub ok: bool,
+    pub reason: Option<String>,
+}
 
-impl fmt::Display for ConfigResponse {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ok")
+impl ConfigResponse {
+    fn applied() -> Self {
+        Self {
+            ok: true,
+            reason: None,
+        }
+    }
+
+    fn rejected(reason: String) -> Self {
+        Self {
+            ok: false,
+            reason: Some(reason),
+        }
     }
 }
 
-/// Verbindliche Mitglieder- und Shard-Sicht. In Plan 1 die Mitgliederliste;
-/// Range-Einträge kommen mit dem Metadaten-Plan.
+impl fmt::Display for ConfigResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.ok {
+            write!(f, "ok")
+        } else {
+            write!(f, "abgelehnt: {}", self.reason.as_deref().unwrap_or("?"))
+        }
+    }
+}
+
+/// Verbindliche Mitglieder-, Shard- und Bucket-Sicht (read-only Projektion
+/// des SM-Zustands).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShardMap {
     pub members: BTreeMap<String, PeerWire>,
+    /// Shard-ID -> Range-Eintrag. Nach GroupId (Hash) sortiert, NICHT nach
+    /// Keyspace — Range-Lookups linearen Uberlauf nutzen (Map-Groesse ist
+    /// klein: Splits, keine Per-Key-Eintraege).
+    #[serde(default)]
+    pub shards: BTreeMap<GroupId, ShardWire>,
+    #[serde(default)]
+    pub buckets: BTreeMap<String, BucketInfo>,
+}
+
+impl ShardMap {
+    /// Owner-Shard eines Keys: halboffen [start, end), leeres end = unbounded.
+    pub fn shard_for(&self, key: &[u8]) -> Option<&ShardWire> {
+        self.shards.values().find(|s| s.contains(key))
+    }
+
+    pub fn contains_bucket(&self, name: &str) -> bool {
+        self.buckets.contains_key(name)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -123,6 +225,112 @@ fn storage_err<E: fmt::Display>(e: E) -> ConfigError {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateMachineData {
     pub members: BTreeMap<String, PeerWire>,
+    #[serde(default)]
+    pub shards: BTreeMap<GroupId, ShardWire>,
+    #[serde(default)]
+    pub buckets: BTreeMap<String, BucketInfo>,
+}
+
+impl StateMachineData {
+    /// Apply eines Normal-Kommandos; `Err(Grund)` = bewusste Abweisung ohne
+    /// Zustandsaenderung (Ueberlapp-Schutz, Duplikat-/Unbekannt-Faelle).
+    pub fn apply(&mut self, cmd: &ConfigCmd) -> Result<(), String> {
+        match cmd {
+            ConfigCmd::Join(peer) => {
+                self.members.insert(peer.node_id.clone(), peer.clone());
+                Ok(())
+            }
+            ConfigCmd::Remove { node_id } => {
+                self.members.remove(node_id);
+                Ok(())
+            }
+            ConfigCmd::AddShard { shard } => {
+                if self.shards.contains_key(&shard.id) {
+                    return Err(format!("shard {} existiert bereits", shard.id.0));
+                }
+                if let Some(hit) = self.shards.values().find(|s| s.overlaps(shard)) {
+                    return Err(format!("range overlap with shard {}", hit.id.0));
+                }
+                self.shards.insert(shard.id, shard.clone());
+                Ok(())
+            }
+            ConfigCmd::SplitShard {
+                old,
+                split_key,
+                right_replicas,
+            } => {
+                let Some(prev) = self.shards.get(old) else {
+                    return Err(format!("shard {} fehlt", old.0));
+                };
+                // split_key muss streng innerhalb [start, end) liegen, sonst
+                // entsteht eine leere/verkehrte Links-Range.
+                if prev.start.as_slice() >= split_key.as_slice()
+                    || (!prev.end.is_empty() && split_key.as_slice() >= prev.end.as_slice())
+                {
+                    return Err(format!(
+                        "split_key ausserhalb von shard {} ({:?})",
+                        old.0, split_key
+                    ));
+                }
+                let (end, epoch) = (prev.end.clone(), prev.epoch + 1);
+                // Linkes Kind = Mutter: ID bleibt, Range verengt, epoch +1.
+                let left = self.shards.get_mut(old).expect("just looked up");
+                left.end = split_key.clone();
+                left.epoch = epoch;
+                // Rechtes Kind: neue ID aus der Split-Grenze (kann mit dem
+                // Ueberlapp-Schutz gueltiger Sequenzen nicht kollidieren;
+                // der ID-Check unten ist nur die Verteidigung).
+                let right = ShardWire {
+                    id: group_id_for_range(split_key),
+                    start: split_key.clone(),
+                    end,
+                    replicas: *right_replicas,
+                    epoch,
+                };
+                if self.shards.contains_key(&right.id) {
+                    return Err(format!("shard {} existiert bereits", right.id.0));
+                }
+                self.shards.insert(right.id, right);
+                Ok(())
+            }
+            ConfigCmd::DropShard { id } => {
+                self.shards.remove(id);
+                Ok(())
+            }
+            ConfigCmd::AddBucket {
+                name,
+                owner,
+                created_at,
+            } => {
+                if self.buckets.contains_key(name) {
+                    return Err(format!("bucket {name} existiert bereits"));
+                }
+                self.buckets.insert(
+                    name.clone(),
+                    BucketInfo {
+                        owner: owner.clone(),
+                        created_at: *created_at,
+                    },
+                );
+                Ok(())
+            }
+            ConfigCmd::RemoveBucket { name } => {
+                if self.buckets.remove(name).is_none() {
+                    return Err(format!("bucket {name} fehlt"));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Read-only-Projektion des angewandten Zustands.
+    pub fn shard_map(&self) -> ShardMap {
+        ShardMap {
+            members: self.members.clone(),
+            shards: self.shards.clone(),
+            buckets: self.buckets.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -191,9 +399,7 @@ impl StateMachineStore {
     }
 
     pub async fn shard_map(&self) -> ShardMap {
-        ShardMap {
-            members: self.inner.lock().await.state.members.clone(),
-        }
+        self.inner.lock().await.state.shard_map()
     }
 }
 
@@ -268,26 +474,30 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
             while let Some((entry, responder)) = entries.try_next().await? {
                 let log_id = entry.log_id();
                 inner.last_applied = Some(log_id);
-                match entry.payload {
-                    openraft::EntryPayload::Normal(ConfigCmd::Join(peer)) => {
-                        inner.state.members.insert(peer.node_id.clone(), peer);
-                    }
-                    openraft::EntryPayload::Normal(ConfigCmd::Remove { node_id }) => {
-                        inner.state.members.remove(&node_id);
-                    }
+                let resp = match entry.payload {
+                    openraft::EntryPayload::Normal(cmd) => match inner.state.apply(&cmd) {
+                        Ok(()) => ConfigResponse::applied(),
+                        Err(reason) => {
+                            tracing::warn!("ConfigCmd {cmd} abgelehnt: {reason}");
+                            ConfigResponse::rejected(reason)
+                        }
+                    },
                     openraft::EntryPayload::Membership(mem) => {
                         inner.last_membership = StoredMembership::new(Some(log_id), mem);
+                        ConfigResponse::applied()
                     }
-                    openraft::EntryPayload::Blank => {}
-                }
-                responders.push(responder);
+                    openraft::EntryPayload::Blank => ConfigResponse::applied(),
+                };
+                responders.push((responder, resp));
             }
             // fsync-before-reply: ein OK an den Client steht erst auf Disk,
             // wenn der angewandte Zustand committet ist.
             self.persist_locked(&inner)?;
         }
-        for responder in responders.into_iter().flatten() {
-            responder.send(ConfigResponse);
+        for (responder, resp) in responders {
+            if let Some(responder) = responder {
+                responder.send(resp);
+            }
         }
         Ok(())
     }
@@ -490,6 +700,15 @@ impl ConfigRole {
         Ok(())
     }
 
+    /// Committet ein beliebiges Konfig-Kommando und liefert das Apply-Votum
+    /// (`ok`/`reason`) zurueck — der Schreibpfad der Meta-API (T9): eine
+    /// Abweisung (Ueberlapp, Duplikat, fehlt) ist `Ok(resp)` mit `ok=false`,
+    /// kein Konsensfehler. Konsens-/Redirect-Fehler bleiben `ConfigError`.
+    pub async fn execute(&self, cmd: ConfigCmd) -> Result<ConfigResponse, ConfigError> {
+        let resp = self.raft.client_write(cmd).await.map_err(map_write_err)?;
+        Ok(resp.data)
+    }
+
     /// Committete Sicht — nur am Leader (read-your-writes). Auf Followers:
     /// `ForwardToLeader(leader_id)` für das Redirect des Aufrufers.
     pub async fn shard_map(&self) -> Result<ShardMap, ConfigError> {
@@ -642,16 +861,34 @@ fn map_write_err(
 mod tests {
     use super::*;
 
-    #[test]
-    fn peer_wire_und_kommandos_stabil_serialisiert() {
-        let p = PeerWire {
+    fn peer() -> PeerWire {
+        PeerWire {
             node_id: "dddd".into(),
             public_key: "k".into(),
             addr: "127.0.0.1:9001".into(),
             metadata_weight: 5000,
             data_weight: 5000,
             generation: 1,
-        };
+        }
+    }
+
+    fn rep(n: u8) -> [NodeId; 3] {
+        [NodeId([n; 16]), NodeId([n + 1; 16]), NodeId([n + 2; 16])]
+    }
+
+    fn shard(start: &[u8], end: &[u8], epoch: u64) -> ShardWire {
+        ShardWire {
+            id: group_id_for_range(start),
+            start: start.to_vec(),
+            end: end.to_vec(),
+            replicas: rep(1),
+            epoch,
+        }
+    }
+
+    #[test]
+    fn peer_wire_und_kommandos_stabil_serialisiert() {
+        let p = peer();
         let json = serde_json::to_string(&ConfigCmd::Join(p.clone())).unwrap();
         let back: ConfigCmd = serde_json::from_str(&json).unwrap();
         assert_eq!(back, ConfigCmd::Join(p));
@@ -662,6 +899,227 @@ mod tests {
             .to_string(),
             "Remove(x)"
         );
+        // Neue Kommandos muessen ueber den Raft-Draht (serde) stabil roundtrippen.
+        let cmds = [
+            ConfigCmd::AddShard {
+                shard: shard(b"a", b"m", 1),
+            },
+            ConfigCmd::SplitShard {
+                old: GroupId(5),
+                split_key: b"m".to_vec(),
+                right_replicas: rep(4),
+            },
+            ConfigCmd::DropShard { id: GroupId(5) },
+            ConfigCmd::AddBucket {
+                name: "medien".into(),
+                owner: "alice".into(),
+                created_at: 7,
+            },
+            ConfigCmd::RemoveBucket {
+                name: "medien".into(),
+            },
+        ];
+        for cmd in cmds {
+            let json = serde_json::to_string(&cmd).unwrap();
+            assert_eq!(serde_json::from_str::<ConfigCmd>(&json).unwrap(), cmd);
+        }
+    }
+
+    #[test]
+    fn add_shard_visible_after_commit() {
+        let mut sm = StateMachineData::default();
+        sm.apply(&ConfigCmd::AddShard {
+            shard: shard(b"a", b"m", 1),
+        })
+        .expect("AddShard links");
+        sm.apply(&ConfigCmd::AddShard {
+            shard: shard(b"m", b"", 1),
+        })
+        .expect("AddShard rechts (offenes Ende)");
+        let map = sm.shard_map();
+        assert_eq!(map.shards.len(), 2);
+        assert_eq!(map.shard_for(b"abc").unwrap().start, b"a");
+        assert_eq!(map.shard_for(b"z").unwrap().start, b"m");
+        // Mitglieder bleiben von Shard-Kommandos unberuehrt.
+        assert_eq!(map.members, sm.members);
+        // DropShard entfernt den Eintrag wieder.
+        sm.apply(&ConfigCmd::DropShard {
+            id: group_id_for_range(b"a"),
+        })
+        .expect("DropShard");
+        let map = sm.shard_map();
+        assert_eq!(map.shards.len(), 1);
+        assert_eq!(map.shard_for(b"abc"), None);
+    }
+
+    #[test]
+    fn overlap_guard_add_shard_rejected() {
+        let mut sm = StateMachineData::default();
+        sm.apply(&ConfigCmd::AddShard {
+            shard: shard(b"a", b"m", 1),
+        })
+        .unwrap();
+        // Ueberlappende Range -> No-op mit Grund (kein stiller Ersatz).
+        let err = sm
+            .apply(&ConfigCmd::AddShard {
+                shard: shard(b"b", b"z", 1),
+            })
+            .expect_err("Overlap muss abgelehnt werden");
+        assert!(err.contains("overlap"), "Grund: {err}");
+        assert_eq!(sm.shards.len(), 1);
+        // Grenzberuehrung ist KEIN Ueberlapp (halboffen): [a,m) und [m,z).
+        sm.apply(&ConfigCmd::AddShard {
+            shard: shard(b"m", b"z", 1),
+        })
+        .expect("Grenze beruehrt nur");
+        // Gleiches Ende wie der Nachbar mit offenem Ende: [m,z) vs. [z,∅) okay.
+        sm.apply(&ConfigCmd::AddShard {
+            shard: shard(b"z", b"", 1),
+        })
+        .expect("offenes Ende schliesst an");
+    }
+
+    #[test]
+    fn split_replaces_entry_and_bumps_epoch() {
+        let mut sm = StateMachineData::default();
+        let mother = shard(b"", b"", 3); // ganzer Keyspace
+        sm.apply(&ConfigCmd::AddShard {
+            shard: mother.clone(),
+        })
+        .unwrap();
+        sm.apply(&ConfigCmd::SplitShard {
+            old: mother.id,
+            split_key: b"m".to_vec(),
+            right_replicas: rep(7),
+        })
+        .expect("Split");
+        assert_eq!(sm.shards.len(), 2);
+        // Linkes Kind = Mutter: behaelt ID, verengt die Range, epoch +1.
+        let left = &sm.shards[&mother.id];
+        assert_eq!(
+            (left.start.as_slice(), left.end.as_slice()),
+            (&b""[..], &b"m"[..])
+        );
+        assert_eq!(left.epoch, 4);
+        // Rechtes Kind: neue ID aus der Split-Grenze, erbt das alte Ende,
+        // gleiche hochgezogene Epoch, neue Replikate.
+        let right_id = group_id_for_range(b"m");
+        let right = &sm.shards[&right_id];
+        assert_eq!(
+            (right.start.as_slice(), right.end.as_slice()),
+            (&b"m"[..], &b""[..])
+        );
+        assert_eq!(right.epoch, 4);
+        assert_eq!(right.replicas, rep(7));
+        // Nach dem Commit routingt die Map auf beide Kinder.
+        assert_eq!(sm.shard_map().shard_for(b"mz").unwrap().id, right_id);
+        assert_eq!(sm.shard_map().shard_for(b"az").unwrap().id, mother.id);
+        // Unbekanntes Alter / Schluessel ausserhalb der Range -> abgelehnt,
+        // Map unveraendert.
+        assert!(sm
+            .apply(&ConfigCmd::SplitShard {
+                old: GroupId(999),
+                split_key: b"x".to_vec(),
+                right_replicas: rep(7),
+            })
+            .is_err());
+        assert!(sm
+            .apply(&ConfigCmd::SplitShard {
+                old: right_id,
+                split_key: b"a".to_vec(), // unterhalb von [m,∞)
+                right_replicas: rep(7),
+            })
+            .is_err());
+        assert!(sm
+            .apply(&ConfigCmd::SplitShard {
+                old: mother.id,
+                split_key: b"m".to_vec(), // == Ende, nicht streng innerhalb
+                right_replicas: rep(7),
+            })
+            .is_err());
+        assert_eq!(sm.shards.len(), 2);
+    }
+
+    #[test]
+    fn bucket_add_remove() {
+        let mut sm = StateMachineData::default();
+        sm.apply(&ConfigCmd::AddBucket {
+            name: "medien".into(),
+            owner: "alice".into(),
+            created_at: 7,
+        })
+        .unwrap();
+        // Duplikat -> abgelehnt mit Flag (idempotenter No-op).
+        let err = sm
+            .apply(&ConfigCmd::AddBucket {
+                name: "medien".into(),
+                owner: "bob".into(),
+                created_at: 9,
+            })
+            .expect_err("Duplikat abgelehnt");
+        assert!(err.contains("medien"), "Grund: {err}");
+        let map = sm.shard_map();
+        assert!(map.contains_bucket("medien"));
+        assert_eq!(map.buckets["medien"].owner, "alice");
+        assert_eq!(map.buckets["medien"].created_at, 7);
+        // Unbekanntes Remove -> abgelehnt (T9 mappt das auf 404).
+        assert!(sm
+            .apply(&ConfigCmd::RemoveBucket {
+                name: "fehlt".into()
+            })
+            .is_err());
+        sm.apply(&ConfigCmd::RemoveBucket {
+            name: "medien".into(),
+        })
+        .unwrap();
+        assert!(!sm.shard_map().contains_bucket("medien"));
+    }
+
+    #[test]
+    fn shard_for_picks_correct_range() {
+        let mut sm = StateMachineData::default();
+        sm.apply(&ConfigCmd::AddShard {
+            shard: shard(b"a", b"m", 1),
+        })
+        .unwrap();
+        sm.apply(&ConfigCmd::AddShard {
+            shard: shard(b"t", b"", 1),
+        })
+        .unwrap();
+        let map = sm.shard_map();
+        // start inklusiv, Ende exklusiv.
+        assert_eq!(map.shard_for(b"a").unwrap().start, b"a");
+        assert_eq!(map.shard_for(b"m"), None); // Ende exklusiv -> Luecke
+        assert_eq!(map.shard_for(b"s"), None); // Luecke zwischen den Shards
+        assert_eq!(map.shard_for(b"t").unwrap().start, b"t");
+        // Offenes Ende (leeres `end`) faengt alles bis Keyspace-Ende.
+        assert_eq!(map.shard_for(&[0xff, 0xfe]).unwrap().start, b"t");
+        // Unterhalb aller Shards -> None.
+        assert_eq!(map.shard_for(b""), None);
+    }
+
+    #[test]
+    fn state_machine_data_json_roundtrip() {
+        // Persistenzpfad (SmPersist/SmInner) und Snapshot serialisieren genau
+        // dieses Struct — Round-trip haelt auch ueber einen Restart.
+        let mut sm = StateMachineData::default();
+        sm.apply(&ConfigCmd::Join(peer())).unwrap();
+        sm.apply(&ConfigCmd::AddShard {
+            shard: shard(b"a", b"m", 2),
+        })
+        .unwrap();
+        sm.apply(&ConfigCmd::AddBucket {
+            name: "b".into(),
+            owner: "o".into(),
+            created_at: 1,
+        })
+        .unwrap();
+        let json = serde_json::to_string(&sm).unwrap();
+        let back: StateMachineData = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, sm);
+        // Aeltere persistierten Zustaende ohne die neuen Felder bleiben lesbar.
+        let old: StateMachineData = serde_json::from_str(r#"{"members":{}}"#).unwrap();
+        assert!(old.shards.is_empty() && old.buckets.is_empty());
     }
 
     #[test]
