@@ -17,21 +17,30 @@ pub struct NodeIdentity {
 impl NodeIdentity {
     /// Erzeugt eine frische, nur im Speicher vorhandene Identität.
     pub fn generate() -> Self {
-        Self { key: SigningKey::from_bytes(&rand_seed()) }
+        Self {
+            key: SigningKey::from_bytes(&rand_seed()),
+        }
     }
 
     /// Liest den Seed aus `path`; erzeugt ihn mit Rechten 0600, falls die Datei fehlt.
     pub fn load_or_create(path: &Path) -> Result<Self, io::Error> {
         if path.exists() {
             let bytes = fs::read(path)?;
-            let seed: [u8; 32] = bytes
-                .try_into()
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "identity.key muss 32 Bytes haben"))?;
-            return Ok(Self { key: SigningKey::from_bytes(&seed) });
+            let seed: [u8; 32] = bytes.try_into().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "identity.key muss 32 Bytes haben",
+                )
+            })?;
+            return Ok(Self {
+                key: SigningKey::from_bytes(&seed),
+            });
         }
         let seed = rand_seed();
         write_seed_atomic(path, &seed)?;
-        Ok(Self { key: SigningKey::from_bytes(&seed) })
+        Ok(Self {
+            key: SigningKey::from_bytes(&seed),
+        })
     }
 
     pub fn public_key(&self) -> VerifyingKey {
@@ -84,11 +93,15 @@ pub struct ClusterKey {
 
 impl ClusterKey {
     pub fn generate() -> Self {
-        Self { key: SigningKey::from_bytes(&rand_seed()) }
+        Self {
+            key: SigningKey::from_bytes(&rand_seed()),
+        }
     }
 
     pub fn from_seed(seed: [u8; 32]) -> Self {
-        Self { key: SigningKey::from_bytes(&seed) }
+        Self {
+            key: SigningKey::from_bytes(&seed),
+        }
     }
 
     pub fn verifying_key(&self) -> VerifyingKey {
@@ -102,7 +115,9 @@ impl ClusterKey {
 }
 
 /// Kurzkennung eines Nodes: erste 16 Bytes von SHA-256 über dem Public Key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[serde(try_from = "String", into = "String")]
 pub struct NodeId([u8; 16]);
 
@@ -180,7 +195,8 @@ mod tests {
         let a = NodeIdentity::load_or_create(&path).unwrap();
         let b = NodeIdentity::load_or_create(&path).unwrap();
         assert_eq!(a.node_id(), b.node_id());
-        let mode = std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&path).unwrap().permissions());
+        let mode =
+            std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&path).unwrap().permissions());
         assert_eq!(mode & 0o777, 0o600);
     }
 }

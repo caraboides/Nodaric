@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime};
 use nodaric_core::identity::NodeId;
 use nodaric_membership::failure::{DeadNodeCache, FailureDetector, PeerState};
 use nodaric_membership::view::{PeerEntry, PeerView};
-use shaku::{Component, Interface, ModuleBuildContext, Module};
+use shaku::{Component, Interface, Module, ModuleBuildContext};
 
 /// Zeitquelle, austauschbar für Tests.
 pub trait Clock: Interface {
@@ -74,7 +74,10 @@ impl Default for SharedViewParams {
                 node_id: NodeId::from_bytes([0; 16]),
                 public_key: String::new(),
                 addr: "127.0.0.1:0".parse().unwrap(),
-                weights: nodaric_core::config::Weights { metadata: 0, data: 10000 },
+                weights: nodaric_core::config::Weights {
+                    metadata: 0,
+                    data: 10000,
+                },
                 generation: 0,
             },
         }
@@ -102,7 +105,10 @@ impl<M: Module> Component<M> for SharedView {
     type Interface = dyn ViewStore;
     type Parameters = SharedViewParams;
 
-    fn build(_context: &mut ModuleBuildContext<M>, params: Self::Parameters) -> Box<Self::Interface> {
+    fn build(
+        _context: &mut ModuleBuildContext<M>,
+        params: Self::Parameters,
+    ) -> Box<Self::Interface> {
         Box::new(SharedView::new(params.k, params.self_entry))
     }
 }
@@ -149,18 +155,27 @@ impl ViewStore for SharedView {
             .unwrap()
             .record_failure(&entry.node_id, Instant::now());
         if dead {
-            self.dead.write().unwrap().push(entry.clone(), Instant::now());
+            self.dead
+                .write()
+                .unwrap()
+                .push(entry.clone(), Instant::now());
             self.view.write().unwrap().remove(&entry.node_id);
         }
         dead
     }
 
     fn due_dead_nodes(&self) -> Vec<PeerEntry> {
-        self.dead.write().unwrap().due(Instant::now(), Duration::ZERO)
+        self.dead
+            .write()
+            .unwrap()
+            .due(Instant::now(), Duration::ZERO)
     }
 
     fn revive_dead_node(&self, entry: PeerEntry) {
-        self.detector.write().unwrap().record_success(&entry.node_id);
+        self.detector
+            .write()
+            .unwrap()
+            .record_success(&entry.node_id);
         self.dead.write().unwrap().remove(&entry.node_id);
         self.view.write().unwrap().merge(vec![entry]);
     }
@@ -188,18 +203,26 @@ mod tests {
             public_key: base64::engine::general_purpose::STANDARD
                 .encode(identity.public_key().as_bytes()),
             addr: "127.0.0.1:9001".parse().unwrap(),
-            weights: Weights { metadata: 5000, data: 5000 },
+            weights: Weights {
+                metadata: 5000,
+                data: 5000,
+            },
             generation: 1,
         }
     }
 
     fn params() -> SharedViewParams {
-        SharedViewParams { k: 8, self_entry: self_entry() }
+        SharedViewParams {
+            k: 8,
+            self_entry: self_entry(),
+        }
     }
 
     #[test]
     fn resolves_clock_and_view() {
-        let module = AppModule::builder().with_component_parameters::<SharedView>(params()).build();
+        let module = AppModule::builder()
+            .with_component_parameters::<SharedView>(params())
+            .build();
         let clock: &dyn Clock = module.resolve_ref();
         assert!(clock.now() <= SystemTime::now());
         let view: &dyn ViewStore = module.resolve_ref();

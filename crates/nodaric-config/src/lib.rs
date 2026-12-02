@@ -14,17 +14,21 @@ use std::sync::{Arc, LazyLock, RwLock};
 use futures::stream::TryStreamExt;
 use openraft::async_runtime::WatchReceiver;
 use openraft::entry::RaftEntry;
-use openraft::network::RaftNetworkFactory;
+use openraft::errors::{RPCError, ReplicationClosed, StreamingError, Unreachable};
+use openraft::network::Backoff;
 use openraft::network::RPCOption;
+use openraft::network::RaftNetworkFactory;
 use openraft::raft::{
     AppendEntriesRequest, AppendResult, SnapshotResponse, TransferLeaderRequest,
     TransferLeaderResponse, VoteRequest, VoteResponse,
 };
-use openraft::storage::{EntryResponder, IOFlushed, RaftLogReader, RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine};
+use openraft::storage::{
+    EntryResponder, IOFlushed, RaftLogReader, RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine,
+};
+use openraft::type_config::alias::{
+    LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf,
+};
 use openraft::{BasicNode, Config, LogState, RaftTypeConfig, Snapshot, StoredMembership};
-use openraft::type_config::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf};
-use openraft::errors::{RPCError, ReplicationClosed, StreamingError, Unreachable};
-use openraft::network::Backoff;
 use openraft::{OptionalSend, RaftNetworkV2};
 use serde::{Deserialize, Serialize};
 
@@ -186,7 +190,11 @@ where
     async fn purge(&mut self, log_id: LogIdOf<C>) -> Result<(), io::Error> {
         let mut inner = self.inner.lock().await;
         inner.last_purged = Some(log_id.clone());
-        let keys: Vec<u64> = inner.log.range(..=log_id.index()).map(|(k, _)| *k).collect();
+        let keys: Vec<u64> = inner
+            .log
+            .range(..=log_id.index())
+            .map(|(k, _)| *k)
+            .collect();
         for k in keys {
             inner.log.remove(&k);
         }
@@ -222,7 +230,9 @@ pub type SnapshotData = Cursor<Vec<u8>>;
 
 impl StateMachineStore {
     pub async fn shard_map(&self) -> ShardMap {
-        ShardMap { members: self.0.lock().await.state.members.clone() }
+        ShardMap {
+            members: self.0.lock().await.state.members.clone(),
+        }
     }
 }
 
@@ -238,7 +248,10 @@ impl RaftSnapshotBuilder<TypeConfig> for StateMachineStore {
             last_membership: inner.last_membership.clone(),
         };
         inner.snapshot = Some((meta.clone(), data.clone()));
-        Ok(Snapshot { meta, snapshot: Cursor::new(data) })
+        Ok(Snapshot {
+            meta,
+            snapshot: Cursor::new(data),
+        })
     }
 }
 
@@ -344,11 +357,13 @@ impl RaftNetworkV2<TypeConfig> for Network {
         _option: RPCOption,
     ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
         let raft = lookup(self.tag, self.target).ok_or_else(|| {
-            RPCError::Unreachable(Unreachable::new(&io::Error::other("node nicht registriert")))
+            RPCError::Unreachable(Unreachable::new(&io::Error::other(
+                "node nicht registriert",
+            )))
         })?;
-        raft.append_entries(rpc).await.map_err(|e| {
-            RPCError::Unreachable(Unreachable::new(&io::Error::other(e.to_string())))
-        })
+        raft.append_entries(rpc)
+            .await
+            .map_err(|e| RPCError::Unreachable(Unreachable::new(&io::Error::other(e.to_string()))))
     }
 
     async fn vote(
@@ -357,11 +372,13 @@ impl RaftNetworkV2<TypeConfig> for Network {
         _option: RPCOption,
     ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
         let raft = lookup(self.tag, self.target).ok_or_else(|| {
-            RPCError::Unreachable(Unreachable::new(&io::Error::other("node nicht registriert")))
+            RPCError::Unreachable(Unreachable::new(&io::Error::other(
+                "node nicht registriert",
+            )))
         })?;
-        raft.vote(rpc).await.map_err(|e| {
-            RPCError::Unreachable(Unreachable::new(&io::Error::other(e.to_string())))
-        })
+        raft.vote(rpc)
+            .await
+            .map_err(|e| RPCError::Unreachable(Unreachable::new(&io::Error::other(e.to_string()))))
     }
 
     async fn pre_vote(
@@ -370,11 +387,13 @@ impl RaftNetworkV2<TypeConfig> for Network {
         _option: RPCOption,
     ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
         let raft = lookup(self.tag, self.target).ok_or_else(|| {
-            RPCError::Unreachable(Unreachable::new(&io::Error::other("node nicht registriert")))
+            RPCError::Unreachable(Unreachable::new(&io::Error::other(
+                "node nicht registriert",
+            )))
         })?;
-        raft.pre_vote(rpc).await.map_err(|e| {
-            RPCError::Unreachable(Unreachable::new(&io::Error::other(e.to_string())))
-        })
+        raft.pre_vote(rpc)
+            .await
+            .map_err(|e| RPCError::Unreachable(Unreachable::new(&io::Error::other(e.to_string()))))
     }
 
     async fn full_snapshot(
@@ -385,11 +404,15 @@ impl RaftNetworkV2<TypeConfig> for Network {
         _option: RPCOption,
     ) -> Result<SnapshotResponse<TypeConfig>, StreamingError<TypeConfig>> {
         let raft = lookup(self.tag, self.target).ok_or_else(|| {
-            StreamingError::Unreachable(Unreachable::new(&io::Error::other("node nicht registriert")))
+            StreamingError::Unreachable(Unreachable::new(&io::Error::other(
+                "node nicht registriert",
+            )))
         })?;
-        raft.install_full_snapshot(vote, snapshot).await.map_err(|e| {
-            StreamingError::Unreachable(Unreachable::new(&io::Error::other(e.to_string())))
-        })
+        raft.install_full_snapshot(vote, snapshot)
+            .await
+            .map_err(|e| {
+                StreamingError::Unreachable(Unreachable::new(&io::Error::other(e.to_string())))
+            })
     }
 
     async fn transfer_leader(
@@ -398,15 +421,19 @@ impl RaftNetworkV2<TypeConfig> for Network {
         _option: RPCOption,
     ) -> Result<TransferLeaderResponse<TypeConfig>, RPCError<TypeConfig>> {
         let raft = lookup(self.tag, self.target).ok_or_else(|| {
-            RPCError::Unreachable(Unreachable::new(&io::Error::other("node nicht registriert")))
+            RPCError::Unreachable(Unreachable::new(&io::Error::other(
+                "node nicht registriert",
+            )))
         })?;
-        raft.handle_transfer_leader(req).await.map_err(|e| {
-            RPCError::Unreachable(Unreachable::new(&io::Error::other(e.to_string())))
-        })
+        raft.handle_transfer_leader(req)
+            .await
+            .map_err(|e| RPCError::Unreachable(Unreachable::new(&io::Error::other(e.to_string()))))
     }
 
     fn backoff(&self) -> Option<Backoff> {
-        Some(Backoff::new(std::iter::repeat(std::time::Duration::from_millis(50))))
+        Some(Backoff::new(std::iter::repeat(
+            std::time::Duration::from_millis(50),
+        )))
     }
 }
 
@@ -420,7 +447,10 @@ impl RaftNetworkFactory<TypeConfig> for Factory {
     type Network = Network;
 
     async fn new_client(&mut self, target: NodeId, _node: &BasicNode) -> Self::Network {
-        Network { tag: self.tag, target }
+        Network {
+            tag: self.tag,
+            target,
+        }
     }
 }
 
@@ -456,7 +486,14 @@ impl ConfigGroup {
 
         let nodes: BTreeMap<NodeId, BasicNode> = members
             .iter()
-            .map(|id| (*id, BasicNode { addr: id.to_string() }))
+            .map(|id| {
+                (
+                    *id,
+                    BasicNode {
+                        addr: id.to_string(),
+                    },
+                )
+            })
             .collect();
 
         let mut rafts = Vec::new();
@@ -465,9 +502,15 @@ impl ConfigGroup {
         for id in members {
             let sm = StateMachineStore::default();
             let raft = Arc::new(
-                openraft::Raft::new(id, config.clone(), Factory { tag }, LogStore::default(), sm.clone())
-                    .await
-                    .map_err(|e| ConfigError::Write(e.to_string()))?,
+                openraft::Raft::new(
+                    id,
+                    config.clone(),
+                    Factory { tag },
+                    LogStore::default(),
+                    sm.clone(),
+                )
+                .await
+                .map_err(|e| ConfigError::Write(e.to_string()))?,
             );
             REGISTRY.write().unwrap().insert((tag, id), raft.clone());
             if id == members[0] {
@@ -539,10 +582,17 @@ mod tests {
     async fn join_is_only_visible_after_commit() {
         let mut group = ConfigGroup::bootstrap([1, 2, 3]).await.unwrap();
         let new_node = peer("dddd");
-        assert!(!group.shard_map().await.members.contains_key(&new_node.node_id));
+        assert!(!group
+            .shard_map()
+            .await
+            .members
+            .contains_key(&new_node.node_id));
         group.join(new_node.clone()).await.unwrap();
         assert!(group.shard_map().await.members.contains_key("dddd"));
         // Aufräumen: Register-Einträge des Laufs entfernen.
-        REGISTRY.write().unwrap().retain(|(t, _), _| *t != group.tag);
+        REGISTRY
+            .write()
+            .unwrap()
+            .retain(|(t, _), _| *t != group.tag);
     }
 }

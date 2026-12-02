@@ -30,7 +30,10 @@ pub fn base_config(name: &str, dir: &std::path::Path, cluster: &ClusterKey) -> N
             seed: vec![],
             join_token: None,
         },
-        weights: Weights { metadata: 5000, data: 5000 },
+        weights: Weights {
+            metadata: 5000,
+            data: 5000,
+        },
     }
 }
 
@@ -41,8 +44,15 @@ pub fn valid_token(cluster: &ClusterKey, identity: &NodeIdentity) -> String {
         node_id: identity.node_id(),
         public_key: base64::engine::general_purpose::STANDARD
             .encode(identity.public_key().as_bytes()),
-        weights: Weights { metadata: 5000, data: 5000 },
-        exp: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 3600,
+        weights: Weights {
+            metadata: 5000,
+            data: 5000,
+        },
+        exp: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600,
     };
     JoinToken::issue(cluster, &claims).unwrap()
 }

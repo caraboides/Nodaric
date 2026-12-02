@@ -28,19 +28,26 @@ fn is_successor(me: u64, other: u64) -> bool {
 /// erhält der Successor-Bereich den Rest.
 pub fn tman_select(self_id: &NodeId, peers: &[PeerEntry], k: usize) -> Vec<PeerEntry> {
     let me = ring_pos(self_id);
-    let mut successors: Vec<&PeerEntry> =
-        peers.iter().filter(|p| is_successor(me, ring_pos(&p.node_id))).collect();
-    let mut predecessors: Vec<&PeerEntry> =
-        peers.iter().filter(|p| !is_successor(me, ring_pos(&p.node_id)))
-            .filter(|p| ring_pos(&p.node_id) != me)
-            .collect();
+    let mut successors: Vec<&PeerEntry> = peers
+        .iter()
+        .filter(|p| is_successor(me, ring_pos(&p.node_id)))
+        .collect();
+    let mut predecessors: Vec<&PeerEntry> = peers
+        .iter()
+        .filter(|p| !is_successor(me, ring_pos(&p.node_id)))
+        .filter(|p| ring_pos(&p.node_id) != me)
+        .collect();
     successors.sort_by_key(|p| ring_pos(&p.node_id).wrapping_sub(me));
     predecessors.sort_by_key(|p| me.wrapping_sub(ring_pos(&p.node_id)));
 
     let half = k / 2;
     let succ_take = k - half;
-    let mut out: Vec<PeerEntry> =
-        successors.into_iter().take(succ_take).chain(predecessors.into_iter().take(half)).cloned().collect();
+    let mut out: Vec<PeerEntry> = successors
+        .into_iter()
+        .take(succ_take)
+        .chain(predecessors.into_iter().take(half))
+        .cloned()
+        .collect();
     out.sort_by_key(|p| p.node_id);
     out
 }
@@ -52,14 +59,15 @@ mod tests {
     use nodaric_core::config::Weights;
 
     fn peer(seed_byte: u8) -> PeerEntry {
-        let id = NodeId::from_public_key(
-            &SigningKey::from_bytes(&[seed_byte; 32]).verifying_key(),
-        );
+        let id = NodeId::from_public_key(&SigningKey::from_bytes(&[seed_byte; 32]).verifying_key());
         PeerEntry {
             node_id: id,
             public_key: "k".into(),
             addr: "127.0.0.1:9001".parse().unwrap(),
-            weights: Weights { metadata: 5000, data: 5000 },
+            weights: Weights {
+                metadata: 5000,
+                data: 5000,
+            },
             generation: 1,
         }
     }
@@ -71,7 +79,10 @@ mod tests {
         let selected = tman_select(&me, &peers, 8);
         assert_eq!(selected.len(), 8);
         let my_pos = ring_pos(&me);
-        let succ = selected.iter().filter(|p| is_successor(my_pos, ring_pos(&p.node_id))).count();
+        let succ = selected
+            .iter()
+            .filter(|p| is_successor(my_pos, ring_pos(&p.node_id)))
+            .count();
         let pred = selected.len() - succ;
         assert_eq!((succ, pred), (4, 4));
     }
@@ -89,7 +100,10 @@ mod tests {
             node_id: me,
             public_key: "k".into(),
             addr: "127.0.0.1:9001".parse().unwrap(),
-            weights: Weights { metadata: 5000, data: 5000 },
+            weights: Weights {
+                metadata: 5000,
+                data: 5000,
+            },
             generation: 1,
         };
         let close = PeerEntry {
@@ -101,7 +115,9 @@ mod tests {
             ..base.clone()
         };
         let pred = PeerEntry {
-            node_id: NodeId::from_bytes([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE, 0, 0, 0, 0, 0, 0, 0, 0]),
+            node_id: NodeId::from_bytes([
+                0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE, 0, 0, 0, 0, 0, 0, 0, 0,
+            ]),
             ..base
         };
         // k = 2 -> ein Successor, ein Vorgänger; der nähere Successor gewinnt.

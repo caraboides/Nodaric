@@ -32,12 +32,20 @@ async fn three_nodes_form_one_cluster() {
     }
 
     // Alle sehen alle: eigener Join-Effekt sofort, Rest über Shuffle.
-    wait_until(Duration::from_secs(20), || async { member_count(&a).await == 3 }).await;
+    wait_until(Duration::from_secs(20), || async {
+        member_count(&a).await == 3
+    })
+    .await;
     for h in &handles {
-        wait_until(Duration::from_secs(20), || async { member_count(h).await == 3 }).await;
+        wait_until(Duration::from_secs(20), || async {
+            member_count(h).await == 3
+        })
+        .await;
     }
 
-    let res = reqwest::get(format!("http://{}/v1/status", a.rpc_addr)).await.unwrap();
+    let res = reqwest::get(format!("http://{}/v1/status", a.rpc_addr))
+        .await
+        .unwrap();
     let body: serde_json::Value = res.json().await.unwrap();
     assert_eq!(body["writable"], true);
 

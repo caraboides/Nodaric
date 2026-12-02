@@ -14,7 +14,7 @@ use rand::RngExt;
 use tokio::task::JoinHandle;
 
 use crate::composition::{SharedView, ViewStore};
-use crate::http::{ui_app, AppState, JoinResponse, router};
+use crate::http::{router, ui_app, AppState, JoinResponse};
 
 pub const CYCLON_INTERVAL: Duration = Duration::from_millis(4900);
 pub const DEAD_CHECK_INTERVAL: Duration = Duration::from_secs(10);
@@ -116,7 +116,9 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
                         last_err.clear();
                         break;
                     }
-                    Ok(res) => return Err(NodeError::Join(format!("seed {seed}: {}", res.status()))),
+                    Ok(res) => {
+                        return Err(NodeError::Join(format!("seed {seed}: {}", res.status())))
+                    }
                     Err(e) => {
                         last_err = e.to_string();
                         tokio::time::sleep(Duration::from_millis(400)).await;
@@ -131,10 +133,8 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
         return Err(NodeError::MissingJoinToken);
     }
 
-    let rpc_app = router(state.clone())
-        .into_make_service_with_connect_info::<SocketAddr>();
-    let ui_app = ui_app(state.clone())
-        .into_make_service_with_connect_info::<SocketAddr>();
+    let rpc_app = router(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
+    let ui_app = ui_app(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
 
     let mut tasks = Vec::new();
     tasks.push(tokio::spawn(async move {
@@ -147,7 +147,12 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
     tasks.push(spawn_ping(client.clone(), state.clone()));
     tasks.push(spawn_dead_check(client, state));
 
-    Ok(NodeHandle { node_id: identity.node_id(), rpc_addr, ui_addr, tasks })
+    Ok(NodeHandle {
+        node_id: identity.node_id(),
+        rpc_addr,
+        ui_addr,
+        tasks,
+    })
 }
 
 fn spawn_shuffle(client: reqwest::Client, state: Arc<AppState>) -> JoinHandle<()> {
@@ -173,7 +178,10 @@ fn spawn_shuffle(client: reqwest::Client, state: Arc<AppState>) -> JoinHandle<()
                 8,
             );
             sample.retain(|p| p.node_id != target.node_id);
-            let req = ShuffleRequest { sender: state.self_entry.clone(), sample };
+            let req = ShuffleRequest {
+                sender: state.self_entry.clone(),
+                sample,
+            };
             match client
                 .post(format!("http://{}/v1/gossip/shuffle", target.addr))
                 .json(&req)

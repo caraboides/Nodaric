@@ -132,7 +132,13 @@ data = 7000
     #[test]
     fn accepts_valid_config_and_fills_defaults() {
         let cfg = NodeConfig::from_toml_str(GOOD_WEIGHTS).expect("gültige Konfiguration");
-        assert_eq!(cfg.weights, Weights { metadata: 3000, data: 7000 });
+        assert_eq!(
+            cfg.weights,
+            Weights {
+                metadata: 3000,
+                data: 7000
+            }
+        );
         assert_eq!(cfg.node.ui_dir.as_path().to_str(), Some("ui/dist"));
         assert_eq!(cfg.cluster.seed.len(), 1);
     }

@@ -84,17 +84,26 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
             handle.shutdown();
             Ok(())
         }
-        Command::Cluster { action: ClusterAction::Keygen { out } } => {
+        Command::Cluster {
+            action: ClusterAction::Keygen { out },
+        } => {
             // Seed-Datei im identischen Format wie identity.key; vorhanden -> erhalten.
             let identity = NodeIdentity::load_or_create(&out)?;
-            let pk = base64::engine::general_purpose::STANDARD
-                .encode(identity.public_key().as_bytes());
+            let pk =
+                base64::engine::general_purpose::STANDARD.encode(identity.public_key().as_bytes());
             println!("{pk}");
             Ok(())
         }
         Command::Token {
             action:
-                TokenAction::Create { cluster_key, identity, metadata, data, ttl, cluster_id },
+                TokenAction::Create {
+                    cluster_key,
+                    identity,
+                    metadata,
+                    data,
+                    ttl,
+                    cluster_id,
+                },
         } => {
             let seed: [u8; 32] = std::fs::read(&cluster_key)?
                 .as_slice()
@@ -117,7 +126,10 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         Command::Status { addr } => {
-            let res = reqwest::get(format!("http://{addr}/v1/status")).await?.text().await?;
+            let res = reqwest::get(format!("http://{addr}/v1/status"))
+                .await?
+                .text()
+                .await?;
             let body: serde_json::Value = serde_json::from_str(&res)?;
             println!(
                 "Cluster {} · Node {} · writable={} · Mitglieder={}",
@@ -166,7 +178,16 @@ mod tests {
             "node/identity.key",
         ])
         .unwrap();
-        let Command::Token { action: TokenAction::Create { ttl, metadata, data, .. } } = cli.command else {
+        let Command::Token {
+            action:
+                TokenAction::Create {
+                    ttl,
+                    metadata,
+                    data,
+                    ..
+                },
+        } = cli.command
+        else {
             panic!("falscher Subcommand");
         };
         assert_eq!((ttl, metadata, data), (3600, 5000, 5000));

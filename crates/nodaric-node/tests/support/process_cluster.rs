@@ -40,7 +40,11 @@ impl ProcessCluster {
             std::fs::create_dir_all(&dir)?;
             NodeIdentity::load_or_create(&dir.join("identity.key"))?;
             let rpc: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
-            let mut proc = NodeProc { rpc, dir, child: None };
+            let mut proc = NodeProc {
+                rpc,
+                dir,
+                child: None,
+            };
             proc.write_config(&cluster, i > 0)?;
             proc.spawn()?;
             nodes.push(proc);
@@ -48,7 +52,11 @@ impl ProcessCluster {
                 wait_online(rpc).await;
             }
         }
-        Ok(Self { _root: root, cluster, nodes })
+        Ok(Self {
+            _root: root,
+            cluster,
+            nodes,
+        })
     }
 
     pub async fn status(&self, i: usize) -> serde_json::Value {
@@ -61,7 +69,10 @@ impl ProcessCluster {
     }
 
     pub async fn count(&self, i: usize) -> usize {
-        self.status(i).await["members"].as_array().map(|m| m.len()).unwrap_or(0)
+        self.status(i).await["members"]
+            .as_array()
+            .map(|m| m.len())
+            .unwrap_or(0)
     }
 
     pub fn stop_node(&mut self, i: usize) {
@@ -107,7 +118,10 @@ impl NodeProc {
                 node_id: identity.node_id(),
                 public_key: base64::engine::general_purpose::STANDARD
                     .encode(identity.public_key().as_bytes()),
-                weights: nodaric_core::config::Weights { metadata: 5000, data: 5000 },
+                weights: nodaric_core::config::Weights {
+                    metadata: 5000,
+                    data: 5000,
+                },
                 exp: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 3600,
             };
             let seed = self.seed_addr();

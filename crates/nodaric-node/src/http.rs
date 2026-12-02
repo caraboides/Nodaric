@@ -120,11 +120,23 @@ async fn join(
 ) -> impl IntoResponse {
     let key = match decode_cluster_key(&state.config.cluster.public_key) {
         Ok(k) => k,
-        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "cluster_key"}))).into_response(),
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "cluster_key"})),
+            )
+                .into_response()
+        }
     };
     let claims = match JoinToken::verify(&req.token, &key, &state.config.cluster.id) {
         Ok(c) => c,
-        Err(_) => return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "invalid_token"}))).into_response(),
+        Err(_) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({"error": "invalid_token"})),
+            )
+                .into_response()
+        }
     };
     // Review-Fix #1: IP aus der Verbindung, Port aus dem Body — der flüchtige
     // Absender-Port des Join-Clients wäre eine tote Adresse.
@@ -138,7 +150,12 @@ async fn join(
     state.view.merge(vec![entry]);
     (
         StatusCode::OK,
-        Json(serde_json::to_value(JoinResponse { members: state.view.snapshot() }).unwrap()),
+        Json(
+            serde_json::to_value(JoinResponse {
+                members: state.view.snapshot(),
+            })
+            .unwrap(),
+        ),
     )
         .into_response()
 }
@@ -156,14 +173,23 @@ async fn shuffle(
         .iter()
         .any(|p| p.node_id == req.sender.node_id && p.public_key == req.sender.public_key);
     if !known {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "not_a_member"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "not_a_member"})),
+        )
+            .into_response();
     }
     let mut sender = req.sender;
     sender.addr = SocketAddr::new(addr.ip(), sender.addr.port());
     state.view.shuffle_in(sender, req.sample);
     (
         StatusCode::OK,
-        Json(serde_json::to_value(ShuffleResponse { sample: state.view.snapshot() }).unwrap()),
+        Json(
+            serde_json::to_value(ShuffleResponse {
+                sample: state.view.snapshot(),
+            })
+            .unwrap(),
+        ),
     )
         .into_response()
 }
@@ -188,7 +214,9 @@ pub fn ui_app(state: Arc<AppState>) -> Router {
 
 fn decode_cluster_key(b64: &str) -> Result<ed25519_dalek::VerifyingKey, ()> {
     use base64::Engine;
-    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|_| ())?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|_| ())?;
     let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| ())?;
     ed25519_dalek::VerifyingKey::from_bytes(&arr).map_err(|_| ())
 }
@@ -224,7 +252,10 @@ mod tests {
                 seed: vec![],
                 join_token: None,
             },
-            weights: Weights { metadata: 5000, data: 5000 },
+            weights: Weights {
+                metadata: 5000,
+                data: 5000,
+            },
         };
         let self_entry = entry_of(&identity, config.weights);
         let view = SharedView::new(8, self_entry.clone());
@@ -248,9 +279,7 @@ mod tests {
     }
 
     fn app(state: Arc<AppState>) -> Router {
-        router(state).layer(MockConnectInfo(SocketAddr::from(
-            ([127, 0, 0, 1], 5555),
-        )))
+        router(state).layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 5555))))
     }
 
     #[tokio::test]
@@ -261,7 +290,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["members"].as_array().unwrap().len(), 1);
         assert_eq!(body["writable"], false);
@@ -275,7 +306,9 @@ mod tests {
             .oneshot(
                 Request::post("/v1/join")
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{"token":"garbage","advertise_addr":"127.0.0.1:9100"}"#))
+                    .body(Body::from(
+                        r#"{"token":"garbage","advertise_addr":"127.0.0.1:9100"}"#,
+                    ))
                     .unwrap(),
             )
             .await
@@ -296,7 +329,10 @@ mod tests {
             node_id: joiner.node_id(),
             public_key: base64::engine::general_purpose::STANDARD
                 .encode(joiner.public_key().as_bytes()),
-            weights: Weights { metadata: 3000, data: 7000 },
+            weights: Weights {
+                metadata: 3000,
+                data: 7000,
+            },
             exp: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -326,7 +362,10 @@ mod tests {
         assert_eq!(snap.len(), 2);
         // Review-Fix #1: Port kommt aus advertise_addr (9100), nicht aus dem
         // Verbindungs-Ephemeral-Port (5555); Generation aus dem Request.
-        let joined = snap.iter().find(|p| p.node_id != state.self_entry.node_id).unwrap();
+        let joined = snap
+            .iter()
+            .find(|p| p.node_id != state.self_entry.node_id)
+            .unwrap();
         assert_eq!(joined.addr.port(), 9100);
         assert_eq!(joined.generation, 777);
     }
@@ -354,7 +393,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
         assert!(std::str::from_utf8(&bytes).unwrap().contains("spa"));
     }
 
@@ -367,7 +408,10 @@ mod tests {
         state.view.merge(vec![other.clone()]);
         let third_identity = NodeIdentity::generate();
         let third = entry_of(&third_identity, state.config.weights);
-        let req = ShuffleRequest { sender: other.clone(), sample: vec![third.clone()] };
+        let req = ShuffleRequest {
+            sender: other.clone(),
+            sample: vec![third.clone()],
+        };
         let res = app(state.clone())
             .oneshot(
                 Request::post("/v1/gossip/shuffle")
@@ -387,7 +431,10 @@ mod tests {
         let state = test_state();
         let stranger_identity = NodeIdentity::generate();
         let stranger = entry_of(&stranger_identity, state.config.weights);
-        let req = ShuffleRequest { sender: stranger.clone(), sample: vec![stranger] };
+        let req = ShuffleRequest {
+            sender: stranger.clone(),
+            sample: vec![stranger],
+        };
         let res = app(state.clone())
             .oneshot(
                 Request::post("/v1/gossip/shuffle")

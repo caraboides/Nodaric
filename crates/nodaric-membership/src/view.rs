@@ -47,7 +47,10 @@ fn identity_bound(entry: &PeerEntry) -> bool {
 
 impl PeerView {
     pub fn new(k: usize) -> Self {
-        Self { k, peers: HashMap::new() }
+        Self {
+            k,
+            peers: HashMap::new(),
+        }
     }
 
     /// Übernimmt eingehende Einträge: nur mit kryptografisch gebundener Identität;
@@ -79,8 +82,11 @@ impl PeerView {
         if self.peers.len() <= self.k {
             return;
         }
-        let mut by_gen: Vec<(u64, NodeId)> =
-            self.peers.values().map(|p| (p.generation, p.node_id)).collect();
+        let mut by_gen: Vec<(u64, NodeId)> = self
+            .peers
+            .values()
+            .map(|p| (p.generation, p.node_id))
+            .collect();
         by_gen.sort_unstable();
         let drop_count = self.peers.len() - self.k;
         for (_, id) in by_gen.into_iter().take(drop_count) {
@@ -119,7 +125,10 @@ impl PeerView {
 
     /// Shuffle im Sinne von Cyclon: Ziel-Peer auswählen, eigene View (ohne Ziel)
     /// halbieren und beides zum Austausch zurückgeben.
-    pub fn shuffle_out(&mut self, rng: &mut (impl Rng + RngExt)) -> Option<(PeerEntry, Vec<PeerEntry>)> {
+    pub fn shuffle_out(
+        &mut self,
+        rng: &mut (impl Rng + RngExt),
+    ) -> Option<(PeerEntry, Vec<PeerEntry>)> {
         let target = self.random_peer(rng)?;
         self.peers.remove(&target.node_id);
         let mut sample = self.entries();
@@ -159,9 +168,13 @@ mod tests {
         let id = NodeId::from_public_key(&sk.verifying_key());
         PeerEntry {
             node_id: id,
-            public_key: base64::engine::general_purpose::STANDARD.encode(sk.verifying_key().as_bytes()),
+            public_key: base64::engine::general_purpose::STANDARD
+                .encode(sk.verifying_key().as_bytes()),
             addr: format!("127.0.0.1:{}", 9000 + i as u16).parse().unwrap(),
-            weights: Weights { metadata: 5000, data: 5000 },
+            weights: Weights {
+                metadata: 5000,
+                data: 5000,
+            },
             generation,
         }
     }
@@ -184,7 +197,10 @@ mod tests {
         view.merge(with_dup);
         assert_eq!(view.len(), 8);
         let ids: Vec<NodeId> = view.entries().iter().map(|e| e.node_id).collect();
-        assert_eq!(ids.len(), ids.iter().collect::<std::collections::HashSet<_>>().len());
+        assert_eq!(
+            ids.len(),
+            ids.iter().collect::<std::collections::HashSet<_>>().len()
+        );
     }
 
     #[test]
