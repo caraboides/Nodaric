@@ -1,0 +1,846 @@
+//! Die Shard-State-Machine: Objekt-Metadaten als redb-Zeilen unter dem
+//! Gruppen-Präfix, konsens-geführt über eine eigene OpenRaft-Gruppe pro Shard.
+//!
+//! Zeilenlayout (geteilte `SM_TABLE`): Schluessel = Gruppe (8 B BE) ++ MetaKey,
+//! Wert = Version (8 B BE, = Index des committeten Log-Eintrags) ++ Objektbytes.
+//! Der angewandte Zeiger (`last_applied`, `last_membership`) liegt als
+//! Mini-JSON in einer eigenen Tabelle (`SM_STATE_TABLE`, Schluessel = reines
+//! Gruppen-Präfix), damit die Datenbereich-Iteration (Snapshot, `list`) nur
+//! Objektzeilen sieht. Haltbarkeit wie überall im Plan: alle Zeilen-Änderungen
+//! EINER apply-Batch + Marker in EINEM `redb`-Tx; `tx.commit()` (fsync) vor der
+//! Antwort an den Client.
+
+use std::fmt;
+use std::io;
+use std::ops::Bound;
+use std::sync::Arc;
+
+use futures::stream::TryStreamExt;
+use nodaric_raftbase::{GroupId, NodeId, NodeInfo, SnapshotBytes};
+use nodaric_store::{group_bounds, group_key, Store, SM_TABLE};
+use openraft::entry::RaftEntry;
+use openraft::storage::{EntryResponder, RaftSnapshotBuilder, RaftStateMachine};
+use openraft::type_config::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf};
+use openraft::{EntryPayload, OptionalSend, Raft, StoredMembership};
+use redb::{ReadableTable, TableDefinition};
+use serde::{Deserialize, Serialize};
+
+openraft::declare_raft_types!(
+    /// Eine Meta-Shard-Gruppe: 16-Byte-`NodeId`, Kommando = Put/Delete.
+    pub MetaTypeConfig:
+        NodeId = NodeId,
+        Node = NodeInfo,
+        D = MetaCmd,
+        R = MetaResp,
+);
+
+/// `Raft`-Alias dieser Gruppe (Form wie `ConfigRaft` in nodaric-config).
+pub type MetaRaft = Raft<MetaTypeConfig, MetaStateMachine>;
+
+/// Marker-Zeile pro Gruppe: die JSON {last_applied, last_membership}-Zeile, die
+/// der State-Machine beim Start liest (Analogon zur `STATE`-Zeile der
+/// Config-Gruppe, aber eigene Tabelle, damit `SM_TABLE` reine Daten enthält).
+pub const SM_STATE_TABLE: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("meta_sm_state");
+
+/// Kommando einer Meta-Shard-Gruppe. Der Schlüssel ist das kodierte MetaKey
+/// (`bucket ++ [0] ++ pfad`, Task 9); für die SM ist es opakes Material.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+pub enum MetaCmd {
+    #[error("Put({})", String::from_utf8_lossy(key))]
+    Put { key: Vec<u8>, value: Vec<u8> },
+    #[error("Delete({})", String::from_utf8_lossy(key))]
+    Delete { key: Vec<u8> },
+}
+
+/// Antwort auf jeden client_write: `version` = Index des angewandten Log-Eintrags
+/// (Konvention wie in nodaric-config: Log-Index als Versionsnummer), `existed` =
+/// ob der Schlüssel vorher vorhanden war (Put: ersetzt, Delete: wirklich geloescht).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetaResp {
+    pub version: u64,
+    pub existed: bool,
+}
+
+impl MetaResp {
+    fn for_log(log_index: u64) -> Self {
+        Self {
+            version: log_index,
+            existed: false,
+        }
+    }
+}
+
+impl fmt::Display for MetaResp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "version={} existed={}", self.version, self.existed)
+    }
+}
+
+/// Gelesener Objekt-Wert: Versions-Index plus Nutzbytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetaValue {
+    pub version: u64,
+    pub value: Vec<u8>,
+}
+
+/// Ein Treffer aus `list` (Schlüssel + Wert mit Version).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListEntry {
+    pub key: Vec<u8>,
+    pub version: u64,
+    pub value: Vec<u8>,
+}
+
+#[derive(Debug, Default)]
+struct SmInner {
+    last_applied: Option<LogIdOf<MetaTypeConfig>>,
+    last_membership: StoredMembershipOf<MetaTypeConfig>,
+    /// Zuletzt gebaut/instalierte Snapshot-Daten (RAM-Cache).
+    /// shortcut: nach Restart kein Snapshot bis zum naechsten build_snapshot —
+    /// Upgrade auf persistierten Snapshot-Zeiger, sobald Learner-Fanglauf davon
+    /// abhaengt (Task 13).
+    snapshot: Option<(SnapshotMetaOf<MetaTypeConfig>, Vec<u8>)>,
+}
+
+/// Persistierte Marker-Zeile des angewandten Zustands.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(bound = "")]
+struct SmPersist {
+    last_applied: Option<LogIdOf<MetaTypeConfig>>,
+    last_membership: StoredMembershipOf<MetaTypeConfig>,
+}
+
+/// Die persistierte State-Machine einer Meta-Shard-Gruppe.
+#[derive(Clone)]
+pub struct MetaStateMachine {
+    store: Arc<Store>,
+    group: GroupId,
+    inner: Arc<tokio::sync::Mutex<SmInner>>,
+}
+
+pub type SnapshotData = SnapshotBytes;
+
+fn io_err<E: fmt::Display>(e: E) -> io::Error {
+    io::Error::other(e.to_string())
+}
+
+fn invalid_data(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+/// Oeffnet eine Lesetabelle; eine fehlende Tabelle (frische DB) bedeutet leer.
+fn read_table(
+    rx: &redb::ReadTransaction,
+    def: TableDefinition<'_, &[u8], &[u8]>,
+) -> Result<Option<redb::ReadOnlyTable<&'static [u8], &'static [u8]>>, io::Error> {
+    match rx.open_table(def) {
+        Ok(t) => Ok(Some(t)),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+        Err(e) => Err(io_err(e)),
+    }
+}
+
+/// Wertbytes einer Zeile: Version (8 B BE) ++ Objektbytes.
+fn encode_row_value(version: u64, value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + value.len());
+    out.extend_from_slice(&version.to_be_bytes());
+    out.extend_from_slice(value);
+    out
+}
+
+fn decode_row_value(bytes: &[u8]) -> Result<MetaValue, io::Error> {
+    let version = bytes
+        .get(..8)
+        .and_then(|b| TryInto::<[u8; 8]>::try_into(b).ok())
+        .ok_or_else(|| invalid_data("SM-Zeile zu kurz fuer Versions-Präfix"))?;
+    Ok(MetaValue {
+        version: u64::from_be_bytes(version),
+        value: bytes[8..].to_vec(),
+    })
+}
+
+/// (start inklusiv, ende exklusiv) einer Gruppe als redb-Reichweite.
+fn group_bounds_ref<'a>(
+    start: &'a [u8],
+    end: &'a Option<Vec<u8>>,
+) -> (Bound<&'a [u8]>, Bound<&'a [u8]>) {
+    (
+        Bound::Included(start),
+        match end {
+            Some(e) => Bound::Excluded(e.as_slice()),
+            None => Bound::Unbounded,
+        },
+    )
+}
+
+impl MetaStateMachine {
+    /// Oeffnet die SM über die geteilte Datenbank und liest den persistierten
+    /// angewandten Zeiger (fehlende Marker-Zeile = frische Gruppe).
+    pub fn open(store: Arc<Store>, group: GroupId) -> Result<Self, io::Error> {
+        let inner = load_persisted(&store, group)?;
+        Ok(Self {
+            store,
+            group,
+            inner: Arc::new(tokio::sync::Mutex::new(inner)),
+        })
+    }
+
+    /// Punkt-Lesehilfe (Task 9): aktueller Wert + Version eines Schlüssels.
+    pub fn get(&self, key: &[u8]) -> Result<Option<MetaValue>, io::Error> {
+        let rx = self.store.reader().map_err(io_err)?;
+        let Some(table) = read_table(&rx, SM_TABLE)? else {
+            return Ok(None);
+        };
+        let row_key = group_key(self.group.0, key);
+        match table.get(&row_key[..]).map_err(io_err)? {
+            Some(g) => decode_row_value(g.value()).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Sortierter Präfix-Scan (Task 10): Schlüssel mit `prefix`, streng nach
+    /// `start_after`, hoechstens `limit` Treffer (Limit am Scan, nicht danach).
+    /// delimiter-Support kommt in Task 10.
+    pub fn list(
+        &self,
+        prefix: &[u8],
+        start_after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<ListEntry>, io::Error> {
+        let rx = self.store.reader().map_err(io_err)?;
+        let Some(table) = read_table(&rx, SM_TABLE)? else {
+            return Ok(Vec::new());
+        };
+        let (_gstart, gend) = group_bounds(self.group.0);
+        // Cursor: start_after exklusiv, aber nie unterhalb des Präfix-Anfangs.
+        let lo_key = match start_after {
+            Some(after) if after >= prefix => group_key(self.group.0, after),
+            _ => group_key(self.group.0, prefix),
+        };
+        let after_used = matches!(start_after, Some(a) if a >= prefix);
+        let low = if after_used {
+            Bound::Excluded(lo_key.as_slice())
+        } else {
+            Bound::Included(lo_key.as_slice())
+        };
+        let high = match gend.as_deref() {
+            Some(e) => Bound::Excluded(e),
+            None => Bound::Unbounded,
+        };
+        let mut out = Vec::new();
+        let mut iter = table.range::<&[u8]>((low, high)).map_err(io_err)?;
+        while let Some((k, v)) = iter.next().transpose().map_err(io_err)? {
+            if out.len() >= limit {
+                break; // Limit am Scan, nicht nachtraeglich
+            }
+            let inner_key = &k.value()[8..];
+            if !inner_key.starts_with(prefix) {
+                break; // sortiert: Präfix-Fenster verlassen
+            }
+            let value = decode_row_value(v.value())?;
+            out.push(ListEntry {
+                key: inner_key.to_vec(),
+                version: value.version,
+                value: value.value,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Wendet ein Kommando auf eine offene Schreibtransaktion an und liefert die
+    /// Antwort (Versionsnummer = Log-Index). Ein Batch-`apply` und die Tests
+    /// nutzen genau diesen Schritt.
+    fn exec(
+        tx: &mut redb::WriteTransaction,
+        group: GroupId,
+        log_index: u64,
+        cmd: &MetaCmd,
+    ) -> Result<MetaResp, io::Error> {
+        let mut table = tx.open_table(SM_TABLE).map_err(io_err)?;
+        match cmd {
+            MetaCmd::Put { key, value } => {
+                let row_key = group_key(group.0, key);
+                let existed = table.get(&row_key[..]).map_err(io_err)?.is_some();
+                let encoded = encode_row_value(log_index, value);
+                table
+                    .insert(&row_key[..], encoded.as_slice())
+                    .map_err(io_err)?;
+                Ok(MetaResp {
+                    version: log_index,
+                    existed,
+                })
+            }
+            MetaCmd::Delete { key } => {
+                let row_key = group_key(group.0, key);
+                let existed = table.remove(&row_key[..]).map_err(io_err)?.is_some();
+                Ok(MetaResp {
+                    version: log_index,
+                    existed,
+                })
+            }
+        }
+    }
+
+    /// Schreibt die Marker-Zeile (last_applied + last_membership) in eine
+    /// offene Transaktion; Commit (fsync) uebernimmt der Aufrufer.
+    fn write_marker(
+        tx: &mut redb::WriteTransaction,
+        group: GroupId,
+        inner: &SmInner,
+    ) -> Result<(), io::Error> {
+        let json = serde_json::to_vec(&SmPersist {
+            last_applied: inner.last_applied,
+            last_membership: inner.last_membership.clone(),
+        })
+        .map_err(io_err)?;
+        let key = group_bounds(group.0).0;
+        let mut table = tx.open_table(SM_STATE_TABLE).map_err(io_err)?;
+        table.insert(&key[..], json.as_slice()).map_err(io_err)?;
+        Ok(())
+    }
+}
+
+fn load_persisted(store: &Store, group: GroupId) -> Result<SmInner, io::Error> {
+    let rx = store.reader().map_err(io_err)?;
+    let Some(table) = read_table(&rx, SM_STATE_TABLE)? else {
+        return Ok(SmInner::default());
+    };
+    let key = group_bounds(group.0).0;
+    let Some(json) = table
+        .get(&key[..])
+        .map_err(io_err)?
+        .map(|v| v.value().to_vec())
+    else {
+        return Ok(SmInner::default());
+    };
+    let persist: SmPersist = serde_json::from_slice(&json).map_err(io_err)?;
+    Ok(SmInner {
+        last_applied: persist.last_applied,
+        last_membership: persist.last_membership,
+        snapshot: None,
+    })
+}
+
+/// Snapshot-Kodierung: u64 BE Anzahl, dann je (u32 BE klen, key, u32 BE vlen,
+/// wertbytes inkl. Versions-Präfix), Abschluss u64 BE last_applied (Index).
+fn encode_snapshot(rows: &[(Vec<u8>, Vec<u8>)], last_applied: u64) -> Result<Vec<u8>, io::Error> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(rows.len() as u64).to_be_bytes());
+    for (key, value) in rows {
+        let klen = u32::try_from(key.len()).map_err(io_err)?;
+        let vlen = u32::try_from(value.len()).map_err(io_err)?;
+        out.extend_from_slice(&klen.to_be_bytes());
+        out.extend_from_slice(key);
+        out.extend_from_slice(&vlen.to_be_bytes());
+        out.extend_from_slice(value);
+    }
+    out.extend_from_slice(&last_applied.to_be_bytes());
+    Ok(out)
+}
+
+/// Strenger Parser: jeder Strukturen-Fehler (abgeschnitten, muell, Anhang) wird
+/// `InvalidData`, BEOR das Ziel angefasst wird. Die Trailler-Last-Applied wird
+/// gelesen (Format), der maßgebliche Zeiger kommt aus der Snapshot-Metazeile.
+fn parse_snapshot(data: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, io::Error> {
+    let mut cur = SnapshotCursor::new(data);
+    let count = cur.u64()?;
+    let mut rows = Vec::new();
+    for _ in 0..count {
+        let key = cur.bytes_u32()?;
+        let value = cur.bytes_u32()?;
+        rows.push((key, value));
+    }
+    let _trailer = cur.u64()?;
+    if !cur.done() {
+        return Err(invalid_data("Snapshot: Anhang nach Trailler"));
+    }
+    Ok(rows)
+}
+
+struct SnapshotCursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SnapshotCursor<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], io::Error> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .filter(|e| *e <= self.data.len())
+            .ok_or_else(|| invalid_data("Snapshot abgeschnitten"))?;
+        let out = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(out)
+    }
+
+    fn u64(&mut self) -> Result<u64, io::Error> {
+        let b: [u8; 8] = self.take(8)?.try_into().unwrap();
+        Ok(u64::from_be_bytes(b))
+    }
+
+    fn u32(&mut self) -> Result<u32, io::Error> {
+        let b: [u8; 4] = self.take(4)?.try_into().unwrap();
+        Ok(u32::from_be_bytes(b))
+    }
+
+    fn bytes_u32(&mut self) -> Result<Vec<u8>, io::Error> {
+        let len = self.u32()? as usize;
+        Ok(self.take(len)?.to_vec())
+    }
+
+    fn done(&self) -> bool {
+        self.pos == self.data.len()
+    }
+}
+
+impl RaftSnapshotBuilder<MetaTypeConfig> for MetaStateMachine {
+    type SnapshotData = SnapshotData;
+
+    async fn build_snapshot(
+        &mut self,
+    ) -> Result<SnapshotOf<MetaTypeConfig, SnapshotData>, io::Error> {
+        let mut inner = self.inner.lock().await;
+        // Datenstand = zuletzt committeter (und fsyncter) Apply-Durchlauf.
+        let rx = self.store.reader().map_err(io_err)?;
+        let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        if let Some(table) = read_table(&rx, SM_TABLE)? {
+            let (start, end) = group_bounds(self.group.0);
+            let mut iter = table
+                .range::<&[u8]>(group_bounds_ref(&start, &end))
+                .map_err(io_err)?;
+            while let Some((k, v)) = iter.next().transpose().map_err(io_err)? {
+                rows.push((k.value()[8..].to_vec(), v.value().to_vec()));
+            }
+        }
+        drop(rx);
+        let last_applied = inner
+            .last_applied
+            .as_ref()
+            .map(|id| id.index())
+            .unwrap_or(0);
+        let data = encode_snapshot(&rows, last_applied)?;
+        let meta = SnapshotMetaOf::<MetaTypeConfig> {
+            last_log_id: inner.last_applied,
+            last_membership: inner.last_membership.clone(),
+        };
+        inner.snapshot = Some((meta.clone(), data.clone()));
+        Ok(SnapshotOf::<MetaTypeConfig, SnapshotData> {
+            meta,
+            snapshot: SnapshotBytes::new(data),
+        })
+    }
+}
+
+impl RaftStateMachine<MetaTypeConfig> for MetaStateMachine {
+    type SnapshotData = SnapshotData;
+    type SnapshotBuilder = Self;
+
+    async fn applied_state(
+        &mut self,
+    ) -> Result<
+        (
+            Option<LogIdOf<MetaTypeConfig>>,
+            StoredMembershipOf<MetaTypeConfig>,
+        ),
+        io::Error,
+    > {
+        let inner = self.inner.lock().await;
+        Ok((inner.last_applied, inner.last_membership.clone()))
+    }
+
+    async fn apply<Strm>(&mut self, mut entries: Strm) -> Result<(), io::Error>
+    where
+        Strm: futures::Stream<Item = Result<EntryResponder<MetaTypeConfig>, io::Error>>
+            + Unpin
+            + OptionalSend,
+    {
+        let mut inner = self.inner.lock().await;
+        // Ein Tx pro Batch: alle Zeilen-Änderungen + Marker, fsync vor Antwort.
+        let mut tx = self.store.writer().map_err(io_err)?;
+        let mut responders = Vec::new();
+        while let Some((entry, responder)) = entries.try_next().await? {
+            let log_id = entry.log_id();
+            inner.last_applied = Some(log_id);
+            let resp = match entry.payload {
+                EntryPayload::Normal(cmd) => {
+                    MetaStateMachine::exec(&mut tx, self.group, log_id.index(), &cmd)?
+                }
+                EntryPayload::Membership(mem) => {
+                    inner.last_membership = StoredMembership::new(Some(log_id), mem);
+                    MetaResp::for_log(log_id.index())
+                }
+                EntryPayload::Blank => MetaResp::for_log(log_id.index()),
+            };
+            responders.push((responder, resp));
+        }
+        MetaStateMachine::write_marker(&mut tx, self.group, &inner)?;
+        // fsync-before-reply: erst Commit (redb synct), dann den Client antworten.
+        tx.commit().map_err(io_err)?;
+        for (responder, resp) in responders {
+            if let Some(responder) = responder {
+                responder.send(resp);
+            }
+        }
+        Ok(())
+    }
+
+    async fn install_snapshot(
+        &mut self,
+        meta: &SnapshotMetaOf<MetaTypeConfig>,
+        snapshot: SnapshotData,
+    ) -> Result<(), io::Error> {
+        let data = snapshot.into_inner();
+        // Streng parsen, BEV etwas geschrieben wird: defekter Snapshot = Fehler,
+        // der bestehende Zustand bleibt unangetastet.
+        let rows = parse_snapshot(&data)?;
+        let mut inner = self.inner.lock().await;
+        let mut tx = self.store.writer().map_err(io_err)?;
+        {
+            let mut table = tx.open_table(SM_TABLE).map_err(io_err)?;
+            // ERSETZE den Gruppenbereich: alte Zeilen raus, Snapshot-Zeilen rein.
+            let (start, end) = group_bounds(self.group.0);
+            let stale: Vec<Vec<u8>> = table
+                .range::<&[u8]>(group_bounds_ref(&start, &end))
+                .map_err(io_err)?
+                .map(|r| r.map(|(k, _)| k.value().to_vec()))
+                .collect::<Result<_, _>>()
+                .map_err(io_err)?;
+            for k in stale {
+                table.remove(&k[..]).map_err(io_err)?;
+            }
+            for (key, value) in &rows {
+                let row_key = group_key(self.group.0, key);
+                table
+                    .insert(&row_key[..], value.as_slice())
+                    .map_err(io_err)?;
+            }
+        }
+        inner.last_applied = meta.last_log_id;
+        inner.last_membership = meta.last_membership.clone();
+        inner.snapshot = Some((meta.clone(), data));
+        MetaStateMachine::write_marker(&mut tx, self.group, &inner)?;
+        tx.commit().map_err(io_err)
+    }
+
+    async fn get_current_snapshot(
+        &mut self,
+    ) -> Result<Option<SnapshotOf<MetaTypeConfig, SnapshotData>>, io::Error> {
+        let inner = self.inner.lock().await;
+        Ok(inner
+            .snapshot
+            .as_ref()
+            .map(|(meta, data)| SnapshotOf::<MetaTypeConfig, SnapshotData> {
+                meta: meta.clone(),
+                snapshot: SnapshotBytes::new(data.clone()),
+            }))
+    }
+
+    async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
+        self.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nodaric_raftbase::LogStore;
+    use openraft::storage::{IOFlushed, RaftLogReader, RaftLogStorage};
+    use openraft::type_config::alias::EntryOf;
+    use openraft::vote::RaftLeaderIdExt;
+    use openraft::RaftTypeConfig;
+    use tempfile::TempDir;
+
+    fn test_store(dir: &TempDir) -> Arc<Store> {
+        Arc::new(Store::open(&dir.path().join("meta.redb")).unwrap())
+    }
+
+    fn leader(term: u64) -> <MetaTypeConfig as RaftTypeConfig>::LeaderId {
+        <MetaTypeConfig as RaftTypeConfig>::LeaderId::new_committed(term, NodeId([7; 16]))
+    }
+
+    fn log_id(term: u64, index: u64) -> LogIdOf<MetaTypeConfig> {
+        LogIdOf::<MetaTypeConfig>::new(leader(term), index)
+    }
+
+    fn put(key: &[u8], value: &[u8]) -> MetaCmd {
+        MetaCmd::Put {
+            key: key.to_vec(),
+            value: value.to_vec(),
+        }
+    }
+
+    fn del(key: &[u8]) -> MetaCmd {
+        MetaCmd::Delete { key: key.to_vec() }
+    }
+
+    async fn apply_batch(sm: &mut MetaStateMachine, term: u64, cmds: &[(u64, MetaCmd)]) {
+        let items: Vec<Result<EntryResponder<MetaTypeConfig>, io::Error>> = cmds
+            .iter()
+            .map(|(index, cmd)| {
+                let entry =
+                    EntryOf::<MetaTypeConfig>::new_normal(log_id(term, *index), cmd.clone());
+                Ok((entry, None))
+            })
+            .collect();
+        sm.apply(futures::stream::iter(items)).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn apply_put_delete_order() {
+        let dir = TempDir::new().unwrap();
+        let store = test_store(&dir);
+        let mut sm = MetaStateMachine::open(store.clone(), GroupId(1)).unwrap();
+
+        apply_batch(
+            &mut sm,
+            1,
+            &[
+                (1, put(b"a", b"v1")),
+                (2, put(b"a", b"v2")),
+                (3, put(b"b", b"w")),
+                (4, del(b"a")),
+            ],
+        )
+        .await;
+
+        // Version = Log-Index, monoton; die letzte Schreibung gewinnt.
+        assert_eq!(sm.get(b"a").unwrap(), None, "Delete hat a entfernt");
+        let b = sm.get(b"b").unwrap().expect("b vorhanden");
+        assert_eq!((b.version, b.value.as_slice()), (3, &b"w"[..]));
+        assert_eq!(
+            sm.applied_state().await.unwrap().0.as_ref(),
+            Some(&log_id(1, 4)),
+            "applied-Zeiger = letzter Eintrag"
+        );
+
+        // existed-Semantik am reinen Apply-Schritt (uncommittet, eigene Tx).
+        let mut tx = store.writer().unwrap();
+        let r = MetaStateMachine::exec(&mut tx, GroupId(1), 5, &put(b"c", b"x")).unwrap();
+        assert_eq!((r.version, r.existed), (5, false), "neuer Schluessel");
+        let r = MetaStateMachine::exec(&mut tx, GroupId(1), 6, &put(b"c", b"y")).unwrap();
+        assert_eq!((r.version, r.existed), (6, true), "Ueberschreiben");
+        let r = MetaStateMachine::exec(&mut tx, GroupId(1), 7, &del(b"c")).unwrap();
+        assert_eq!((r.version, r.existed), (7, true), "Delete vorhanden");
+        let r = MetaStateMachine::exec(&mut tx, GroupId(1), 8, &del(b"c")).unwrap();
+        assert_eq!((r.version, r.existed), (8, false), "Delete fehlend");
+        tx.abort().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn build_then_install_snapshot_matches_state() {
+        let dir = TempDir::new().unwrap();
+        let store = test_store(&dir);
+        let mut a = MetaStateMachine::open(store.clone(), GroupId(10)).unwrap();
+        apply_batch(
+            &mut a,
+            1,
+            &[
+                (1, put(b"bucket\x00key1", b"val1")),
+                (2, put(&[0x00, 0xff, 0x01], &[0xf0, 0x00, 0x9c])),
+                (3, put(b"z", b"")),
+                (4, del(b"bucket\x00key1")),
+                (5, put(b"\xff\xff", b"tail")),
+            ],
+        )
+        .await;
+        let snap = a.build_snapshot().await.unwrap();
+        let data = snap.snapshot.clone().into_inner();
+
+        let mut b = MetaStateMachine::open(store.clone(), GroupId(11)).unwrap();
+        // B mit eigenem Muell fuellen — ein Install muss ihn ERSETZEN.
+        apply_batch(&mut b, 7, &[(100, put(b"old", b"junk"))]).await;
+        b.install_snapshot(&snap.meta, SnapshotBytes::new(data.clone()))
+            .await
+            .unwrap();
+
+        for key in [&[0x00u8, 0xff, 0x01][..], b"z", b"\xff\xff"] {
+            assert_eq!(
+                b.get(key).unwrap(),
+                a.get(key).unwrap(),
+                "Snapshot-Schluessel gleich: {key:?}"
+            );
+        }
+        assert_eq!(
+            b.get(b"bucket\x00key1").unwrap(),
+            None,
+            "geloescht bleibt draussen"
+        );
+        assert_eq!(b.get(b"old").unwrap(), None, "Install ersetzt Zielzeilen");
+        assert_eq!(b.list(b"", None, 100).unwrap().len(), 3);
+        assert_eq!(
+            b.applied_state().await.unwrap().0,
+            snap.meta.last_log_id,
+            "applied-Zeiger aus Snapshot-Meta"
+        );
+
+        // Defekter Snapshot (letztes Byte fehlt) -> Fehler, Zielzustand unangetastet.
+        let mut truncated = data.clone();
+        truncated.pop();
+        let err = b
+            .install_snapshot(&snap.meta, SnapshotBytes::new(truncated))
+            .await
+            .expect_err("abgeschnittener Snapshot muss ablehnen");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            b.list(b"", None, 100).unwrap().len(),
+            3,
+            "Zeilen bleiben stehen"
+        );
+        assert_eq!(b.applied_state().await.unwrap().0, snap.meta.last_log_id);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn snapshot_roundtrip_empty_and_single_key() {
+        let dir = TempDir::new().unwrap();
+        let store = test_store(&dir);
+        // Leerer Zustand: nur Anzahl + Trailler.
+        let mut a = MetaStateMachine::open(store.clone(), GroupId(20)).unwrap();
+        let snap = a.build_snapshot().await.unwrap();
+        assert_eq!(snap.snapshot.clone().into_inner().len(), 16);
+        let mut b = MetaStateMachine::open(store.clone(), GroupId(21)).unwrap();
+        b.install_snapshot(&snap.meta, snap.snapshot.clone())
+            .await
+            .unwrap();
+        assert!(b.list(b"", None, 10).unwrap().is_empty());
+        assert_eq!(b.applied_state().await.unwrap().0, None);
+
+        // Einzelschluessel mit leerem Wert.
+        apply_batch(&mut a, 2, &[(1, put(b"k", b""))]).await;
+        let snap2 = a.build_snapshot().await.unwrap();
+        b.install_snapshot(&snap2.meta, snap2.snapshot.clone())
+            .await
+            .unwrap();
+        let v = b.get(b"k").unwrap().expect("k vorhanden");
+        assert_eq!((v.version, v.value.as_slice()), (1, &b""[..]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restart_replays_committed_entries() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("meta.redb");
+        {
+            let store = Arc::new(Store::open(&path).unwrap());
+            let mut sm = MetaStateMachine::open(store.clone(), GroupId(3)).unwrap();
+            let mut log = LogStore::<MetaTypeConfig>::new(store.clone(), GroupId(3));
+            let entries: Vec<EntryOf<MetaTypeConfig>> = [
+                (1u64, put(b"k1", b"eins")),
+                (2, put(b"k2", b"zwei")),
+                (3, del(b"k1")),
+            ]
+            .into_iter()
+            .map(|(i, c)| EntryOf::<MetaTypeConfig>::new_normal(log_id(1, i), c))
+            .collect();
+            log.append(entries, IOFlushed::noop()).await.unwrap();
+            log.save_committed(Some(log_id(1, 3))).await.unwrap();
+            apply_batch(
+                &mut sm,
+                1,
+                &[
+                    (1, put(b"k1", b"eins")),
+                    (2, put(b"k2", b"zwei")),
+                    (3, del(b"k1")),
+                ],
+            )
+            .await;
+        }
+        // Neustart: frische Store-Instanz auf derselben Datei.
+        let store = Arc::new(Store::open(&path).unwrap());
+        let mut sm = MetaStateMachine::open(store.clone(), GroupId(3)).unwrap();
+        assert_eq!(
+            sm.applied_state().await.unwrap().0.as_ref(),
+            Some(&log_id(1, 3)),
+            "applied-Zeiger aus Marker-Zeile wiederhergestellt"
+        );
+        // LogStore sieht dieselbe Datei und denselben committed-Stand: Raft
+        // wuerde nur Entries > applied replayen (hier: keine).
+        let mut log = LogStore::<MetaTypeConfig>::new(store.clone(), GroupId(3));
+        assert_eq!(
+            log.read_committed().await.unwrap().as_ref(),
+            Some(&log_id(1, 3))
+        );
+        assert_eq!(log.try_get_log_entries(0..10).await.unwrap().len(), 3);
+        // Angewandte Werte sind unveraendert lesbar.
+        assert_eq!(sm.get(b"k1").unwrap(), None);
+        assert_eq!(sm.get(b"k2").unwrap().map(|v| v.version), Some(2));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn group_isolation_meta_rows() {
+        let dir = TempDir::new().unwrap();
+        let store = test_store(&dir);
+        let mut a = MetaStateMachine::open(store.clone(), GroupId(1)).unwrap();
+        let mut b = MetaStateMachine::open(store.clone(), GroupId(2)).unwrap();
+        apply_batch(&mut a, 1, &[(1, put(b"k", b"in-a"))]).await;
+        apply_batch(&mut b, 1, &[(1, put(b"anderer", b"in-b"))]).await;
+
+        assert_eq!(
+            a.get(b"k").unwrap().map(|v| v.value),
+            Some(b"in-a".to_vec())
+        );
+        assert_eq!(
+            b.get(b"k").unwrap(),
+            None,
+            "Gruppe 2 sieht Gruppe-1-Zeile nicht"
+        );
+        assert_eq!(a.get(b"anderer").unwrap(), None);
+        assert_eq!(a.list(b"", None, 10).unwrap().len(), 1);
+        assert_eq!(b.list(b"k", None, 10).unwrap().len(), 0);
+
+        // Auch Snapshots bleiben gruppendicht.
+        let snap = a.build_snapshot().await.unwrap().snapshot.into_inner();
+        assert!(snap.windows(4).any(|w| w == b"in-a"));
+        let snap_b = b.build_snapshot().await.unwrap().snapshot.into_inner();
+        assert!(!snap_b.windows(4).any(|w| w == b"in-a"));
+
+        // Marker-Zeilen (SM_STATE_TABLE) bleiben ebenfalls getrennt.
+        assert_eq!(
+            b.applied_state().await.unwrap().0.as_ref(),
+            Some(&log_id(1, 1))
+        );
+        assert_eq!(
+            a.applied_state().await.unwrap().0.as_ref(),
+            Some(&log_id(1, 1))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn list_prefix_cursor_and_limit() {
+        let dir = TempDir::new().unwrap();
+        let store = test_store(&dir);
+        let mut a = MetaStateMachine::open(store.clone(), GroupId(5)).unwrap();
+        apply_batch(
+            &mut a,
+            1,
+            &[
+                (1, put(b"b\x00a", b"1")),
+                (2, put(b"b\x00b", b"2")),
+                (3, put(b"b\x00c", b"3")),
+                (4, put(b"c\x00a", b"4")),
+            ],
+        )
+        .await;
+        let all = a.list(b"", None, 10).unwrap();
+        assert_eq!(
+            all.iter().map(|e| e.key.as_slice()).collect::<Vec<_>>(),
+            vec![&b"b\x00a"[..], b"b\x00b", b"b\x00c", b"c\x00a"]
+        );
+        let pref = a.list(b"b\x00", None, 10).unwrap();
+        assert_eq!(pref.len(), 3);
+        let cur = a.list(b"b\x00", Some(b"b\x00b"), 10).unwrap();
+        assert_eq!(
+            cur.iter().map(|e| e.key.clone()).collect::<Vec<_>>(),
+            vec![b"b\x00c"]
+        );
+        let lim = a.list(b"", Some(b"b\x00a"), 1).unwrap();
+        assert_eq!(
+            lim.iter().map(|e| e.key.clone()).collect::<Vec<_>>(),
+            vec![b"b\x00b"]
+        );
+        assert!(a.list(b"", None, 0).unwrap().is_empty(), "limit 0 = leer");
+    }
+}

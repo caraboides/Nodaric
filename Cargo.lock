@@ -1193,6 +1193,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "nodaric-meta"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "nodaric-raftbase",
+ "nodaric-store",
+ "openraft",
+ "redb",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+]
+
+[[package]]
 name = "nodaric-node"
 version = "0.1.0"
 dependencies = [
