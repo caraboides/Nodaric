@@ -15,7 +15,7 @@ use std::marker::PhantomData;
 use std::ops::RangeBounds;
 use std::sync::Arc;
 
-use nodaric_store::{log_key, Store};
+use nodaric_store::{group_bounds, log_key, Store};
 use openraft::entry::RaftEntry;
 use openraft::storage::{IOFlushed, LogState, RaftLogReader, RaftLogStorage};
 use openraft::type_config::alias::{LogIdOf, VoteOf};
@@ -85,14 +85,14 @@ where
         }
     }
 
-    /// Gruppen-Praefix in den Tabellen (8 B big-endian).
-    fn group_prefix(&self) -> [u8; 8] {
-        self.group.0.to_be_bytes()
+    /// Zeilen schluessel der STATE-Tabelle: reines Gruppen-Praefix (8 B BE).
+    fn state_key(&self) -> Vec<u8> {
+        group_bounds(self.group.0).0
     }
 
     /// Laedt den Zustand mit frischer Lesetransaktion.
     fn read_state_rx(&self, rx: &redb::ReadTransaction) -> Result<GroupState<C>, io::Error> {
-        let key = self.group_prefix();
+        let key = self.state_key();
         // Frische DB: Tabelle kann fehlen; open_table wuerfe, fehlend = leer.
         let Some(table) = read_table(rx, STATE_TABLE)? else {
             return Ok(GroupState::default());
@@ -106,7 +106,7 @@ where
 
     /// Liest den Zustand innerhalb einer offenen Schreibtransaktion.
     fn read_state_tx(&self, tx: &mut redb::WriteTransaction) -> Result<GroupState<C>, io::Error> {
-        let key = self.group_prefix();
+        let key = self.state_key();
         let table = tx.open_table(STATE_TABLE).map_err(io_err)?;
         let json = table
             .get(&key[..])
@@ -122,7 +122,7 @@ where
         state: &GroupState<C>,
     ) -> Result<(), io::Error> {
         let json = serde_json::to_vec(state).map_err(io_err)?;
-        let key = self.group_prefix();
+        let key = self.state_key();
         let mut table = tx.open_table(STATE_TABLE).map_err(io_err)?;
         table.insert(&key[..], json.as_slice()).map_err(io_err)?;
         Ok(())
@@ -134,18 +134,13 @@ where
         &self,
         table: &impl ReadableTable<&'static [u8], &'static [u8]>,
     ) -> Result<Option<LogIdOf<C>>, io::Error> {
-        let lo = self.group_prefix();
-        let end = self.group.0.checked_add(1).map(|g| g.to_be_bytes());
-        let range: (std::ops::Bound<&[u8]>, std::ops::Bound<&[u8]>) = match &end {
-            Some(e) => (
-                std::ops::Bound::Included(&lo[..]),
-                std::ops::Bound::Excluded(&e[..]),
-            ),
-            None => (
-                std::ops::Bound::Included(&lo[..]),
-                std::ops::Bound::Unbounded,
-            ),
-        };
+        let (start, end) = group_bounds(self.group.0);
+        let range: (std::ops::Bound<&[u8]>, std::ops::Bound<&[u8]>) = (
+            std::ops::Bound::Included(&start[..]),
+            end.as_ref().map_or(std::ops::Bound::Unbounded, |e| {
+                std::ops::Bound::Excluded(&e[..])
+            }),
+        );
         let mut iter = table.range::<&[u8]>(range).map_err(io_err)?;
         match iter.next_back().transpose().map_err(io_err)? {
             Some((_, v)) => {
@@ -178,8 +173,8 @@ where
 }
 
 /// Oeffnet eine Lesetabelle; eine fehlende Tabelle (frische DB) bedeutet leer.
-fn read_table<'a, K, V>(
-    rx: &'a redb::ReadTransaction,
+fn read_table<K, V>(
+    rx: &redb::ReadTransaction,
     def: TableDefinition<'_, K, V>,
 ) -> Result<Option<redb::ReadOnlyTable<K, V>>, io::Error>
 where
@@ -228,19 +223,19 @@ where
             return Ok(Vec::new()); // frische DB: noch keine Entries
         };
         let lo = log_key(self.group.0, from);
-        let prefix = self.group_prefix();
-        let end = self.group.0.checked_add(1).map(|g| g.to_be_bytes());
-        let bounds: (Bound<&[u8]>, Bound<&[u8]>) = match &end {
-            Some(e) => (Bound::Included(&lo[..]), Bound::Excluded(&e[..])),
-            None => (Bound::Included(&lo[..]), Bound::Unbounded),
-        };
+        let (prefix, end) = group_bounds(self.group.0);
+        let bounds: (Bound<&[u8]>, Bound<&[u8]>) = (
+            Bound::Included(&lo[..]),
+            end.as_ref()
+                .map_or(Bound::Unbounded, |e| Bound::Excluded(&e[..])),
+        );
         let mut out = Vec::new();
         let mut iter = table.range::<&[u8]>(bounds).map_err(io_err)?;
         while let Some((k, v)) = iter.next().transpose().map_err(io_err)? {
             // Nach dem Gruppen-Praefix stehen 8 Index-Bytes; Gruppe pruefen
             // (noetig bei lo aus der naechsten Gruppe) und Index filtern.
             let key = k.value();
-            if key.len() < 16 || &key[..8] != &prefix[..] {
+            if key.len() < 16 || key[..8] != prefix[..] {
                 break;
             }
             let index = u64::from_be_bytes(key[8..16].try_into().unwrap());
@@ -353,17 +348,13 @@ where
         {
             let mut table = tx.open_table(nodaric_store::LOG_TABLE).map_err(io_err)?;
             let lo = log_key(self.group.0, from);
-            let end = self.group.0.checked_add(1).map(|g| g.to_be_bytes());
-            let bounds: (std::ops::Bound<&[u8]>, std::ops::Bound<&[u8]>) = match &end {
-                Some(e) => (
-                    std::ops::Bound::Included(&lo[..]),
-                    std::ops::Bound::Excluded(&e[..]),
-                ),
-                None => (
-                    std::ops::Bound::Included(&lo[..]),
-                    std::ops::Bound::Unbounded,
-                ),
-            };
+            let (_, end) = group_bounds(self.group.0);
+            let bounds: (std::ops::Bound<&[u8]>, std::ops::Bound<&[u8]>) = (
+                std::ops::Bound::Included(&lo[..]),
+                end.as_ref().map_or(std::ops::Bound::Unbounded, |e| {
+                    std::ops::Bound::Excluded(&e[..])
+                }),
+            );
             let keys: Vec<Vec<u8>> = table
                 .range::<&[u8]>(bounds)
                 .map_err(io_err)?
@@ -487,12 +478,12 @@ mod tests {
         ) -> Result<SnapshotOf<TestConfig, SnapshotData>, io::Error> {
             let mut inner = self.0.lock().await;
             let data = serde_json::to_vec(&SmPersist {
-                last_applied: inner.last_applied.clone(),
+                last_applied: inner.last_applied,
                 last_membership: inner.last_membership.clone(),
             })
             .map_err(io_err)?;
             let meta = SnapshotMetaOf::<TestConfig> {
-                last_log_id: inner.last_applied.clone(),
+                last_log_id: inner.last_applied,
                 last_membership: inner.last_membership.clone(),
             };
             inner.snapshot = Some((meta.clone(), data.clone()));
@@ -512,7 +503,7 @@ mod tests {
         ) -> Result<(Option<LogIdOf<TestConfig>>, StoredMembershipOf<TestConfig>), io::Error>
         {
             let inner = self.0.lock().await;
-            Ok((inner.last_applied.clone(), inner.last_membership.clone()))
+            Ok((inner.last_applied, inner.last_membership.clone()))
         }
 
         async fn apply<Strm>(&mut self, mut entries: Strm) -> Result<(), io::Error>
@@ -524,12 +515,9 @@ mod tests {
             let mut inner = self.0.lock().await;
             while let Some((entry, responder)) = entries.try_next().await? {
                 let log_id = entry.log_id();
-                inner.last_applied = Some(log_id.clone());
-                match entry.payload {
-                    openraft::EntryPayload::Membership(m) => {
-                        inner.last_membership = StoredMembership::new(Some(log_id), m);
-                    }
-                    _ => {}
+                inner.last_applied = Some(log_id);
+                if let openraft::EntryPayload::Membership(m) = entry.payload {
+                    inner.last_membership = StoredMembership::new(Some(log_id), m);
                 }
                 if let Some(r) = responder {
                     r.send(format!("{log_id}"));
@@ -702,6 +690,40 @@ mod tests {
             b.get_log_state().await.unwrap().last_purged_log_id,
             None,
             "purge der Gruppe 1 darf Gruppe 2 nicht anfassen"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn group_id_max_boundary_isolated() {
+        // GroupId(u64::MAX) hat keine naechste Gruppe: group_bounds liefert
+        // None-Ende -> Unbounded-Zweig in Lese-, Truncate- und Purge-Pfad.
+        let dir = TempDir::new().unwrap();
+        let store = open_store(&dir);
+        let mut last = LogStore::<TestConfig>::new(store.clone(), GroupId(u64::MAX));
+        let mut before = LogStore::<TestConfig>::new(store.clone(), GroupId(u64::MAX - 1));
+        append(&mut last, vec![blank(1, 0), blank(1, 1)]).await;
+        append(&mut before, vec![blank(1, 0)]).await;
+
+        assert_eq!(last.try_get_log_entries(0..10).await.unwrap().len(), 2);
+        assert_eq!(before.try_get_log_entries(0..10).await.unwrap().len(), 1);
+        assert_eq!(
+            last.get_log_state().await.unwrap().last_log_id.as_ref(),
+            Some(&log_id(1, 1))
+        );
+
+        last.truncate_after(Some(log_id(1, 0))).await.unwrap();
+        assert_eq!(last.try_get_log_entries(0..10).await.unwrap().len(), 1);
+        assert_eq!(before.try_get_log_entries(0..10).await.unwrap().len(), 1);
+
+        last.purge(log_id(1, 0)).await.unwrap();
+        assert!(last.try_get_log_entries(0..10).await.unwrap().is_empty());
+        let last_state = last.get_log_state().await.unwrap();
+        assert_eq!(last_state.last_purged_log_id.as_ref(), Some(&log_id(1, 0)));
+        assert_eq!(last_state.last_log_id, last_state.last_purged_log_id);
+        assert_eq!(
+            before.get_log_state().await.unwrap().last_purged_log_id,
+            None,
+            "MAX-Gruppe darf auf Unbounded-Ende nicht in Gruppe MAX-1 greifen"
         );
     }
 }

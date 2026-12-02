@@ -52,8 +52,10 @@ impl From<NodeId> for String {
 }
 
 /// Netzwerkinformation eines Raft-Knotens (`C::Node`), serde-fähig.
-/// `Default` wird von openrafts Test-Suite verlangt (`C::Node: Default`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// `Default` nur im Test: openrafts Test-Suite verlangt `C::Node: Default`;
+/// produktiv soll ein NodeInfo nie "leer" erzeugt werden koennen.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(Default))]
 pub struct NodeInfo {
     /// Adresse, über die der Knoten erreichbar ist (z. B. "host:port").
     pub addr: String,
