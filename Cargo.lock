@@ -1217,11 +1217,14 @@ dependencies = [
 name = "nodaric-raftbase"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "base64",
  "blake3",
  "futures",
  "nodaric-store",
  "openraft",
  "redb",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",

@@ -2,7 +2,11 @@
 //!
 //! Konvention für openraft: `C::NodeId = NodeId`, `C::Node = NodeInfo`.
 
+pub mod http;
 pub mod log_store;
+pub mod network;
 pub mod types;
 
+pub use http::{raft_router, RaftHttp, RaftHttpState, RaftInstance};
+pub use network::{HttpFactory, SnapshotEnvelope};
 pub use types::{group_id_for_range, openraft_node_id, GroupId, NodeId, NodeInfo};
