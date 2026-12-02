@@ -29,6 +29,7 @@ use openraft::{OptionalSend, RaftTypeConfig};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::http::{raft_secret_hex, RAFT_AUTH_HEADER};
 use crate::types::{NodeId, NodeInfo};
 
 /// Bündelt alle Serde-Schranken, die der HTTP-Transport an einen Typ-Config
@@ -94,6 +95,22 @@ impl<C: WireConfig, SD> HttpFactory<C, SD> {
             _p: PhantomData,
         }
     }
+}
+
+/// Reqwest-Client, der das G1-Secret als `X-Nodar-Raft`-Header auf jedem
+/// Request mitschickt — Gegenstück zu `RaftHttpState::new`. Task 5/8 bauen
+/// damit ihre HttpFactory-Clients; ohne Header antwortet der Peer mit 401.
+pub fn authenticated_client(secret: [u8; 32]) -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::HeaderName::from_static(RAFT_AUTH_HEADER),
+        reqwest::header::HeaderValue::from_str(&raft_secret_hex(&secret))
+            .expect("Hex ist header-sicher"),
+    );
+    reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .expect("reqwest-Client baut")
 }
 
 impl<C: WireConfig, SD> Clone for HttpFactory<C, SD> {

@@ -1152,10 +1152,15 @@ dependencies = [
 name = "nodaric-config"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "futures",
+ "nodaric-raftbase",
+ "nodaric-store",
  "openraft",
+ "redb",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
@@ -1221,6 +1226,7 @@ dependencies = [
  "base64",
  "blake3",
  "futures",
+ "nodaric-core",
  "nodaric-store",
  "openraft",
  "redb",

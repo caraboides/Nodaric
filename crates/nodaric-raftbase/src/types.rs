@@ -51,6 +51,35 @@ impl From<NodeId> for String {
     }
 }
 
+// --- Konvertierung zur Core-Identität (Ledger-Ruling Task 2/P1) ---
+// Beide NodeIds tragen dieselben 16 Bytes; die Implementierungen liegen hier
+// (und nicht in nodaric-config), weil die Orphan-Rule Fremdtyp-Impls sonst
+// nicht erlaubt.
+
+impl From<nodaric_core::identity::NodeId> for NodeId {
+    fn from(id: nodaric_core::identity::NodeId) -> Self {
+        NodeId(*id.as_bytes())
+    }
+}
+
+impl From<&nodaric_core::identity::NodeId> for NodeId {
+    fn from(id: &nodaric_core::identity::NodeId) -> Self {
+        NodeId(*id.as_bytes())
+    }
+}
+
+impl From<NodeId> for nodaric_core::identity::NodeId {
+    fn from(id: NodeId) -> Self {
+        nodaric_core::identity::NodeId::from_bytes(id.0)
+    }
+}
+
+impl From<&NodeId> for nodaric_core::identity::NodeId {
+    fn from(id: &NodeId) -> Self {
+        nodaric_core::identity::NodeId::from_bytes(id.0)
+    }
+}
+
 /// Netzwerkinformation eines Raft-Knotens (`C::Node`), serde-fähig.
 /// `Default` nur im Test: openrafts Test-Suite verlangt `C::Node: Default`;
 /// produktiv soll ein NodeInfo nie "leer" erzeugt werden koennen.
@@ -109,6 +138,23 @@ mod tests {
         let back: NodeId = serde_json::from_str(&json).unwrap();
         assert_eq!(back, id);
         assert!("xyz".parse::<NodeId>().is_err());
+    }
+
+    #[test]
+    fn core_node_id_conversions_roundtrip() {
+        // Bidirektionale From-Impls: gleiche 16 Bytes, keine semantische Mischung.
+        let core = nodaric_core::identity::NodeId::from_bytes([
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+            0xcd, 0xef,
+        ]);
+        let raft = NodeId::from(core);
+        assert_eq!(raft.0, *core.as_bytes());
+        let back = nodaric_core::identity::NodeId::from(raft);
+        assert_eq!(back, core);
+        assert_eq!(NodeId::from(&core), raft);
+        assert_eq!(nodaric_core::identity::NodeId::from(&raft), core);
+        // Hex-Textform identisch (gleiche Bytes, gleiche Display-Logik).
+        assert_eq!(raft.to_string(), core.to_string());
     }
 
     #[test]
