@@ -200,13 +200,7 @@ mod tests {
             },
             weights: Weights { metadata: 5000, data: 5000 },
         };
-        let self_entry = PeerEntry {
-            node_id: identity.node_id(),
-            public_key: "k".into(),
-            addr: "127.0.0.1:9001".parse().unwrap(),
-            weights: config.weights,
-            generation: 1,
-        };
+        let self_entry = entry_of(&identity, config.weights);
         let view = SharedView::new(8, self_entry.clone());
         Arc::new(AppState {
             config,
@@ -214,6 +208,17 @@ mod tests {
             view: Arc::new(view),
             started: Instant::now(),
         })
+    }
+
+    fn entry_of(identity: &NodeIdentity, weights: nodaric_core::config::Weights) -> PeerEntry {
+        PeerEntry {
+            node_id: identity.node_id(),
+            public_key: base64::engine::general_purpose::STANDARD
+                .encode(identity.public_key().as_bytes()),
+            addr: "127.0.0.1:9001".parse().unwrap(),
+            weights,
+            generation: 1,
+        }
     }
 
     fn app(state: Arc<AppState>) -> Router {
@@ -273,13 +278,7 @@ mod tests {
                 + 60,
         };
         let token = JoinToken::issue(&cluster, &claims).unwrap();
-        let self_entry = PeerEntry {
-            node_id: self_identity.node_id(),
-            public_key: "k".into(),
-            addr: "127.0.0.1:9001".parse().unwrap(),
-            weights: cfg.weights,
-            generation: 1,
-        };
+        let self_entry = entry_of(&self_identity, cfg.weights);
         let view = Arc::new(SharedView::new(8, self_entry.clone()));
         let state = Arc::new(AppState {
             config: cfg,
@@ -327,17 +326,11 @@ mod tests {
         assert!(std::str::from_utf8(&bytes).unwrap().contains("spa"));
     }
 
-    fn NodeId_via_bytes(bytes: [u8; 16]) -> nodaric_core::identity::NodeId {
-        nodaric_core::identity::NodeId::from_bytes(bytes)
-    }
-
     #[tokio::test]
     async fn shuffle_merges_peer_views() {
         let state = test_state();
-        let other = PeerEntry {
-            node_id: NodeId_via_bytes([9u8; 16]),
-            ..state.self_entry.clone()
-        };
+        let other_identity = NodeIdentity::generate();
+        let other = entry_of(&other_identity, state.config.weights);
         let req = ShuffleRequest { sender: other.clone(), sample: vec![other] };
         let res = app(state.clone())
             .oneshot(

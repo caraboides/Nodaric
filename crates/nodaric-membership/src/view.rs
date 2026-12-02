@@ -29,17 +29,32 @@ pub struct PeerView {
     peers: HashMap<NodeId, PeerEntry>,
 }
 
+/// Prüft die kryptografische Bindung: node_id muss vom public_key abgeleitet sein.
+/// Hält merge gegenüber nachgebauten Einträgen dicht (Review-Fix #2).
+fn identity_bound(entry: &PeerEntry) -> bool {
+    use base64::Engine;
+    let Ok(pk) = base64::engine::general_purpose::STANDARD.decode(&entry.public_key) else {
+        return false;
+    };
+    let Ok(arr) = <[u8; 32]>::try_from(pk.as_slice()) else {
+        return false;
+    };
+    let Ok(vk) = ed25519_dalek::VerifyingKey::from_bytes(&arr) else {
+        return false;
+    };
+    NodeId::from_public_key(&vk) == entry.node_id
+}
+
 impl PeerView {
     pub fn new(k: usize) -> Self {
         Self { k, peers: HashMap::new() }
     }
 
-    /// Übernimmt eingehende Einträge: gleiche ID mit gleicher Generation oder
-    /// jünger wird ignoriert; gleiche ID mit anderem public_key wird verworfen
-    /// (Identität ist an den Schlüssel gebunden, nicht austauschbar).
+    /// Übernimmt eingehende Einträge: nur mit kryptografisch gebundener Identität;
+    /// gleiche ID mit anderem Schlüssel wird verworfen, nie ersetzt.
     pub fn merge(&mut self, incoming: Vec<PeerEntry>) {
         for entry in incoming {
-            if entry.public_key.is_empty() {
+            if entry.public_key.is_empty() || !identity_bound(&entry) {
                 continue;
             }
             match self.peers.get(&entry.node_id) {
@@ -132,19 +147,29 @@ pub struct ShuffleResponse {
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine;
+
     use super::*;
 
-    fn peer(i: u8, generation: u64, key: &str) -> PeerEntry {
-        let id = NodeId::from_public_key(
-            &ed25519_dalek::SigningKey::from_bytes(&[i; 32]).verifying_key(),
-        );
+    fn peer(i: u8, generation: u64, _key: &str) -> PeerEntry {
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[i; 32]);
+        let id = NodeId::from_public_key(&sk.verifying_key());
         PeerEntry {
             node_id: id,
-            public_key: key.into(),
+            public_key: base64::engine::general_purpose::STANDARD.encode(sk.verifying_key().as_bytes()),
             addr: format!("127.0.0.1:{}", 9000 + i as u16).parse().unwrap(),
             weights: Weights { metadata: 5000, data: 5000 },
             generation,
         }
+    }
+
+    #[test]
+    fn merge_rejects_node_id_not_derived_from_public_key() {
+        let mut view = PeerView::new(8);
+        let mut forged = peer(3, 1, "k");
+        forged.node_id = NodeId::from_bytes([42; 16]); // paß nicht zum public_key
+        view.merge(vec![forged]);
+        assert_eq!(view.len(), 0);
     }
 
     #[test]
@@ -170,10 +195,12 @@ mod tests {
     #[test]
     fn same_id_with_new_key_is_rejected() {
         let mut view = PeerView::new(8);
-        let old = peer(1, 1, "old");
+        let old = peer(1, 1, "k");
         view.merge(vec![old.clone()]);
-        view.merge(vec![peer(1, 9, "new")]);
-        assert_eq!(view.entries()[0].public_key, "old");
+        let mut swapped = peer(2, 9, "k");
+        swapped.node_id = old.node_id; // fremder Schlüssel unter bekannter ID
+        view.merge(vec![swapped]);
+        assert_eq!(view.entries()[0].public_key, old.public_key);
     }
 
     #[test]

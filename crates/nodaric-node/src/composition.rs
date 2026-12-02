@@ -166,14 +166,18 @@ shaku::module! {
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine;
+
     use super::*;
     use nodaric_core::config::Weights;
     use shaku::HasComponent;
 
     fn self_entry() -> PeerEntry {
+        let identity = nodaric_core::identity::NodeIdentity::generate();
         PeerEntry {
-            node_id: NodeId::from_bytes([7; 16]),
-            public_key: "k".into(),
+            node_id: identity.node_id(),
+            public_key: base64::engine::general_purpose::STANDARD
+                .encode(identity.public_key().as_bytes()),
             addr: "127.0.0.1:9001".parse().unwrap(),
             weights: Weights { metadata: 5000, data: 5000 },
             generation: 1,
