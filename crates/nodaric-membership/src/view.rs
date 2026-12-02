@@ -110,6 +110,9 @@ impl PeerView {
 
     /// Zufälliger Peer für die nächste Shuffle-Runde.
     pub fn random_peer(&self, rng: &mut (impl Rng + RngExt)) -> Option<PeerEntry> {
+        if self.peers.is_empty() {
+            return None;
+        }
         let index = rng.random_range(0..self.peers.len());
         self.entries().into_iter().nth(index)
     }

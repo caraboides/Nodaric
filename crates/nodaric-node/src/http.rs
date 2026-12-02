@@ -54,6 +54,16 @@ pub struct StatusResponse {
 #[derive(Debug, Deserialize)]
 pub struct JoinRequest {
     pub token: String,
+    ///RPC-Port, unter dem der beitretende Node erreichbar ist. Die IP wird aus
+    ///der Verbindung genommen, nur der Port aus dem Body (Review-Fix #1).
+    pub advertise_addr: SocketAddr,
+    /// Boot-Generation des beitretenden Nodes (Review-Fix #3).
+    #[serde(default = "one")]
+    pub generation: u64,
+}
+
+fn one() -> u64 {
+    1
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -116,12 +126,14 @@ async fn join(
         Ok(c) => c,
         Err(_) => return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "invalid_token"}))).into_response(),
     };
+    // Review-Fix #1: IP aus der Verbindung, Port aus dem Body — der flüchtige
+    // Absender-Port des Join-Clients wäre eine tote Adresse.
     let entry = PeerEntry {
         node_id: claims.node_id,
         public_key: claims.public_key,
-        addr,
+        addr: SocketAddr::new(addr.ip(), req.advertise_addr.port()),
         weights: claims.weights,
-        generation: 1,
+        generation: req.generation,
     };
     state.view.merge(vec![entry]);
     (
@@ -135,11 +147,25 @@ async fn shuffle(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(req): Json<ShuffleRequest>,
-) -> Json<ShuffleResponse> {
+) -> impl IntoResponse {
+    // Review-Fix #2: Shuffle ist nur zwischen bekannten Mitgliedern offen.
+    // Der Erstkontakt läuft ausschließlich über /v1/join mit Token.
+    let known = state
+        .view
+        .snapshot()
+        .iter()
+        .any(|p| p.node_id == req.sender.node_id && p.public_key == req.sender.public_key);
+    if !known {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "not_a_member"}))).into_response();
+    }
     let mut sender = req.sender;
-    sender.addr = addr;
+    sender.addr = SocketAddr::new(addr.ip(), sender.addr.port());
     state.view.shuffle_in(sender, req.sample);
-    Json(ShuffleResponse { sample: state.view.snapshot() })
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(ShuffleResponse { sample: state.view.snapshot() }).unwrap()),
+    )
+        .into_response()
 }
 
 /// UI-Port: API-Endpunkte plus ausgelieferte SPA; ohne Build-Ordner 503-Hinweis.
@@ -249,7 +275,7 @@ mod tests {
             .oneshot(
                 Request::post("/v1/join")
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{"token":"garbage"}"#))
+                    .body(Body::from(r#"{"token":"garbage","advertise_addr":"127.0.0.1:9100"}"#))
                     .unwrap(),
             )
             .await
@@ -290,13 +316,19 @@ mod tests {
             .oneshot(
                 Request::post("/v1/join")
                     .header("content-type", "application/json")
-                    .body(Body::from(serde_json::json!({ "token": token }).to_string()))
+                    .body(Body::from(serde_json::json!({ "token": token, "advertise_addr": "127.0.0.1:9100", "generation": 777 }).to_string()))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        assert_eq!(state.view.snapshot().len(), 2);
+        let snap = state.view.snapshot();
+        assert_eq!(snap.len(), 2);
+        // Review-Fix #1: Port kommt aus advertise_addr (9100), nicht aus dem
+        // Verbindungs-Ephemeral-Port (5555); Generation aus dem Request.
+        let joined = snap.iter().find(|p| p.node_id != state.self_entry.node_id).unwrap();
+        assert_eq!(joined.addr.port(), 9100);
+        assert_eq!(joined.generation, 777);
     }
 
     #[tokio::test]
@@ -331,7 +363,11 @@ mod tests {
         let state = test_state();
         let other_identity = NodeIdentity::generate();
         let other = entry_of(&other_identity, state.config.weights);
-        let req = ShuffleRequest { sender: other.clone(), sample: vec![other] };
+        // Bekanntheit entsteht regulär durch Join; hier direkt gesetzt.
+        state.view.merge(vec![other.clone()]);
+        let third_identity = NodeIdentity::generate();
+        let third = entry_of(&third_identity, state.config.weights);
+        let req = ShuffleRequest { sender: other.clone(), sample: vec![third.clone()] };
         let res = app(state.clone())
             .oneshot(
                 Request::post("/v1/gossip/shuffle")
@@ -342,6 +378,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        assert_eq!(state.view.snapshot().len(), 2);
+        let snap = state.view.snapshot();
+        assert_eq!(snap.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn shuffle_from_unknown_sender_is_forbidden() {
+        let state = test_state();
+        let stranger_identity = NodeIdentity::generate();
+        let stranger = entry_of(&stranger_identity, state.config.weights);
+        let req = ShuffleRequest { sender: stranger.clone(), sample: vec![stranger] };
+        let res = app(state.clone())
+            .oneshot(
+                Request::post("/v1/gossip/shuffle")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        assert_eq!(state.view.snapshot().len(), 1);
     }
 }

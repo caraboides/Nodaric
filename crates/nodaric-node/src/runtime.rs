@@ -62,13 +62,20 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
     };
 
     use base64::Engine;
+    // Review-Fix #3: Generation = Boot-Zeit. Neustart mit neuer Adresse/Gewicht
+    // überschreibt den alten Eintrag, statt auf Dead-Erkennung zu warten.
+    let generation = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        .max(1);
     let self_entry = PeerEntry {
         node_id: identity.node_id(),
         public_key: base64::engine::general_purpose::STANDARD
             .encode(identity.public_key().as_bytes()),
         addr: advertise,
         weights: config.weights,
-        generation: 1,
+        generation,
     };
 
     let view = Arc::new(SharedView::new(8, self_entry.clone()));
@@ -92,7 +99,11 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
             for _ in 0..6 {
                 match client
                     .post(&url)
-                    .json(&serde_json::json!({ "token": token }))
+                    .json(&serde_json::json!({
+                        "token": token,
+                        "advertise_addr": self_entry.addr.to_string(),
+                        "generation": self_entry.generation,
+                    }))
                     .send()
                     .await
                 {
@@ -154,21 +165,61 @@ fn spawn_shuffle(client: reqwest::Client, state: Arc<AppState>) -> JoinHandle<()
                 continue;
             }
             let target = &peers[rand::rng().random_range(0..peers.len())];
-            let mut sample = state.view.snapshot();
+            // Review-Fix #4: Sample nach T-Man-Ringordnung (k/2 Pred, k/2 Succ),
+            // damit Shuffles die Nachbarschaft pflegen und nicht nur verteilen.
+            let mut sample = nodaric_membership::topology::tman_select(
+                &state.self_entry.node_id,
+                &state.view.snapshot(),
+                8,
+            );
             sample.retain(|p| p.node_id != target.node_id);
-            sample.truncate((sample.len() + 1) / 2);
             let req = ShuffleRequest { sender: state.self_entry.clone(), sample };
-            if let Ok(res) =
-                client.post(format!("http://{}/v1/gossip/shuffle", target.addr)).json(&req).send().await
+            match client
+                .post(format!("http://{}/v1/gossip/shuffle", target.addr))
+                .json(&req)
+                .send()
+                .await
             {
-                if let Ok(body) = res.json::<ShuffleResponse>().await {
-                    state.view.shuffle_in(target.clone(), body.sample);
+                Ok(res) if res.status() == reqwest::StatusCode::FORBIDDEN => {
+                    // Bekanntheit verloren (z. B. nach Dead-Erklärung): regulär nachjoinen.
+                    rejoin_with_seeds(&client, &state).await;
                 }
-            } else {
-                state.view.record_failure(target);
+                Ok(res) => {
+                    if let Ok(body) = res.json::<ShuffleResponse>().await {
+                        state.view.shuffle_in(target.clone(), body.sample);
+                    }
+                }
+                Err(_) => {
+                    state.view.record_failure(target);
+                }
             }
         }
     })
+}
+
+/// Join bei Seeds wiederholen; nutzt Token und Adressen aus der Konfiguration.
+async fn rejoin_with_seeds(client: &reqwest::Client, state: &AppState) {
+    let Some(token) = &state.config.cluster.join_token else {
+        return;
+    };
+    for seed in &state.config.cluster.seed {
+        let res = client
+            .post(format!("http://{seed}/v1/join"))
+            .json(&serde_json::json!({
+                "token": token,
+                "advertise_addr": state.self_entry.addr.to_string(),
+                "generation": state.self_entry.generation,
+            }))
+            .send()
+            .await;
+        if let Ok(res) = res {
+            if res.status().is_success() {
+                if let Ok(body) = res.json::<crate::http::JoinResponse>().await {
+                    state.view.merge(body.members);
+                }
+            }
+        }
+    }
 }
 
 fn spawn_ping(client: reqwest::Client, state: Arc<AppState>) -> JoinHandle<()> {

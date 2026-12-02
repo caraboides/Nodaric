@@ -18,8 +18,8 @@ pub trait ViewStore: Interface {
     fn snapshot(&self) -> Vec<PeerEntry>;
     fn merge(&self, incoming: Vec<PeerEntry>);
     fn shuffle_in(&self, sender: PeerEntry, incoming: Vec<PeerEntry>);
-    /// In Plan 1: beschreibbar ab 3 Mitgliedern. Später ersetzt durch
-    /// Replikat-Health je Shard (Plan 2/3).
+    /// In Plan 1: beschreibbar, wenn >= 3 Mitglieder und alle erreichbar.
+    /// Später ersetzt durch Replikat-Health je Shard (Plan 2/3).
     fn writable(&self) -> bool;
     fn state_of(&self, id: &NodeId) -> PeerState;
     fn record_success(&self, id: &NodeId);
@@ -121,7 +121,16 @@ impl ViewStore for SharedView {
     }
 
     fn writable(&self) -> bool {
-        self.view.read().unwrap().len() >= 3
+        let view = self.view.read().unwrap();
+        if view.len() < 3 {
+            return false;
+        }
+        // Review-Fix #2: nur lebende Mitglieder zählen; tote/unerreichbare
+        // erhöhen die Zahl nicht künstlich.
+        let detector = self.detector.read().unwrap();
+        view.entries()
+            .iter()
+            .all(|p| detector.state(&p.node_id) == PeerState::Alive)
     }
 
     fn state_of(&self, id: &NodeId) -> PeerState {

@@ -45,6 +45,7 @@ pub struct JoinToken;
 
 impl JoinToken {
     pub fn issue(key: &ClusterKey, claims: &JoinClaims) -> Result<String, JoinError> {
+        claims.weights.validate().map_err(|_| JoinError::Malformed)?;
         let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"EdDSA","typ":"JWT"}"#);
         let payload = URL_SAFE_NO_PAD.encode(
             serde_json::to_vec(claims).map_err(|_| JoinError::Malformed)?,
@@ -86,12 +87,13 @@ impl JoinToken {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        if claims.exp + CLOCK_LEEWAY_SECS < now {
+        if claims.exp.saturating_add(CLOCK_LEEWAY_SECS) < now {
             return Err(JoinError::Expired);
         }
         if claims.cluster_id != cluster_id {
             return Err(JoinError::WrongCluster);
         }
+        claims.weights.validate().map_err(|_| JoinError::Malformed)?;
         let pk = base64::engine::general_purpose::STANDARD
             .decode(&claims.public_key)
             .map_err(|_| JoinError::Malformed)?;
