@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 futures = "0.3"
-nodaric-core = { path = "../nodaric-core" }
 openraft = { version = "0.10", features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true

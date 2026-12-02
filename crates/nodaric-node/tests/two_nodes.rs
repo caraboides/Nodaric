@@ -13,7 +13,7 @@ async fn two_nodes_exchange_views() {
     let dir = tempfile::tempdir().unwrap();
     let cluster = ClusterKey::generate();
 
-    let mut cfg_a = base_config("a", dir.path(), &cluster);
+    let cfg_a = base_config("a", dir.path(), &cluster);
     std::fs::create_dir_all(&cfg_a.node.data_dir).unwrap();
     NodeIdentity::load_or_create(&cfg_a.node.identity_path).unwrap();
     let a = start(cfg_a).await.unwrap();

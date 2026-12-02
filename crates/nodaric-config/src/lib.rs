@@ -21,7 +21,7 @@ use openraft::raft::{
     TransferLeaderResponse, VoteRequest, VoteResponse,
 };
 use openraft::storage::{EntryResponder, IOFlushed, RaftLogReader, RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine};
-use openraft::{BasicNode, Config, LogState, RaftTypeConfig, Snapshot, SnapshotMeta, StoredMembership};
+use openraft::{BasicNode, Config, LogState, RaftTypeConfig, Snapshot, StoredMembership};
 use openraft::type_config::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf};
 use openraft::errors::{RPCError, ReplicationClosed, StreamingError, Unreachable};
 use openraft::network::Backoff;
@@ -330,6 +330,7 @@ fn lookup(tag: u64, target: NodeId) -> Option<Arc<Raft>> {
 
 #[derive(Clone)]
 struct Network {
+    #[allow(dead_code)] // nur im Test zur Register-Cleanup
     tag: u64,
     target: NodeId,
 }
@@ -411,6 +412,7 @@ impl RaftNetworkV2<TypeConfig> for Network {
 
 #[derive(Clone)]
 struct Factory {
+    #[allow(dead_code)] // nur im Test zur Register-Cleanup
     tag: u64,
 }
 
@@ -429,6 +431,7 @@ impl RaftNetworkFactory<TypeConfig> for Factory {
 /// Die Konfigurations-Raft-Gruppe. `shard_map()` liest die Leadersicht;
 /// Änderungen sind erst nach `join()`-Rückkehr (Commit) sichtbar.
 pub struct ConfigGroup {
+    #[allow(dead_code)] // nur im Test zur Register-Cleanup
     tag: u64,
     leader: Arc<Raft>,
     sm: StateMachineStore,
@@ -480,7 +483,7 @@ impl ConfigGroup {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let is_leader = {
-                let mut rx = leader.metrics();
+                let rx = leader.metrics();
                 let metrics = rx.borrow_watched();
                 metrics.current_leader == Some(members[0])
                     && matches!(metrics.state, openraft::ServerState::Leader)

@@ -1125,7 +1125,6 @@ name = "nodaric-config"
 version = "0.1.0"
 dependencies = [
  "futures",
- "nodaric-core",
  "openraft",
  "serde",
  "serde_json",
