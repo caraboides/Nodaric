@@ -81,7 +81,7 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
             let handle = crate::runtime::start(cfg).await?;
             tracing::info!(node = %handle.node_id, rpc = %handle.rpc_addr, ui = %handle.ui_addr, "gestartet");
             tokio::signal::ctrl_c().await?;
-            handle.shutdown();
+            handle.shutdown().await;
             Ok(())
         }
         Command::Cluster {

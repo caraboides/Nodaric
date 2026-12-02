@@ -1197,15 +1197,18 @@ name = "nodaric-meta"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "nodaric-config",
  "nodaric-raftbase",
  "nodaric-store",
  "openraft",
  "redb",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1217,8 +1220,12 @@ dependencies = [
  "clap",
  "ed25519-dalek",
  "hyper",
+ "nodaric-config",
  "nodaric-core",
  "nodaric-membership",
+ "nodaric-meta",
+ "nodaric-raftbase",
+ "nodaric-store",
  "rand",
  "reqwest",
  "serde",

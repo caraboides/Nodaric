@@ -5,12 +5,14 @@
 //! Task 7 liefert Typ-Basis (`MetaTypeConfig`, `MetaCmd`, `MetaResp`) und die
 //! persistierte State-Machine (`MetaStateMachine`) mit Snapshot-Bau/-Install
 //! sowie den Lesehelfern `get`/`list` für die Meta-API (Task 9) und das
-//! Prefix-Listing (Task 10). Gruppen-Lebenszyklus (`MetaService`) folgt in
-//! Task 8.
+//! Prefix-Listing (Task 10). Task 8 ergänzt den Gruppen-Lebenszyklus
+//! (`MetaService`).
 
+pub mod service;
 pub mod sm;
 
 pub use nodaric_raftbase::{GroupId, NodeId, NodeInfo};
+pub use service::{meta_group_key, MetaError, MetaService};
 pub use sm::{
     ListEntry, MetaCmd, MetaRaft, MetaResp, MetaStateMachine, MetaTypeConfig, MetaValue,
     SnapshotData, SM_STATE_TABLE,

@@ -15,10 +15,12 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
+use nodaric_config::{PeerWire, ShardMap};
 use nodaric_core::config::NodeConfig;
 use nodaric_core::join::JoinToken;
 use nodaric_membership::failure::PeerState;
 use nodaric_membership::view::{PeerEntry, ShuffleRequest, ShuffleResponse};
+use nodaric_raftbase::{raft_router, RaftHttpState};
 
 use crate::composition::{SharedView, ViewStore};
 
@@ -27,6 +29,54 @@ pub struct AppState {
     pub self_entry: PeerEntry,
     pub view: Arc<SharedView>,
     pub started: Instant,
+    /// Only set with `[raft]`: route registry for the `/raft/*` mount and the
+    /// config map snapshot of the watcher (2 s).
+    pub raft: Option<Arc<RaftView>>,
+}
+
+/// Read-only view of the raft plane on the HTTP side: the shared
+/// (group->handle)-registry mounted by `raft_router`, the last committet
+/// config view and the join-channel to the config group's leader. The watcher
+/// updates the snapshot every 2 s.
+pub struct RaftView {
+    pub http: RaftHttpState,
+    pub(crate) state: std::sync::RwLock<ConfigView>,
+    /// Der Endpoint sendet den verifizierten Eintrag an den Runtime-Konsumenten,
+    /// der ihn an der eigenen Rolle committet (Leader hier -> OK, sonst 503).
+    pub(crate) join_tx: tokio::sync::mpsc::UnboundedSender<ConfigJoin>,
+    pub(crate) join_rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<ConfigJoin>>,
+}
+
+/// Ein verifizierter Config-Join aus dem HTTP-Endpunkt.
+pub(crate) struct ConfigJoin {
+    pub wire: PeerWire,
+    pub respond: tokio::sync::oneshot::Sender<bool>,
+}
+
+#[derive(Default)]
+pub(crate) struct ConfigView {
+    map: ShardMap,
+    leader: Option<nodaric_core::identity::NodeId>,
+}
+
+impl RaftView {
+    pub fn new(http: RaftHttpState) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        Self {
+            http,
+            state: std::sync::RwLock::new(ConfigView::default()),
+            join_tx: tx,
+            join_rx: tokio::sync::Mutex::new(rx),
+        }
+    }
+
+    /// carried out by the watcher of the runtime.
+    pub(crate) fn set(&self, map: &ShardMap, leader: Option<nodaric_core::identity::NodeId>) {
+        *self.state.write().expect("RaftView lock") = ConfigView {
+            map: map.clone(),
+            leader,
+        };
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -49,6 +99,13 @@ pub struct StatusResponse {
     pub buckets: Option<u64>,
     pub objects: Option<u64>,
     pub members: Vec<MemberInfo>,
+    /// Plan 2: Shards laut committeter Config-Map (ohne `[raft]`: 0).
+    pub shards: usize,
+    /// Gesamtzahl committeter Config-Einträge (Mitglieder + Shards + Bucket) —
+    /// Wachter-Sicht, <= 2 s alt (Ruling T8: Version = Map-Eintragszahl).
+    pub shard_map_version: u64,
+    /// Leader der Config-Gruppe (Hex-NodeId); null ohne `[raft]` oder Leader.
+    pub config_leader: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -80,6 +137,35 @@ pub fn router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
+/// RPC-Listener-App (ein Port fuer alles): Gossip-Routen plus — nur mit
+/// konfigurierter `[raft]`-Ebene — die Raft-Routes beider Gruppentypen hinter
+/// G1 und der Meta-API-Platzhalter. UI-Port bleibt bei `router`.
+pub fn rpc_app(state: Arc<AppState>) -> Router {
+    let raft = state.raft.clone();
+    match &raft {
+        None => router(state),
+        Some(view) => router(state.clone())
+            .merge(raft_router(view.http.clone()))
+            .nest("/v1/meta", meta_placeholder())
+            .merge(
+                Router::new()
+                    .route("/v1/config/join", post(config_join))
+                    .with_state(state),
+            ),
+    }
+}
+
+/// Platzhalter bis Task 9: jedes `/v1/meta/*` antwortet 503 (absichtsvoll
+/// OTHER-statt NOT_FOUND — die API kommt, sie ist nur noch nicht verdrahtet).
+fn meta_placeholder() -> Router {
+    Router::new().fallback(|| async {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "meta-API noch nicht bereit (Task 9)",
+        )
+    })
+}
+
 fn state_name(store: &SharedView, id: &nodaric_core::identity::NodeId) -> &'static str {
     match store.state_of(id) {
         PeerState::Alive => "alive",
@@ -101,6 +187,17 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
             data_weight: p.weights.data,
         })
         .collect();
+    let (shards, shard_map_version, config_leader) = match &state.raft {
+        None => (0, 0, None),
+        Some(view) => {
+            let g = view.state.read().expect("RaftView lock");
+            (
+                g.map.shards.len(),
+                (g.map.members.len() + g.map.shards.len() + g.map.buckets.len()) as u64,
+                g.leader.map(|id| id.to_string()),
+            )
+        }
+    };
     Json(StatusResponse {
         node_id: state.self_entry.node_id.to_string(),
         cluster_id: state.config.cluster.id.clone(),
@@ -110,6 +207,9 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
         buckets: None,
         objects: None,
         members,
+        shards,
+        shard_map_version,
+        config_leader,
     })
 }
 
@@ -158,6 +258,62 @@ async fn join(
         ),
     )
         .into_response()
+}
+
+/// Request für `/v1/config/join`: Token wie beim Gossip-Join; die Adresse des
+/// Raft-RPC-Clients wird aus der Verbindung genommen, nur der Port aus dem
+/// Body (Review-Fix #1 gilt hier ebenso).
+#[derive(Debug, Deserialize)]
+pub struct ConfigJoinRequest {
+    pub token: String,
+    pub advertise_addr: SocketAddr,
+    #[serde(default = "one")]
+    pub generation: u64,
+}
+
+/// Spec §4 (erst Config-Commit, dann View-Merge): ein beitretender `[raft]`-Node
+/// committet seinen Eintrag am Leader der Config-Gruppe. Der Endpunkt prüft das
+/// Join-Token, übergibt den erzeugten PeerWire an den Runtime-Konsumenten und
+/// antwortet 200 erst nach Commit+Apply — kein Leader hier -> 503 (der Klient
+/// wiederholt gegen die dann bekannte Leader-Adresse).
+async fn config_join(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<ConfigJoinRequest>,
+) -> impl IntoResponse {
+    let Some(view) = &state.raft else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let key = match decode_cluster_key(&state.config.cluster.public_key) {
+        Ok(k) => k,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let claims = match JoinToken::verify(&req.token, &key, &state.config.cluster.id) {
+        Ok(c) => c,
+        Err(_) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({"error": "invalid_token"})),
+            )
+                .into_response()
+        }
+    };
+    let wire = PeerWire {
+        node_id: claims.node_id.to_string(),
+        public_key: claims.public_key,
+        addr: SocketAddr::new(addr.ip(), req.advertise_addr.port()).to_string(),
+        metadata_weight: claims.weights.metadata,
+        data_weight: claims.weights.data,
+        generation: req.generation,
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if view.join_tx.send(ConfigJoin { wire, respond: tx }).is_err() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    match rx.await {
+        Ok(true) => StatusCode::OK.into_response(),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
 }
 
 async fn shuffle(
@@ -256,6 +412,7 @@ mod tests {
                 metadata: 5000,
                 data: 5000,
             },
+            raft: None,
         };
         let self_entry = entry_of(&identity, config.weights);
         let view = SharedView::new(8, self_entry.clone());
@@ -264,6 +421,7 @@ mod tests {
             self_entry,
             view: Arc::new(view),
             started: Instant::now(),
+            raft: None,
         })
     }
 
@@ -297,6 +455,31 @@ mod tests {
         assert_eq!(body["members"].as_array().unwrap().len(), 1);
         assert_eq!(body["writable"], false);
         assert_eq!(body["buckets"], serde_json::Value::Null);
+        // ohne [raft]: null-artige Raft-Felder, Plan-1-Verhalten
+        assert_eq!(body["shards"], 0);
+        assert_eq!(body["shard_map_version"], 0);
+        assert!(body["config_leader"].is_null());
+    }
+
+    #[tokio::test]
+    async fn rpc_app_without_raft_mounts_no_raft_routes() {
+        // G1 am Mount: ohne [raft] existieren die Raft-Routen gar nicht erst.
+        let state = test_state();
+        let res = rpc_app(state)
+            .oneshot(
+                Request::post("/raft/config/vote")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        let res = rpc_app(test_state())
+            .oneshot(Request::get("/v1/meta/get").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -347,6 +530,7 @@ mod tests {
             self_entry,
             view,
             started: Instant::now(),
+            raft: None,
         });
         let res = app(state.clone())
             .oneshot(

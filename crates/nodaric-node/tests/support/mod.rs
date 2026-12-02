@@ -34,6 +34,8 @@ pub fn base_config(name: &str, dir: &std::path::Path, cluster: &ClusterKey) -> N
             metadata: 5000,
             data: 5000,
         },
+        // Plan-1-Knoten: ohne [raft] laeuft der Node mitgliedschaftlich-only.
+        raft: None,
     }
 }
 

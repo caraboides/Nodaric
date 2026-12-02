@@ -1,24 +1,38 @@
-//! Node-Runtime: Listener, Beitritt, Gossip-Schleifen.
+//! Node-Runtime: Listener, Beitritt, Gossip-Schleifen, Raft-Ebene.
 //!
 //! Intervalle aus dem XtreemOS-Bericht (D3.2.7): Cyclon-Shuffle 4,9 s,
-//! T-Man 10 s (hier: Dead-Check), Failure-Timeout 3 s.
+//! T-Man 10 s (hier: Dead-Check), Failure-Timeout 3 s. Mit konfigurierter
+//! `[raft]`-Sektion kommt die Konsens-Ebene dazu: eine Config-Gruppe
+//! (`ConfigRole`) und pro Meta-Shard eine Raft-Gruppe (`MetaService`) auf einer
+//! gemeinsamen `meta.redb`, alles über denselben RPC-Listener (G1 hinter
+//! Secret-Header).
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nodaric_core::config::NodeConfig;
+use nodaric_config::{
+    config_group, raft_config, ConfigRaft, ConfigRole, PeerWire, SnapshotData as CfgSnapshot,
+    StateMachineStore, TypeConfig as CfgType, HTTP_GROUP,
+};
+use nodaric_core::config::{NodeConfig, RaftSection};
 use nodaric_core::identity::NodeIdentity;
 use nodaric_membership::view::{PeerEntry, ShuffleRequest, ShuffleResponse};
+use nodaric_meta::MetaService;
+use nodaric_raftbase::{authenticated_client, HttpFactory, LogStore, NodeId as RaftId, NodeInfo};
+use nodaric_store::Store;
 use rand::RngExt;
 use tokio::task::JoinHandle;
 
 use crate::composition::{SharedView, ViewStore};
-use crate::http::{router, ui_app, AppState, JoinResponse};
+use crate::http::{rpc_app, ui_app, AppState, JoinResponse, RaftView};
 
 pub const CYCLON_INTERVAL: Duration = Duration::from_millis(4900);
 pub const DEAD_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 pub const PING_INTERVAL: Duration = Duration::from_secs(1);
+/// Watcher-Takt: Config-Map -> MetaService (Plan-2-Ruling: Poll statt Push).
+pub const SHARD_SYNC_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, thiserror::Error)]
 pub enum NodeError {
@@ -28,6 +42,10 @@ pub enum NodeError {
     MissingJoinToken,
     #[error("Beitritt fehlgeschlagen: {0}")]
     Join(String),
+    #[error("Raft-Konfiguration unvollständig: {0}")]
+    RaftConfig(String),
+    #[error("Raft-Ebene: {0}")]
+    Raft(String),
 }
 
 pub struct NodeHandle {
@@ -35,12 +53,21 @@ pub struct NodeHandle {
     pub rpc_addr: SocketAddr,
     pub ui_addr: SocketAddr,
     tasks: Vec<JoinHandle<()>>,
+    /// Nur mit `[raft]`: Config-Rolle + MetaService auf geteiltem Store.
+    raft: Option<Arc<RaftPlane>>,
 }
 
 impl NodeHandle {
-    pub fn shutdown(self) {
+    /// Beendet alles sauber: Gossip-/Server-Tasks abbrechen, dann Config-Gruppe
+    /// und alle Meta-Gruppen stoppen und die Store-Datei freigeben.
+    pub async fn shutdown(self) {
         for t in self.tasks {
             t.abort();
+        }
+        if let Some(plane) = self.raft {
+            if let Err(e) = RaftPlane::shutdown(plane).await {
+                tracing::warn!("Raft-Ebene Shutdown: {e}");
+            }
         }
     }
 }
@@ -79,11 +106,26 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
     };
 
     let view = Arc::new(SharedView::new(8, self_entry.clone()));
+    // [raft] gesetzt -> Konsens-Ebene hochfahren (fail-fast bei inkonsistenter
+    // Konfiguration, bevor Verkehr angenommen wird).
+    let plane = match config.raft.as_ref() {
+        Some(section) => Some(Arc::new(
+            RaftPlane::start(
+                RaftId::from(identity.node_id()),
+                advertise,
+                &config,
+                section,
+            )
+            .await?,
+        )),
+        None => None,
+    };
     let state = Arc::new(AppState {
         config: config.clone(),
         self_entry: self_entry.clone(),
         view: view.clone(),
         started: Instant::now(),
+        raft: plane.as_ref().map(|p| p.view.clone()),
     });
 
     let client = reqwest::Client::builder()
@@ -133,7 +175,7 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
         return Err(NodeError::MissingJoinToken);
     }
 
-    let rpc_app = router(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
+    let rpc_app = rpc_app(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
     let ui_app = ui_app(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
 
     let mut tasks = Vec::new();
@@ -146,12 +188,22 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
     tasks.push(spawn_shuffle(client.clone(), state.clone()));
     tasks.push(spawn_ping(client.clone(), state.clone()));
     tasks.push(spawn_dead_check(client, state));
+    if let Some(p) = &plane {
+        tasks.push(spawn_config_self_join(
+            p.clone(),
+            self_entry.clone(),
+            config.cluster.join_token.clone(),
+        ));
+        tasks.push(spawn_config_join_server(p.clone()));
+        tasks.push(spawn_shard_watcher(p.clone()));
+    }
 
     Ok(NodeHandle {
         node_id: identity.node_id(),
         rpc_addr,
         ui_addr,
         tasks,
+        raft: plane,
     })
 }
 
@@ -270,6 +322,220 @@ fn spawn_dead_check(client: reqwest::Client, state: Arc<AppState>) -> JoinHandle
                 if ok {
                     state.view.revive_dead_node(entry);
                 }
+            }
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Raft-Ebene ([raft]-Sektion)
+// ---------------------------------------------------------------------------
+
+/// Die Konsens-Ebene eines Nodes: Config-Rolle + MetaService auf EINER
+/// `meta.redb` (Gruppen-Präfixe halten die Tabellen getrennt, in T7 bewiesen),
+/// dazu die geteilte Route-Registry und die HTTP-Leseansicht.
+struct RaftPlane {
+    role: ConfigRole,
+    meta: MetaService,
+    view: Arc<RaftView>,
+    store: Arc<Store>,
+}
+
+impl RaftPlane {
+    async fn start(
+        self_node: RaftId,
+        self_addr: SocketAddr,
+        config: &NodeConfig,
+        section: &RaftSection,
+    ) -> Result<Self, NodeError> {
+        // Fail-fast ohne Seiteneffekte: Secret und Mitglieder vor jedem Öffnen.
+        let secret = section
+            .secret_bytes()
+            .map_err(|e| NodeError::RaftConfig(e.to_string()))?;
+        let mut members: BTreeMap<RaftId, NodeInfo> = BTreeMap::new();
+        for (id, addr) in section
+            .parsed_members()
+            .map_err(|e| NodeError::RaftConfig(e.to_string()))?
+        {
+            let id: RaftId = id
+                .parse()
+                .map_err(|e| NodeError::RaftConfig(format!("[raft] NodeId \"{id}\": {e}")))?;
+            members.insert(
+                id,
+                NodeInfo {
+                    addr: addr.to_string(),
+                },
+            );
+        }
+        if members.len() < 3 {
+            return Err(NodeError::RaftConfig(format!(
+                "[raft] braucht mindestens 3 Mitglieder (Konsens-Mehrheit), gesetzt: {}",
+                members.len()
+            )));
+        }
+        if !members.contains_key(&self_node) {
+            return Err(NodeError::RaftConfig(
+                "[raft] eigener Node ist nicht in den Mitgliedern".into(),
+            ));
+        }
+
+        let store_dir = section
+            .store_dir
+            .clone()
+            .unwrap_or_else(|| config.node.data_dir.clone());
+        std::fs::create_dir_all(&store_dir)?;
+        let store = Arc::new(
+            Store::open(&store_dir.join("meta.redb"))
+                .map_err(|e| NodeError::Raft(e.to_string()))?,
+        );
+        // MetaService zuerst: sein RaftHttpState ist die gemeinsame Registry,
+        // in die sich auch die Config-Gruppe einträgt (ein Router, ein Port).
+        let meta = MetaService::new(self_node, self_addr, store.clone(), secret);
+        let http = meta.http_state();
+        let sm = StateMachineStore::open(store.clone(), config_group())
+            .map_err(|e| NodeError::Raft(e.to_string()))?;
+        let log_store = LogStore::<CfgType>::new(store.clone(), config_group());
+        let factory =
+            HttpFactory::<CfgType, CfgSnapshot>::new(HTTP_GROUP, authenticated_client(secret));
+        let raft = Arc::new(
+            ConfigRaft::new(self_node, raft_config(), factory, log_store, sm.clone())
+                .await
+                .map_err(|e| NodeError::Raft(e.to_string()))?,
+        );
+        ConfigRole::register_http(&raft, &http);
+        let role = ConfigRole::from_parts(
+            self_node,
+            raft,
+            sm,
+            store.clone(),
+            members,
+            self_addr,
+            secret,
+        );
+        // Bring-up-Regel Spec §4: nur die niedrigste ID stiftet, genau einmal.
+        role.maybe_bootstrap(true)
+            .await
+            .map_err(|e| NodeError::Raft(format!("bootstrap: {e}")))?;
+        let view = Arc::new(RaftView::new(http));
+        Ok(Self {
+            role,
+            meta,
+            view,
+            store,
+        })
+    }
+
+    /// Reihenfolge: Kerne stoppen, dann alle Referenzen fallen lassen (auch die
+    /// Registry-Handles), zuletzt auf die frei gegebene Store-Datei warten —
+    /// wie in `ConfigRole::shutdown`, aber über die geteilte Registry hinweg
+    /// (deren Arc<Raft>-Handles sonst bis zum letzten Drop leben).
+    async fn shutdown(plane: Arc<Self>) -> Result<(), NodeError> {
+        let weak = Arc::downgrade(&plane.store);
+        if let Err(e) = plane.role.raft().shutdown().await {
+            tracing::debug!("config-raft shutdown: {e}");
+        }
+        plane.meta.shutdown().await;
+        drop(plane);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while weak.strong_count() > 0 {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(NodeError::Raft(
+                    "Store-Referenzen nach Shutdown nicht frei".into(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
+    }
+}
+
+/// eigener Eintrag als PeerWire — dieselben Felder wie der Gossip-Eintrag.
+fn config_wire(entry: &PeerEntry) -> PeerWire {
+    PeerWire {
+        node_id: entry.node_id.to_string(),
+        public_key: entry.public_key.clone(),
+        addr: entry.addr.to_string(),
+        metadata_weight: entry.weights.metadata,
+        data_weight: entry.weights.data,
+        generation: entry.generation,
+    }
+}
+
+/// Reihenfolge Spec §4: erst der Gossip-Join (in `start`), dann commitet der
+/// Node seinen eigenen Eintrag in der Config-Gruppe — am Leader. Leader ist
+/// dieser Node selbst -> direkter `ConfigRole::join`; sonst POST auf
+/// `/v1/config/join` des bekannten Leaders (Adresse aus der committeten
+/// Membership). Kein Leader (noch) keine Mehrheit -> Wiederholen bis Frist.
+/// Ein Doppel-Join ist als Idempotent-Insert harmlos.
+fn spawn_config_self_join(
+    plane: Arc<RaftPlane>,
+    self_entry: PeerEntry,
+    token: Option<String>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let wire = config_wire(&self_entry);
+        let client = reqwest::Client::new();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline {
+            if plane.role.is_leader().await {
+                if plane.role.join(wire.clone()).await.is_ok() {
+                    tracing::info!(node = %wire.node_id, "config-join committet");
+                    return;
+                }
+            } else if let (Some(leader), Some(token)) = (plane.role.leader_id().await, &token) {
+                if let Some(info) = plane.role.nodes().await.get(&leader) {
+                    let res = client
+                        .post(format!("http://{}/v1/config/join", info.addr))
+                        .json(&serde_json::json!({
+                            "token": token,
+                            "advertise_addr": wire.addr,
+                            "generation": wire.generation,
+                        }))
+                        .send()
+                        .await;
+                    if matches!(&res, Ok(r) if r.status().is_success()) {
+                        tracing::info!(node = %wire.node_id, leader = %leader, "config-join am Leader committet");
+                        return;
+                    }
+                    tracing::debug!("config-join via Leader {leader}: {res:?}");
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+        }
+        tracing::warn!("config-join nach 60 s nicht committet (keine Mehrheit?)");
+    })
+}
+
+/// Konsument des `/v1/config/join`-Endpunkts: committet den geprüften Eintrag
+/// an der lokalen Rolle (nur als Leader erfolgreich; sonst Antwort 503 — der
+/// Klient wiederholt gegen die Leader-Adresse). Timeout, weil `client_write`
+/// ohne Mehrheit blocken würde.
+fn spawn_config_join_server(plane: Arc<RaftPlane>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut rx = plane.view.join_rx.lock().await;
+        while let Some(req) = rx.recv().await {
+            let ok = tokio::time::timeout(Duration::from_secs(5), plane.role.join(req.wire)).await;
+            let _ = req.respond.send(matches!(ok, Ok(Ok(()))));
+        }
+    })
+}
+
+/// Watcher (Ruling: kein Push in Plan 2): lokal angewandte Config-Map alle 2 s
+/// holen, dem MetaService zum Sync geben und die Status-Sicht aktualisieren.
+fn spawn_shard_watcher(plane: Arc<RaftPlane>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(SHARD_SYNC_INTERVAL);
+        loop {
+            tick.tick().await;
+            let map = plane.role.local_shard_map().await;
+            let leader = plane
+                .role
+                .leader_id()
+                .await
+                .map(nodaric_core::identity::NodeId::from);
+            plane.view.set(&map, leader);
+            if let Err(e) = plane.meta.sync_from(&map).await {
+                tracing::warn!("meta-sync: {e}");
             }
         }
     })

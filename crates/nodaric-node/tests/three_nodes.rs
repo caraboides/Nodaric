@@ -49,9 +49,9 @@ async fn three_nodes_form_one_cluster() {
     let body: serde_json::Value = res.json().await.unwrap();
     assert_eq!(body["writable"], true);
 
-    a.shutdown();
+    a.shutdown().await;
     for h in handles {
-        h.shutdown();
+        h.shutdown().await;
     }
 }
 
@@ -71,7 +71,7 @@ async fn join_without_token_fails() {
     // join_token: None
     let err = start(cfg_b).await.err();
     assert!(matches!(err, Some(NodeError::MissingJoinToken)));
-    a.shutdown();
+    a.shutdown().await;
 }
 
 #[tokio::test]
@@ -94,5 +94,5 @@ async fn join_with_foreign_cluster_token_is_refused() {
     // 403 statt Verbindung: Join bricht mit Join-Fehler ab.
     assert!(matches!(err, Some(NodeError::Join(_))));
     assert_eq!(member_count(&a).await, 1);
-    a.shutdown();
+    a.shutdown().await;
 }

@@ -547,7 +547,9 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
 
 pub type ConfigRaft = Raft<TypeConfig, StateMachineStore>;
 
-fn raft_config() -> Arc<Config> {
+/// Offene Heartbeat-/Wahl-Taktung aller Nodaric-Gruppen (config + meta-shards):
+/// schnell genug fuer Tests, gleichmaessig statt je Crate dupliziert.
+pub fn raft_config() -> Arc<Config> {
     Arc::new(
         Config {
             heartbeat_interval: 100,

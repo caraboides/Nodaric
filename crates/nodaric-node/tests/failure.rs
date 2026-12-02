@@ -49,7 +49,7 @@ async fn two_nodes_are_read_only_and_rejoin_restores_writes() {
 
     // c hart beenden: Tasks abbrechen, Ports schließen.
     let c_addr = c.rpc_addr;
-    c.shutdown();
+    c.shutdown().await;
 
     wait_until(Duration::from_secs(25), || async {
         member_count(&a).await == 2
@@ -80,7 +80,7 @@ async fn two_nodes_are_read_only_and_rejoin_restores_writes() {
     })
     .await;
 
-    a.shutdown();
-    b.shutdown();
-    c2.shutdown();
+    a.shutdown().await;
+    b.shutdown().await;
+    c2.shutdown().await;
 }

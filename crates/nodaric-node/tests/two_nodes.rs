@@ -34,6 +34,6 @@ async fn two_nodes_exchange_views() {
     })
     .await;
 
-    a.shutdown();
-    b.shutdown();
+    a.shutdown().await;
+    b.shutdown().await;
 }
