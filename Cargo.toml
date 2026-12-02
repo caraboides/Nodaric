@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/nodaric-core", "crates/nodaric-membership", "crates/nodaric-config", "crates/nodaric-node", "crates/nodaric-store"]
+members = ["crates/nodaric-core", "crates/nodaric-membership", "crates/nodaric-config", "crates/nodaric-node", "crates/nodaric-store", "crates/nodaric-raftbase"]
 
 [workspace.package]
 edition = "2021"
@@ -10,10 +10,12 @@ license = "MIT"
 [workspace.dependencies]
 base64 = "0.23"
 axum = "0.8"
+blake3 = "1"
 clap = { version = "4", features = ["derive"] }
 ed25519-dalek = { version = "3", features = ["rand_core"] }
 getrandom = "0.4"
 hyper = { version = "1", features = ["full"] }
+openraft = "0.10"
 rand = "0.10"
 redb = "2"
 serde = { version = "1", features = ["derive"] }
