@@ -1218,8 +1218,14 @@ name = "nodaric-raftbase"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "futures",
+ "nodaric-store",
+ "openraft",
+ "redb",
  "serde",
  "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

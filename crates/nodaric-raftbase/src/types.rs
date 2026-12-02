@@ -8,7 +8,9 @@
 /// Identität bleibt immer der 16-Byte-Wert (design.md: keine u64-Ableitungen
 /// für Identität); `openraft_node_id` liefert höchstens eine Anzeige-Kennung.
 /// Serde stabil als Hex-String, analog zu `nodaric-core::identity::NodeId`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[serde(try_from = "String", into = "String")]
 pub struct NodeId(pub [u8; 16]);
 
@@ -50,14 +52,17 @@ impl From<NodeId> for String {
 }
 
 /// Netzwerkinformation eines Raft-Knotens (`C::Node`), serde-fähig.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// `Default` wird von openrafts Test-Suite verlangt (`C::Node: Default`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NodeInfo {
     /// Adresse, über die der Knoten erreichbar ist (z. B. "host:port").
     pub addr: String,
 }
 
 /// Kennung einer Replica-Gruppe. Gruppiert Ranges per Hash; ordnet sie nicht.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct GroupId(pub u64);
 
 /// Gruppen-Kennung eines Range-Starts: BLAKE3 über die Start-Bytes,
@@ -114,10 +119,13 @@ mod tests {
         // GroupId ist ein BLAKE3-Hash, NICHT nach Keyspace sortiert: eine
         // lexikografisch kleinere Grenze kann die groessere ID haben.
         // Gewaehrleistet ist nur Determinismus + Unterscheidbarkeit der Grenzen.
-        assert_eq!(group_id_for_range(b"m-a"), GroupId({
-            let mut bytes = [0u8; 8];
-            bytes.copy_from_slice(&blake3::hash(b"m-a").as_bytes()[..8]);
-            u64::from_be_bytes(bytes)
-        }));
+        assert_eq!(
+            group_id_for_range(b"m-a"),
+            GroupId({
+                let mut bytes = [0u8; 8];
+                bytes.copy_from_slice(&blake3::hash(b"m-a").as_bytes()[..8]);
+                u64::from_be_bytes(bytes)
+            })
+        );
     }
 }
