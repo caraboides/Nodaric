@@ -1,0 +1,14 @@
+[package]
+name = "nodaric-config"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+futures = "0.3"
+openraft = { version = "0.10", features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
