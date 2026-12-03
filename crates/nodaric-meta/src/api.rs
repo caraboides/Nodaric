@@ -16,10 +16,17 @@
 //!    ForwardToLeader GENAU EINMAL HTTP-Forward zur Leader-Adresse, markiert
 //!    mit `X-Nodar-Meta-Hop` — ein weitergeleiteter Request wird nie erneut
 //!    weitergeleitet (max. 2 Request-Ausfuehrungen insgesamt), sonst 503.
+//!    Ein CLIENT-seitlich gesetzter Hop-Header faellt bewusst closed: an
+//!    Followern antwortet der Node 503 statt weiterzuleiten — die Markierung
+//!    schliesst den Selbst-Ausschluss ein, kein Privileg.
 //! 4. Write-Ack: 200 erst, wenn ALLE Replikate `applied >= Schreib-Index`
 //!    melden (Route `/raft/{group}/applied` aus raftbase, G1-headertragend);
 //!    2 s Gesamtfrist, danach 503 mit Idempotenz-Hinweis — der Eintrag kann
 //!    bereits committet sein, ein Retry mit gleichem Key/Wert ist sicher.
+//!    Vertrag dazu: `version` ist der Raft-Log-Index und aendert sich bei
+//!    jedem identischen Retry — Objekt-Identitaet prueft der Client ueber
+//!    etag, nicht ueber version. Der 204 einer DELETE traegt den Loesch-Index
+//!    im Header `x-nodar-meta-version` (204 bleibt koerperlos).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -33,6 +40,7 @@ use axum::Router;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use futures::future::join_all;
 use nodaric_raftbase::AppliedReport;
 use openraft::errors::ForwardToLeader;
 use openraft::ReadPolicy;
@@ -64,6 +72,12 @@ impl MetaKey {
 /// zweiter Forward ist verboten (max. 2 Ausfuehrungen; Schleifen- und
 /// Latenz-Schutz gegenueber dem 2-s-Ack-Budget).
 pub const META_HOP_HEADER: &str = "x-nodar-meta-hop";
+
+/// Header des 204-Responses: Log-Index des Loesch-Eintrags. Ueber ein 204
+/// laesst sich sonst kein Body unterbringen; der Index ist die einzige
+/// Nummer, mit der ein Client (und das e2e) den all-applied-Ack der
+/// Delete-Operation nachpruefen kann.
+pub const META_VERSION_HEADER: &str = "x-nodar-meta-version";
 
 /// Frist fuer einen Einzel-Forward zum Leader: kurzer als das 2-s-Ack-Budget,
 /// damit ein toter Leader den Anrufer nicht darueberhaengt.
@@ -214,6 +228,7 @@ async fn get_h(
                     "/v1/meta/get",
                     uri.query(),
                     Vec::new(),
+                    /*retry_note=*/ false,
                 )
                 .await
             }
@@ -289,7 +304,11 @@ impl MetaApi {
                 }
                 if is_delete {
                     if resp.data.existed {
-                        StatusCode::NO_CONTENT.into_response()
+                        (
+                            StatusCode::NO_CONTENT,
+                            [(META_VERSION_HEADER, resp.data.version.to_string())],
+                        )
+                            .into_response()
                     } else {
                         err404()
                     }
@@ -303,16 +322,24 @@ impl MetaApi {
             }
             Err(e) => match e.forward_to_leader() {
                 Some(fwd) => {
-                    self.forward(headers, &raft, fwd, method, path, query, body)
-                        .await
+                    self.forward(
+                        headers, &raft, fwd, method, path, query, body, /*retry_note=*/ true,
+                    )
+                    .await
                 }
-                None => err503(format!("write: {e}")),
+                // Jeder fehlgeschlagene Schreib-Versuch KANN committet sein
+                // (z. B. Leader-Wechsel nach Log-Append) — Note nur fuer
+                // Writes, nie fuer Reads.
+                None => err503(format!("write: {e}; {RETRY_NOTE}")),
             },
         }
     }
 
     /// Nach ForwardToLeader: genau ein Weiterleitungsversuch an den Leader.
     /// Traegt der eingehende Request bereits den Hop-Header, ist Schluss (503).
+    /// `retry_note` nur fuer Writes: deren fehlgeschlagener Forward kann einen
+    /// am Leader ausgefuehrten Eintrag verdeckt haben — ein GET sagt niemals
+    /// „write may be committed".
     async fn forward(
         &self,
         headers: &HeaderMap,
@@ -322,6 +349,7 @@ impl MetaApi {
         path: &'static str,
         query: Option<&str>,
         body: Vec<u8>,
+        retry_note: bool,
     ) -> Response {
         match hop_action(headers.contains_key(META_HOP_HEADER)) {
             HopAction::TooManyHops => {
@@ -347,15 +375,16 @@ impl MetaApi {
         match req.send().await {
             Ok(res) => relay(res).await,
             // Timeout/Connection-Refused: der Leader ist moeglicherweise tot —
-            // fuer den Client nicht von einem spateren 503 zu unterscheiden.
-            // Bei PUT gilt dieselbe Idempotenzzusage wie beim Ack-Timeout.
-            Err(e) => err503(format!("forward to leader failed: {e}; {RETRY_NOTE}")),
+            // fuer den Client nicht von einem spaeteren 503 zu unterscheiden.
+            // Die Idempotenzzusage gilt nur fuer Writes (retry_note).
+            Err(e) if retry_note => err503(format!("forward to leader failed: {e}; {RETRY_NOTE}")),
+            Err(e) => err503(format!("forward to leader failed: {e}")),
         }
     }
 
     /// Fuehrende Node-Adresse: ID aus dem ForwardToLeader-Fehler (Fallback:
     /// lokale Metrik), Adresse aus der config-committeten Membership
-    /// (`member_addr` =Watcher-Sicht von `ConfigRole::nodes()`); der
+    /// (`member_addr` = Watcher-Sicht von `ConfigRole::nodes()`); der
     /// NodeInfo-Hinweis im Fehler nur als Rueckfall.
     async fn leader_addr(
         &self,
@@ -414,7 +443,10 @@ fn hop_action(hop_seen: bool) -> HopAction {
 }
 
 /// Pollt die Applied-Indizes ALLER Replikate (Route `/raft/{group}/applied`,
-/// G1-authentifiziert) bis jeder `applied >= target` meldet. `false` bei
+/// G1-authentifiziert) bis jeder `applied >= target` meldet. Pro Runde werden
+/// alle offenen Replikate PARALLEL abgefragt (`join_all`), damit ein langsamer
+/// oder toter Peer die Runde nicht um ein Vielfaches seiner Einzeltimeout
+/// aufblaeht; die Gesamtfrist bleibt harte Obergrenze. `false` bei
 /// Fristablauf oder dauerhaft unerreichbarem Replikat — Aufrufer antwortet
 /// dann 503 mit `RETRY_NOTE`. Kein Commit-/Match-Index: nur der fsyncierte
 /// SM-Zeiger zaehlt (dokumentiert in raftbase `handle_applied`).
@@ -430,44 +462,59 @@ pub async fn wait_all_applied(
     }
     let deadline = Instant::now() + timeout;
     let mut pending: Vec<&String> = replicas.iter().collect();
-    while !pending.is_empty() {
-        let mut still = Vec::new();
-        for addr in pending {
-            let ok = match client
-                .get(format!("http://{addr}/raft/{group_key}/applied"))
-                .timeout(POLL_REQ_TIMEOUT)
-                .send()
-                .await
-            {
-                Ok(res) if res.status().is_success() => {
-                    matches!(res.json::<AppliedReport>().await, Ok(rep) if rep.applied_index >= target)
-                }
-                _ => false,
-            };
-            if !ok {
-                still.push(addr);
-            }
-        }
-        pending = still;
+    while Instant::now() < deadline {
+        let round = pending.into_iter().map(|addr| async move {
+            (addr, applied_reached(client, addr, group_key, target).await)
+        });
+        pending = join_all(round)
+            .await
+            .into_iter()
+            .filter_map(|(addr, ok)| (!ok).then_some(addr))
+            .collect();
         if pending.is_empty() {
             return true;
         }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(POLL_INTERVAL).await;
+        // Nie ueber die Gesamtfrist hinaus schlafen.
+        let rest = deadline.saturating_duration_since(Instant::now());
+        tokio::time::sleep(std::cmp::min(POLL_INTERVAL, rest)).await;
     }
-    true
+    false
 }
 
-/// Antwort koerperlos weiterreichen (Status + Content-Type): der Leader hat
-/// die endgueltige Antwort inklusive Ack-Logik schon erzeugt.
+/// Einzel-Abfrage eines Replikats: meldet es schon `applied >= target`?
+async fn applied_reached(
+    client: &reqwest::Client,
+    addr: &str,
+    group_key: &str,
+    target: u64,
+) -> bool {
+    match client
+        .get(format!("http://{addr}/raft/{group_key}/applied"))
+        .timeout(POLL_REQ_TIMEOUT)
+        .send()
+        .await
+    {
+        Ok(res) if res.status().is_success() => {
+            matches!(res.json::<AppliedReport>().await, Ok(rep) if rep.applied_index >= target)
+        }
+        _ => false,
+    }
+}
+
+/// Antwort koerperlos weiterreichen: Status + Content-Type + der
+/// Metadaten-Header (`x-nodar-meta-version`); der Leader hat die endgueltige
+/// Antwort inklusive Ack-Logik schon erzeugt.
 async fn relay(res: reqwest::Response) -> Response {
     let status =
         StatusCode::from_u16(res.status().as_u16()).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
     let ct = res
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let version = res
+        .headers()
+        .get(META_VERSION_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
     let bytes = match res.bytes().await {
@@ -477,6 +524,9 @@ async fn relay(res: reqwest::Response) -> Response {
     let mut builder = Response::builder().status(status);
     if let Some(ct) = ct {
         builder = builder.header(axum::http::header::CONTENT_TYPE, ct);
+    }
+    if let Some(v) = version {
+        builder = builder.header(META_VERSION_HEADER, v);
     }
     builder
         .body(bytes.into())
@@ -611,6 +661,39 @@ mod tests {
             elapsed < Duration::from_secs(4),
             "ohne Ueberraeume {elapsed:?}"
         );
+    }
+
+    /// Deterministischer Nachweis, dass der Ack ALLE Replikate befragt und
+    /// nicht nur das erste (z. B. den Leader): die erste Adresse meldet live
+    /// >= target, die zweite ist tot — ein Leader-only-Poll wuerde hier TRUE
+    /// liefern, korrekt ist FALSE nach Frist.
+    #[tokio::test]
+    async fn wait_all_applied_uebergeht_kein_replikat() {
+        let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live = live_listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let app = Router::new().route(
+                "/raft/meta-2/applied",
+                get_method(|| async {
+                    axum::Json(AppliedReport {
+                        node: nodaric_raftbase::NodeId([1; 16]),
+                        applied_index: 7,
+                    })
+                }),
+            );
+            axum::serve(live_listener, app).await.unwrap();
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead = l.local_addr().unwrap().to_string();
+        drop(l);
+
+        let client = reqwest::Client::new();
+        let start = Instant::now();
+        assert!(
+            !wait_all_applied(&client, "meta-2", &[live, dead], 7, Duration::from_secs(2)).await,
+            "ein fehlendes Replikat zaehlt nie als all-applied"
+        );
+        assert!(start.elapsed() >= Duration::from_millis(1800));
     }
 
     #[tokio::test]

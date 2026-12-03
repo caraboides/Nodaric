@@ -1,7 +1,9 @@
 //! Task 9 e2e: die Meta-API auf einem echten 3-Node-Cluster (in-process).
 //!
 //! Abgedeckt: put mit all-applied-Ack und sofortigem Punkt-Leseerfolg an ALLEN
-//! drei Nodes, Loeschen (204 -> 404), Idempotenz des gleichen PUTs, Leader-
+//! drei Nodes — der all-applied-Ack wird zusaetzlich DIREKT bewiesen, ueber die
+//! G1-Route `/raft/{group}/applied` an jedem der drei Nodes (nicht nur ueber
+//! Leader-geleitete GETs), Loeschen (204 -> 404), Idempotenz des gleichen PUTs, Leader-
 //! Routing mit genau einem Forward (Hop-Regel) und die 400-Grenze fuer
 //! NUL-Byte in Bucket/Pfad. Der Shard wird von Hand gesettet — der automatische
 //! Init-Shard kommt erst mit dem Planner (Task 11).
@@ -12,6 +14,7 @@ use std::time::Duration;
 
 use nodaric_config::{ConfigCmd, ShardWire};
 use nodaric_core::identity::ClusterKey;
+use nodaric_meta::meta_group_key;
 use nodaric_node::runtime::{start, NodeHandle};
 use nodaric_raftbase::{group_id_for_range, NodeId as RaftNodeId};
 use serde_json::{json, Value};
@@ -152,6 +155,25 @@ async fn delete_raw(h: &NodeHandle, bucket: &str, path: &str, hop: bool) -> reqw
     req.send().await.expect("node antwortet")
 }
 
+/// Direkter Blick auf den lokalen Applied-Zeiger der Meta-Gruppe an einem Node
+/// (G1-Route `/raft/{group}/applied`). Beweismittel fuer den all-applied-Ack:
+/// pollte `wait_all_applied` z. B. nur den Leader, bliebe ein Follow-Zeiger
+/// unter der bestaetigten Schreib-Index — die Asserts hier fallen dann,
+/// waehrend der 200/204-Ack selbst noch groen aussaehe.
+async fn applied_at(h: &NodeHandle, group_key: &str) -> u64 {
+    let res = reqwest::Client::new()
+        .get(format!("http://{}/raft/{}/applied", h.rpc_addr, group_key))
+        .header("x-nodar-raft", support::SECRET)
+        .send()
+        .await
+        .expect("applied-route antwortet");
+    assert_eq!(res.status(), 200, "G1 mit korrektem Secret durchgelassen");
+    let body: Value = res.json().await.unwrap();
+    body["applied_index"]
+        .as_u64()
+        .expect("applied_index im report")
+}
+
 /// PUT bis 200 — die Meta-Gruppe laeuft erst nach ein paar Watcher-Takten
 /// (Bootstrap + Wahl); der identische Retry ist idempotent (Review-Focus #1).
 async fn put_ok(h: &NodeHandle, bucket: &str, path: &str, etag: &str) -> Value {
@@ -219,7 +241,23 @@ async fn put_then_get_on_all_three_nodes() {
         assert_eq!(body["meta_json"]["x-test"], "wert");
     }
 
+    // WICHTIG (Review Important 1): die GETs oben laufen ueber den Leader und
+    // beweisen den Follow-Apply nicht direkt. Also der group-lokale
+    // Applied-Zeiger an ALLEN drei Nodes — sofort nach 200, ohne Nachpollen:
+    // ein korrekter Ack hat ihn schon vor der Antwort bewiesen, und ein Ack,
+    // der (kaputt) nur den Leader abgefragt haette, faellt hier.
+    let gkey = meta_group_key(group_id_for_range(b""));
+    for h in handles.iter() {
+        let a = applied_at(h, &gkey).await;
+        assert!(
+            a >= version,
+            "node {}: applied {a} muss >= put-version {version} sein (all-applied-Ack)",
+            h.rpc_addr
+        );
+    }
+
     // Idempotenter Retry (gleicher Key/Wert) -> wieder 200, gleicher Inhalt.
+    // version = Log-Index, steigt auch beim identischen Retry (Doku api.rs).
     let v2 = put_ok(&handles[0], "medien", "fotos/2026.jpg", "\"e1\"").await;
     assert!(v2["version"].as_u64().unwrap() >= version);
     let body: Value = get_raw(&handles[1], "medien", "fotos/2026.jpg")
@@ -232,12 +270,38 @@ async fn put_then_get_on_all_three_nodes() {
     // DELETE -> 204, danach 404 an jedem Node; zweites DELETE -> 404.
     let d = delete_raw(&handles[0], "medien", "fotos/2026.jpg", false).await;
     assert_eq!(d.status(), 204);
+    // Der 204 traegt den Loesch-Index im Header — ebenfalls sofort auf allen
+    // dreien angewandt (Ack-Pfad wie beim PUT).
+    let delete_index = d
+        .headers()
+        .get("x-nodar-meta-version")
+        .expect("204 fuehrt den Loesch-Index")
+        .to_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!(
+        delete_index > v2["version"].as_u64().unwrap(),
+        "loesch-index liegt nach dem letzten put"
+    );
+    for h in handles.iter() {
+        let a = applied_at(h, &gkey).await;
+        assert!(
+            a >= delete_index,
+            "node {}: applied {a} muss >= delete-index {delete_index} sein",
+            h.rpc_addr
+        );
+    }
     for h in handles.iter() {
         let res = get_raw(h, "medien", "fotos/2026.jpg").await;
         assert_eq!(res.status(), 404, "get nach delete an {}", h.rpc_addr);
     }
     let d2 = delete_raw(&handles[0], "medien", "fotos/2026.jpg", false).await;
     assert_eq!(d2.status(), 404, "delete eines fehlenden schluessels");
+    assert!(
+        d2.headers().get("x-nodar-meta-version").is_none(),
+        "404 ohne Loesch-Index"
+    );
 
     for h in handles {
         h.shutdown().await;
