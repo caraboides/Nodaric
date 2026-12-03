@@ -34,6 +34,8 @@ use serde::{Deserialize, Serialize};
 // Identitäten kommen jetzt aus raftbase (16 Byte, nicht mehr u64).
 pub use nodaric_raftbase::{GroupId, NodeId, NodeInfo};
 
+pub mod planner;
+
 openraft::declare_raft_types!(
     pub TypeConfig:
         NodeId = NodeId,

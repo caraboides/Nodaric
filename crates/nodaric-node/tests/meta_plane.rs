@@ -115,16 +115,21 @@ async fn runtime_boots_raft_role_and_config_group() {
 
     // Jeder Status zeigt das shards-Feld; die drei Selbst-Commits (Join ueber
     // Node-HTTP, danach Config-Roll commit) sind auf allen drei sichtbar — das
-    // beweist gewaehlten Leader AND replikierten Commit.
+    // beweist gewaehlten Leader AND replikierten Commit. Version >= 3: ab dem
+    // ersten Planner-Takt (T11, 10 s) kann der committete Init-Shard die Zahl
+    // auf 4 heben — die Mitglieder-Commits sind das Beweisziel, nicht die exakte Summe.
     wait_until(Duration::from_secs(30), || async {
-        config_version(&a).await == 3
-            && config_version(&b).await == 3
-            && config_version(&c).await == 3
+        config_version(&a).await >= 3
+            && config_version(&b).await >= 3
+            && config_version(&c).await >= 3
     })
     .await;
     let st = status(&a).await;
     assert!(st["shards"].is_number(), "shards-Feld vorhanden");
-    assert_eq!(st["shards"], 0, "Shards legt erst der Planner (Task 11) an");
+    assert!(
+        st["shards"].as_u64().unwrap() <= 1,
+        "0 beim Boot, genau 1 nach Planner-Takt (T11) — nie mehr"
+    );
     assert!(
         st["config_leader"].is_string(),
         "Leader bekannt: {}",
@@ -143,12 +148,12 @@ async fn runtime_boots_raft_role_and_config_group() {
         member_count(&a).await >= 3 && member_count(&d).await >= 3
     })
     .await;
-    assert_eq!(
-        config_version(&a).await,
-        3,
-        "Config-Map unveraendert intakt"
+    let va = config_version(&a).await;
+    assert!(
+        (3..=4).contains(&va),
+        "3 Mitglieder + hoechstens 1 Planner-Shard (T11), kein Fremd-Eintrag"
     );
-    assert_eq!(config_version(&b).await, 3);
+    assert!((3..=4).contains(&config_version(&b).await));
 
     // Restart von c auf denselben Dateien: Rejoin ueber Gossip, Config-Inhalt
     // persistent (AC5-Grundlage), und die Gruppe schreibt weiter.
@@ -162,7 +167,7 @@ async fn runtime_boots_raft_role_and_config_group() {
     .await
     .unwrap();
     wait_until(Duration::from_secs(30), || async {
-        config_version(&c2).await == 3 && member_count(&c2).await >= 3
+        config_version(&c2).await >= 3 && member_count(&c2).await >= 3
     })
     .await;
 

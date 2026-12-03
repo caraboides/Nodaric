@@ -5,8 +5,9 @@
 //! G1-Route `/raft/{group}/applied` an jedem der drei Nodes (nicht nur ueber
 //! Leader-geleitete GETs), Loeschen (204 -> 404), Idempotenz des gleichen PUTs, Leader-
 //! Routing mit genau einem Forward (Hop-Regel) und die 400-Grenze fuer
-//! NUL-Byte in Bucket/Pfad. Der Shard wird von Hand gesettet — der automatische
-//! Init-Shard kommt erst mit dem Planner (Task 11).
+//! NUL-Byte in Bucket/Pfad. Diese Tests setten den Shard von Hand (determin-
+//! istische Basis); der automatische Init-Shard ueber den Planner ist separat
+//! bewiesen (Task 11, `planner_legt_init_shard_ohne_seed`).
 
 mod support;
 
@@ -20,9 +21,10 @@ use nodaric_raftbase::{group_id_for_range, NodeId as RaftNodeId};
 use serde_json::{json, Value};
 use support::{config_version, members_of, plan_node, raft_node_config, status, wait_until};
 
-/// Drei [raft]-Nodes, Config-Gruppe mit drei committeten Mitgliedern, ein
-/// Shard ueber den ganzen Keyspace auf allen dreien — bereit fuer Meta-API.
-async fn cluster_with_shard() -> (tempfile::TempDir, Vec<NodeHandle>) {
+/// Drei [raft]-Nodes, Config-Gruppe mit drei committeten Mitgliedern — ohne
+/// Shard-Seed. Der Planner (T11) legt den Init-Shard selbst an; Tests, die ihn
+/// nicht abwarten wollen, seeden von Hand (cluster_with_shard).
+async fn boot_3() -> (tempfile::TempDir, Vec<NodeHandle>) {
     let dir = tempfile::tempdir().unwrap();
     let cluster = ClusterKey::generate();
     let nodes = [
@@ -60,16 +62,24 @@ async fn cluster_with_shard() -> (tempfile::TempDir, Vec<NodeHandle>) {
     .unwrap();
     let handles = vec![a, b, c];
 
-    // Config-Gruppe oben: alle drei Mitglieder committet (Muster aus T8).
+    // Config-Gruppe oben: alle drei Mitglieder committet (Muster aus T8;
+    // >= 3, weil der Planner die Version um seinen Shard-Eintrag heben kann).
     wait_until(Duration::from_secs(30), || async {
-        config_version(&handles[0]).await == 3
-            && config_version(&handles[1]).await == 3
-            && config_version(&handles[2]).await == 3
+        config_version(&handles[0]).await >= 3
+            && config_version(&handles[1]).await >= 3
+            && config_version(&handles[2]).await >= 3
     })
     .await;
+    (dir, handles)
+}
 
-    // Shard von Hand setzen: ganzer Keyspace, alle drei Nodes als Replikate,
-    // direkter Commit an der Config-Leader-Rolle (Planner-Automatik = T11).
+/// Drei [raft]-Nodes mit einem Shard ueber den ganzen Keyspace auf allen
+/// dreien — bereit fuer Meta-API. Der Shard wird hier weiterhin von Hand
+/// gesettet (deterministische Basis fuer die T9/T10-Tests); der automatische
+/// Weg ueber den Planner ist separat bewiesen in
+/// `planner_legt_init_shard_ohne_seed`.
+async fn cluster_with_shard() -> (tempfile::TempDir, Vec<NodeHandle>) {
+    let (dir, handles) = boot_3().await;
     let replicas = [
         RaftNodeId::from(&handles[0].node_id),
         RaftNodeId::from(&handles[1].node_id),
@@ -622,6 +632,57 @@ async fn list_order_and_cursor() {
         "limit 0: 400 am Leader, 503 am Follow — nie 200: {}",
         res.status()
     );
+
+    for h in handles {
+        h.shutdown().await;
+    }
+}
+
+/// Task 11 Kernzusage: drei [raft]-Nodes ohne jeden manuellen Schritt — der
+/// Planner (Config-Leader, 10-s-Takt) committet den Init-Shard, und die
+/// 3-Replika-Meta-Gruppe bildet sich darauf WIRKLICH ueber alle drei Nodes:
+/// PUT -> 200 mit all-applied-Ack, GET an allen drei, und der G1-Applied-
+/// Zeiger (Muster aus T9) liegt auf allen drei >= Schreib-Index. Beweist
+/// zugleich die Gruppenbildung per start_group-Bootstrap-Regel (niedrigste
+/// Replica-ID stiftet mit voller Member-Karte, die anderen laufen ohne
+/// initialize und werden per Replikation hereingezogen).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn planner_legt_init_shard_ohne_seed() {
+    let (_dir, handles) = boot_3().await;
+
+    // Kein Seed, kein config_role-Zugriff: status shards==1 auf allen dreien.
+    // Budget: 10-s-Takt + 2-s-Watcher, rund 2x Last-Puffer.
+    wait_until(Duration::from_secs(25), || async {
+        for h in handles.iter() {
+            if status(h).await["shards"] != json!(1) {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+
+    // Die geformte Gruppe dient den linearen Schreibpfad: PUT an node0.
+    let v = put_ok(&handles[0], "medien", "plan/t11.bin", "\"p1\"").await;
+    let version = v["version"].as_u64().expect("version im response");
+    for h in handles.iter() {
+        let res = get_raw(h, "medien", "plan/t11.bin").await;
+        assert_eq!(res.status(), 200, "get an {}: Init-Shard dient", h.rpc_addr);
+        let body: Value = res.json().await.unwrap();
+        assert_eq!(body["etag"], "\"p1\"");
+        assert_eq!(body["version"], version);
+    }
+    // All-applied direkt bewiesen (nicht nur ueber Leader-GETs): der lokale
+    // Applied-Zeiger der Planner-Shard-Gruppe an JEDEM der drei Nodes.
+    let gkey = meta_group_key(group_id_for_range(b""));
+    for h in handles.iter() {
+        let a = applied_at(h, &gkey).await;
+        assert!(
+            a >= version,
+            "node {}: applied {a} muss >= put-version {version} sein (3-Replika-Gruppe ueber alle Nodes)",
+            h.rpc_addr
+        );
+    }
 
     for h in handles {
         h.shutdown().await;

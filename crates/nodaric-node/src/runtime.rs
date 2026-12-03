@@ -12,6 +12,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use nodaric_config::planner::Planner;
 use nodaric_config::{
     config_group, raft_config, ConfigRaft, ConfigRole, PeerWire, SnapshotData as CfgSnapshot,
     StateMachineStore, TypeConfig as CfgType, HTTP_GROUP,
@@ -33,6 +34,10 @@ pub const DEAD_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 pub const PING_INTERVAL: Duration = Duration::from_secs(1);
 /// Watcher-Takt: Config-Map -> MetaService (Plan-2-Ruling: Poll statt Push).
 pub const SHARD_SYNC_INTERVAL: Duration = Duration::from_secs(2);
+/// Planner-Takt (Spec §6): Init-Shard-Prüfung auf dem Config-Leader. Kein
+/// Test-Override nötig — die e2e-Budgets (wait_until) sind auf 10 s Takt
+/// plus 2 s Watcher ausgelegt.
+pub const PLANNER_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 pub enum NodeError {
@@ -72,8 +77,8 @@ impl NodeHandle {
     }
 
     /// Lokale Rolle der Config-Gruppe (None ohne `[raft]`). Naht fuer Tests
-    /// und spaetere Admin-Pfade: T9-e2e committet damit einen Shard von Hand
-    /// (der automatische Init-Shard ist Task 11).
+    /// und spaetere Admin-Pfade: T9-e2e committet damit einen Shard von Hand;
+    /// im Normalbetrieb legt der Planner (T11) den Init-Shard automatisch an.
     pub fn config_role(&self) -> Option<&ConfigRole> {
         self.raft.as_ref().map(|p| &p.role)
     }
@@ -203,6 +208,7 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
         ));
         tasks.push(spawn_config_join_server(p.clone()));
         tasks.push(spawn_shard_watcher(p.clone()));
+        tasks.push(spawn_planner(p.clone()));
     }
 
     Ok(NodeHandle {
@@ -529,6 +535,24 @@ fn spawn_config_join_server(plane: Arc<RaftPlane>) -> JoinHandle<()> {
         while let Some(req) = rx.recv().await {
             let ok = tokio::time::timeout(Duration::from_secs(5), plane.role.join(req.wire)).await;
             let _ = req.respond.send(matches!(ok, Ok(Ok(()))));
+        }
+    })
+}
+
+/// Planner (Task 11, Spec §6): alle 10 s ein Takt gegen die Config-Rolle —
+/// nur der Leader plant, alle anderen No-op. Fehler (Fuehrungswechsel, keine
+/// Mehrheit) werden nur protokolliert; der naechste Takt versucht erneut.
+/// Shutdown: wie beim Watcher — `NodeHandle::shutdown` bricht den Task ab.
+fn spawn_planner(plane: Arc<RaftPlane>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(PLANNER_INTERVAL);
+        loop {
+            tick.tick().await;
+            // shortcut: Stats bleiben bis Task 12 leer — die Init-Shard-Regel
+            // braucht sie nicht; T12 reportet die echten Zahlen hierher.
+            if let Err(e) = Planner::tick(&plane.role, &[]).await {
+                tracing::warn!("planner: {e}");
+            }
         }
     })
 }
