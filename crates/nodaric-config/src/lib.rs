@@ -127,6 +127,11 @@ pub enum ConfigCmd {
     },
     #[error("DropShard({})", id.0)]
     DropShard { id: GroupId },
+    #[error("UpdateShardReplicas({})", group.0)]
+    UpdateShardReplicas {
+        group: GroupId,
+        replicas: [NodeId; 3],
+    },
     #[error("AddBucket({name})")]
     AddBucket {
         name: String,
@@ -315,6 +320,34 @@ impl StateMachineData {
                 if self.shards.remove(id).is_none() {
                     return Err(format!("shard {} fehlt", id.0));
                 }
+                Ok(())
+            }
+            ConfigCmd::UpdateShardReplicas { group, replicas } => {
+                // Member-Replace (Task 15): tauscht die Replikate eines
+                // bestehenden Shards, OHNE seine Range zu veraendern — die
+                // Ueberlapp-Regel bleibt unangetastet, die ID und das Ende sind
+                // gleich. Epoch bleibt as-is: Replace ist kein Split (kein
+                // Range-Wechsel, der ein Fencing-zeugnis braeuchte); die neue
+                // Mitgliedschaft ist bereits per change_membership committet,
+                // ehe dieser Eintrag committet wird (Reihenfolge: split.rs /
+                // replace-driver). Validierung: Gruppe muss existieren, die
+                // drei Replikate paarweise verschieden und im Mitglieder-
+                // Register bekannt (min-3-Regel Spec §2, r=3 fix).
+                let Some(shard) = self.shards.get_mut(group) else {
+                    return Err(format!("shard {} fehlt", group.0));
+                };
+                if replicas[0] == replicas[1]
+                    || replicas[0] == replicas[2]
+                    || replicas[1] == replicas[2]
+                {
+                    return Err("replicas brauchen drei verschiedene Knoten".into());
+                }
+                for r in replicas {
+                    if !self.members.contains_key(&r.to_string()) {
+                        return Err(format!("replica {r} ist keinmitglied"));
+                    }
+                }
+                shard.replicas = *replicas;
                 Ok(())
             }
             ConfigCmd::AddBucket {
@@ -731,6 +764,19 @@ impl ConfigRole {
         Ok(resp.data)
     }
 
+    /// Bequemer Einstieg fuer den Member-Replace (Task 15): persistiert das
+    /// neue Replikate-Set eines Shards in der committeten Map. Wird VON dem
+    /// Treiber erst NACH catch-up + change_membership gerufen — die Map darf
+    /// nie ein Replikat nennen, das noch nicht nachgezogen hat.
+    pub async fn update_shard_replicas(
+        &self,
+        group: GroupId,
+        replicas: [NodeId; 3],
+    ) -> Result<ConfigResponse, ConfigError> {
+        self.execute(ConfigCmd::UpdateShardReplicas { group, replicas })
+            .await
+    }
+
     /// Committete Sicht — nur am Leader (read-your-writes). Auf Followers:
     /// `ForwardToLeader(leader_id)` für das Redirect des Aufrufers.
     pub async fn shard_map(&self) -> Result<ShardMap, ConfigError> {
@@ -932,6 +978,10 @@ mod tests {
                 right_replicas: rep(4),
             },
             ConfigCmd::DropShard { id: GroupId(5) },
+            ConfigCmd::UpdateShardReplicas {
+                group: GroupId(5),
+                replicas: rep(4),
+            },
             ConfigCmd::AddBucket {
                 name: "medien".into(),
                 owner: "alice".into(),
@@ -1121,6 +1171,76 @@ mod tests {
             })
             .is_err());
         assert_eq!(sm.shards.len(), 2);
+    }
+
+    #[test]
+    fn update_shard_replicas_validierung_und_persistenz() {
+        // Gruppe mit drei Replikaten + Mitglieder-Register.
+        let mut sm = StateMachineData::default();
+        for n in 1..=4u8 {
+            sm.apply(&ConfigCmd::Join(PeerWire {
+                node_id: NodeId([n; 16]).to_string(),
+                public_key: "k".into(),
+                addr: format!("127.0.0.1:900{n}"),
+                metadata_weight: 5,
+                data_weight: 5,
+                generation: 1,
+            }))
+            .unwrap();
+        }
+        let shard = shard(b"", b"", 7);
+        sm.apply(&ConfigCmd::AddShard {
+            shard: shard.clone(),
+        })
+        .unwrap();
+
+        // Unbekannte Gruppe -> abgelehnt, Zustand unveraendert.
+        assert!(sm
+            .apply(&ConfigCmd::UpdateShardReplicas {
+                group: GroupId(999),
+                replicas: [NodeId([1; 16]), NodeId([2; 16]), NodeId([3; 16])],
+            })
+            .is_err());
+
+        // Unbekanntes Mitglied -> abgelehnt.
+        let err = sm
+            .apply(&ConfigCmd::UpdateShardReplicas {
+                group: shard.id,
+                replicas: [NodeId([1; 16]), NodeId([2; 16]), NodeId([9; 16])],
+            })
+            .expect_err("kein-mitglied muss ablehnen");
+        assert!(err.contains("mitglied"), "Grund: {err}");
+
+        // Duplikat-Replikat -> abgelehnt.
+        let err = sm
+            .apply(&ConfigCmd::UpdateShardReplicas {
+                group: shard.id,
+                replicas: [NodeId([1; 16]), NodeId([1; 16]), NodeId([2; 16])],
+            })
+            .expect_err("dup muss ablehnen");
+        assert!(err.contains("verschiedene"), "Grund: {err}");
+
+        // Gueltiger Tausch (3 -> 4): setzt die Replikate, laesst Range + Epoch.
+        let neu = [NodeId([2; 16]), NodeId([3; 16]), NodeId([4; 16])];
+        sm.apply(&ConfigCmd::UpdateShardReplicas {
+            group: shard.id,
+            replicas: neu,
+        })
+        .expect("valides Update");
+        let got = &sm.shards[&shard.id];
+        assert_eq!(got.replicas, neu);
+        assert_eq!(got.epoch, 7, "epoch bleibt as-is (kein Split)");
+        assert_eq!(
+            (got.start.as_slice(), got.end.as_slice()),
+            (&b""[..], &b""[..])
+        );
+        assert_eq!(sm.shards.len(), 1, "keine neue Range angelegt");
+
+        // JSON-Roundtrip (Persistenz/Snapshot-Form): StateMachineData traegt
+        // shards direkt — Update ist damit automatisch snapshot-faehig.
+        let json = serde_json::to_string(&sm).unwrap();
+        let back: StateMachineData = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.shards[&shard.id].replicas, neu);
     }
 
     #[test]

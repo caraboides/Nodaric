@@ -38,6 +38,12 @@ pub const SHARD_SYNC_INTERVAL: Duration = Duration::from_secs(2);
 /// Test-Override nötig — die e2e-Budgets (wait_until) sind auf 10 s Takt
 /// plus 2 s Watcher ausgelegt.
 pub const PLANNER_INTERVAL: Duration = Duration::from_secs(10);
+/// Gruppen-GC-Takt (Task 15): Waisen-Karenz + Mutter-Residuen + Learner-Nachlass.
+/// Der Pass selbst ist billig (Map-Vergleich + gebundene Loeschungen); der Takt
+/// muss die 60-s-Karenz im GC-Pass NICHT unterschreiten (Karenz ist zeitbasiert,
+/// nicht taktdaehlend) — ein grober 10-s-Takt reicht, um Residuen zeitnah, aber
+/// ohne heissen Loop zu tilgen.
+pub const GC_INTERVAL: Duration = Duration::from_secs(10);
 /// Einzel-Request-Frist des Stats-Polls (Task 12): deutlich unter dem 10-s-
 /// Takt — ein toter Shard-Leader blockiert hoechstens seine Replika-Sweep-
 /// Runde, nie den Planner selbst.
@@ -220,6 +226,7 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
         tasks.push(spawn_config_join_server(p.clone()));
         tasks.push(spawn_shard_watcher(p.clone()));
         tasks.push(spawn_planner(p.clone()));
+        tasks.push(spawn_group_gc(p.clone()));
     }
 
     Ok(NodeHandle {
@@ -738,6 +745,32 @@ fn spawn_shard_watcher(plane: Arc<RaftPlane>) -> JoinHandle<()> {
             plane.view.set(&map, leader);
             if let Err(e) = plane.meta.sync_from(&map).await {
                 tracing::warn!("meta-sync: {e}");
+            }
+        }
+    })
+}
+
+/// Gruppen-GC (Task 15, Spec §5 Residuen): jeder Node raumt lokal auf — Waisen
+/// (lokal vorhanden, aber nicht in der AUTHORITATIVEN committeten Map) nach der
+/// Karenz, Mutter-Residuen-Zeilen und feststeckende Split-Learner. Laeuft auf
+/// JEDER Rolle (nicht nur dem Leader): die Waisen-Sicht ist pro Node lokal. Die
+/// Karenz im GC-Pass schuetzt einen laufenden Treiber (Ein-Flug-Annahme); der
+/// Config-Leader selbst wird nicht gebraucht, nur die committete Map — die hat
+/// jeder Node mit Apply-Lag Millisekunden.
+fn spawn_group_gc(plane: Arc<RaftPlane>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(GC_INTERVAL);
+        loop {
+            tick.tick().await;
+            let map = plane.role.local_shard_map().await;
+            let rep = plane.meta.gc_tick(&map).await;
+            if !rep.orphans.is_empty() || rep.residue_rows > 0 || !rep.learners.is_empty() {
+                tracing::info!(
+                    "group-gc: {} waisen, {} residuen-zeilen, {} learner",
+                    rep.orphans.len(),
+                    rep.residue_rows,
+                    rep.learners.len()
+                );
             }
         }
     })

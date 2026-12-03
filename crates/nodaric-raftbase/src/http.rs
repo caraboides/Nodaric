@@ -246,6 +246,19 @@ impl RaftHttpState {
             .insert(group_key.into(), handle);
     }
 
+    /// Entfernt die Route einer Gruppe aus der Registry. Ruckgabe `true` = es
+    /// gab einen Handle. Damit wird der in Task 8 geparkte Leak behoben: ein
+    /// beendeter Raft-Core liess seinen (dann toten) Handle in der Registry
+    /// stehen — `/raft/{group}/applied` meldete noch Werte einer Gruppe, die
+    /// nicht mehr dient. Nach Unregister antwortet der Router 404.
+    pub fn unregister(&self, group_key: &str) -> bool {
+        self.groups
+            .write()
+            .expect("RaftHttpState-Lock")
+            .remove(group_key)
+            .is_some()
+    }
+
     fn get(&self, group_key: &str) -> Option<Arc<dyn RaftHttp>> {
         self.groups
             .read()
@@ -681,6 +694,44 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// Unregister hebt eine registrierte Gruppe wieder aus der Registry: die Route
+    /// antwortet danach 404 (auch mit korrektem Secret), statt den toten
+    /// Handle weiter zu dienen. Orphan-GC (Task 15) nutzt das, um beendete
+    /// Gruppen aus dem geteilten Router zu nehmen.
+    #[tokio::test]
+    async fn unregister_entfernt_route_aus_registry() {
+        let state = RaftHttpState::new(TEST_SECRET);
+        state.register("meta-7", Arc::new(Stub::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let served = state.clone();
+        tokio::spawn(async move {
+            axum::serve(listener, raft_router(served)).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+        let url = format!("{base}/raft/meta-7/applied");
+        let res = client
+            .get(&url)
+            .header(RAFT_AUTH_HEADER, raft_secret_hex(&TEST_SECRET))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "vorher registriert");
+
+        assert!(state.unregister("meta-7"), "Handle existierte");
+        assert!(
+            !state.unregister("meta-7"),
+            "idempotent: zweiter Aufruf leer"
+        );
+        let res = client
+            .get(&url)
+            .header(RAFT_AUTH_HEADER, raft_secret_hex(&TEST_SECRET))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "Route ist weg");
     }
 
     // -----------------------------------------------------------------------

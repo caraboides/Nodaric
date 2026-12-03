@@ -9,10 +9,13 @@
 //! (`MetaService`).
 
 pub mod api;
+pub mod group_gc;
+pub mod replace;
 pub mod service;
 pub mod sm;
 pub mod split;
 
+pub use group_gc::GcReport;
 pub use nodaric_raftbase::{GroupId, NodeId, NodeInfo};
 pub use service::{meta_group_key, GroupHandle, GroupStats, MetaError, MetaService, StatsResp};
 pub use sm::{

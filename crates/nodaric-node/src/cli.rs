@@ -37,6 +37,27 @@ pub enum Command {
         #[arg(long)]
         addr: std::net::SocketAddr,
     },
+    /// Defektes Replikat eines Meta-Shards gegen einen neuen Knoten tauschen
+    /// (Member-Replace, Task 15). Setzt einen Config-Leader-Node voraus, der
+    /// erreichbar ist (`--addr`), plus sein Raft-Secret (`--secret`) fuer die
+    /// G1-Route. `--old` und `--new` sind Node-Ids (32 Hex); der neue Node muss
+    /// bereits Clustermitglied sein.
+    Replace {
+        #[arg(long)]
+        addr: std::net::SocketAddr,
+        /// Shard-Gruppen-ID (u64).
+        #[arg(long)]
+        group: u64,
+        /// Zu ersetzender Node (Hex-NodeId).
+        #[arg(long)]
+        old: String,
+        /// Neuer Replikat-Knoten (Hex-NodeId).
+        #[arg(long)]
+        new: String,
+        /// Raft-Secret (Hex, 64 Zeichen) — G1-Header der Admin-Route.
+        #[arg(long)]
+        secret: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -125,6 +146,41 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", JoinToken::issue(&key, &claims)?);
             Ok(())
         }
+        Command::Replace {
+            addr,
+            group,
+            old,
+            new,
+            secret,
+        } => {
+            let res = reqwest::Client::new()
+                .post(format!("http://{addr}/v1/config/replace-member"))
+                .header("x-nodar-raft", secret)
+                .json(&serde_json::json!({ "group": group, "old": old, "new": new }))
+                .send()
+                .await?;
+            let status = res.status();
+            let body: serde_json::Value = res.json().await.unwrap_or(serde_json::Value::Null);
+            if status.is_success() {
+                let ids = body["replicas"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|v| v.as_str().unwrap_or("?").to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                println!("replika-getauscht: gruppe {group} → [{ids}]");
+                Ok(())
+            } else {
+                Err(format!(
+                    "replace-member: HTTP {status} — {}",
+                    body["error"].as_str().unwrap_or("?")
+                )
+                .into())
+            }
+        }
         Command::Status { addr } => {
             let res = reqwest::get(format!("http://{addr}/v1/status"))
                 .await?
@@ -164,6 +220,42 @@ mod tests {
     fn parses_node_subcommand() {
         let cli = Cli::try_parse_from(["nodaric", "node", "--config", "node.toml"]).unwrap();
         assert!(matches!(cli.command, Command::Node { .. }));
+    }
+
+    #[test]
+    fn parses_replace_member_command() {
+        let cli = Cli::try_parse_from([
+            "nodaric",
+            "replace",
+            "--addr",
+            "127.0.0.1:9001",
+            "--group",
+            "4242",
+            "--old",
+            &"ab".repeat(16),
+            "--new",
+            &"cd".repeat(16),
+            "--secret",
+            &"07".repeat(32),
+        ])
+        .unwrap();
+        let Command::Replace {
+            addr,
+            group,
+            old,
+            new,
+            secret,
+        } = cli.command
+        else {
+            panic!("falscher subcommand");
+        };
+        assert_eq!(addr.port(), 9001);
+        assert_eq!(group, 4242);
+        assert_eq!(old, "ab".repeat(16));
+        assert_eq!(new, "cd".repeat(16));
+        assert_eq!(secret, "07".repeat(32));
+        // Node-Ids parsebar in der Kanon-Form (32 Hex).
+        assert!(old.parse::<nodaric_raftbase::NodeId>().is_ok());
     }
 
     #[test]

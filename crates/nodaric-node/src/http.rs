@@ -198,6 +198,8 @@ pub fn rpc_app(state: Arc<AppState>) -> Router {
                     .route("/v1/config/split-prepare", post(split_prepare))
                     .route("/v1/config/split-commit", post(split_commit))
                     .route("/v1/config/split", post(split_one_shot))
+                    .route("/v1/config/replace-member", post(replace_member))
+                    .route("/v1/config/gc", post(gc_once))
                     .with_state(state),
             ),
     }
@@ -570,6 +572,97 @@ async fn split_one_shot(
                 .into_response()
         }
     }
+}
+
+/// Body von `/v1/config/replace-member`: Shard-Gruppe, alter und neuer
+/// Node-Id (Hex). Der neue Node muss bereits Config-Mitglied sein (seine
+/// Adresse steht im Register), sonst meldet der Treiber `Precondition`.
+#[derive(Debug, Deserialize)]
+pub struct ReplaceMemberRequest {
+    pub group: u64,
+    pub old: RaftNodeId,
+    pub new: RaftNodeId,
+}
+
+/// Seam fuer Member-Replace (Task 15): tauscht ein (defektes) Replikat eines
+/// Shards gegen einen neuen Knoten — Learner → Catch-up → change_membership →
+/// erst DANN `UpdateShardReplicas` in der Map. G1 + Config-Leaderschaft wie die
+/// Split-Seams. 200 = das wirksame neue Replikate-Set; 503 = Catch-up nicht
+/// durchgekommen (altes Replikat bleibt stehen, nichts geaendert); 500 =
+/// Vorbedingung/Konfig-Fehler.
+async fn replace_member(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ReplaceMemberRequest>,
+) -> impl IntoResponse {
+    let (meta, role) = match split_guard(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match nodaric_meta::replace::ReplaceDriver::run(
+        &meta,
+        &role,
+        GroupId(req.group),
+        req.old,
+        req.new,
+    )
+    .await
+    {
+        Ok(replicas) => {
+            let ids: Vec<String> = replicas.iter().map(|n| n.to_string()).collect();
+            (StatusCode::OK, Json(serde_json::json!({ "replicas": ids }))).into_response()
+        }
+        Err(e) => {
+            // Catch-up Timeout → 503 (wiederholbar, nichts geaendert); Rest 500.
+            let busy = matches!(e, nodaric_meta::replace::ReplaceError::Busy(_));
+            tracing::warn!("replace-member fehlgeschlagen: {e}");
+            (
+                if busy {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                },
+                Json(serde_json::json!({"error": e.to_string()})),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// Seam fuer einen GC-Pass JETZT (Task 15): faehrt auf DIESEM Knoten einen
+/// Gruppen-GC gegen die AUTHORITATIVE committete Map (`ConfigRole::local_shard_map`,
+/// Apply-Lag ms — nie die Watcher-Kopie): Waisen (lokal vorhanden, map-fremd,
+/// nach Karenz), Mutter-Residuen und feststeckende Split-Learner. G1 wie die
+/// /raft-Flaeche, aber KEINE Config-Leaderschaft noetig — die Waisen-Sicht ist
+/// pro Node lokal. Rueckgabe der Report zaehlt die getilgten Spuren.
+async fn gc_once(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
+    let Some(view) = &state.raft else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let given = headers
+        .get(nodaric_raftbase::http::RAFT_AUTH_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !view.http.verify_secret(given) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let map = view.role.local_shard_map().await;
+    let rep = view.meta.gc_tick(&map).await;
+    let orphans: Vec<u64> = rep.orphans.iter().map(|g| g.0).collect();
+    let learners: Vec<String> = rep
+        .learners
+        .iter()
+        .map(|(g, n)| format!("{}:{n}", g.0))
+        .collect();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "orphans": orphans,
+            "residue_rows": rep.residue_rows,
+            "learners": learners,
+        })),
+    )
+        .into_response()
 }
 
 async fn shuffle(

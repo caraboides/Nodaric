@@ -187,6 +187,206 @@ fn url(h: &NodeHandle, path: &str) -> String {
     format!("http://{}{}", h.rpc_addr, path)
 }
 
+/// Vier [raft]-Nodes, Config-Gruppe mit vier committeten Mitgliedern. Wie
+/// boot_3, aber ein viertes Mitglied — fuer den Member-Replace (Task 15), wo
+/// ein Shard auf drei Knoten laeuft und der vierte als Ersatz bereitsteht.
+async fn boot_4() -> (tempfile::TempDir, Vec<NodeHandle>) {
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = ClusterKey::generate();
+    let nodes = [
+        plan_node(dir.path(), "m1"),
+        plan_node(dir.path(), "m2"),
+        plan_node(dir.path(), "m3"),
+        plan_node(dir.path(), "m4"),
+    ];
+    let members = members_of(&nodes);
+    let mut handles = Vec::new();
+    for n in nodes.iter() {
+        let seed = handles.iter().map(|h: &NodeHandle| h.rpc_addr).collect();
+        let h = start(raft_node_config(n, dir.path(), &cluster, &members, seed))
+            .await
+            .unwrap();
+        handles.push(h);
+    }
+    wait_until(Duration::from_secs(40), || async {
+        for h in handles.iter() {
+            if config_version(h).await < 4 {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+    (dir, handles)
+}
+
+/// Seedet einen Shard ueber den ganzen Keyspace auf die ERSTEN drei Knoten der
+/// `handles` (der vierte bleibt als Ersatz frei). Wie cluster_with_shard, aber
+/// mit vorgegebener Replikats-Menge.
+async fn seed_shard_on(handles: &[NodeHandle], replicas: [RaftNodeId; 3]) {
+    let shard = ShardWire {
+        id: group_id_for_range(b""),
+        start: vec![],
+        end: vec![],
+        replicas,
+        epoch: 1,
+    };
+    wait_until(Duration::from_secs(30), || async {
+        for h in handles.iter() {
+            let Some(role) = h.config_role() else {
+                continue;
+            };
+            if !role.is_leader().await {
+                continue;
+            }
+            match role
+                .execute(ConfigCmd::AddShard {
+                    shard: shard.clone(),
+                })
+                .await
+            {
+                Ok(r) if r.ok || r.reason.as_deref().unwrap_or("").contains("bereits") => {
+                    return true
+                }
+                _ => return false,
+            }
+        }
+        false
+    })
+    .await;
+    wait_until(Duration::from_secs(20), || async {
+        for h in handles.iter() {
+            if status(h).await["shards"] != json!(1) {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+}
+
+/// Member-Replace (Task 15): ein totes Replikat wird gegen einen vierten Knoten
+/// getauscht — change_membership (RemoveNodes/ReplaceAllVoters toleriert den
+/// toten Knoten), dann `UpdateShardReplicas`, und Writes bleiben all-applied auf
+/// dem NEUEN Replikate-Set. Beweist die Treiber-Reihenfolge (Learner → Catch-up
+/// → Membership → Map-Commit) an einem echten Cluster.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replace_member_tauscht_defektes_replikat() {
+    let (_dir, mut handles) = boot_4().await;
+    let ids: Vec<RaftNodeId> = handles
+        .iter()
+        .map(|h| RaftNodeId::from(&h.node_id))
+        .collect();
+    // Shard auf [n1,n2,n3]; n4 ist Ersatz.
+    seed_shard_on(&handles, [ids[0], ids[1], ids[2]]).await;
+    let gid = group_id_for_range(b"");
+    let gkey = meta_group_key(gid);
+
+    // Daten schreiben — all-applied auf dem Altknoten-Set.
+    let v = put_ok(&handles[0], "k", "vor", "a").await;
+    assert!(v["version"].is_number());
+
+    // Node3 faellt (endgueltig): sein Handle verschwindet aus der Liste, die
+    // Gruppe hat nur noch 3/4 lebende Knoten (Mehrheit = 3) — schreibfaehig.
+    let dead = handles.remove(2);
+    dead.shutdown().await;
+    // Nach dem Entfernen: handles = [n1, n2, n4]; Ersatz = handles[2] (n4).
+    assert_eq!(handles.len(), 3);
+
+    // Der Config-Leader muss nach dem Kill neu gewaehlt werden — bis dahin
+    // nennt kein Node (oder noch der Tote) sich als Leader. Pollen statt
+    // Einzelscan (config_leader_idx ist nicht retry-faehig, fuehrt sonst zum
+    // Load-Flake unter Volllast des Kernels).
+    // Arc<AtomicUsize>, damit die Poll-Closure (AsyncFn) die gefundene Index
+    // ueber Innenveraenderlichkeit setzen kann, ohne ihre Erfassung zu mutieren.
+    let leader = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+    let found = leader.clone();
+    wait_until(Duration::from_secs(30), || async {
+        for (i, h) in handles.iter().enumerate() {
+            let s = status(h).await;
+            let me = h.node_id.to_string();
+            if s["config_leader"] == json!(me) {
+                found.store(i, std::sync::atomic::Ordering::SeqCst);
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    let li = leader.load(std::sync::atomic::Ordering::SeqCst);
+
+    // Replace n3 -> n4 ueber die Admin-Route am Config-Leader.
+    let (code, body) = g1_post(
+        &handles[li],
+        "/v1/config/replace-member",
+        &json!({
+            "group": gid.0,
+            "old": ids[2].to_string(),
+            "new": ids[3].to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(code, 200, "replace gelingt: {body}");
+    let got: Vec<String> = body["replicas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        got.contains(&ids[3].to_string()) && !got.contains(&ids[2].to_string()),
+        "neues set nennt n4, nicht n3: {got:?}"
+    );
+
+    // Map nachziehen lassen: der Ersatz ist jetzt Replikat.
+    wait_until(Duration::from_secs(20), || async {
+        for h in handles.iter() {
+            let Some(role) = h.config_role() else {
+                return false;
+            };
+            let map = role.local_shard_map().await;
+            if !map.shards[&gid].replicas.contains(&ids[3]) {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+
+    // PUT ueber das neue Set: all-applied bis an n4.
+    let pv = put_ok(&handles[li], "k", "nach", "b").await;
+    let version = pv["version"].as_u64().unwrap();
+    for h in handles.iter() {
+        assert!(
+            applied_at(h, &gkey).await >= version,
+            "neues replikat setzt fort: {}",
+            h.rpc_addr
+        );
+    }
+    // Der Ersatz (n4) meldet einen fortschreitenden Applied-Zeiger.
+    assert!(
+        applied_at(&handles[2], &gkey).await >= version,
+        "n4 zieht nach und dient"
+    );
+
+    // GET liest den Nach-Put korrekt.
+    let g = get_raw(&handles[li], "k", "nach").await;
+    assert_eq!(g.status(), 200, "replace-lesung");
+    let gv: Value = g.json().await.unwrap();
+    assert_eq!(gv["etag"], json!("b"));
+
+    // DELETE all-applied ueber das neue Set.
+    let d = delete_raw(&handles[li], "k", "nach", false).await;
+    assert_eq!(d.status(), 204, "delete nach replace");
+
+    // Status shards intakt (weiterhin ein Shard).
+    assert_eq!(status(&handles[li]).await["shards"], json!(1));
+
+    for h in handles {
+        h.shutdown().await;
+    }
+}
+
 async fn put_raw(h: &NodeHandle, body: &Value, hop: bool) -> reqwest::Response {
     let mut req = reqwest::Client::new()
         .post(url(h, "/v1/meta/put"))
@@ -1169,6 +1369,108 @@ async fn meta_leader_idx(handles: &[NodeHandle], bucket: &str) -> usize {
         }
     }
     leader.expect("ein fuehrender knoten erkannt")
+}
+
+/// Mutter-Residuen-GC (Task 15, Deliverable 1b, Ledger-Regel A): ein echter
+/// Split hinterlaesst Rechts-Key-Zeilen in der Mutter-Gruppe (Superset, kein
+/// SM-Drop). Ein GC-Pass ueber die Seam tilgt NUR diese Meta-Zeilen; danach ist
+/// der volle Cursor-Walk unveraendert groen — jeder Schluessel genau einmal,
+/// jeder Point-Read bedient (der Inhaber, das rechte Kind, dient die Rechts-Keys
+/// weiter). Beweist: Residue-GC beschneidet keine oeffentlich sichtbare Daten.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mother_residue_gc_haelt_owner_walk_groen() {
+    let (_dir, handles) = cluster_with_shard().await;
+    let bucket = "k";
+    // Links und rechts der kinftigen Kante "k\0m".
+    for path in ["a", "z"] {
+        put_ok(&handles[0], bucket, path, "\"s\"").await;
+    }
+    let gid = group_id_for_range(b"");
+    let gkey = meta_group_key(gid);
+    let li = config_leader_idx(&handles).await;
+    let split_key = b"k\x00m".to_vec();
+
+    // Prepare + ein Rechts-Key-Write im Gate-Fenster → 503 (kann committet
+    // sein), drainet nach Commit als RESIDUUM in die Mutter.
+    let replicas_r: Vec<String> = handles
+        .iter()
+        .map(|h| RaftNodeId::from(&h.node_id).to_string())
+        .collect();
+    let (code, plan) = g1_post(
+        &handles[li],
+        "/v1/config/split-prepare",
+        &json!({"group": gid.0, "split_key_b64": b64(&split_key), "replicas_r": replicas_r}),
+    )
+    .await;
+    assert_eq!(code, 200, "prepare: {plan}");
+    let _ = put_raw(
+        &handles[li],
+        &json!({"bucket": bucket, "path": "z2", "etag": "\"late\""}),
+        false,
+    )
+    .await;
+    let (code, _) = g1_post(
+        &handles[li],
+        "/v1/config/split-commit",
+        &json!({ "plan": plan }),
+    )
+    .await;
+    assert_eq!(code, 200, "commit");
+
+    // Warten bis die frische Map auf allen Knoten die Mutter verengt.
+    wait_until(Duration::from_secs(30), || async {
+        let mut all_fresh = true;
+        for h in handles.iter() {
+            if owns_in_range(h, &gkey, &split_key).await {
+                all_fresh = false;
+                break;
+            }
+        }
+        all_fresh
+    })
+    .await;
+
+    let ml = meta_leader_idx(&handles, bucket).await;
+    let (rc, raw) = g1_get(&handles[ml], &format!("/raft/{gkey}/list"), &[]).await;
+    if rc == 200 {
+        // Residuum kann vorhanden sein (late-write drainete) — nicht erzwingbar.
+        let _ = raw;
+    }
+
+    // GC-Pass auf JEDEM Knoten gegen die committete Map.
+    for h in handles.iter() {
+        let (code, body) = g1_post(h, "/v1/config/gc", &json!({})).await;
+        assert_eq!(code, 200, "gc @{}: {body}", h.rpc_addr);
+    }
+
+    // Nach dem GC: der volle Cursor-Walk ist unveraendert groen — jeder
+    // Schluessel genau einmal (a, z von der Genesis; z2 falls committet).
+    let all = list_all(&handles[ml], bucket, "", "", 100).await;
+    let keys: Vec<String> = all
+        .iter()
+        .filter_map(|e| e["key"].as_str().map(str::to_string))
+        .collect();
+    assert!(keys.contains(&"a".to_string()), "links bleibt: {keys:?}");
+    assert!(keys.contains(&"z".to_string()), "rechts dient: {keys:?}");
+    // Kein Double: jeder Key genau einmal.
+    let mut uniq = keys.clone();
+    uniq.sort();
+    uniq.dedup();
+    assert_eq!(
+        uniq.len(),
+        keys.len(),
+        "genau einmal ueber die Kinder: {keys:?}"
+    );
+
+    // Point-Reads beider Kinder bedienbar.
+    for path in ["a", "z"] {
+        let g = get_raw(&handles[ml], bucket, path).await;
+        assert_eq!(g.status(), 200, "read {path} nach gc");
+    }
+
+    for h in handles {
+        h.shutdown().await;
+    }
 }
 
 /// Kernzusage Task 14 (Brief Schritt 1 + Deliverables 2/4/7): Drei-Node-

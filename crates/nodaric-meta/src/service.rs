@@ -13,6 +13,7 @@ use std::net::SocketAddr;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use nodaric_config::{ShardMap, ShardWire};
 use nodaric_raftbase::log_store::STATE_TABLE;
@@ -101,6 +102,15 @@ pub struct MetaService {
     /// haengendem Watcher. Nur fuer die Stale-Client-Simulation der Fencing-
     /// Tests; im Normalbetrieb nie gesetzt.
     map_frozen: AtomicBool,
+    /// Task 15 (Orphan-GC): Erstsicht jedes lokal gehosteten Gruppen-
+    /// praefixes, das NICHT in der committeten Map steht. Der GC-Pass sammelt
+    /// eine solche Waise erst, nachdem sie laenger als die Karenzzeit
+    /// (`grace`) beobachtet wurde — ein uebersehener Treiber-Commit in der
+    /// Map-Propagationslaufzeit soll nicht nach 2 s weggepurged werden.
+    orphan_since: tokio::sync::Mutex<BTreeMap<GroupId, Duration>>,
+    /// monotone Uhr-Referenz (T0) fuer die GC-Karenz: `clock()` liefert die
+    /// seit Bau verstrichene Zeitspanne; der GC-Pass traegt sie als `now` ein.
+    clock_origin: std::time::Instant,
 }
 
 /// Konfiguration der Meta-Shard-Gruppen: dieselbe offene Heartbeat-/Wahl-Taktung
@@ -151,6 +161,8 @@ impl MetaService {
             map: RwLock::new(ShardMap::default()),
             split_pending: tokio::sync::Mutex::new(std::collections::BTreeSet::new()),
             map_frozen: AtomicBool::new(false),
+            orphan_since: tokio::sync::Mutex::new(BTreeMap::new()),
+            clock_origin: std::time::Instant::now(),
         }
     }
 
@@ -309,8 +321,146 @@ impl MetaService {
         &self.client
     }
 
+    /// Die geteilte Store-Referenz (Log + SM) dieses Nodes. Fuer den Orphan-GC
+    /// (Task 15), der lokal vorhandene Gruppenpraefixe gegen die committete Map
+    /// prueft und Waisen-Reihen physisch tilgt.
+    pub(crate) fn store(&self) -> &Arc<Store> {
+        &self.store
+    }
+
+    /// Diese Node-Kennung (Replikats-Zugehoerigkeit fuer den GC).
+    pub(crate) fn node(&self) -> NodeId {
+        self.node
+    }
+
+    /// Die Taktuhr seit Dienststart — der GC-Pass traegt sie als `now` ein.
+    pub(crate) fn clock(&self) -> Duration {
+        self.clock_origin.elapsed()
+    }
+
+    /// Produktions-Einstieg des GC-Passes (Node-Runtime, periodisch): nutzt die
+    /// interne Taktuhr und die Standard-Karenz. Der Node-Ruft den Pass mit der
+    /// AUTHORITATIVEN committeten Map (`ConfigRole::local_shard_map`).
+    pub async fn gc_tick(&self, committed: &ShardMap) -> crate::group_gc::GcReport {
+        let now = self.clock();
+        self.gc_pass(committed, crate::group_gc::ORPHAN_GRACE, now)
+            .await
+    }
+
+    /// Test-Seam (Task 15 e2e): die Split-Vormerkung einer Gruppe LOESEN, ohne
+    /// ihre laufende Instanz zu stoppen — stellt den Crash-Punkt dar (Treiber
+    /// tot, `split_pending` RAM-only verloren, rechte Instanz + Registry-Handle
+    /// + Marker bleiben). Nur fuer GC-Tests.
+    #[cfg(test)]
+    pub(crate) async fn forget_split_pending(&self, gid: GroupId) {
+        self.split_pending.lock().await.remove(&gid);
+    }
+
+    /// Orphan-Karenz-Buchhaltung: merkt die Erstsicht von `gid` und meldet
+    /// `true`, sobald die Gruppe laenger als `grace` als Waise (lokal vorhanden,
+    /// nicht in der Map) beobachtet wird. Idempotent; `now` ist die
+    /// Taktuhr des Aufrufers (Test kann die Karenz erzwingen, ohne zu sleepen).
+    pub(crate) async fn orphan_matured(
+        &self,
+        gid: GroupId,
+        grace: Duration,
+        now: Duration,
+    ) -> bool {
+        let mut seen = self.orphan_since.lock().await;
+        let age = match seen.get(&gid) {
+            Some(first) => {
+                let d = now.saturating_sub(*first);
+                if d >= grace {
+                    seen.remove(&gid);
+                    return true;
+                }
+                d
+            }
+            None => {
+                seen.insert(gid, now);
+                Duration::ZERO
+            }
+        };
+        let _ = age;
+        false
+    }
+
+    /// Buchhaltung zuruecksetzen, wenn eine Gruppe wieder legitim in der Map
+    /// steht (kein endloser Waisen-Zaehler).
+    pub(crate) async fn orphan_forget(&self, gid: GroupId) {
+        self.orphan_since.lock().await.remove(&gid);
+    }
+
     pub async fn groups(&self) -> BTreeMap<GroupId, GroupHandle> {
         self.groups.lock().await.clone()
+    }
+
+    /// Ist die Gruppe aktuell split-vorgemerkt (Prepare laeuft, Commit steht
+    /// aus)? Der Orphan-GC (Task 15) nutzt das als Schutz gegen ein rennendes
+    /// Rennen mit dem Treiber.
+    pub(crate) async fn in_split_pending(&self, gid: GroupId) -> bool {
+        self.split_pending.lock().await.contains(&gid)
+    }
+
+    /// Irgendeine Gruppe vorgemerkt? Globaler Freigabe-Guard fuer die
+    /// Learner-Nachlass-GC (kein Learner-Fummeln, waehrend ein Treiber
+    /// unterwegs ist — Ein-Flug-Annahme, Ledger-Regel B).
+    pub(crate) async fn any_split_pending(&self) -> bool {
+        !self.split_pending.lock().await.is_empty()
+    }
+
+    /// Task 15 (Residue-GC, Mutter-Pfad): loescht die Meta-Zeilen EINER
+    /// lebenden Gruppe, deren Schluessel AUHALB ihrer committeten Map-Range
+    /// `[start, end)` liegen — das Rechts-Key-Residuum nach einem Split (SM hat
+    /// keinen Drop-Mechanismus, T13). Höchstens `limit` Loeschungen pro Aufruf
+    /// (gebundene Pass-Laenge). `purge_group` (ganze Gruppe) bleibt fuer die
+    /// Orphan-Seite; das hier ist die Teil-Range-Variante.
+    ///
+    /// Sicherheitsargument (Regel A, Ledger T14): es werden AUSSCHLIESSLICH
+    /// Meta-Zeilen geloescht. In Plan 2 ist eine Meta-Zeile selbstgetragener
+    /// Metadatensatz (kein Objekt-Layer); eine in BEIDEN Kindern geackte
+    /// Schreibung, die hier auf der NICHT-Inhaberseite (der Mutter) verschwindet,
+    /// wird weiterhin vom Inhaber (dem rechten Kind) bedient — Reads routen nach
+    /// der Map. Object-Layer-GC ist ein Plan-3-Thema und haengt an der
+    /// LIVE-MAP-Owner-Shard, nie an einem pro-Gruppen-Scan.
+    pub(crate) async fn purge_out_of_range(
+        &self,
+        gid: GroupId,
+        start: &[u8],
+        end: &[u8],
+        limit: usize,
+    ) -> Result<u64, MetaError> {
+        let (gstart, gend) = group_bounds(gid.0);
+        let range: (Bound<&[u8]>, Bound<&[u8]>) = (
+            Bound::Included(&gstart[..]),
+            gend.as_ref()
+                .map_or(Bound::Unbounded, |e| Bound::Excluded(&e[..])),
+        );
+        let open_end = end.is_empty();
+        let tx = self.store.writer().map_err(storage_err)?;
+        let mut doomed: Vec<Vec<u8>> = Vec::new();
+        {
+            let table = tx.open_table(SM_TABLE).map_err(storage_err)?;
+            for r in table.range::<&[u8]>(range).map_err(storage_err)? {
+                let (k, _) = r.map_err(storage_err)?;
+                let inner = &k.value()[8.min(k.value().len())..];
+                let out = inner < start || (!open_end && inner >= end);
+                if out {
+                    doomed.push(k.value().to_vec());
+                    if doomed.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        {
+            let mut table = tx.open_table(SM_TABLE).map_err(storage_err)?;
+            for k in &doomed {
+                table.remove(&k[..]).map_err(storage_err)?;
+            }
+        }
+        tx.commit().map_err(storage_err)?;
+        Ok(doomed.len() as u64)
     }
 
     /// Lokale Gruppen-Stats (Task 12): Zaehler aus den Marker-Zeilen (Platte,
@@ -363,11 +513,13 @@ impl MetaService {
             .collect();
         for id in stale {
             if let Some(handle) = groups.remove(&id) {
-                // shortcut: die Route bleibt als toter Handle in der Registry
-                // stehen (kein unregister in raftbase); Orphan-Log-Freigabe
-                // ist Task 15 (Gruppen-GC).
+                // Task 15: der Handle wird jetzt auch aus der Registry genommen
+                // (vorher: toter Route-Leak, der in Task 8 geparkt war). Damit
+                // meldet `/raft/{g}/applied` 404, sobald die Gruppe nicht mehr
+                // dient. Orphan-LOG-Zeilen-Freigabe bleibt beim GC (purge_group).
                 handle.sm.gate().resume();
                 let _ = handle.raft.shutdown().await;
+                self.http.unregister(&meta_group_key(id));
                 tracing::info!("meta-Gruppe {id:?} beendet (nicht mehr repliziert)");
             }
         }
@@ -471,6 +623,10 @@ impl MetaService {
         if let Some(handle) = self.groups.lock().await.remove(&gid) {
             handle.sm.gate().resume();
             let _ = handle.raft.shutdown().await;
+            // Task 15: Route aus der Registry nehmen — der in Task 8 geparkte
+            // Leak (toter Handle nach shutdown) ist damit an jeder Halt-Stelle
+            // geschlossen, nicht erst beim physischen Purge.
+            self.http.unregister(&meta_group_key(gid));
             true
         } else {
             false

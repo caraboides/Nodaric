@@ -195,6 +195,7 @@ pub fn leader_router(meta: Arc<MetaService>, config: Arc<ConfigRole>) -> Router 
         .route("/raft/{group_key}/snapshot", get_method(snapshot_h))
         .route("/raft/{group_key}/add-learner", post(add_learner_h))
         .route("/raft/{group_key}/remove-learner", post(remove_learner_h))
+        .route("/raft/{group_key}/change-voters", post(change_voters_h))
         .route("/raft/{group_key}/split-start", post(split_start_h))
         .with_state(meta)
         .merge(
@@ -1075,6 +1076,12 @@ struct LearnerReq {
     addr: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct ChangeVotersReq {
+    /// Die volle neue Voter-Menge (Hex-NodeIds).
+    voters: Vec<nodaric_raftbase::NodeId>,
+}
+
 /// POST `/raft/{group}/quiesce {gated}`: Gate der lokalen SM schliessen
 /// (antwortet mit dem Watermark = local committed BEIM Schliessen) oder
 /// oeffnen. Read- und Stats-Pfade bleiben bedienbar (sm.rs-Gate-Doku).
@@ -1260,6 +1267,51 @@ async fn remove_learner_h(
     {
         Ok(_) => (StatusCode::OK, axum::Json(json!({ "removed": true }))).into_response(),
         Err(e) => err503(format!("remove-learner {gid:?} <- {}: {e}", req.node)),
+    }
+}
+
+/// POST `/raft/{group}/change-voters {voters:[hex-node-id]}`: die volle
+/// Voter-Menge setzen (Member-Replace, Task 15). Am GLEICHEN Knoten wie
+/// `add/remove-learner` (Gruppen-Leader, G1). `retain=false`: der nicht mehr
+/// genannte (tote) Knoten faellt ganz aus der Mitgliedschaft, wird nicht als
+/// Learner zurueckbehalten. openraft committet den Membership-Eintrag gegen die
+/// Live-Mehrheit — der ENTFERNTE Knoten muss dafuer nicht erreichbar sein
+/// (replace.rs Doku, Quelle 0.10.2 `change_membership`).
+async fn change_voters_h(
+    State(meta): State<Arc<MetaService>>,
+    headers: HeaderMap,
+    Path(group_key): Path<String>,
+    axum::Json(req): axum::Json<ChangeVotersReq>,
+) -> Response {
+    if g1_denied(&meta, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(gid) = parse_meta_group_key(&group_key) else {
+        return (
+            StatusCode::NOT_FOUND,
+            format!("unbekannte Raft-Gruppe: {group_key}"),
+        )
+            .into_response();
+    };
+    let Some(handle) = meta.handle(gid).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            format!("meta-gruppe {gid:?} nicht lokal repliziert"),
+        )
+            .into_response();
+    };
+    let voters: std::collections::BTreeSet<_> = req.voters.into_iter().collect();
+    match handle
+        .raft
+        .change_membership(ChangeMembers::ReplaceAllVoters(voters), false)
+        .await
+    {
+        Ok(resp) => (
+            StatusCode::OK,
+            axum::Json(json!({ "ok": true, "index": resp.log_id.index() })),
+        )
+            .into_response(),
+        Err(e) => err503(format!("change-voters {gid:?}: {e}")),
     }
 }
 

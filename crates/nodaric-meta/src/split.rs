@@ -934,8 +934,9 @@ async fn rollback(
 }
 
 /// Fuehrende Adresse der Gruppe: Stats-Sweep ueber die Replika-Adressen,
-/// Muster aus T12 (`is_leader == true` am antwortenden Knoten).
-async fn find_leader(
+/// Muster aus T12 (`is_leader == true` am antwortenden Knoten). Auch fuer den
+/// Member-Replace-Treiber (Task 15) genutzt — daher crate-sichtbar.
+pub(crate) async fn find_leader(
     meta: &MetaService,
     gid: GroupId,
     addrs: &[String],
@@ -974,7 +975,7 @@ async fn find_leader(
 
 /// Applied-Zeiger einer Gruppe an einer Adresse (`/raft/{key}/applied`, G1);
 /// Unerreichbarkeit zaehlt als 0 — die Warteschlaufen laufen gegen die Frist.
-async fn applied_of(client: &reqwest::Client, addr: &str, group_key: &str) -> u64 {
+pub(crate) async fn applied_of(client: &reqwest::Client, addr: &str, group_key: &str) -> u64 {
     let Ok(res) = client
         .get(format!("http://{addr}/raft/{group_key}/applied"))
         .timeout(REQ_TIMEOUT)
