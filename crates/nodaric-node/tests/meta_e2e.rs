@@ -73,6 +73,57 @@ async fn boot_3() -> (tempfile::TempDir, Vec<NodeHandle>) {
     (dir, handles)
 }
 
+// ---------------------------------------------------------------------------
+// Task 13-Helfer: Split-Prepare ueber die node-interne Seam (G1), dazu
+// Basis-Checks an Config-Map und Meta-Gruppe.
+// ---------------------------------------------------------------------------
+
+fn b64(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::prelude::BASE64_STANDARD.encode(bytes)
+}
+
+async fn config_leader_idx(handles: &[NodeHandle]) -> usize {
+    for (i, h) in handles.iter().enumerate() {
+        let s = status(h).await;
+        let me = h.node_id.to_string();
+        if s["config_leader"] == json!(me) {
+            return i;
+        }
+    }
+    panic!("kein config-leader bekannt");
+}
+
+/// POST auf der G1-Pflicht-Route (Raft-Secret-Header wie die /raft/*-Flaeche).
+async fn g1_post(h: &NodeHandle, path: &str, body: &Value) -> (u16, Value) {
+    let res = reqwest::Client::new()
+        .post(url(h, path))
+        .header("x-nodar-raft", support::SECRET)
+        .json(body)
+        .send()
+        .await
+        .expect("node antwortet");
+    let code = res.status().as_u16();
+    let text = res.text().await.unwrap_or_default();
+    let json = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({"raw": text}));
+    (code, json)
+}
+
+/// G1-GET auf einer /raft-Route (applied, list ...).
+async fn g1_get(h: &NodeHandle, path: &str, query: &[(&str, String)]) -> (u16, Value) {
+    let mut req = reqwest::Client::new()
+        .get(url(h, path))
+        .header("x-nodar-raft", support::SECRET);
+    if !query.is_empty() {
+        req = req.query(query);
+    }
+    let res = req.send().await.expect("node antwortet");
+    let code = res.status().as_u16();
+    let text = res.text().await.unwrap_or_default();
+    let json = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({"raw": text}));
+    (code, json)
+}
+
 /// Drei [raft]-Nodes mit einem Shard ueber den ganzen Keyspace auf allen
 /// dreien — bereit fuer Meta-API. Der Shard wird hier weiterhin von Hand
 /// gesettet (deterministische Basis fuer die T9/T10-Tests); der automatische
@@ -819,6 +870,264 @@ async fn planner_legt_init_shard_ohne_seed() {
         );
     }
 
+    for h in handles {
+        h.shutdown().await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Task 13 e2e: Split-Protokoll TEIL A (Quiesce + Learner + Snapshot) ueber die
+// node-interne Seam POST /v1/config/split-prepare (G1-Pflicht, Admin-Flaeche
+// folgt mit S3). Teil B (Map-Commit + Fencing) ist Task 14.
+// ---------------------------------------------------------------------------
+
+/// Abort-Pfad: die rechte Replika-Gemeinschaft enthaelt einen Knoten ohne
+/// Adresse im Register (ghost) — der Ship bracht NACH dem Quiesce ab.
+/// Zugusagen: Mutter schreibt danach wieder (Quiesce rueckgaengig), die
+/// Config-Map bleibt unveraendert, die rechte Gruppe dient nicht (nicht in
+/// der Map; ihre /raft-Route darf als Leichnam existieren — T15-GC).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn split_prepare_and_abort() {
+    let (_dir, handles) = cluster_with_shard().await;
+    let _ = put_ok(&handles[0], "k", "a1", "alt").await;
+    let _ = put_ok(&handles[0], "k", "b1", "alt").await;
+
+    let li = config_leader_idx(&handles).await;
+    let gid = group_id_for_range(b"");
+
+    // Ein viertes Mitglied mit toter Adresse (kein Listener auf dem Port) —
+    // es ist NICHT Mutter-Replika, also passiert das Quiesce ueber die
+    // lebenden laddrs; der Ship bricht erst bei seinem split-start ab,
+    // nachdem die Gruppen auf A und B bereits stehen — der Abort muss also
+    // gestartete rechte Gruppen zuruecknehmen (Route split-drop).
+    let dead = support::reserve_port();
+    let ghost = RaftNodeId([0xfe; 16]);
+    let join_res = handles[li]
+        .config_role()
+        .unwrap()
+        .execute(ConfigCmd::Join(nodaric_config::PeerWire {
+            node_id: ghost.to_string(),
+            public_key: "k".into(),
+            addr: dead.to_string(),
+            metadata_weight: 1,
+            data_weight: 0,
+            generation: 1,
+        }))
+        .await;
+    assert!(
+        matches!(&join_res, Ok(r) if r.ok),
+        "ghost-join: {join_res:?}"
+    );
+
+    let replicas_r: Vec<String> = vec![
+        RaftNodeId::from(&handles[0].node_id).to_string(),
+        RaftNodeId::from(&handles[1].node_id).to_string(),
+        ghost.to_string(),
+    ];
+    let (code, body) = g1_post(
+        &handles[li],
+        "/v1/config/split-prepare",
+        &json!({
+            "group": gid.0,
+            "split_key_b64": b64(b"k\x00m"),
+            "replicas_r": replicas_r,
+        }),
+    )
+    .await;
+    assert_eq!(
+        code, 500,
+        "ship bricht nach quiesce ab -> abort mit grund: {body}"
+    );
+    assert!(
+        body["error"].as_str().unwrap_or("").contains("install"),
+        "grund nennt die fehlgeschlagene stufe: {body}"
+    );
+
+    // Mutter schreibt wieder — der Abort hat das Gate geoeffnet.
+    let v = put_ok(&handles[li], "k", "nachabort", "neu").await;
+    let version = v["version"].as_u64().expect("version im ack");
+    let gkey = meta_group_key(gid);
+    for h in handles.iter() {
+        assert!(
+            applied_at(h, &gkey).await >= version,
+            "node {}: writes fließen nach abort wieder bis an alle replikate",
+            h.rpc_addr
+        );
+    }
+
+    // Config-Map unveraendert: ein Shard, Range unangetastet, keine rechte ID.
+    let map = handles[li].config_role().unwrap().local_shard_map().await;
+    assert_eq!(map.shards.len(), 1, "kein Split-COMMIT in teil A");
+    let mother = &map.shards[&gid];
+    assert!(
+        mother.end.is_empty() && mother.epoch == 1,
+        "range unveraendert"
+    );
+    assert!(!map.shards.contains_key(&group_id_for_range(b"k\x00m")));
+    assert_eq!(status(&handles[li]).await["shards"], json!(1));
+
+    for h in handles {
+        h.shutdown().await;
+    }
+}
+
+/// Erfolgs-Pfad: prepare liefert den Plan und die Mutter bleibt QUIESCED
+/// (T14 committet und oeffnet). Reads laufen weiter, PUTs haengen <= Ack-
+/// Frist und 503en mit Idempotenzhinweis; die rechte Gruppe traegt exakt
+/// die Zeilen >= split_key ab dem stabilen applied-Punkt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn split_prepare_success_quiesced_writes_hang_then_read_works() {
+    let (_dir, handles) = cluster_with_shard().await;
+    for path in ["a1", "a2", "b1", "n1", "z9"] {
+        let _ = put_ok(&handles[0], "k", path, "s").await;
+    }
+    let gid = group_id_for_range(b"");
+    let gkey = meta_group_key(gid);
+    let right_gid = group_id_for_range(b"k\x00m");
+    let rkey = meta_group_key(right_gid);
+    let pre_applied = applied_at(&handles[0], &gkey).await;
+
+    let li = config_leader_idx(&handles).await;
+    let replicas_r: Vec<String> = handles
+        .iter()
+        .map(|h| RaftNodeId::from(&h.node_id).to_string())
+        .collect();
+    let t0 = std::time::Instant::now();
+    let (code, plan) = g1_post(
+        &handles[li],
+        "/v1/config/split-prepare",
+        &json!({
+            "group": gid.0,
+            "split_key_b64": b64(b"k\x00m"),
+            "replicas_r": replicas_r,
+        }),
+    )
+    .await;
+    assert_eq!(
+        code,
+        200,
+        "prepare gelingt: {plan} — took {:?}",
+        t0.elapsed()
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(10),
+        "prepare ist kein Dauerlauf"
+    );
+
+    // Plan-Formen (T6-Halbzeit): links = Mutter-ID mit end=split_key,
+    // rechts = neue ID aus der Grenze, beide epoch+1, rechtes Ende offen.
+    assert_eq!(plan["left"]["id"], json!(gid.0));
+    assert_eq!(plan["left"]["end"], json!([b'k' as u8, 0u8, b'm' as u8]));
+    assert_eq!(plan["left"]["epoch"], json!(2));
+    assert_eq!(plan["right"]["id"], json!(right_gid.0));
+    assert_eq!(plan["right"]["start"], json!([b'k' as u8, 0u8, b'm' as u8]));
+    assert_eq!(plan["right"]["end"], json!([]));
+    assert_eq!(plan["right"]["epoch"], json!(2));
+    let stable = plan["stable_applied"].as_u64().expect("stabil-zeugnis");
+    assert!(stable >= pre_applied, "impfpunkt >= letzter ack-write");
+
+    // Reads gehen weiter — auch auf der Mutter fuer Rechte-Key-Zugriffe
+    // (solange die Map die Mutter noch als Owner nennt, dient sie Superset).
+    let g = get_raw(&handles[li], "k", "a1").await;
+    assert_eq!(g.status(), 200, "GET auf quiesceder Mutter");
+    let g2 = get_raw(&handles[li], "k", "z9").await;
+    assert_eq!(
+        g2.status(),
+        200,
+        "rechter key bleibt bis zum commit hier lesbar"
+    );
+
+    // PUT haengt <= Ack-Frist (2 s) und 503t mit Idempotenzhinweis.
+    let t = std::time::Instant::now();
+    let r = put_raw(
+        &handles[li],
+        &json!({"bucket": "k", "path": "late", "size": 1}),
+        false,
+    )
+    .await;
+    assert_eq!(r.status(), 503, "write haengt am gate und 503t");
+    assert!(
+        t.elapsed() < Duration::from_secs(3),
+        "stall bleibt <= ack-frist"
+    );
+    let text = r.text().await.unwrap_or_default();
+    assert!(
+        text.contains("retry"),
+        "503 traegt den idempotenz-hinweis: {text}"
+    );
+
+    // Der applied-Zeiger der Mutter bleibt stehen (Eintrag parkt am Gate).
+    let a1 = applied_at(&handles[li], &gkey).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        applied_at(&handles[li], &gkey).await,
+        a1,
+        "gate haelt den zeiger"
+    );
+
+    // Rechte Gruppe auf allen drei Nodes: applied >= stabiler Punkt.
+    for h in handles.iter() {
+        wait_until(Duration::from_secs(10), || async {
+            applied_at(h, &rkey).await >= stable
+        })
+        .await;
+    }
+
+    // Rechte Zeilen == keys >= split_key: direkter G1-List auf der rechten
+    // Gruppe (sie steht bewusst NOCH NICHT in der Config-Map — die oeffentliche
+    // /v1/meta/list wuerde sie nie anfassen). Pollen bis die Gruppe waehlt.
+    let mut entries: Option<Vec<String>> = None;
+    let mut last = (0u16, String::new());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while entries.is_none() && tokio::time::Instant::now() < deadline {
+        for h in handles.iter() {
+            let (code, body) = g1_get(
+                h,
+                &format!("/raft/{rkey}/list"),
+                &[
+                    ("prefix", "k\u{0}".to_string()),
+                    ("limit", "10".to_string()),
+                ],
+            )
+            .await;
+            last = (code, body.to_string());
+            if code == 200 {
+                let keys: Vec<String> = body["entries"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|e| e["key"].as_str().unwrap_or("").to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                entries = Some(keys);
+                break;
+            }
+        }
+        if entries.is_none() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    assert_eq!(
+        entries.unwrap_or_else(|| panic!(
+            "rechte gruppe waehlt und listet — letzte antwort: {:?}",
+            last
+        )),
+        vec!["k\u{0}n1".to_string(), "k\u{0}z9".to_string()],
+        "nur keys >= split_key wandern in die rechte gruppe"
+    );
+
+    // Map unveraendert (Teil B committet), Mutter dient Reads weiter.
+    assert_eq!(status(&handles[li]).await["shards"], json!(1));
+
+    // Cleanup: Gate wieder oeffnen (T14 wirde committen; hier nur Shutdown-
+    // Pflege), damit der Shutdown die geparkten Batches nicht blockiert.
+    let _ = g1_post(
+        &handles[li],
+        &format!("/raft/{gkey}/quiesce"),
+        &json!({"gated": false}),
+    )
+    .await;
     for h in handles {
         h.shutdown().await;
     }

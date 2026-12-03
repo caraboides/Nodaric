@@ -9,18 +9,21 @@ use std::time::Instant;
 
 use axum::extract::connect_info::ConnectInfo;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
+use base64::prelude::BASE64_STANDARD;
+use base64::Engine as _;
 use nodaric_config::{PeerWire, ShardMap};
 use nodaric_core::config::NodeConfig;
 use nodaric_core::join::JoinToken;
 use nodaric_membership::failure::PeerState;
 use nodaric_membership::view::{PeerEntry, ShuffleRequest, ShuffleResponse};
-use nodaric_raftbase::{raft_router, RaftHttpState};
+use nodaric_meta::{SplitDriver, SplitPlan};
+use nodaric_raftbase::{raft_router, GroupId, NodeId as RaftNodeId, RaftHttpState};
 
 use crate::composition::{SharedView, ViewStore};
 
@@ -181,6 +184,7 @@ pub fn rpc_app(state: Arc<AppState>) -> Router {
             .merge(
                 Router::new()
                     .route("/v1/config/join", post(config_join))
+                    .route("/v1/config/split-prepare", post(split_prepare))
                     .with_state(state),
             ),
     }
@@ -349,6 +353,115 @@ async fn config_join(
         Ok(true) => StatusCode::OK.into_response(),
         _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
+}
+
+/// Request für `/v1/config/split-prepare` (Task 13): GroupId der Mutter,
+/// split_key base64, optionale rechte Replikate (Hex-NodeIds; leer = wie
+/// Mutter).
+#[derive(Debug, Deserialize)]
+pub struct SplitPrepareRequest {
+    pub group: u64,
+    pub split_key_b64: String,
+    #[serde(default)]
+    pub replicas_r: Vec<String>,
+}
+
+/// Test-/Admin-Seam für Split TEIL A (Task 13): fährt den `SplitDriver`
+/// gegen die laufenden Gruppen und liefert den fertigen Plan als JSON —
+/// OHNE ihn zu committen (Commit + Unquiesce ist Task 14). Jeder Fehlschlag
+/// (Timeout, unerreichbares Replika) läuft im Driver in den Abort und kommt
+/// als 500 mit Grund zurück; die Mutter bedient danach wieder Schreibungen.
+///
+/// Zugangsform bewusst G1 (Raft-Secret-Header) statt Admin-Token: der Seam
+/// ist intern (Cluster-Mitglied nur) und wird auf S3/Admin-Ebene (Plan 3)
+/// nach oben gereicht — dokumentierte Zwischenlösung, kein öffentlicher
+/// Endpunkt. Ausgeführt nur auf dem Config-Leader (Watcher-Sicht ≤ 2 s,
+/// Leader-Wechsel -> 503 wie beim Join-Pfad).
+async fn split_prepare(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SplitPrepareRequest>,
+) -> impl IntoResponse {
+    let Some(view) = &state.raft else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    // G1-Pflicht wie die /raft-Routes: nur Clustermitglieder mit Secret.
+    let given = headers
+        .get(nodaric_raftbase::http::RAFT_AUTH_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !view.http.verify_secret(given) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    // Seam auf dem Config-Leader (Driver-Entwurf: Teil A läuft dort).
+    let is_leader = {
+        let g = view.state.read().expect("RaftView lock");
+        g.leader == Some(state.self_entry.node_id)
+    };
+    if !is_leader {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": "not config leader"})),
+        )
+            .into_response();
+    }
+    let split_key = match BASE64_STANDARD.decode(&req.split_key_b64) {
+        Ok(k) => k,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": format!("split_key_b64: {e}")})),
+            )
+                .into_response()
+        }
+    };
+    let old = GroupId(req.group);
+    let Some(shard) = view.meta.shard(old) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": format!("shard {} fehlt in der map", old.0)})),
+        )
+            .into_response();
+    };
+    let replicas_r: Option<[RaftNodeId; 3]> = if req.replicas_r.len() == 3 {
+        match req
+            .replicas_r
+            .iter()
+            .map(|s| s.parse::<RaftNodeId>())
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(v) => Some([v[0], v[1], v[2]]),
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": format!("replicas_r: {e}")})),
+                )
+                    .into_response()
+            }
+        }
+    } else if req.replicas_r.is_empty() {
+        None
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "replicas_r braucht genau 3 Node-Ids (hex)"})),
+        )
+            .into_response();
+    };
+    let replicas_r = replicas_r.unwrap_or(shard.replicas);
+    let plan: SplitPlan =
+        match SplitDriver::start(&view.meta, old, split_key, shard.replicas, replicas_r).await {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("split-prepare abgebrochen: {e}");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"error": e.to_string()})),
+                )
+                    .into_response();
+            }
+        };
+    (StatusCode::OK, Json(serde_json::json!(plan))).into_response()
 }
 
 async fn shuffle(

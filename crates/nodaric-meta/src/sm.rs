@@ -16,6 +16,7 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use futures::stream::TryStreamExt;
+use futures::StreamExt;
 use nodaric_raftbase::{GroupId, NodeId, NodeInfo, SnapshotBytes};
 use nodaric_store::{group_bounds, group_key, Store, SM_TABLE};
 use openraft::entry::RaftEntry;
@@ -135,6 +136,52 @@ pub struct MetaStateMachine {
     store: Arc<Store>,
     group: GroupId,
     inner: Arc<tokio::sync::Mutex<SmInner>>,
+    /// Quiesce-Gate (Task 13, Split Teil A).
+    gate: QuiesceGate,
+}
+
+/// Quiesce-Gate einer Gruppe (Task 13): `Some(w)` parkt am Apply-Kopf jeden
+/// Batch, dessen ERSTER Eintrag ueber `w` liegt — Batches, die schon laufen
+/// oder bei `<= w` starten, laufen ganz durch (straddle: der applied-Zeiger
+/// darf ueber den Watermark hinausschießen; die rechte Gruppe wird spaeter
+/// aus dem Snapshot am stabilen applied-Punkt geimpft, nicht aus der
+/// Watermark-Zahl). `None` = offen. Das Parken geschieht OHNE inneres Mutex
+/// und OHNE Writer-Tx, deshalb laufen Reads (`get`/`list`), Stats und
+/// Snapshot-Bau waehrend des Quiesce weiter. Geteilte Klemme: der Clone der
+/// SM (und damit die Route auf jedem Knoten, der die Gruppe hostet) schaltet
+/// dasselbe Gate — Quiesce muss auf ALLEN Replikaten gesetzt werden, damit
+/// bei Fuehrungswechsel im Fenster kein ungegatester Nachfolger acken kann.
+#[derive(Clone)]
+pub struct QuiesceGate {
+    tx: Arc<tokio::sync::watch::Sender<Option<u64>>>,
+}
+
+impl Default for QuiesceGate {
+    fn default() -> Self {
+        Self {
+            tx: Arc::new(tokio::sync::watch::channel(None).0),
+        }
+    }
+}
+
+impl QuiesceGate {
+    /// Gate schliessen: neue Batches mit Start > `watermark` parken.
+    pub fn quiesce(&self, watermark: u64) {
+        self.tx.send_replace(Some(watermark));
+    }
+
+    /// Gate oeffnen: geparkte Batches laufen in Order ab.
+    pub fn resume(&self) {
+        self.tx.send_replace(None);
+    }
+
+    pub fn is_gated(&self) -> bool {
+        self.tx.borrow().is_some()
+    }
+
+    fn subscribe(&self) -> tokio::sync::watch::Receiver<Option<u64>> {
+        self.tx.subscribe()
+    }
 }
 
 pub type SnapshotData = SnapshotBytes;
@@ -201,7 +248,13 @@ impl MetaStateMachine {
             store,
             group,
             inner: Arc::new(tokio::sync::Mutex::new(inner)),
+            gate: QuiesceGate::default(),
         })
+    }
+
+    /// Das Quiesce-Gate dieser Gruppe (Task 13): teilen alle Klone dieser SM.
+    pub fn gate(&self) -> QuiesceGate {
+        self.gate.clone()
     }
 
     /// Punkt-Lesehilfe (Task 9): aktueller Wert + Version eines Schlüssels.
@@ -351,6 +404,56 @@ impl MetaStateMachine {
     pub fn counters(&self) -> Result<SmCounters, io::Error> {
         read_counters(&self.store, self.group)
     }
+
+    /// Snapshot des aktuellen persistierten Stands als (Meta, Datenbytes).
+    /// Task 13: angebbar am SM-Klon DIREKT (Split-Snapshot-Route), weil der
+    /// Apply-Worker waehrend des Quiesce geparkt ist und der
+    /// `with_state_machine`-Kanal dahinter haengt. Holt sich das innere Mutex
+    /// kurz — der parked `apply` haelt es nicht.
+    pub async fn snapshot_now(
+        &self,
+    ) -> Result<(SnapshotMetaOf<MetaTypeConfig>, Vec<u8>), io::Error> {
+        let mut inner = self.inner.lock().await;
+        // Datenstand = zuletzt committeter (und fsyncter) Apply-Durchlauf.
+        let rx = self.store.reader().map_err(io_err)?;
+        let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        if let Some(table) = read_table(&rx, SM_TABLE)? {
+            let (start, end) = group_bounds(self.group.0);
+            let mut iter = table
+                .range::<&[u8]>(group_bounds_ref(&start, &end))
+                .map_err(io_err)?;
+            while let Some((k, v)) = iter.next().transpose().map_err(io_err)? {
+                rows.push((k.value()[8..].to_vec(), v.value().to_vec()));
+            }
+        }
+        drop(rx);
+        let last_applied = inner
+            .last_applied
+            .as_ref()
+            .map(|id| id.index())
+            .unwrap_or(0);
+        let data = encode_snapshot(&rows, last_applied, inner.counters.writes_total)?;
+        let meta = SnapshotMetaOf::<MetaTypeConfig> {
+            last_log_id: inner.last_applied,
+            last_membership: inner.last_membership.clone(),
+        };
+        inner.snapshot = Some((meta.clone(), data.clone()));
+        Ok((meta, data))
+    }
+
+    /// Split-Filter (Task 13, Spec §5): Mutter-Snapshot streng parsen (T7-
+    /// Regel — defekt => `InvalidData`, nie ein halbes Bild), Zeilen
+    /// `>= split_key` behalten, Format unveraendert (gleiche Trailler) neu
+    /// kodieren. Reine Funktion ohne Zustandsaenderung; die Atomaritaet des
+    /// Installs traegt der gestrenge Parse-vor-Schreib in `install_snapshot`.
+    pub fn filter_snapshot(data: &[u8], split_key: &[u8]) -> Result<Vec<u8>, io::Error> {
+        let (rows, trailer_applied, writes_total) = parse_snapshot(data)?;
+        let kept: Vec<(Vec<u8>, Vec<u8>)> = rows
+            .into_iter()
+            .filter(|(key, _)| key.as_slice() >= split_key)
+            .collect();
+        encode_snapshot(&kept, trailer_applied, writes_total)
+    }
 }
 
 /// Die Marker-Zeile einer Gruppe lesen (None = nie angewandt).
@@ -417,8 +520,8 @@ fn encode_snapshot(
 /// Strenger Parser: jeder Strukturen-Fehler (abgeschnitten, muell, Anhang) wird
 /// `InvalidData`, BEOR das Ziel angefasst wird. Die Trailler-Last-Applied wird
 /// gelesen (Format), der maßgebliche Zeiger kommt aus der Snapshot-Metazeile.
-/// Rueckgabe: (Zeilen, writes_total aus dem Trailler).
-fn parse_snapshot(data: &[u8]) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, u64), io::Error> {
+/// Rueckgabe: (Zeilen, Trailler-Last-Applied, writes_total aus dem Trailler).
+fn parse_snapshot(data: &[u8]) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, u64, u64), io::Error> {
     let mut cur = SnapshotCursor::new(data);
     let count = cur.u64()?;
     let mut rows = Vec::new();
@@ -427,12 +530,12 @@ fn parse_snapshot(data: &[u8]) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, u64), io::Err
         let value = cur.bytes_u32()?;
         rows.push((key, value));
     }
-    let _trailer = cur.u64()?;
+    let trailer_applied = cur.u64()?;
     let writes_total = cur.u64()?;
     if !cur.done() {
         return Err(invalid_data("Snapshot: Anhang nach Trailler"));
     }
-    Ok((rows, writes_total))
+    Ok((rows, trailer_applied, writes_total))
 }
 
 struct SnapshotCursor<'a> {
@@ -482,31 +585,7 @@ impl RaftSnapshotBuilder<MetaTypeConfig> for MetaStateMachine {
     async fn build_snapshot(
         &mut self,
     ) -> Result<SnapshotOf<MetaTypeConfig, SnapshotData>, io::Error> {
-        let mut inner = self.inner.lock().await;
-        // Datenstand = zuletzt committeter (und fsyncter) Apply-Durchlauf.
-        let rx = self.store.reader().map_err(io_err)?;
-        let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        if let Some(table) = read_table(&rx, SM_TABLE)? {
-            let (start, end) = group_bounds(self.group.0);
-            let mut iter = table
-                .range::<&[u8]>(group_bounds_ref(&start, &end))
-                .map_err(io_err)?;
-            while let Some((k, v)) = iter.next().transpose().map_err(io_err)? {
-                rows.push((k.value()[8..].to_vec(), v.value().to_vec()));
-            }
-        }
-        drop(rx);
-        let last_applied = inner
-            .last_applied
-            .as_ref()
-            .map(|id| id.index())
-            .unwrap_or(0);
-        let data = encode_snapshot(&rows, last_applied, inner.counters.writes_total)?;
-        let meta = SnapshotMetaOf::<MetaTypeConfig> {
-            last_log_id: inner.last_applied,
-            last_membership: inner.last_membership.clone(),
-        };
-        inner.snapshot = Some((meta.clone(), data.clone()));
+        let (meta, data) = self.snapshot_now().await?;
         Ok(SnapshotOf::<MetaTypeConfig, SnapshotData> {
             meta,
             snapshot: SnapshotBytes::new(data),
@@ -537,6 +616,36 @@ impl RaftStateMachine<MetaTypeConfig> for MetaStateMachine {
             + Unpin
             + OptionalSend,
     {
+        // Quiesce-Gate VOR Mutex und Writer-Tx (Task 13): der erste Eintrag
+        // entscheidet. Batches mit Start <= Watermark laufen ganz durch
+        // (straddle — applied darf ueber den Watermark schießen; geimpft wird
+        // die rechte Gruppe aus dem Snapshot am stabilen Punkt, nicht aus der
+        // Watermark-Zahl). Batches mit Start > Watermark parken hier, bis das
+        // Gate sich oeffnet: ohne Mutex, ohne Tx — Reads, Stats und
+        // Snapshot-Bau bleiben moeglich, und der Worker haelt die Entries im
+        // Aufruf (nichts geht verloren, der Nachlauf bleibt in Order, weil
+        // openraft die Apply-Kommandos sequenziell speist).
+        let mut rx = self.gate.subscribe();
+        let mut head: Vec<EntryResponder<MetaTypeConfig>> = Vec::new();
+        loop {
+            let Some(watermark) = *rx.borrow_and_update() else {
+                break; // offen
+            };
+            if head.is_empty() {
+                match entries.try_next().await? {
+                    None => break, // leerer Batch: nichts zu tun
+                    Some(pair) => head.push(pair),
+                }
+            }
+            if head[0].0.log_id().index() <= watermark {
+                break; // straddle- oder unterhalb: Batch laeuft komplett
+            }
+            if rx.changed().await.is_err() {
+                break; // Absender gefallen: nicht fuer immer blockieren
+            }
+        }
+        let batch = futures::stream::iter(head.into_iter().map(Ok)).chain(entries);
+        let mut entries = Box::pin(batch);
         let mut inner = self.inner.lock().await;
         // Ein Tx pro Batch: alle Zeilen-Änderungen + Marker, fsync vor Antwort.
         let mut tx = self.store.writer().map_err(io_err)?;
@@ -579,7 +688,7 @@ impl RaftStateMachine<MetaTypeConfig> for MetaStateMachine {
         let data = snapshot.into_inner();
         // Streng parsen, BEV etwas geschrieben wird: defekter Snapshot = Fehler,
         // der bestehende Zustand bleibt unangetastet.
-        let (rows, writes_total) = parse_snapshot(&data)?;
+        let (rows, _trailer_applied, writes_total) = parse_snapshot(&data)?;
         // Task 12: size_bytes am Install aus den Zeilen nachgerechnet — exakt,
         // auch nach Log-Purge (keine Replay-Quelle). writes_total kommt aus dem
         // Trailler (Stand des Build-Knotens; identische Entries, also korrekt).
@@ -1077,6 +1186,183 @@ mod tests {
             Some(&log_id(1, 1)),
             "Marker der Gruppe 1 von Gruppe-2-Anwendung unberuehrt"
         );
+    }
+
+    /// Task 13: das Quiesce-Gate parkt Batches, deren erster Eintrag über dem
+    /// Watermark liegt, am Apply-Kopf — OHNE inneres Mutex oder Writer-Tx zu
+    /// halten (Reads, Stats und Snapshot-Bau laufen weiter) — und lässt sie nach
+    /// Release in Order durch (kein Verlust, kein Duplikat: der Worker speist
+    /// sequenziell, die geparkten Entries leben im Aufruf selbst). Ein straddle-
+    ///nder Batch (Start <= Watermark) läuft ganz durch: der applied-Zeiger darf
+    /// über den Watermark hinausschießen — die rechte Gruppe wird aus dem
+    /// Snapshot am STA BILEN applied-Punkt geimpft, nicht aus der Watermark-Zahl.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quiesce_gate_parks_batches_and_drains_in_order() {
+        let dir = TempDir::new().unwrap();
+        let store = test_store(&dir);
+        let mut sm = MetaStateMachine::open(store.clone(), GroupId(7)).unwrap();
+        let gate = sm.gate();
+
+        // Gate zu (Watermark 0): der Batch [1,2] parkt am Kopf.
+        gate.quiesce(0);
+        let mut parked = sm.clone();
+        let h = tokio::spawn(async move {
+            apply_batch(
+                &mut parked,
+                1,
+                &[(1, put(b"a", b"1")), (2, put(b"b", b"2"))],
+            )
+            .await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert_eq!(sm.applied_state().await.unwrap().0, None, "batch parkt");
+        assert_eq!(sm.get(b"a").unwrap(), None, "kein halber Apply");
+        assert!(!h.is_finished(), "apply bleibt geparkt");
+        // Reads und Snapshot-Bau funktionieren waehrend des Parks (kein Lock).
+        assert_eq!(sm.list(b"", None, 10).unwrap().len(), 0);
+        let mut snapper = sm.clone();
+        snapper
+            .build_snapshot()
+            .await
+            .expect("snapshot-bau haengt nicht am gate");
+
+        // Release: der geparkte Batch laeuft in Order durch.
+        gate.resume();
+        tokio::time::timeout(std::time::Duration::from_secs(5), h)
+            .await
+            .expect("release weckt den Worker")
+            .expect("apply-task ohne Panic");
+        assert_eq!(
+            sm.applied_state().await.unwrap().0.as_ref(),
+            Some(&log_id(1, 2)),
+            "drain in order"
+        );
+        assert_eq!(sm.get(b"a").unwrap().map(|v| v.version), Some(1));
+        assert_eq!(sm.get(b"b").unwrap().map(|v| v.version), Some(2));
+
+        // Straddle: Gate bei Watermark 3 — der Batch [3,4] startet <= 3 und
+        // laeuft komplett (applied schoesst auf 4 ueber den Watermark hinaus).
+        gate.quiesce(3);
+        apply_batch(&mut sm, 1, &[(3, put(b"c", b"3")), (4, put(b"d", b"4"))]).await;
+        assert_eq!(
+            sm.applied_state().await.unwrap().0.as_ref(),
+            Some(&log_id(1, 4)),
+            "overshoot ist erlaubt und dokumentiert"
+        );
+
+        // Naechster Batch [5] startet > 3 -> parkt erneut; Release drained.
+        let mut parked2 = sm.clone();
+        let h2 = tokio::spawn(async move {
+            apply_batch(&mut parked2, 1, &[(5, put(b"e", b"5"))]).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert_eq!(sm.get(b"e").unwrap(), None, "ueber dem watermark parkt");
+        gate.resume();
+        tokio::time::timeout(std::time::Duration::from_secs(5), h2)
+            .await
+            .expect("release")
+            .expect("kein Panic");
+        assert_eq!(sm.get(b"e").unwrap().map(|v| v.version), Some(5));
+
+        // Kein Verlust, kein Duplikat: genau a..e je einmal, Version = Log-Index.
+        let got: Vec<(Vec<u8>, u64)> = sm
+            .list(b"", None, 100)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.key, e.version))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (b"a".to_vec(), 1),
+                (b"b".to_vec(), 2),
+                (b"c".to_vec(), 3),
+                (b"d".to_vec(), 4),
+                (b"e".to_vec(), 5),
+            ]
+        );
+    }
+
+    /// Task 13: der Split-Filter auf dem Mutter-Snapshot — Zeilen >= split_key
+    /// bleiben, der Trailler (last_applied, writes_total) ueberlebt unveraendert;
+    /// defekter Input wird streng abgelehnt (T7-Regel). Der Install des gefilterten
+    /// Bildes ersetzt die Zielzeilen atomar: ein abgelehnter Install laesst den
+    /// Zustand unangetastet.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn split_filter_keeps_right_range_and_rejects_garbage() {
+        let dir = TempDir::new().unwrap();
+        let store = test_store(&dir);
+        let mut mother = MetaStateMachine::open(store.clone(), GroupId(40)).unwrap();
+        apply_batch(
+            &mut mother,
+            3,
+            &[
+                (10, put(b"k\x00a", b"1")),
+                (11, put(b"k\x00b", b"2")),
+                (12, put(b"k\x00m", b"3")),
+                (13, put(b"k\x00z", b"4")),
+            ],
+        )
+        .await;
+        let built = mother.build_snapshot().await.unwrap();
+        let snap = built.snapshot.clone().into_inner();
+
+        let kept = MetaStateMachine::filter_snapshot(&snap, b"k\x00m").unwrap();
+        let (rows, trailer_applied, writes) = parse_snapshot(&kept).unwrap();
+        assert_eq!(
+            rows.iter().map(|(k, _)| k.as_slice()).collect::<Vec<_>>(),
+            vec![&b"k\x00m"[..], b"k\x00z"],
+            "nur Zeilen >= split_key"
+        );
+        assert_eq!(
+            (trailer_applied, writes),
+            (13, 4),
+            "trailler bleibt beim filtern stehen"
+        );
+
+        // Grenzen: Schluessel unter allen Zeilen = volle Kopie, ueber allen = leer.
+        let all = MetaStateMachine::filter_snapshot(&snap, b"").unwrap();
+        assert_eq!(parse_snapshot(&all).unwrap().0.len(), 4);
+        let none = MetaStateMachine::filter_snapshot(&snap, b"k\xff").unwrap();
+        assert!(parse_snapshot(&none).unwrap().0.is_empty());
+
+        // Defekter Input -> InvalidData, nie ein halbes Bild.
+        let mut broken = snap.clone();
+        broken.pop();
+        let err = MetaStateMachine::filter_snapshot(&broken, b"k\x00m").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Install des gefilterten Bildes in die rechte Gruppe; der abgelehnte
+        // defekte Install laesst den Zielzustand unberuehrt (T7-Muster).
+        let mut right = MetaStateMachine::open(store.clone(), GroupId(41)).unwrap();
+        right
+            .install_snapshot(&built.meta, SnapshotBytes::new(kept.clone()))
+            .await
+            .unwrap();
+        let keys: Vec<Vec<u8>> = right
+            .list(b"", None, 10)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.key)
+            .collect();
+        assert_eq!(keys, vec![b"k\x00m".to_vec(), b"k\x00z".to_vec()]);
+        assert_eq!(
+            right.applied_state().await.unwrap().0,
+            built.meta.last_log_id,
+            "applied-Zeiger aus der Snapshot-Metazeile"
+        );
+        let err = right
+            .install_snapshot(&built.meta, SnapshotBytes::new(broken))
+            .await
+            .expect_err("defekter Snapshot muss ablehnen");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let keys_after: Vec<Vec<u8>> = right
+            .list(b"", None, 10)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.key)
+            .collect();
+        assert_eq!(keys_after, keys, "abgelehnter Install aendert nichts");
     }
 
     #[tokio::test(flavor = "multi_thread")]

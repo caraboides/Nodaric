@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 
-use nodaric_config::{raft_config, ShardMap, ShardWire};
+use nodaric_config::{ShardMap, ShardWire};
 use nodaric_raftbase::{
     authenticated_client, GroupId, HttpFactory, LogStore, NodeId, NodeInfo, RaftHttpState,
     RaftInstance,
@@ -60,6 +60,17 @@ pub struct StatsResp {
     pub stats: Vec<GroupStats>,
 }
 
+/// Ein laufender Gruppen-Handle plus sein SM-Klon: der Klon teilt Mutex,
+/// Gate und Store mit der Instanz und erlaubt SM-nahe Operationen (Quiesce,
+/// Snapshot-Bau), AUCH wenn der Apply-Worker geparkt ist — der Kanal ueber
+/// `Raft::with_state_machine` wuerde hinter dem parkenden Batch haengen
+/// (Task 13).
+#[derive(Clone)]
+pub struct GroupHandle {
+    pub raft: Arc<MetaRaft>,
+    pub sm: MetaStateMachine,
+}
+
 /// Holds all meta-raft groups this node replicates and their HTTP registrations.
 pub struct MetaService {
     node: NodeId,
@@ -71,9 +82,45 @@ pub struct MetaService {
     /// Gemeinsame (Gruppe->Handle)-Map; der Node mountet davon EINEN
     /// `raft_router` auf dem RPC-Listener.
     http: RaftHttpState,
-    groups: tokio::sync::Mutex<BTreeMap<GroupId, Arc<MetaRaft>>>,
+    groups: tokio::sync::Mutex<BTreeMap<GroupId, GroupHandle>>,
     /// Zuletzt gesyncte Map — Grundlage fuer `route` (Reads/Redirects in T9).
     map: RwLock<ShardMap>,
+    /// Von Task 13 vorgemerkte Gruppen (rechte Split-Genesis): laeufen
+    /// bereits, bevor die Map sie aufnimmt (Commit ist Task 14). Der Watcher
+    /// darf sie beim sync_from nicht als stale beenden. Residuen nach Crash
+    /// zwischen Prepare und Commit sammelt Task 15 als Orphan ein (Spec §5).
+    split_pending: tokio::sync::Mutex<std::collections::BTreeSet<GroupId>>,
+}
+
+/// Konfiguration der Meta-Shard-Gruppen: dieselbe offene Heartbeat-/Wahl-Taktung
+/// wie `raft_config()` (Spec §4), zusaetzlich UNBOUNDED State-Machine-Buffering.
+/// Begruendung (Task 13): das Quiesce-Gate parkt den Apply-Worker. Mit dem
+/// default-maessig begrenzten SM-Kommandokanal (1024) wuerde der RaftCore bei
+/// anhaltender Schreiblast nach ~1024 aufgestauten Apply-Kommandos im
+/// `send_sm_command` haengen — und damit keine Heartbeats mehr fuehren, die
+/// Fuehrung verlieren und genau im Quiesce-Fenster Reads UND Abort verletzten.
+/// Der unbounded Buffer entkoppelt den (geparkten) Worker vom Core: Heartbeats
+/// und Replikation laufen waehrend des Quiesce weiter, die Apply-Kommandos
+/// stauen sich im RAM und laufen beim Release in Order ab. Nur die Meta-
+/// Gruppen sind betroffen — die Config-Gruppe bleibt bei `raft_config()`.
+fn meta_raft_config() -> Arc<openraft::Config> {
+    Arc::new(
+        openraft::Config {
+            heartbeat_interval: 100,
+            election_timeout_min: 300,
+            election_timeout_max: 600,
+            max_in_snapshot_log_to_keep: 0,
+            enable_unbounded_state_machine_buffer: Some(true),
+            // Die relaxte applied-Barriere (oben) wirkt nur, wenn der Core sie
+            // zulaesst — ohne dieses Flag degradiert openraft sie auf die
+            // Standard-Barriere (applied >= committed), die im Quiesce-Fenster
+            // haenge (committed ueberholt den geparkten applied-Punkt).
+            enable_relaxed_read: Some(true),
+            ..Default::default()
+        }
+        .validate()
+        .expect("openraft-Konfiguration gueltig"),
+    )
 }
 
 impl MetaService {
@@ -91,6 +138,7 @@ impl MetaService {
             http: RaftHttpState::new(secret),
             groups: tokio::sync::Mutex::new(BTreeMap::new()),
             map: RwLock::new(ShardMap::default()),
+            split_pending: tokio::sync::Mutex::new(std::collections::BTreeSet::new()),
         }
     }
 
@@ -130,6 +178,12 @@ impl MetaService {
 
     /// Lokal laufende Gruppen-Handles (T9: client_write, reads, stats).
     pub async fn group(&self, id: GroupId) -> Option<Arc<MetaRaft>> {
+        self.groups.lock().await.get(&id).map(|h| h.raft.clone())
+    }
+
+    /// Raft-Handle plus SM-Klon einer lokal laufenden Gruppe (Task 13:
+    /// Quiesce/Snapshot ohne den Apply-Kanal).
+    pub async fn handle(&self, id: GroupId) -> Option<GroupHandle> {
         self.groups.lock().await.get(&id).cloned()
     }
 
@@ -163,7 +217,7 @@ impl MetaService {
         &self.client
     }
 
-    pub async fn groups(&self) -> BTreeMap<GroupId, Arc<MetaRaft>> {
+    pub async fn groups(&self) -> BTreeMap<GroupId, GroupHandle> {
         self.groups.lock().await.clone()
     }
 
@@ -174,7 +228,7 @@ impl MetaService {
     /// wir mit Warnung — die Route soll partial antworten koennen.
     pub async fn stats(&self, filter: Option<GroupId>) -> Vec<GroupStats> {
         let mut out = Vec::new();
-        for (gid, raft) in self.groups().await {
+        for (gid, handle) in self.groups().await {
             if filter.is_some_and(|f| f != gid) {
                 continue;
             }
@@ -186,7 +240,7 @@ impl MetaService {
                 group: gid,
                 size_bytes: counters.size_bytes,
                 writes_total: counters.writes_total,
-                is_leader: raft.current_leader().await == Some(self.node),
+                is_leader: handle.raft.current_leader().await == Some(self.node),
             });
         }
         out
@@ -203,29 +257,35 @@ impl MetaService {
             .filter(|s| s.replicas.contains(&self.node))
             .map(|s| (s.id, s))
             .collect();
+        // Lock-Reihenfolge überall: split_pending vor groups.
+        let mut pending = self.split_pending.lock().await;
         let mut groups = self.groups.lock().await;
         let stale: Vec<GroupId> = groups
             .keys()
-            .filter(|g| !desired.contains_key(g))
+            .filter(|g| !desired.contains_key(g) && !pending.contains(g))
             .cloned()
             .collect();
         for id in stale {
-            if let Some(raft) = groups.remove(&id) {
+            if let Some(handle) = groups.remove(&id) {
                 // shortcut: die Route bleibt als toter Handle in der Registry
                 // stehen (kein unregister in raftbase); Orphan-Log-Freigabe
                 // ist Task 15 (Gruppen-GC).
-                let _ = raft.shutdown().await;
+                handle.sm.gate().resume();
+                let _ = handle.raft.shutdown().await;
                 tracing::info!("meta-Gruppe {id:?} beendet (nicht mehr repliziert)");
             }
         }
+        // Vormerken, deren Map-Eintrag inzwischen committet ist (T14), fallen
+        // zurueck — die Map fuehrt die Gruppe nun legitim.
+        pending.retain(|g| !desired.contains_key(g));
         let mut first_err = Ok(());
         for (id, shard) in desired {
             if groups.contains_key(&id) {
                 continue;
             }
             match self.start_group(shard, map).await {
-                Ok(raft) => {
-                    groups.insert(id, raft);
+                Ok(handle) => {
+                    groups.insert(id, handle);
                 }
                 Err(e) => {
                     tracing::warn!("meta-Gruppe {id:?} Start fehlgeschlagen: {e}");
@@ -238,37 +298,87 @@ impl MetaService {
         first_err
     }
 
+    /// Baut die RAft-Instanz einer Gruppe (Log + SM + Factory), registriert
+    /// ihre Routes und liefert den Handle mit SM-Klon. Kein Bootstrap — das
+    /// uebernehmen `start_group` (Map) bzw. der Split-Genesis-Install.
+    async fn build_group(&self, gid: GroupId) -> Result<GroupHandle, MetaError> {
+        let key = meta_group_key(gid);
+        let log_store = LogStore::<MetaTypeConfig>::new(self.store.clone(), gid);
+        let sm = MetaStateMachine::open(self.store.clone(), gid).map_err(storage_err)?;
+        let factory =
+            HttpFactory::<MetaTypeConfig, SnapshotData>::new(key.clone(), self.client.clone());
+        let raft = Arc::new(
+            MetaRaft::new(
+                self.node,
+                meta_raft_config(),
+                factory,
+                log_store,
+                sm.clone(),
+            )
+            .await
+            .map_err(raft_err)?,
+        );
+        self.http
+            .register(key, Arc::new(RaftInstance::new(raft.clone())));
+        Ok(GroupHandle { raft, sm })
+    }
+
     async fn start_group(
         &self,
         shard: &ShardWire,
         map: &ShardMap,
-    ) -> Result<Arc<MetaRaft>, MetaError> {
-        let key = meta_group_key(shard.id);
-        let log_store = LogStore::<MetaTypeConfig>::new(self.store.clone(), shard.id);
-        let sm = MetaStateMachine::open(self.store.clone(), shard.id).map_err(storage_err)?;
-        let factory =
-            HttpFactory::<MetaTypeConfig, SnapshotData>::new(key.clone(), self.client.clone());
-        let raft = Arc::new(
-            MetaRaft::new(self.node, raft_config(), factory, log_store, sm)
-                .await
-                .map_err(raft_err)?,
-        );
-        self.http
-            .register(key, Arc::new(RaftInstance::new(raft.clone())));
+    ) -> Result<GroupHandle, MetaError> {
+        let handle = self.build_group(shard.id).await?;
         // Bootstrap-Regel aus Spec §4 (auf Shards uebertragen): nur die
         // niedrigste Replica-ID stiftet, und nur wenn die Gruppe uninitialisiert
         // ist — Doppelbootstrap ist damit ausgeschlossen.
         if shard.replicas.iter().min() == Some(&self.node)
-            && !raft.is_initialized().await.map_err(raft_err)?
+            && !handle.raft.is_initialized().await.map_err(raft_err)?
         {
             let members: BTreeMap<NodeId, NodeInfo> = shard
                 .replicas
                 .iter()
                 .map(|r| (*r, self.node_info(map, *r)))
                 .collect();
-            raft.initialize(members).await.map_err(raft_err)?;
+            handle.raft.initialize(members).await.map_err(raft_err)?;
         }
-        Ok(raft)
+        Ok(handle)
+    }
+
+    /// Task 13 (Split Teil A, Route `split-start`): Instanz der rechten
+    /// Gruppe OHNE `initialize` starten — die Genesis kommt aus dem
+    /// Snapshot-Install (seine Metazeile traegt Mitgliedschaft und
+    /// applied-Punkt). Idempotent: eine laufende Instanz bleibt stehen.
+    /// Rueckgabe `true` = neu gestartet, `false` = bereits vorhanden.
+    pub async fn start_group_local(&self, gid: GroupId) -> Result<bool, MetaError> {
+        let mut pending = self.split_pending.lock().await;
+        let mut groups = self.groups.lock().await;
+        if groups.contains_key(&gid) {
+            return Ok(false);
+        }
+        let handle = self.build_group(gid).await?;
+        groups.insert(gid, handle);
+        // Vormerken: die rechte Gruppe laeuft vor ihrem Map-Commit — der
+        // Watcher (sync_from) darf sie nicht als stale beenden (Spec §5: die
+        // Orphan-Freigabe obliegt Task 15, nicht dem 2-s-Takt).
+        pending.insert(gid);
+        Ok(true)
+    }
+
+    /// Task 13: lokale Instanz einer Gruppe sauber beenden (Abort-Raeumen).
+    /// Rueckgabe `true` = Instanz existierte. Log/Zeilen bleiben in der
+    /// `meta.redb` zurueck — Orphan-GC ist Task 15 (`shortcut:` wie beim
+    /// sync_from-Rest: die Route lebt als toter Handle in der Registry).
+    pub async fn stop_group(&self, gid: GroupId) -> bool {
+        let mut pending = self.split_pending.lock().await;
+        pending.remove(&gid);
+        if let Some(handle) = self.groups.lock().await.remove(&gid) {
+            handle.sm.gate().resume();
+            let _ = handle.raft.shutdown().await;
+            true
+        } else {
+            false
+        }
     }
 
     /// RPC-Adresse eines Mitglieds: aus dem committeten Mitglieder-Register
@@ -286,13 +396,18 @@ impl MetaService {
             })
     }
 
-    /// Alle Gruppen sauber beenden (Node-Shutdown). Die referenzen selbst
-    /// (Registry, Store) fallen erst mit dem Drop des Dienstes.
+    /// Alle Gruppen sauber beenden (Node-Shutdown). Gate ZUERST oeffnen:
+    /// ein geparkter Apply-Worker wuerde `raft.shutdown` andernfalls
+    /// ausbremsen (er laeuft erst nach dem Release weiter). Die Referenzen
+    /// selbst (Registry, Store) fallen erst mit dem Drop des Dienstes.
     pub async fn shutdown(&self) {
-        let drained: BTreeMap<GroupId, Arc<MetaRaft>> =
+        let drained: BTreeMap<GroupId, GroupHandle> =
             std::mem::take(&mut *self.groups.lock().await);
-        for (id, raft) in drained {
-            if let Err(e) = raft.shutdown().await {
+        for handle in drained.values() {
+            handle.sm.gate().resume();
+        }
+        for (id, handle) in drained {
+            if let Err(e) = handle.raft.shutdown().await {
                 tracing::debug!("meta-Gruppe {id:?} shutdown: {e}");
             }
         }
@@ -302,7 +417,9 @@ impl MetaService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sm::MetaCmd;
     use nodaric_raftbase::group_id_for_range;
+    use openraft::async_runtime::WatchReceiver;
 
     fn nid(n: u8) -> NodeId {
         NodeId([n; 16])
@@ -348,9 +465,9 @@ mod tests {
         svc.sync_from(&mine).await.unwrap();
         let groups = svc.groups().await;
         assert_eq!(groups.len(), 1);
-        let raft = groups.values().next().unwrap().clone();
+        let handle = groups.values().next().unwrap().clone();
         assert!(
-            raft.is_initialized().await.unwrap(),
+            handle.raft.is_initialized().await.unwrap(),
             "niedrigste Replica-ID bootstrapped"
         );
         svc.sync_from(&mine).await.unwrap();
@@ -398,6 +515,115 @@ mod tests {
             "noch keine Daten-Anwendung: Nullen aus der Marker-Zeile"
         );
         assert!(svc.stats(Some(GroupId(4242))).await.is_empty());
+        svc.shutdown().await;
+    }
+
+    /// Task 13: die Split-Vormerkung schuetzt die rechte Genesis-Gruppe vor
+    /// dem 2-s-Watcher (sie ist noch NICHT in der Map — Commit ist Task 14);
+    /// `stop_group` hebt die Vormerkung auf, danach greift der stale-Sweep
+    /// wieder. Ein committeter Map-Eintrag loesst die Vormerkung selbst.
+    #[tokio::test]
+    async fn split_vormerkung_ueberlebt_den_watcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("meta.redb")).unwrap());
+        let me = nid(1);
+        let svc = MetaService::new(me, "127.0.0.1:9999".parse().unwrap(), store, [7u8; 32]);
+        let gid = GroupId(999);
+        assert!(svc.start_group_local(gid).await.unwrap(), "neu gestartet");
+        assert!(!svc.start_group_local(gid).await.unwrap(), "idempotent");
+
+        svc.sync_from(&ShardMap::default()).await.unwrap();
+        assert!(
+            svc.groups().await.contains_key(&gid),
+            "vorgemerkt ueberlebt den Takt ohne Map-Eintrag"
+        );
+
+        svc.stop_group(gid).await;
+        svc.sync_from(&ShardMap::default()).await.unwrap();
+        assert!(
+            !svc.groups().await.contains_key(&gid),
+            "drop hebt die Vormerkung auf"
+        );
+        svc.shutdown().await;
+    }
+
+    /// Task 13 (Pflicht-Verifikation, nicht raten): die Learner-Plumbing auf
+    /// einer echten, fuehrenden Meta-Gruppe. openraft 0.10.2 bestaetigt:
+    /// `add_learner(id, node, blocking=false)` nimmt einen Knoten als Learner
+    /// (in `nodes`, ohne Voter-Config) auf und antwortet nach Commit des
+    /// Mitgliedschaftseintrags — ohne dass der Learner erreichbar ist. Das
+    /// Rueckziehen geschieht ueber `change_membership(RemoveNodes(..), retain)`
+    /// (kein `remove_learner`-API in 0.10.2; Learner = Knoten ausserhalb der
+    /// Voter-Konfigurationen, also genugt Entfernen aus `nodes`). Nach beiden
+    /// Schritten bleibt die Gruppe schreibbar (leader survives).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn learner_add_und_remove_wirkt_auf_fuehrender_gruppe() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("meta.redb")).unwrap());
+        let me = nid(1);
+        let svc = MetaService::new(me, "127.0.0.1:9999".parse().unwrap(), store, [7u8; 32]);
+        let mine = map_with(Some(shard([me, me, me])));
+        svc.sync_from(&mine).await.unwrap();
+        let gid = mine.shards.values().next().unwrap().id;
+        let raft = svc.group(gid).await.unwrap();
+
+        // Auf Fuehrung warten (Einwaehler; Founder-Kampagne nach initialize).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while raft.current_leader().await != Some(me) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(raft.current_leader().await, Some(me), "Einwaehler fuehrt");
+
+        let learner = NodeId([0xab; 16]);
+        raft.add_learner(
+            learner,
+            NodeInfo {
+                addr: "127.0.0.1:9998".into(),
+            },
+            false,
+        )
+        .await
+        .expect("add_learner nicht-blockierend committet");
+
+        // Der Learner lebt in der effektiven Mitgliedschaft, aber NICHT als
+        // Voter (Learner = ohne ReceiveLogs nicht in einer Voter-Config).
+        let metrics = raft.metrics().borrow_watched().clone();
+        let mem = metrics.membership_config.membership();
+        assert!(
+            mem.get_node(&learner).is_some(),
+            "learner-knoten aufgenommen"
+        );
+        assert!(
+            !mem.voter_ids().any(|v| v == learner),
+            "learner ist kein voter"
+        );
+
+        // Rueckziehen: `change_membership(RemoveNodes(learner), retain=true)`
+        // haelt die Voter, entfernt den Learner aus `nodes`.
+        let mut victims = std::collections::BTreeSet::new();
+        victims.insert(learner);
+        raft.change_membership(openraft::impls::ChangeMembers::RemoveNodes(victims), true)
+            .await
+            .expect("remove-learner committet");
+        let metrics = raft.metrics().borrow_watched().clone();
+        let mem = metrics.membership_config.membership();
+        assert!(
+            mem.get_node(&learner).is_none(),
+            "learner-aufnahme rueckgaengig"
+        );
+        assert!(
+            mem.voter_ids().any(|v| v == me),
+            "eigener voter unberuehrt (retain=true)"
+        );
+
+        // Schreibbar nach beiden Mitgliedschaftswechseln.
+        raft.client_write(MetaCmd::Put {
+            key: b"k".to_vec(),
+            value: b"v".to_vec(),
+        })
+        .await
+        .expect("leader ueberlebt learner-add/-remove");
+
         svc.shutdown().await;
     }
 }

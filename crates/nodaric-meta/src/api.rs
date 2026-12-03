@@ -61,9 +61,11 @@ use serde_json::json;
 
 use futures::future::join_all;
 use nodaric_raftbase::http::{BoxFuture, RAFT_AUTH_HEADER};
-use nodaric_raftbase::AppliedReport;
+use nodaric_raftbase::{AppliedReport, NodeInfo, SnapshotEnvelope};
+use openraft::async_runtime::WatchReceiver;
 use openraft::errors::ForwardToLeader;
-use openraft::ReadPolicy;
+use openraft::impls::ChangeMembers;
+use openraft::{LinearizerOption, ReadPolicy};
 
 use crate::service::{meta_group_key, MetaService, StatsResp};
 use crate::sm::{ListEntry, MetaCmd, MetaRaft, MetaTypeConfig, MetaValue};
@@ -136,17 +138,37 @@ pub fn router(meta: Arc<MetaService>) -> Router {
         })
 }
 
-/// Router-Fabrik fuer die G1-geschuetzte Leader-Les-Route
-/// `/raft/{group}/list?prefix=&start_after=&limit=` (Task 10). Sie lebt im
-/// Meta-Crate (nicht in raftbases generischem `raft_router`), weil nur hier
-/// der typisierte `MetaStateMachine`-Zugriff noetig ist; der Node mountet sie
-/// neben `raft_router` auf demselben RPC-Listener. G1-Pflicht wie dort:
-/// ohne korrekten `X-Nodar-Raft`-Header antwortet der Router 401, bevor ein
-/// Handle angefasst wird (RaftHttpState::verify_secret).
+/// Router-Fabrik fuer die G1-geschuetzten internen Routes auf der Gruppe:
+/// `/raft/{group}/list` (Task 10) plus die Split-Verben aus Task 13
+/// (`quiesce`, `snapshot`, `add-learner`, `remove-learner`, `split-start`,
+/// `split-drop`). Sie leben im Meta-Crate (nicht in raftbases generischem
+/// `raft_router`), weil nur hier der typisierte `MetaStateMachine`-Zugriff
+/// noetig ist; der Node mountet sie neben `raft_router` auf demselben
+/// RPC-Listener. G1-Pflicht wie dort: ohne korrekten `X-Nodar-Raft`-Header
+/// antwortet der Router 401, bevor ein Handle angefasst wird
+/// (RaftHttpState::verify_secret). Der Snapshot-POST (Install) ist bereits
+/// in raftbases `raft_router` — der Split-Driver nutzt ihn unveraendert.
 pub fn leader_router(meta: Arc<MetaService>) -> Router {
     Router::new()
         .route("/raft/{group_key}/list", get_method(leader_list_h))
+        .route("/raft/{group_key}/quiesce", post(quiesce_h))
+        .route("/raft/{group_key}/snapshot", get_method(snapshot_h))
+        .route("/raft/{group_key}/add-learner", post(add_learner_h))
+        .route("/raft/{group_key}/remove-learner", post(remove_learner_h))
+        .route("/raft/{group_key}/split-start", post(split_start_h))
+        .route("/raft/{group_key}/split-drop", post(split_drop_h))
         .with_state(meta)
+}
+
+/// G1-Pflicht fuer alle internen Meta-Routes ausserhalb des raft_router —
+/// identische Regel wie dort: der Header wird vor jedem Handle-Kontakt
+/// konstant verglichen; 401 erreicht nie einen Raft-Handle.
+fn g1_denied(meta: &MetaService, headers: &HeaderMap) -> bool {
+    let given = headers
+        .get(RAFT_AUTH_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    !meta.http_state().verify_secret(given)
 }
 
 #[derive(Clone)]
@@ -238,32 +260,42 @@ async fn get_h(
     let Some(key) = MetaKey::encode(&q.bucket, &q.path) else {
         return err400("bucket und path duerfen kein NUL-Byte enthalten");
     };
-    let (_gid, raft) = match api.local_group(&key).await {
+    let (gid, _raft) = match api.local_group(&key).await {
         Ok(v) => v,
         Err(r) => return r,
+    };
+    let Some(handle) = api.service.handle(gid).await else {
+        return err503("meta-shard wird nicht lokal repliziert");
     };
     // Linearisierbarkeit: ReadIndex bestaetigt die Fuehrung per Quorum-Rundflug
     // am Leader (Spec §2: Point-Reads nur ueber den Leader, kein stale-Read-
     // Fallback). Kostenpunkt pro GET: ein Majoritaets-Roundtrip — dafuer gilt
-    // garantiert: was vor diesem GET committet wurde, ist im Lesestand.
-    match raft.ensure_linearizable(ReadPolicy::ReadIndex).await {
+    // garantiert: was vor diesem GET committet (und geacked) wurde, ist im
+    // Lesestand. Task 13 (Quiesce): barrier = relaxter ReadIndex — der
+    // Quorum-Rundflug laeuft wie bisher, aber gewartet wird nur der
+    // Amts-Noop, nicht jeder committede Nachgate-Eintrag; deren Schreibung
+    // ist nie geacked und muss nicht sichtbar sein. Die Lesung selbst geht
+    // am SM-Klon DIREKT (der `with_state_machine`-Graben haengt hinter dem
+    // parkenden Apply-Batch), und der direkte redb-Stand traegt genau den
+    // fsyncierten applied-Punkt — identisch zum Graben-Les.
+    match handle.raft.ensure_linearizable(relaxed_read_index()).await {
         Ok(_) => {
-            let read = raft
-                .with_state_machine(move |sm| Box::pin(async move { sm.get(&key) }))
-                .await;
+            let read = handle.sm.get(&key);
             match read {
-                Ok(Ok(Some(v))) => value_response(&q.bucket, &q.path, v),
-                Ok(Ok(None)) => err404(),
-                Ok(Err(e)) => (
+                Ok(Some(v)) => value_response(&q.bucket, &q.path, v),
+                Ok(None) => err404(),
+                Err(e) => (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("state-machine: {e}"),
                 )
                     .into_response(),
-                Err(fatal) => err503(format!("read: {fatal}")),
             }
         }
         Err(e) => match e.forward_to_leader() {
             Some(fwd) => {
+                let Some(raft) = api.service.group(gid).await else {
+                    return err503("meta-shard wird nicht lokal repliziert");
+                };
                 api.forward(
                     &headers,
                     &raft,
@@ -827,11 +859,7 @@ async fn leader_list_h(
     Query(q): Query<LeaderListQuery>,
 ) -> Response {
     // G1 zuerst (Muster aus raftbase::dispatch): 401 erreicht nie den Handler.
-    let given = headers
-        .get(RAFT_AUTH_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if !meta.http_state().verify_secret(given) {
+    if g1_denied(&meta, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let gid = match parse_meta_group_key(&group_key) {
@@ -844,7 +872,7 @@ async fn leader_list_h(
                 .into_response()
         }
     };
-    let Some(raft) = meta.group(gid).await else {
+    let Some(handle) = meta.handle(gid).await else {
         return (
             StatusCode::NOT_FOUND,
             format!("meta-gruppe {gid:?} nicht lokal repliziert"),
@@ -854,19 +882,23 @@ async fn leader_list_h(
     if q.limit == 0 || q.limit > LIST_MAX_KEYS_CAP {
         return err400("limit zwischen 1 und 1000");
     }
-    if let Err(e) = raft.ensure_linearizable(ReadPolicy::ReadIndex).await {
+    if let Err(e) = handle.raft.ensure_linearizable(relaxed_read_index()).await {
         return err503(format!("linearisierbare leader-lesung fehlgeschlagen: {e}"));
     }
     let prefix = q.prefix.into_bytes();
     let after = q.start_after.map(String::into_bytes);
     let limit = q.limit;
-    let read = raft
-        .with_state_machine(move |sm| {
-            Box::pin(async move { sm.list(&prefix, after.as_deref(), limit) })
-        })
-        .await;
+    // Task 13: Lesung am SM-Klon DIREKT statt ueber `with_state_machine` —
+    // der Graben-Kanal haengt beim Quiesce hinter dem geparkten Apply-Batch
+    // fest; die Direktlesung sieht denselben fsyncierten Stand (acked =>
+    // angewandt, ehe irgend ein Request geantwortet wird — all-applied-Ack
+    // aus T9), und `relaxed_read_index` bestaetigt die Fuehrung ohne auf
+    // Nachgate-Eintraege zu warten (die nie geacked sind und deshalb nicht
+    // sichtbar sein muessen).
+    let read: Result<Vec<ListEntry>, std::io::Error> =
+        handle.sm.list(&prefix, after.as_deref(), limit);
     match read {
-        Ok(Ok(hits)) => {
+        Ok(hits) => {
             let mut entries = Vec::with_capacity(hits.len());
             for h in hits {
                 let key = match String::from_utf8(h.key) {
@@ -897,12 +929,11 @@ async fn leader_list_h(
             }
             (StatusCode::OK, axum::Json(LeaderListResp { entries })).into_response()
         }
-        Ok(Err(e)) => (
+        Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("state-machine: {e}"),
         )
             .into_response(),
-        Err(fatal) => err503(format!("read: {fatal}")),
     }
 }
 
@@ -911,6 +942,264 @@ fn parse_meta_group_key(key: &str) -> Option<GroupId> {
     key.strip_prefix("meta-")
         .and_then(|n| n.parse::<u64>().ok())
         .map(GroupId)
+}
+
+/// ReadIndex mit relaxter applied-Barriere (Task 13): der Quorum-Rundflug
+/// bestaetigt die Fuehrung wie ueblich; gewartet wird auf den Amts-Noop
+/// statt auf jeden committeden Eintrag. Begruendung: eine Schreibung, die
+/// das Quiesce-Gate nie passiert, wird nie geacked — linearisierbare Reads
+/// muessen sie nicht sehen, wohl aber alle acked (die vor ihrem Ack auf
+/// ALLEN Replikaten angewandt waren, all-applied-Ack aus T9). Ohne relaxed
+/// wuerde jede Nachgate-Schreibung im Log die Reads bis zum Release blockieren.
+fn relaxed_read_index() -> LinearizerOption {
+    LinearizerOption::from(ReadPolicy::ReadIndex).with_relaxed(true)
+}
+
+// ---------------------------------------------------------------------------
+// Task 13 (Split Teil A): G1-Verben auf der Gruppe — Quiesce, Snapshot-Fetch,
+// Learner-Rudiment, rechte Genesis-Instanz. Nur fuer den SplitDriver des
+// Config-Leaders bestimmt; dasselbe Secret wie der raft_router (G1).
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct QuiesceReq {
+    gated: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct LearnerReq {
+    /// NodeId in kanonischer Hex-Form.
+    node: nodaric_raftbase::NodeId,
+    /// RPC-Adresse fuer die Mitgliedschaft (Addr nur bei add noetig).
+    #[serde(default)]
+    addr: String,
+}
+
+/// POST `/raft/{group}/quiesce {gated}`: Gate der lokalen SM schliessen
+/// (antwortet mit dem Watermark = local committed BEIM Schliessen) oder
+/// oeffnen. Read- und Stats-Pfade bleiben bedienbar (sm.rs-Gate-Doku).
+async fn quiesce_h(
+    State(meta): State<Arc<MetaService>>,
+    headers: HeaderMap,
+    Path(group_key): Path<String>,
+    axum::Json(req): axum::Json<QuiesceReq>,
+) -> Response {
+    if g1_denied(&meta, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(gid) = parse_meta_group_key(&group_key) else {
+        return (
+            StatusCode::NOT_FOUND,
+            format!("unbekannte Raft-Gruppe: {group_key}"),
+        )
+            .into_response();
+    };
+    let Some(handle) = meta.handle(gid).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            format!("meta-gruppe {gid:?} nicht lokal repliziert"),
+        )
+            .into_response();
+    };
+    if !req.gated {
+        handle.sm.gate().resume();
+        return (StatusCode::OK, axum::Json(json!({ "gated": false }))).into_response();
+    }
+    // Watermark lesen, DANN gate setzen: Eintraege, die zwischen Lesung und
+    // Gate-Setzung committen, ruecken den Watermark nicht nach unten — der
+    // Batch, der den Watermark enthaelt, laeuft sicher durch (Start <=
+    // Watermark), also gilt am Ende immer applied >= watermark.
+    let watermark = match handle
+        .raft
+        .with_raft_state(|st| st.local_committed().map(|id| id.index()).unwrap_or(0))
+        .await
+    {
+        Ok(w) => w,
+        Err(fatal) => return err503(format!("raft-state: {fatal}")),
+    };
+    handle.sm.gate().quiesce(watermark);
+    (
+        StatusCode::OK,
+        axum::Json(json!({ "gated": true, "watermark": watermark })),
+    )
+        .into_response()
+}
+
+/// GET `/raft/{group}/snapshot`: frischen Snapshot der lokalen Gruppe als
+/// T5-Envelope (vote + meta + base64-Daten). Gebaut am SM-Klon — der
+/// Apply-Worker kann geparkt sein (Quiesce-Fenster), der
+/// `with_state_machine`-/GetSnapshot-Kanal wuerde hinter ihm haengen.
+async fn snapshot_h(
+    State(meta): State<Arc<MetaService>>,
+    headers: HeaderMap,
+    Path(group_key): Path<String>,
+) -> Response {
+    if g1_denied(&meta, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(gid) = parse_meta_group_key(&group_key) else {
+        return (
+            StatusCode::NOT_FOUND,
+            format!("unbekannte Raft-Gruppe: {group_key}"),
+        )
+            .into_response();
+    };
+    let Some(handle) = meta.handle(gid).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            format!("meta-gruppe {gid:?} nicht lokal repliziert"),
+        )
+            .into_response();
+    };
+    let (sm_meta, data) = match handle.sm.snapshot_now().await {
+        Ok(v) => v,
+        Err(e) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, format!("snapshot: {e}")).into_response()
+        }
+    };
+    let vote = match handle.raft.with_raft_state(|st| *st.vote_ref()).await {
+        Ok(v) => v,
+        Err(fatal) => return err503(format!("raft-state: {fatal}")),
+    };
+    use base64::Engine as _;
+    let envelope = SnapshotEnvelope::<MetaTypeConfig> {
+        vote,
+        meta: sm_meta,
+        data_base64: base64::prelude::BASE64_STANDARD.encode(&data),
+    };
+    (StatusCode::OK, axum::Json(envelope)).into_response()
+}
+
+/// POST `/raft/{group}/add-learner {node, addr}`: Node als Learner der
+/// Gruppe aufnehmen (openraft `add_learner`, nicht-blockierend — der
+/// Driver laeuft mit Request-Frist). Ein Fuehrungs-/Timeout-Fehler kommt
+/// als 503 zurueck; der Driver bricht damit den Prepare ab.
+async fn add_learner_h(
+    State(meta): State<Arc<MetaService>>,
+    headers: HeaderMap,
+    Path(group_key): Path<String>,
+    axum::Json(req): axum::Json<LearnerReq>,
+) -> Response {
+    if g1_denied(&meta, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(gid) = parse_meta_group_key(&group_key) else {
+        return (
+            StatusCode::NOT_FOUND,
+            format!("unbekannte Raft-Gruppe: {group_key}"),
+        )
+            .into_response();
+    };
+    let Some(handle) = meta.handle(gid).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            format!("meta-gruppe {gid:?} nicht lokal repliziert"),
+        )
+            .into_response();
+    };
+    match handle
+        .raft
+        .add_learner(req.node, NodeInfo { addr: req.addr }, false)
+        .await
+    {
+        Ok(resp) => (
+            StatusCode::OK,
+            axum::Json(json!({ "ok": true, "index": resp.log_id.index() })),
+        )
+            .into_response(),
+        Err(e) => err503(format!("add-learner {gid:?} <- {}: {e}", req.node)),
+    }
+}
+
+/// POST `/raft/{group}/remove-learner {node}`: Learner-Eintrag zurueckziehen
+/// (Abort-Raeumen). Guard: nur ein Knoten, der kein Voter ist, wird entfernt —
+/// ein Entfernen eines (Wieder-)Tropfs auf einen Voter waere eine
+/// Mitgliedschaftsbeschaeligung, also antwortet die Route 200 noop.
+async fn remove_learner_h(
+    State(meta): State<Arc<MetaService>>,
+    headers: HeaderMap,
+    Path(group_key): Path<String>,
+    axum::Json(req): axum::Json<LearnerReq>,
+) -> Response {
+    if g1_denied(&meta, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(gid) = parse_meta_group_key(&group_key) else {
+        return (
+            StatusCode::NOT_FOUND,
+            format!("unbekannte Raft-Gruppe: {group_key}"),
+        )
+            .into_response();
+    };
+    let Some(handle) = meta.handle(gid).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            format!("meta-gruppe {gid:?} nicht lokal repliziert"),
+        )
+            .into_response();
+    };
+    let metrics = handle.raft.metrics().borrow_watched().clone();
+    let mem = metrics.membership_config.membership();
+    let is_voter = mem.voter_ids().any(|v| v == req.node);
+    if is_voter || mem.get_node(&req.node).is_none() {
+        return (StatusCode::OK, axum::Json(json!({ "noop": true }))).into_response();
+    }
+    let mut victims = std::collections::BTreeSet::new();
+    victims.insert(req.node);
+    match handle
+        .raft
+        .change_membership(ChangeMembers::RemoveNodes(victims), true)
+        .await
+    {
+        Ok(_) => (StatusCode::OK, axum::Json(json!({ "removed": true }))).into_response(),
+        Err(e) => err503(format!("remove-learner {gid:?} <- {}: {e}", req.node)),
+    }
+}
+
+/// POST `/raft/{group}/split-start`: Instanz der (rechten) Gruppe lokal
+/// hochziehen OHNE `initialize` — die Genesis kommt aus dem
+/// Snapshot-Install (seine Metazeile traegt Mitgliedschaft und
+/// applied-Punkt). Idempotent.
+async fn split_start_h(
+    State(meta): State<Arc<MetaService>>,
+    headers: HeaderMap,
+    Path(group_key): Path<String>,
+) -> Response {
+    if g1_denied(&meta, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(gid) = parse_meta_group_key(&group_key) else {
+        return (
+            StatusCode::NOT_FOUND,
+            format!("unbekannte Raft-Gruppe: {group_key}"),
+        )
+            .into_response();
+    };
+    match meta.start_group_local(gid).await {
+        Ok(started) => (StatusCode::OK, axum::Json(json!({ "started": started }))).into_response(),
+        Err(e) => err503(format!("split-start {gid:?}: {e}")),
+    }
+}
+
+/// POST `/raft/{group}/split-drop`: lokale Instanz der Gruppe beenden
+/// (Abort-Raeumen). Log/Zeilen bleiben in der `meta.redb` — GC ist Task 15.
+async fn split_drop_h(
+    State(meta): State<Arc<MetaService>>,
+    headers: HeaderMap,
+    Path(group_key): Path<String>,
+) -> Response {
+    if g1_denied(&meta, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(gid) = parse_meta_group_key(&group_key) else {
+        return (
+            StatusCode::NOT_FOUND,
+            format!("unbekannte Raft-Gruppe: {group_key}"),
+        )
+            .into_response();
+    };
+    let stopped = meta.stop_group(gid).await;
+    (StatusCode::OK, axum::Json(json!({ "stopped": stopped }))).into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -949,8 +1238,14 @@ impl MetaApi {
             Ok(v) => v,
             Err(r) => return r,
         };
-        match raft.client_write(cmd).await {
-            Ok(resp) => {
+        // Ack-Frist auf dem client_write selbst (Task 13): ein geparktes
+        // Quiesce-Gate laesst den Apply nie durchlaufen — ohne diese Frist
+        // wuerde der Handler unbegrenzt haengen, statt fristgerecht 503 mit
+        // Idempotenz-Hinweis zu antworten (der Eintrag kann committet sein;
+        // identische Semantik zum Fehlerzweig unten).
+        match tokio::time::timeout(ACK_TIMEOUT, raft.client_write(cmd)).await {
+            Err(_elapsed) => err503(format!("write ack timeout: {RETRY_NOTE}")),
+            Ok(Ok(resp)) => {
                 let target = resp.log_id.index();
                 if !self.wait_all_applied(gid, target).await {
                     return err503(format!("all-applied ack timeout: {RETRY_NOTE}"));
@@ -973,7 +1268,7 @@ impl MetaApi {
                         .into_response()
                 }
             }
-            Err(e) => match e.forward_to_leader() {
+            Ok(Err(e)) => match e.forward_to_leader() {
                 Some(fwd) => {
                     self.forward(
                         headers, &raft, fwd, method, path, query, body, /*retry_note=*/ true,
