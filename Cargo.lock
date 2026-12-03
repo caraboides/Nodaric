@@ -1202,6 +1202,7 @@ dependencies = [
  "nodaric-raftbase",
  "nodaric-store",
  "openraft",
+ "percent-encoding",
  "redb",
  "reqwest",
  "serde",

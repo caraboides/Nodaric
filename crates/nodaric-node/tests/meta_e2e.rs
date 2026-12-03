@@ -365,3 +365,244 @@ async fn write_auf_follow_wird_einmal_geforwardet() {
         h.shutdown().await;
     }
 }
+
+/// GET /v1/meta/list — alle Parameter in einer Hand (Query-Builder).
+async fn list_raw(
+    h: &NodeHandle,
+    bucket: &str,
+    prefix: &str,
+    delimiter: &str,
+    max_keys: usize,
+    start: Option<&str>,
+) -> reqwest::Response {
+    let mut params: Vec<(&str, String)> = vec![
+        ("bucket", bucket.to_string()),
+        ("prefix", prefix.to_string()),
+        ("delimiter", delimiter.to_string()),
+        ("max_keys", max_keys.to_string()),
+    ];
+    if let Some(s) = start {
+        params.push(("start_after", s.to_string()));
+    }
+    reqwest::Client::new()
+        .get(url(h, "/v1/meta/list"))
+        .query(&params)
+        .send()
+        .await
+        .expect("node antwortet")
+}
+
+/// Logischer Pfad eines List-Eintrags (cp -> prefix, sonst key).
+fn entry_path(e: &Value) -> String {
+    match e["prefix"].as_str() {
+        Some(p) => p.to_string(),
+        None => e["key"].as_str().expect("key oder prefix").to_string(),
+    }
+}
+
+/// Cursor-Schleife bis Ende; prueft auf JEDER Seite die Vertrag-Invarianten:
+/// entries <= max_keys, truncated genau dann mit next_start_after (Regel d).
+async fn list_all(
+    h: &NodeHandle,
+    bucket: &str,
+    prefix: &str,
+    delimiter: &str,
+    max_keys: usize,
+) -> Vec<Value> {
+    let mut start: Option<String> = None;
+    let mut out: Vec<Value> = Vec::new();
+    loop {
+        let res = list_raw(h, bucket, prefix, delimiter, max_keys, start.as_deref()).await;
+        assert_eq!(res.status(), 200, "list-seite (start {start:?})");
+        let body: Value = res.json().await.unwrap();
+        let entries = body["entries"].as_array().unwrap();
+        assert!(entries.len() <= max_keys, "seite ueber max_keys: {body}");
+        assert_eq!(
+            body["truncated"].as_bool().unwrap(),
+            body["next_start_after"].is_string(),
+            "truncated genau dann, wenn ein cursor laeuft: {body}"
+        );
+        out.extend(entries.iter().cloned());
+        assert!(out.len() <= 64, "endlosschutz der test-schleife");
+        if !body["truncated"].as_bool().unwrap() {
+            assert!(body["next_start_after"].is_null());
+            return out;
+        }
+        start = body["next_start_after"].as_str().map(str::to_string);
+    }
+}
+
+/// Task 10 e2e (ein Shard): Praefix-Listing mit delimiter '/' — Common
+/// Prefixes kollabieren sortiert/dedupliziert, max_keys zaehlt Contents +
+/// cps gemeinsam, die Cursor-Schleife ueber alle Seitenlaengen liefert jede
+/// logische Zeile genau einmal; ohne delimiter die rohe sortierte Liste.
+/// Dazu die G1-Leader-Route `/raft/{group}/list` (401 ohne Secret, 200 mit —
+/// raw keys inkl. `bucket\0`, nur am Leader) und die 400-Grenzen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_order_and_cursor() {
+    let (_dir, handles) = cluster_with_shard().await;
+    let bucket = "listbucket";
+    for path in ["dir/x", "dir/y", "other/p", "top"] {
+        put_ok(&handles[0], bucket, path, "\"e1\"").await;
+    }
+
+    // delimiter '/': dir/x + dir/y -> EIN cp "dir/", other/p -> cp "other/",
+    // top bleibt Inhalt; sortiert dir/ < other/ < top.
+    let expected = vec!["dir/", "other/", "top"];
+    for h in handles.iter() {
+        let res = list_raw(h, bucket, "", "/", 10, None).await;
+        assert_eq!(
+            res.status(),
+            200,
+            "list an jedem Node bedienbar ({})",
+            h.rpc_addr
+        );
+        let body: Value = res.json().await.unwrap();
+        let got: Vec<String> = body["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(entry_path)
+            .collect();
+        assert_eq!(
+            got, expected,
+            "logische Sicht identisch an {}: handler liest leader-seitig selbst",
+            h.rpc_addr
+        );
+        assert_eq!(body["truncated"], json!(false));
+        assert!(body["next_start_after"].is_null());
+        // Contents-Eintrag traegt die Record-Felder (etag/size/version).
+        let top = &body["entries"][2];
+        assert_eq!(top["key"], "top");
+        assert_eq!(top["etag"], "\"e1\"");
+        assert_eq!(top["size"], 42);
+        assert!(top["version"].as_u64().unwrap() >= 1);
+    }
+
+    // Seitenhaeufelung max_keys=1..=4: Union == alle logischen Eintraege EXAKT
+    // einmal (bei max_keys=1 faellt der Schnitt in die dir/-Gruppe).
+    for mk in 1..=4usize {
+        let got = list_all(&handles[0], bucket, "", "/", mk).await;
+        let paths: Vec<String> = got.iter().map(entry_path).collect();
+        assert_eq!(
+            paths, expected,
+            "cursor-loop bei max_keys={mk} darf nichts duplieren oder fehlen lassen"
+        );
+    }
+
+    // Ohne delimiter: rohe Schluessel sortiert; Loop deckt alles ab.
+    let expected_raw: Vec<String> = ["dir/x", "dir/y", "other/p", "top"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    for mk in 1..=5usize {
+        let got = list_all(&handles[0], bucket, "", "", mk).await;
+        let paths: Vec<String> = got.iter().map(entry_path).collect();
+        assert_eq!(paths, expected_raw, "roh-listing max_keys={mk}");
+    }
+
+    // 400-Grenzen: verbotener delimiter, NUL in bucket/prefix; unbekannter
+    // bucket -> leere Seite (kein Bucket-Register-Check, wie bei put/get).
+    let res = list_raw(&handles[0], bucket, "", "?", 10, None).await;
+    assert_eq!(res.status(), 400, "delimiter nur '/' oder leer");
+    let res = list_raw(&handles[0], bucket, "a\u{0}b", "/", 10, None).await;
+    assert_eq!(res.status(), 400, "NUL im prefix");
+    let res = list_raw(&handles[0], "b\u{0}", "", "/", 10, None).await;
+    assert_eq!(res.status(), 400, "NUL im bucket");
+    let res = list_raw(&handles[0], "niemals-gefuellt", "", "/", 10, None).await;
+    assert_eq!(res.status(), 200);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["entries"], json!([]));
+    assert_eq!(body["truncated"], json!(false));
+    let res = reqwest::Client::new()
+        .get(url(&handles[0], "/v1/meta/list"))
+        .query(&[("prefix", "x")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400, "bucket-Pflicht (Query-Rejection)");
+    // Regel 5: der Cursor ueber HTTP ist ein STRING — defekte UTF-8-Bytes
+    // (hier percent-kodiertes 0xFF) faellt die Query-Ablehnung mit 400.
+    let res = reqwest::Client::new()
+        .get(format!(
+            "{}?bucket=b&start_after=%ff",
+            url(&handles[0], "/v1/meta/list")
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400, "start_after muss gueltiges UTF-8 sein");
+
+    // G1-Leader-Route: ohne Secret 401 (nie Handlerkontakt), mit Secret 200
+    // am Leader — rohe, praefix-gefiltert sortierte Keys inkl. `bucket\0`;
+    // Followers antworten 503 (leader-lokale ReadIndex-Lesung, kein Retry).
+    let gkey = meta_group_key(group_id_for_range(b""));
+    let res = reqwest::Client::new()
+        .get(format!(
+            "http://{}/raft/{}/list?prefix=&limit=10",
+            handles[0].rpc_addr, gkey
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 401, "G1 vor jedem Handler");
+
+    let mut leader_hits = 0usize;
+    for h in handles.iter() {
+        let res = reqwest::Client::new()
+            .get(format!("http://{}/raft/{}/list", h.rpc_addr, gkey))
+            .header("x-nodar-raft", support::SECRET)
+            .query(&[
+                ("prefix", format!("{bucket}\u{0}")),
+                ("limit", "10".to_string()),
+            ])
+            .send()
+            .await
+            .unwrap();
+        match res.status().as_u16() {
+            200 => {
+                leader_hits += 1;
+                let body: Value = res.json().await.unwrap();
+                let got: Vec<&str> = body["entries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|e| e["key"].as_str().unwrap())
+                    .collect();
+                assert_eq!(
+                    got,
+                    vec![
+                        "listbucket\0dir/x",
+                        "listbucket\0dir/y",
+                        "listbucket\0other/p",
+                        "listbucket\0top"
+                    ],
+                    "roher scan: sortiert, nur praefix-treffer"
+                );
+            }
+            503 => {}
+            s => panic!("leader-list an {}: status {s}", h.rpc_addr),
+        }
+    }
+    assert_eq!(leader_hits, 1, "genau ein leader liefert die rohe seite");
+
+    // Limit-Grenze der Route: die Pruefung sitzt NACH G1, VOR der
+    // Konsenslesung — auf einem Follow waere der Ausgang 400/503 nicht
+    // entscheidbar, deshalb nur die 401-Reihenfolge ist hier Beweismittel.
+    let res = reqwest::Client::new()
+        .get(format!("http://{}/raft/{}/list", handles[0].rpc_addr, gkey))
+        .header("x-nodar-raft", support::SECRET)
+        .query(&[("prefix", ""), ("limit", "0")])
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        matches!(res.status().as_u16(), 400 | 503),
+        "limit 0: 400 am Leader, 503 am Follow — nie 200: {}",
+        res.status()
+    );
+
+    for h in handles {
+        h.shutdown().await;
+    }
+}

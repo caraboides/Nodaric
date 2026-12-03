@@ -142,7 +142,8 @@ pub fn router(state: Arc<AppState>) -> Router {
 
 /// RPC-Listener-App (ein Port fuer alles): Gossip-Routen plus — nur mit
 /// konfigurierter `[raft]`-Ebene — die Raft-Routes beider Gruppentypen hinter
-/// G1 und die client-seitige Meta-API unter `/v1/meta` (ohne G1: internes
+/// G1 (inklusive der Meta-Leader-Les-Route `/raft/{group}/list`, Task 10) und
+/// die client-seitige Meta-API unter `/v1/meta` (ohne G1: internes
 /// Netzwerk laut Spec; Details in `nodaric_meta::api`). UI-Port bleibt bei
 /// `router`.
 pub fn rpc_app(state: Arc<AppState>) -> Router {
@@ -151,6 +152,7 @@ pub fn rpc_app(state: Arc<AppState>) -> Router {
         None => router(state),
         Some(view) => router(state.clone())
             .merge(raft_router(view.http.clone()))
+            .merge(nodaric_meta::api::leader_router(view.meta.clone()))
             .nest("/v1/meta", nodaric_meta::api::router(view.meta.clone()))
             .merge(
                 Router::new()

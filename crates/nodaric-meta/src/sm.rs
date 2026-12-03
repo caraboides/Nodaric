@@ -200,7 +200,8 @@ impl MetaStateMachine {
 
     /// Sortierter Präfix-Scan (Task 10): Schlüssel mit `prefix`, streng nach
     /// `start_after`, hoechstens `limit` Treffer (Limit am Scan, nicht danach).
-    /// delimiter-Support kommt in Task 10.
+    /// Die SM bleibt roh — Delimiter/Cursor-Semantik sitzen im API-Merge
+    /// (`api::merge_list`), nicht hier.
     pub fn list(
         &self,
         prefix: &[u8],

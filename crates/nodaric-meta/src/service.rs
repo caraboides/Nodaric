@@ -93,6 +93,23 @@ impl MetaService {
             .map(|s| s.id)
     }
 
+    /// Alle Shards der committeten Map, deren Range den kodierten Bereich
+    /// `[start, end)` ueberschneidet (leeres Shard-Ende = +∞) — Grundlage des
+    /// Listen-Merges ueber Shard-Grenzen (Task 10).
+    pub fn shards_intersecting(
+        &self,
+        start: &[u8],
+        end: Option<&[u8]>,
+    ) -> Vec<nodaric_config::ShardWire> {
+        self.map
+            .read()
+            .expect("MetaService map lock")
+            .shards_intersecting(start, end)
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
     /// Lokal laufende Gruppen-Handles (T9: client_write, reads, stats).
     pub async fn group(&self, id: GroupId) -> Option<Arc<MetaRaft>> {
         self.groups.lock().await.get(&id).cloned()

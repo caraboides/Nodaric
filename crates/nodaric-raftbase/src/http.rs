@@ -253,6 +253,13 @@ impl RaftHttpState {
             .get(group_key)
             .cloned()
     }
+
+    /// Vergleich eines mitgebrachten `X-Nodar-Raft`-Werts mit dem Secret
+    /// (konstante Zeit) — fuer Meta-Routen außerhalb des `raft_router` (z. B.
+    /// `/raft/{group}/list`), die dem G1-Muster dieser Routes entsprechen.
+    pub fn verify_secret(&self, given: &str) -> bool {
+        constant_time_eq(given.as_bytes(), self.secret_hex.as_bytes())
+    }
 }
 
 /// Obergrenze für Raft-RPC-Bodies: Snapshots gehen als ein POST durchs

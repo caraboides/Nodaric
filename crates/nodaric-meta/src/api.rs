@@ -27,12 +27,31 @@
 //!    jedem identischen Retry — Objekt-Identitaet prueft der Client ueber
 //!    etag, nicht ueber version. Der 204 einer DELETE traegt den Loesch-Index
 //!    im Header `x-nodar-meta-version` (204 bleibt koerperlos).
+//! 5. List (Task 10): `GET /v1/meta/list?bucket=&prefix=&start_after=&
+//!    delimiter=&max_keys=` — kodierter Scan-Bereich ist `bucket ++ [0] ++
+//!    prefix`; der Node-Handler findet ALLE Shards, deren Range den praefix-
+//!    Bereich [P, upper(P)) schneidet, liest jeden per leader-lokalem Raw-Scan
+//!    ueber die G1-Route `GET /raft/{group}/list` (MetaService-Router, im Node
+//!    neben `raft_router` gemountet) und fuehrt K-way-Merge + Delimiter-
+//!    Collaps + page-Schnitt NACH dem Merge (siehe `merge_list`). Kein Hop-
+//!    Forward noetig: jeder Node bedient die Liste selbst, indem er die
+//!    Shard-Leader direkt anspricht.
+//! 6. Linearisierbarkeit der list-Lesungen: die Leader-Route laeuft
+//!    `ensure_linearizable(ReadIndex)` vor dem SM-Les (wie GET aus T9); die
+//!    Aufruferin (der Node-Handler) fragt nur an einem als Leader erkannten
+//!    Handle — Follower antworten auf der Route mit 503, kein Retry.
+//!    Querschnitt-Grenze dokumentiert: die Einzellesungen sind linearisiert,
+//!    der MERGE ueber mehrere Shards ist KEIN globales Snapshot-lesen —
+//!    parallel laufende Schreibungen koennen binnen einer Seite sichtbar
+//!    werden oder fehlen (S3 bietet dieselbe Atome-Grenze pro Key).
 
+use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete as delete_method, get as get_method, post};
@@ -41,12 +60,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use futures::future::join_all;
+use nodaric_raftbase::http::{BoxFuture, RAFT_AUTH_HEADER};
 use nodaric_raftbase::AppliedReport;
 use openraft::errors::ForwardToLeader;
 use openraft::ReadPolicy;
 
 use crate::service::{meta_group_key, MetaService};
-use crate::sm::{MetaCmd, MetaRaft, MetaTypeConfig, MetaValue};
+use crate::sm::{ListEntry, MetaCmd, MetaRaft, MetaTypeConfig, MetaValue};
 use nodaric_raftbase::GroupId;
 
 /// Kanonischer NUL-Trenner zwischen Bucket und Pfad (Spec §1).
@@ -93,6 +113,11 @@ const POLL_REQ_TIMEOUT: Duration = Duration::from_millis(300);
 /// committet sein; PUT mit gleichem Key/Wert ist idempotent.
 const RETRY_NOTE: &str = "write may be committed - retry same key/value is idempotent";
 
+/// S3-Grenze des Listens: `max_keys` wird auf [1, 1000] geklemmt (leeres/
+/// ungueltiges Argument -> Standard 1000; ein 0 zaehlt als 1, nie als „alles").
+const LIST_DEFAULT_MAX_KEYS: usize = 1000;
+const LIST_MAX_KEYS_CAP: usize = 1000;
+
 /// Router-Fabrik; der Node nestet sie unter `/v1/meta` auf dem RPC-Listener.
 pub fn router(meta: Arc<MetaService>) -> Router {
     let client = reqwest::Client::builder()
@@ -103,10 +128,24 @@ pub fn router(meta: Arc<MetaService>) -> Router {
         .route("/put", post(put_h))
         .route("/get", get_method(get_h))
         .route("/delete", delete_method(delete_h))
+        .route("/list", get_method(list_h))
         .with_state(MetaApi {
             service: meta,
             forward_client: client,
         })
+}
+
+/// Router-Fabrik fuer die G1-geschuetzte Leader-Les-Route
+/// `/raft/{group}/list?prefix=&start_after=&limit=` (Task 10). Sie lebt im
+/// Meta-Crate (nicht in raftbases generischem `raft_router`), weil nur hier
+/// der typisierte `MetaStateMachine`-Zugriff noetig ist; der Node mountet sie
+/// neben `raft_router` auf demselben RPC-Listener. G1-Pflicht wie dort:
+/// ohne korrekten `X-Nodar-Raft`-Header antwortet der Router 401, bevor ein
+/// Handle angefasst wird (RaftHttpState::verify_secret).
+pub fn leader_router(meta: Arc<MetaService>) -> Router {
+    Router::new()
+        .route("/raft/{group_key}/list", get_method(leader_list_h))
+        .with_state(meta)
 }
 
 #[derive(Clone)]
@@ -258,6 +297,568 @@ async fn delete_h(
         Vec::new(),
     )
     .await
+}
+
+// ---------------------------------------------------------------------------
+// List (Task 10): Parameter, Merge, oeffentliche und Leader-Route
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct ListQuery {
+    bucket: String,
+    #[serde(default)]
+    prefix: String,
+    #[serde(default)]
+    delimiter: String,
+    #[serde(default)]
+    max_keys: Option<usize>,
+}
+
+/// Strenge Cursor-Lesung (Regel 5): `start_after` wird PERCENT-dekodiert aus
+/// dem rohen Query-String genommen und auf gueltiges UTF-8 gepueft — axums
+/// `Query<String>`-Decoding verlaeuft verlustBEHAFTET (defekte Bytes werden
+/// zu U+FFFD ersetzt, statt abgelehnt), und ein verfaelschter Cursor wuerde
+/// die naechste Seite falsch aufschneiden. Form-Regel wie ueblich: rohes
+/// `'+'` = Leerzeichen, kodiertes `%2B` = Plus; NUL (`%00`) dekodiert sauber
+/// und faellt danach an der T9-NUL-Grenze (400).
+fn strict_query_string(raw_query: Option<&str>, want: &str) -> Result<Option<String>, ()> {
+    let Some(qs) = raw_query else {
+        return Ok(None);
+    };
+    for pair in qs.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        if k != want {
+            continue;
+        }
+        let plus_free = v.replace('+', " ");
+        let decoded = percent_encoding::percent_decode(plus_free.as_bytes())
+            .decode_utf8()
+            .map_err(|_| ())?;
+        return Ok(Some(decoded.into_owned()));
+    }
+    Ok(None)
+}
+
+/// Validierte List-Parameter in kodierter Form (rohe Bytestrings).
+#[derive(Debug, PartialEq, Eq)]
+struct ListParams {
+    prefix: Vec<u8>,
+    start_after: Option<Vec<u8>>,
+    delimiter: Option<u8>,
+    max_keys: usize,
+}
+
+/// Grenzregeln des Listens (pur, testbar): NUL in bucket/pfad-artigen Teilen
+/// -> 400 (T9-Regel, hier auf prefix/start_after erweitert); delimiter nur
+/// `'/'` oder leer (S3-Halbwaisen wie `?` abseits hier bewusst 400 — Doku im
+/// Task-Report); max_keys auf [1, 1000] geklemmt; Cursor und Praefix werden
+/// mit `bucket ++ [0]` kodiert (kein Cross-Bucket-Leak, path-Form nach aussen).
+fn validate_list(q: &ListQuery, start_after: Option<&str>) -> Result<ListParams, &'static str> {
+    if q.bucket.contains('\0') || q.prefix.contains('\0') {
+        return Err("bucket und prefix duerfen kein NUL-Byte enthalten");
+    }
+    if start_after.is_some_and(|s| s.contains('\0')) {
+        return Err("start_after darf kein NUL-Byte enthalten");
+    }
+    let delimiter = match q.delimiter.as_str() {
+        "" => None,
+        "/" => Some(b'/'),
+        _ => return Err("delimiter unterstuetzt nur '/' oder leer"),
+    };
+    let prefix = MetaKey::encode(&q.bucket, &q.prefix).ok_or("bucket/prefix fehlerhaft")?;
+    let start_after = match start_after {
+        None => None,
+        Some(s) => Some(MetaKey::encode(&q.bucket, s).ok_or("start_after fehlerhaft")?),
+    };
+    let max_keys = q
+        .max_keys
+        .unwrap_or(LIST_DEFAULT_MAX_KEYS)
+        .clamp(1, LIST_MAX_KEYS_CAP);
+    Ok(ListParams {
+        prefix,
+        start_after,
+        delimiter,
+        max_keys,
+    })
+}
+
+/// Exklusive Obergrenze des Praefix-Fensters: kleinster Bytestring > allen
+/// mit `p` beginnenden Schluesseln (letztes Byte < 0xFF erhoehen, hintere
+/// 0xFF-Ketten abschneiden); None = bis Keyspace-Ende. fuer alle von der API
+/// kodierten Praefixe existiert sie, da gueltiges UTF-8 kein 0-xFF-Byte
+/// enthaelt (shortcut: direkt in die SM geschriebene 0xFF-Praefix-Keykoerper
+/// fallen auf unendliche Obergrenze — Listing bleibt korrekt, nur weiter).
+fn prefix_upper(p: &[u8]) -> Option<Vec<u8>> {
+    let mut u = p.to_vec();
+    while let Some(last) = u.last_mut() {
+        if *last < 0xFF {
+            *last += 1;
+            return Some(u);
+        }
+        u.pop();
+    }
+    None
+}
+
+/// Common-Prefix eines rohen Schluessels unter `prefix`: erste Delimiter-
+/// Stellung NACH dem Praefix-Anfang -> `key[..=pos]` (komplett inkl.
+/// trailing delimiter); None = Inhalts-Eintrag (S3-Regel).
+fn common_prefix(key: &[u8], prefix: &[u8], delimiter: Option<u8>) -> Option<Vec<u8>> {
+    let d = delimiter?;
+    let rest = key.get(prefix.len()..)?;
+    let i = rest.iter().position(|b| *b == d)?;
+    Some(key[..prefix.len() + i + 1].to_vec())
+}
+
+/// Ein logischer Merge-Eintrag auf Rohbyte-Ebene (vor API-Kodierung).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RawLogical {
+    Content(ListEntry),
+    CommonPrefix(Vec<u8>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct MergeOutcome {
+    entries: Vec<RawLogical>,
+    truncated: bool,
+    next_raw: Option<Vec<u8>>,
+}
+
+/// Lese-Zustand eines Shard-Scans waehrend des Merges.
+#[derive(Default)]
+struct ShardState {
+    pending: VecDeque<ListEntry>,
+    /// Exclusiver Roh-Key-Cursor dieses Shards (zuletzt GEHOLTER Schluessel).
+    after: Option<Vec<u8>>,
+    exhausted: bool,
+}
+
+/// Holt Nachschub, bis der Shard einen Pufferkopf hat oder sein Range
+/// leer gemeldet ist (Fetch < Batch). Fehler aus dem Fetch (Transport,
+/// Leader-503) werden durchgereicht — der Aufrufer bricht die Seite ab.
+async fn ensure_head<F, Fut>(
+    st: &mut ShardState,
+    shard: usize,
+    fetch: &mut F,
+    start_after: &Option<Vec<u8>>,
+    batch: usize,
+) -> Result<(), String>
+where
+    F: FnMut(usize, Option<Vec<u8>>, usize) -> Fut,
+    Fut: Future<Output = Result<Vec<ListEntry>, String>>,
+{
+    while st.pending.is_empty() && !st.exhausted {
+        let start = st.after.clone().or_else(|| start_after.clone());
+        let batch_out = fetch(shard, start, batch).await?;
+        if batch_out.len() < batch {
+            st.exhausted = true;
+        }
+        if let Some(k) = batch_out.last() {
+            st.after = Some(k.key.clone());
+        }
+        st.pending.extend(batch_out);
+    }
+    Ok(())
+}
+
+/// K-way-Merge der Shard-Scans zu einer S3-artigen Seite (reines Aggregat,
+/// ueber den `fetch`-Closure synthetisch testbar — e2e beweist den HTTP-Pfad):
+///
+/// - Rohe Treffer werden global sortiert konsumiert; `max_keys` zaehlt
+///   Contents- UND Common-Prefix-Einträge GEMEINSAM.
+/// - Eine Gruppe (gleicher Common-Prefix) wird NIE mitten entzweigeschnitten:
+///   erreichte der Rohscan eines Shards sein Batch-Limit innerhalb der Gruppe,
+///   wird nachgeholt (fetch-ahead), bis jedes Shard seinen Kopf ausserhalb der
+///   Gruppe hat oder erschöpft ist; erst dann erscheint der cp-Eintrag.
+/// - `next_raw` (Cursor der naechsten Seite) = der ZULETZT GELESENE rohe
+///   Schluessel — nie der emittierte cp: ein Cursor `dir/` wuerde die
+///   Gruppe beim Nachblättern erneut listen (`dir/x` > `dir/`).
+/// - `truncated` genau dann, wenn das Limit erreicht wurde UND ein Peek
+///   echten Rest zeigt; `next_raw` nur dann Some.
+async fn merge_list<F, Fut>(
+    shard_count: usize,
+    prefix: &[u8],
+    delimiter: Option<u8>,
+    start_after: Option<&[u8]>,
+    max_keys: usize,
+    mut fetch: F,
+) -> Result<MergeOutcome, String>
+where
+    F: FnMut(usize, Option<Vec<u8>>, usize) -> Fut,
+    Fut: Future<Output = Result<Vec<ListEntry>, String>>,
+{
+    let batch = max_keys.max(1);
+    let start = start_after.map(<[u8]>::to_vec);
+    let mut shards: Vec<ShardState> = (0..shard_count).map(|_| ShardState::default()).collect();
+    let mut out: Vec<RawLogical> = Vec::new();
+    let mut last: Option<Vec<u8>> = None;
+    let mut drained = false;
+    while out.len() < max_keys {
+        for (i, st) in shards.iter_mut().enumerate() {
+            ensure_head(st, i, &mut fetch, &start, batch).await?;
+        }
+        // Kleinster Kopf ueber alle Shard-Puffer — vor jedememit ist jeder
+        // nicht-erschöpfte Shard gefuellt, also kein global naechster Schluessel
+        // unsichtbar (kein Ueberspringen an Shard-Grenzen).
+        let mut best: Option<usize> = None;
+        for i in 0..shard_count {
+            if let Some(h) = shards[i].pending.front() {
+                let kleiner = match best {
+                    None => true,
+                    Some(b) => h.key < shards[b].pending.front().unwrap().key,
+                };
+                if kleiner {
+                    best = Some(i);
+                }
+            }
+        }
+        let Some(si) = best else {
+            drained = true;
+            break; // alle Shards erschöpft und leer
+        };
+        let head = shards[si].pending.pop_front().unwrap();
+        match common_prefix(&head.key, prefix, delimiter) {
+            None => {
+                last = Some(max_key(last, head.key.clone()));
+                out.push(RawLogical::Content(head));
+            }
+            Some(cp) => {
+                // Gruppenverschluss: alle Treffer mit diesem Praefix ueber
+                // alle Shards hinweg konsumieren (inkl. Nachholen ueber das
+                // Batch-Limit) und erst dann den cp-Eintrag setzen.
+                let mut consumed = vec![head];
+                for (i, st) in shards.iter_mut().enumerate() {
+                    loop {
+                        while st.pending.front().is_some_and(|h| h.key.starts_with(&cp)) {
+                            consumed.push(st.pending.pop_front().unwrap());
+                        }
+                        if st.pending.is_empty() && !st.exhausted {
+                            ensure_head(st, i, &mut fetch, &start, batch).await?;
+                            if st.pending.is_empty() {
+                                break; // erschöpft: hier nichts Weiteres in der Gruppe
+                            }
+                            continue;
+                        }
+                        break; // Kopf steht ausserhalb der Gruppe (sortiert: endgueltig)
+                    }
+                }
+                for e in consumed {
+                    last = Some(max_key(last, e.key));
+                }
+                out.push(RawLogical::CommonPrefix(cp));
+            }
+        }
+    }
+    // truncated nur bei echtem Rest (Regel d): Nach dem Limit-Abbruch einen
+    // Peek-Rundlauf fahren — Kopf vorhanden = mehr Daten hinter dem Cursor.
+    let mut truncated = false;
+    if !drained {
+        for (i, st) in shards.iter_mut().enumerate() {
+            ensure_head(st, i, &mut fetch, &start, batch).await?;
+        }
+        truncated = shards.iter().any(|st| !st.pending.is_empty());
+    }
+    Ok(MergeOutcome {
+        entries: out,
+        truncated,
+        next_raw: truncated.then(|| last.clone()).flatten(),
+    })
+}
+
+fn max_key(prev: Option<Vec<u8>>, k: Vec<u8>) -> Vec<u8> {
+    match prev {
+        Some(p) if p >= k => p,
+        _ => k,
+    }
+}
+
+/// Rohtreffer der Leader-Route (JSON-Drahtform; Keys/Werte sind per
+/// Put-Contract gueltiges UTF-8 — defekte Zeilen scheitern am Server, nicht
+/// verlustig am Client).
+#[derive(Debug, Serialize, Deserialize)]
+struct RawHit {
+    key: String,
+    version: u64,
+    value: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LeaderListResp {
+    entries: Vec<RawHit>,
+}
+
+/// `GET /v1/meta/list` — siehe Modul-Kopf Punkte 5/6. Kein Hop-Forward:
+/// jeder Node liest die Shard-Leader direkt (G1-Route) und merged hier.
+async fn list_h(State(api): State<MetaApi>, uri: Uri, Query(q): Query<ListQuery>) -> Response {
+    let start_after = match strict_query_string(uri.query(), "start_after") {
+        Ok(s) => s,
+        Err(()) => return err400("start_after muss gueltiges UTF-8 sein"),
+    };
+    let p = match validate_list(&q, start_after.as_deref()) {
+        Ok(v) => v,
+        Err(e) => return err400(e),
+    };
+    let upper = prefix_upper(&p.prefix);
+    let shards = api.service.shards_intersecting(&p.prefix, upper.as_deref());
+    if shards.is_empty() {
+        return err503("kein shard ueberschneidet den praefix-bereich (map luckenhaft?)");
+    }
+    // Leader je Shard: aus lokalem Handle (current_leader) + committeter
+    // Membership-Adresse — dieselbe Quelle wie T9-Forwards. Fehlende
+    // Lokalitaet/Fuehrung/Adresse -> 503 (kein Beweis, keine halbe Liste).
+    let mut leaders: Vec<(String, String)> = Vec::with_capacity(shards.len());
+    for s in shards {
+        let gid = s.id;
+        let raft = match api.service.group(gid).await {
+            Some(r) => r,
+            None => return err503(format!("meta-shard {gid:?} wird nicht lokal repliziert")),
+        };
+        let lid = match raft.current_leader().await {
+            Some(l) => l,
+            None => return err503(format!("meta-shard {gid:?}: kein leader bekannt")),
+        };
+        match api.service.member_addr(lid) {
+            Some(a) if !a.is_empty() => leaders.push((meta_group_key(gid), a)),
+            _ => return err503(format!("leader-adresse unbekannt fuer shard {gid:?}")),
+        }
+    }
+    let client = api.service.raft_client().clone();
+    let shard_count = leaders.len();
+    let prefix_param = String::from_utf8(p.prefix.clone()).expect("kodierter praefix ist UTF-8");
+    let mut fetch = move |i: usize,
+                          start: Option<Vec<u8>>,
+                          lim: usize|
+          -> BoxFuture<'static, Result<Vec<ListEntry>, String>> {
+        let (gkey, addr) = leaders[i].clone();
+        let client = client.clone();
+        let mut params: Vec<(String, String)> = vec![
+            ("prefix".into(), prefix_param.clone()),
+            ("limit".into(), lim.to_string()),
+        ];
+        let start_str = match start.map(String::from_utf8) {
+            None => None,
+            Some(Err(_)) => {
+                return Box::pin(
+                    async move { Err("shard-cursor ist kein gueltiges UTF-8".to_string()) },
+                )
+            }
+            Some(Ok(s)) => Some(s),
+        };
+        if let Some(s) = &start_str {
+            params.push(("start_after".into(), s.clone()));
+        }
+        Box::pin(async move {
+            let url = format!("http://{addr}/raft/{gkey}/list");
+            match client.get(url).query(&params).send().await {
+                Ok(res) if res.status().is_success() => res
+                    .json::<LeaderListResp>()
+                    .await
+                    .map(|r| {
+                        r.entries
+                            .into_iter()
+                            .map(|h| ListEntry {
+                                key: h.key.into_bytes(),
+                                version: h.version,
+                                value: h.value.into_bytes(),
+                            })
+                            .collect()
+                    })
+                    .map_err(|e| format!("body der leader-liste {gkey}: {e}")),
+                Ok(res) => Err(format!(
+                    "leader-liste {gkey}@{addr}: HTTP {}",
+                    res.status().as_u16()
+                )),
+                Err(e) => Err(format!("leader-liste {gkey}@{addr}: {e}")),
+            }
+        })
+    };
+    let outcome = match merge_list(
+        shard_count,
+        &p.prefix,
+        p.delimiter,
+        p.start_after.as_deref(),
+        p.max_keys,
+        &mut fetch,
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(e) => return err503(e),
+    };
+    // Roh -> API-Sicht: `bucket ++ [0]` absneiden, Record fuer etag/size lesen.
+    let strip = q.bucket.len() + 1;
+    let mut entries: Vec<serde_json::Value> = Vec::with_capacity(outcome.entries.len());
+    for e in outcome.entries {
+        match e {
+            RawLogical::Content(l) => {
+                let path = match key_path(&l.key, strip) {
+                    Ok(v) => v,
+                    Err(msg) => return (StatusCode::INTERNAL_SERVER_ERROR, msg).into_response(),
+                };
+                let record: MetaRecord = match serde_json::from_slice(&l.value) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("gespeicherter record {path} unlesbar: {e}"),
+                        )
+                            .into_response()
+                    }
+                };
+                entries.push(json!({
+                    "key": path,
+                    "version": l.version,
+                    "etag": record.etag,
+                    "size": record.size,
+                }));
+            }
+            RawLogical::CommonPrefix(cp) => {
+                let path = match key_path(&cp, strip) {
+                    Ok(v) => v,
+                    Err(msg) => return (StatusCode::INTERNAL_SERVER_ERROR, msg).into_response(),
+                };
+                entries.push(json!({ "prefix": path }));
+            }
+        }
+    }
+    let next = match outcome.next_raw.as_deref() {
+        Some(r) => match key_path(r, strip) {
+            Ok(v) => Some(v),
+            Err(msg) => return (StatusCode::INTERNAL_SERVER_ERROR, msg).into_response(),
+        },
+        None => None,
+    };
+    (
+        StatusCode::OK,
+        axum::Json(json!({
+            "entries": entries,
+            "truncated": outcome.truncated,
+            "next_start_after": next,
+        })),
+    )
+        .into_response()
+}
+
+/// Rohe Schluesselbyte -> im API sichtbarer Pfad (ohne `bucket ++ [0]`).
+fn key_path(raw: &[u8], strip: usize) -> Result<String, String> {
+    let inner = raw
+        .get(strip..)
+        .ok_or_else(|| format!("key kuerzer als bucket-kodierung: {raw:?}"))?;
+    String::from_utf8(inner.to_vec()).map_err(|e| format!("key ist kein gueltiges UTF-8: {e}"))
+}
+
+#[derive(Debug, Deserialize)]
+struct LeaderListQuery {
+    #[serde(default)]
+    prefix: String,
+    #[serde(default)]
+    start_after: Option<String>,
+    limit: usize,
+}
+
+/// `GET /raft/{group}/list` — roher Praefix-Scan des Leaders dieser Gruppe
+/// (leader-lokale SM-Lesung, `ensure_linearizable(ReadIndex)` wie beim GET;
+/// linearisierbar geerbt, weil der Aufrufer den Handle nur an einem als
+/// Leader erkannten Node ansetzt — Follower hier sind ein Routing-Fehler und
+/// antworten 503). Parameter: percent-kodierte UTF-8-Strings; `limit` in
+/// [1, 1000] (Batch des API-Merges, nie groesser als max_keys). shortcut:
+/// die Route dekodiert den Cursor ueber axums verlustbehaftete Query-Schicht
+/// (defekte Bytes aus G1-Hand werden zu U+FFFD statt 400) — die oeffentliche
+/// Seite haelt die strenge Regel, der interne Aufrufer sendet nur selbst
+/// erzeugte Cursor.
+async fn leader_list_h(
+    State(meta): State<Arc<MetaService>>,
+    headers: HeaderMap,
+    Path(group_key): Path<String>,
+    Query(q): Query<LeaderListQuery>,
+) -> Response {
+    // G1 zuerst (Muster aus raftbase::dispatch): 401 erreicht nie den Handler.
+    let given = headers
+        .get(RAFT_AUTH_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !meta.http_state().verify_secret(given) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let gid = match parse_meta_group_key(&group_key) {
+        Some(g) => g,
+        None => {
+            return (
+                StatusCode::NOT_FOUND,
+                format!("unbekannte Raft-Gruppe: {group_key}"),
+            )
+                .into_response()
+        }
+    };
+    let Some(raft) = meta.group(gid).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            format!("meta-gruppe {gid:?} nicht lokal repliziert"),
+        )
+            .into_response();
+    };
+    if q.limit == 0 || q.limit > LIST_MAX_KEYS_CAP {
+        return err400("limit zwischen 1 und 1000");
+    }
+    if let Err(e) = raft.ensure_linearizable(ReadPolicy::ReadIndex).await {
+        return err503(format!("linearisierbare leader-lesung fehlgeschlagen: {e}"));
+    }
+    let prefix = q.prefix.into_bytes();
+    let after = q.start_after.map(String::into_bytes);
+    let limit = q.limit;
+    let read = raft
+        .with_state_machine(move |sm| {
+            Box::pin(async move { sm.list(&prefix, after.as_deref(), limit) })
+        })
+        .await;
+    match read {
+        Ok(Ok(hits)) => {
+            let mut entries = Vec::with_capacity(hits.len());
+            for h in hits {
+                let key = match String::from_utf8(h.key) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!(" gespeicherter key ist kein UTF-8: {e}"),
+                        )
+                            .into_response()
+                    }
+                };
+                let value = match String::from_utf8(h.value) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!(" gespeicherter wert ist kein UTF-8: {e}"),
+                        )
+                            .into_response()
+                    }
+                };
+                entries.push(RawHit {
+                    key,
+                    version: h.version,
+                    value,
+                });
+            }
+            (StatusCode::OK, axum::Json(LeaderListResp { entries })).into_response()
+        }
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("state-machine: {e}"),
+        )
+            .into_response(),
+        Err(fatal) => err503(format!("read: {fatal}")),
+    }
+}
+
+/// Gruppen-Key `meta-<u64>` (Format: `meta_group_key`) zurueck zum GroupId.
+fn parse_meta_group_key(key: &str) -> Option<GroupId> {
+    key.strip_prefix("meta-")
+        .and_then(|n| n.parse::<u64>().ok())
+        .map(GroupId)
 }
 
 // ---------------------------------------------------------------------------
@@ -577,6 +1178,426 @@ fn err503(msg: impl Into<String>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- Task-10-Helfer: synthetische Shard-Scans (SM-Semantik nachgebaut) ---
+
+    fn keys(ks: &[&[u8]]) -> Vec<Vec<u8>> {
+        ks.iter().map(|k| k.to_vec()).collect()
+    }
+
+    fn raw_hit(key: &[u8], version: u64) -> ListEntry {
+        ListEntry {
+            key: key.to_vec(),
+            version,
+            value: b"{}".to_vec(),
+        }
+    }
+
+    /// Baut `MetaStateMachine::list` nach: Praefix-Fenster, exklusiver
+    /// (geklemmter) Cursor, Limit am Scan — sortierte Set-Vorgabe.
+    fn fake_scan(
+        set: &[Vec<u8>],
+        prefix: &[u8],
+        start_after: Option<&[u8]>,
+        limit: usize,
+    ) -> Vec<ListEntry> {
+        let after = start_after.filter(|a| *a >= prefix);
+        set.iter()
+            .filter(|k| k.starts_with(prefix))
+            .filter(|k| after.map_or(true, |a| k.as_slice() > a))
+            .take(limit)
+            .map(|k| {
+                let idx = set.iter().position(|x| x == k).unwrap() as u64 + 1;
+                raw_hit(k, idx)
+            })
+            .collect()
+    }
+
+    type Calls = std::cell::RefCell<Vec<(usize, Option<Vec<u8>>, usize)>>;
+
+    fn merge_over<'a>(
+        sets: &'a [Vec<Vec<u8>>],
+        prefix: &'a [u8],
+        calls: &'a Calls,
+    ) -> impl FnMut(
+        usize,
+        Option<Vec<u8>>,
+        usize,
+    ) -> futures::future::Ready<Result<Vec<ListEntry>, String>>
+           + 'a {
+        move |i, start, lim| {
+            calls.borrow_mut().push((i, start.clone(), lim));
+            futures::future::ready(Ok(fake_scan(&sets[i], prefix, start.as_deref(), lim)))
+        }
+    }
+
+    fn logical(o: &MergeOutcome) -> Vec<String> {
+        o.entries
+            .iter()
+            .map(|e| match e {
+                RawLogical::Content(l) => String::from_utf8_lossy(&l.key).into_owned(),
+                RawLogical::CommonPrefix(c) => String::from_utf8_lossy(c).into_owned(),
+            })
+            .collect()
+    }
+
+    /// (a)+(b): Collapse unter Praefix, dedupliziert, sortiert; Contents und
+    /// cp-Eintraege zusammen in einsgezaehlter Reihenfolge; Contents behalten
+    /// Version/Wert.
+    #[tokio::test]
+    async fn merge_delimiter_collapses_sorts_and_dedupes() {
+        let sets = vec![keys(&[
+            b"b\x00dir/x",
+            b"b\x00dir/y",
+            b"b\x00other/p",
+            b"b\x00top",
+        ])];
+        let calls = Calls::default();
+        let o = merge_list(
+            1,
+            b"b\x00",
+            Some(b'/'),
+            None,
+            10,
+            merge_over(&sets, b"b\x00", &calls),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            logical(&o),
+            vec!["b\0dir/", "b\0other/", "b\0top"],
+            "cp zweimal dir/x,y -> genau ein dir/; Reihenfolge gemerged"
+        );
+        assert!(!o.truncated, "alles gelesen, kein Rest");
+        assert_eq!(o.next_raw, None, "kein Cursor ohne Truncation");
+        let top = match o.entries.last().unwrap() {
+            RawLogical::Content(l) => l.clone(),
+            other => panic!("inhalt erwartet, {other:?}"),
+        };
+        assert_eq!(
+            (top.key.as_slice(), top.version, top.value.as_slice()),
+            (&b"b\x00top"[..], 4, &b"{}"[..]),
+            "Contents-Eintrag traegt Version + Wert"
+        );
+    }
+
+    /// (c) Crux: Seitenschnitt FAELLT IN die "a/"-Gruppe — Seite 1 endet mit
+    /// fertigem cp "a/", Cursor = letzter GEOEFFNETER Rohkey (a/4), Seite 2
+    /// laeuft hinter der ganzen Gruppe weiter; kein Doppel, kein Fehlstueck.
+    #[tokio::test]
+    async fn merge_cp_group_never_truncated_mid_group() {
+        let sets = vec![keys(&[
+            b"b\x00a/1",
+            b"b\x00a/2",
+            b"b\x00a/3",
+            b"b\x00a/4",
+            b"b\x00z",
+        ])];
+        let calls = Calls::default();
+        let p1 = merge_list(
+            1,
+            b"b\x00",
+            Some(b'/'),
+            None,
+            1,
+            merge_over(&sets, b"b\x00", &calls),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            logical(&p1),
+            vec!["b\0a/"],
+            "cp-Gruppe vollständig emittiert"
+        );
+        assert!(p1.truncated, "hinter a/4 wartet z");
+        assert_eq!(
+            p1.next_raw.as_deref(),
+            Some(&b"b\x00a/4"[..]),
+            "Cursor = letzter gescannter Rohkey, NIE der emittierte cp 'a/'"
+        );
+        assert!(
+            calls.borrow().len() >= 3,
+            "fetch-ahead ueber das Batch-Limit (1) beweisen: {calls:?}"
+        );
+        // Seite 2 ab Cursor: nur z, keine a/-Key mehr, kein zweites cp.
+        let p2 = merge_list(
+            1,
+            b"b\x00",
+            Some(b'/'),
+            p1.next_raw.as_deref(),
+            1,
+            merge_over(&sets, b"b\x00", &calls),
+        )
+        .await
+        .unwrap();
+        assert_eq!(logical(&p2), vec!["b\0z"]);
+        assert!(!p2.truncated);
+        assert_eq!(p2.next_raw, None);
+    }
+
+    /// (b): max_keys zaehlt Contents + Common-Prefixes GEMEINSAM; Seitenränder
+    /// halten die Cursor-Invariante.
+    #[tokio::test]
+    async fn merge_max_keys_counts_content_and_cp_together() {
+        let sets = vec![keys(&[b"b\x00a/x", b"b\x00b/x", b"b\x00c"])];
+        let calls = Calls::default();
+        let p1 = merge_list(
+            1,
+            b"b\x00",
+            Some(b'/'),
+            None,
+            2,
+            merge_over(&sets, b"b\x00", &calls),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            logical(&p1),
+            vec!["b\0a/", "b\0b/"],
+            "zwei cp = volle Seite"
+        );
+        assert!(p1.truncated);
+        assert_eq!(p1.next_raw.as_deref(), Some(&b"b\x00b/x"[..]));
+        let p2 = merge_list(
+            1,
+            b"b\x00",
+            Some(b'/'),
+            p1.next_raw.as_deref(),
+            2,
+            merge_over(&sets, b"b\x00", &calls),
+        )
+        .await
+        .unwrap();
+        assert_eq!(logical(&p2), vec!["b\0c"]);
+        assert!(!p2.truncated);
+        assert_eq!(p2.next_raw, None);
+    }
+
+    /// (e): Zwei Shards, Gruppe "a/" spannt die Shard-Grenze — der globale
+    /// Cursor ist der groesste konsumierte Rohkey; Seiten ueber die Grenze
+    /// duplizieren/ueberspringen nichts.
+    #[tokio::test]
+    async fn merge_multi_shard_page_spans_boundary_without_dupes() {
+        let sets = vec![
+            keys(&[b"b\x00a/1", b"b\x00b"]),
+            keys(&[b"b\x00a/2", b"b\x00c"]),
+        ];
+        let calls = Calls::default();
+        let p1 = merge_list(
+            2,
+            b"b\x00",
+            Some(b'/'),
+            None,
+            1,
+            merge_over(&sets, b"b\x00", &calls),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            logical(&p1),
+            vec!["b\0a/"],
+            "Gruppe ueber beide Shards geschlossen"
+        );
+        assert_eq!(
+            p1.next_raw.as_deref(),
+            Some(&b"b\x00a/2"[..]),
+            "globaler Cursor = groesster konsumierter Rohkey (a/2 > a/1)"
+        );
+        assert!(p1.truncated);
+        let mut all = logical(&p1);
+        let mut cursor = p1.next_raw;
+        loop {
+            let p = merge_list(
+                2,
+                b"b\x00",
+                Some(b'/'),
+                cursor.as_deref(),
+                1,
+                merge_over(&sets, b"b\x00", &calls),
+            )
+            .await
+            .unwrap();
+            all.extend(logical(&p));
+            if !p.truncated {
+                assert_eq!(p.next_raw, None);
+                break;
+            }
+            cursor = p.next_raw;
+        }
+        assert_eq!(
+            all,
+            vec!["b\0a/", "b\0b", "b\0c"],
+            "Union exakt einmal, sortiert"
+        );
+    }
+
+    /// (d)+(e-Roh): ohne Delimiter = rohe Sortierliste; Cursor-Schleife ueber
+    /// alle Seiten ohne Doppel/Fehl; letzte Seite truncated=false, Cursor None.
+    #[tokio::test]
+    async fn merge_without_delimiter_pages_raw_sorted() {
+        let sets = vec![keys(&[b"k1", b"k2", b"k3", b"k4", b"k5"])];
+        let calls = Calls::default();
+        let mut all: Vec<String> = Vec::new();
+        let mut cursor: Option<Vec<u8>> = None;
+        loop {
+            let p = merge_list(
+                1,
+                b"",
+                None,
+                cursor.as_deref(),
+                2,
+                merge_over(&sets, b"", &calls),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                p.truncated,
+                p.next_raw.is_some(),
+                "iff-Regel auf jedem Schritt"
+            );
+            all.extend(logical(&p));
+            if !p.truncated {
+                break;
+            }
+            cursor = p.next_raw;
+        }
+        assert_eq!(all, vec!["k1", "k2", "k3", "k4", "k5"]);
+    }
+
+    /// (d): volle Seitenzahl OHNE echten Rest -> kein truncated, kein Cursor
+    /// (letzter Peek beweist die Erdopfung; kein Phantom-Cursor).
+    #[tokio::test]
+    async fn merge_exact_fill_is_not_truncated() {
+        let sets = vec![keys(&[b"k1", b"k2"])];
+        let calls = Calls::default();
+        let o = merge_list(1, b"", None, None, 2, merge_over(&sets, b"", &calls))
+            .await
+            .unwrap();
+        assert_eq!(logical(&o), vec!["k1", "k2"]);
+        assert!(!o.truncated);
+        assert_eq!(o.next_raw, None);
+    }
+
+    /// (a-Rand): Delimiter erst NACH dem Praefix zaehlt — verschachtelte
+    /// Gruppe unter prefix="dir/" bleibt eigenener cp.
+    #[tokio::test]
+    async fn merge_delimiter_counts_only_after_prefix() {
+        let sets = vec![keys(&[b"d\x00dir/sub/a", b"d\x00dir/x"])];
+        let calls = Calls::default();
+        let o = merge_list(
+            1,
+            b"d\x00dir/",
+            Some(b'/'),
+            None,
+            10,
+            merge_over(&sets, b"d\x00dir/", &calls),
+        )
+        .await
+        .unwrap();
+        assert_eq!(logical(&o), vec!["d\0dir/sub/", "d\0dir/x"]);
+    }
+
+    #[test]
+    fn prefix_upper_und_gruppen_key_parse() {
+        assert_eq!(prefix_upper(b"b\x00").as_deref(), Some(&b"b\x01"[..]));
+        assert_eq!(prefix_upper(b"a\xff").as_deref(), Some(&b"b"[..]));
+        assert_eq!(prefix_upper(&[0xff, 0xff]), None, "nur Keyspace-Ende");
+        assert_eq!(parse_meta_group_key("meta-7"), Some(GroupId(7)));
+        assert_eq!(parse_meta_group_key("config"), None);
+        assert_eq!(parse_meta_group_key("meta-x"), None);
+        assert_eq!(parse_meta_group_key("meta-"), None);
+    }
+
+    fn lq(bucket: &str, prefix: &str, delim: &str, max: Option<usize>) -> ListQuery {
+        ListQuery {
+            bucket: bucket.into(),
+            prefix: prefix.into(),
+            delimiter: delim.into(),
+            max_keys: max,
+        }
+    }
+
+    #[test]
+    fn strict_cursor_auf_der_grenze_utf8_pflicht() {
+        // Regel 5: defekte Prozent-Bytes -> Err (Handler: 400), nicht U+FFFD.
+        assert!(strict_query_string(Some("bucket=b&start_after=%ff"), "start_after").is_err());
+        // Fehlender Parameter -> None; fehlender Query-String -> None.
+        assert_eq!(
+            strict_query_string(Some("bucket=b"), "start_after").unwrap(),
+            None
+        );
+        assert_eq!(strict_query_string(None, "start_after").unwrap(), None);
+        // Form-Regeln: rohes '+' = Leerzeichen, %2B = Plus, %00 = NUL (gueltig
+        // dekodiert; die NUL-Verwerfung uebernimmt validate_list).
+        assert_eq!(
+            strict_query_string(Some("start_after=a+b%2Bc"), "start_after")
+                .unwrap()
+                .as_deref(),
+            Some("a b+c"),
+            "rohes '+' = Leerzeichen, %2B = echtes Plus (form-Kanonik)"
+        );
+        assert_eq!(
+            strict_query_string(Some("start_after=a%2Bb"), "start_after")
+                .unwrap()
+                .as_deref(),
+            Some("a+b"),
+            "Key mit echtem Plus round-tript ueber %2B"
+        );
+        assert_eq!(
+            strict_query_string(Some("start_after=x%00y"), "start_after")
+                .unwrap()
+                .as_deref(),
+            Some("x\0y")
+        );
+        // Zwischen anderen Parametern wird der gesuchte getroffen.
+        assert_eq!(
+            strict_query_string(Some("delimiter=&start_after=k&limit=3"), "start_after")
+                .unwrap()
+                .as_deref(),
+            Some("k")
+        );
+    }
+
+    #[test]
+    fn validate_list_grenzregeln() {
+        // Kodierung: bucket ++ [0] ++ pfad; Cursor ebenfalls bucket-lokal.
+        let ok = validate_list(&lq("b", "dir/", "/", Some(5)), Some("dir/y")).unwrap();
+        assert_eq!(ok.prefix, b"b\x00dir/");
+        assert_eq!(ok.start_after.as_deref(), Some(&b"b\x00dir/y"[..]));
+        assert_eq!(ok.delimiter, Some(b'/'));
+        assert_eq!(ok.max_keys, 5);
+        // NUL ueberall 400 (T9-Regel, auf prefix/start_after erweitert).
+        assert!(validate_list(&lq("b\0", "", "", None), None).is_err());
+        assert!(validate_list(&lq("b", "p\0q", "", None), None).is_err());
+        assert!(validate_list(&lq("b", "", "", None), Some("x\0")).is_err());
+        // Delimiter: nur '/' oder leer.
+        assert_eq!(
+            validate_list(&lq("b", "", "", None), None)
+                .unwrap()
+                .delimiter,
+            None
+        );
+        assert!(validate_list(&lq("b", "", "?", None), None).is_err());
+        // max_keys: Default 1000, Klemme [1, 1000].
+        assert_eq!(
+            validate_list(&lq("b", "", "", None), None)
+                .unwrap()
+                .max_keys,
+            1000
+        );
+        assert_eq!(
+            validate_list(&lq("b", "", "", Some(0)), None)
+                .unwrap()
+                .max_keys,
+            1
+        );
+        assert_eq!(
+            validate_list(&lq("b", "", "", Some(9999)), None)
+                .unwrap()
+                .max_keys,
+            1000
+        );
+    }
 
     #[test]
     fn meta_key_encode_und_nul_ablehnung() {

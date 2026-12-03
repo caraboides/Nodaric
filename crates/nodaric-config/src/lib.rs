@@ -191,6 +191,19 @@ impl ShardMap {
         self.shards.values().find(|s| s.contains(key))
     }
 
+    /// Alle Shards, deren Range den Bereich [start, end) echt schneidet
+    /// (leeres `end` = +∞; bloßes Beruehren wie bei `overlaps` Keiner) —
+    /// Praefix-Listing (Task 10) ueber die Shard-Grenzen hinweg.
+    pub fn shards_intersecting(&self, start: &[u8], end: Option<&[u8]>) -> Vec<&ShardWire> {
+        self.shards
+            .values()
+            .filter(|s| {
+                end.map_or(true, |e| s.start.as_slice() < e)
+                    && (s.end.is_empty() || start < s.end.as_slice())
+            })
+            .collect()
+    }
+
     pub fn contains_bucket(&self, name: &str) -> bool {
         self.buckets.contains_key(name)
     }
@@ -1164,6 +1177,47 @@ mod tests {
         assert_eq!(map.shard_for(&[0xff, 0xfe]).unwrap().start, b"t");
         // Unterhalb aller Shards -> None.
         assert_eq!(map.shard_for(b""), None);
+    }
+
+    #[test]
+    fn shards_intersecting_findet_praefix_bereich() {
+        // Task 10: ein Praefix-Listing deckt den kodierten Bereich [start, end)
+        // ab; gesuchte Shards sind alle Ranges mit echtem Ueberlapp (leeres
+        // Shard-Ende = +∞; bloßes Beruehren wie bei `overlaps` Keiner).
+        let mut map = ShardMap::default();
+        for s in [
+            shard(b"a", b"m", 1),
+            shard(b"m", b"t", 1),
+            shard(b"t", b"", 1),
+        ] {
+            map.shards.insert(s.id, s);
+        }
+        // Verglichen wird sortiert nach Range-Start — die Map haelt nach
+        // GroupId (Hash), nicht nach Keyspace.
+        let ids = |v: Vec<&ShardWire>| -> Vec<Vec<u8>> {
+            let mut starts: Vec<Vec<u8>> = v.into_iter().map(|s| s.start.clone()).collect();
+            starts.sort();
+            starts
+        };
+        // Query [m, t): genau der mittlere Shard; die Nachbarn beruehren nur.
+        assert_eq!(
+            ids(map.shards_intersecting(b"m", Some(b"t"))),
+            vec![b"m".to_vec()]
+        );
+        // Query [a, z): alle drei — auch der offene [t,∞).
+        assert_eq!(ids(map.shards_intersecting(b"a", Some(b"z"))).len(), 3);
+        // Query [a, m): nur der erste (Beruehren bei m schliesst den zweiten aus).
+        assert_eq!(
+            ids(map.shards_intersecting(b"a", Some(b"m"))),
+            vec![b"a".to_vec()]
+        );
+        // Ende None = +∞: trifft jeden Shard ab m.
+        assert_eq!(
+            ids(map.shards_intersecting(b"m", None)),
+            vec![b"m".to_vec(), b"t".to_vec()]
+        );
+        // Query unterhalb aller Shards -> keiner.
+        assert!(map.shards_intersecting(b"0", Some(b"a")).is_empty());
     }
 
     #[test]
