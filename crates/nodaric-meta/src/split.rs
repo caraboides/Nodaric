@@ -1,8 +1,9 @@
-//! Task 13 — Split-Protokoll TEIL A: Quiesce + Learner + Snapshot.
+//! Task 13/14 — Split-Protokoll TEIL A (Quiesce + Learner + Snapshot) und
+//! TEIL B (Commit + Unquiesce + Raeumen).
 //!
-//! Der `SplitDriver` laeuft auf dem Config-Leader und bereitet die rechte
-//! Shard-Gruppe vor, OHNE etwas an der Config zu committen (das ist Task 14,
-//! Teil B: Map-Commit + Fencing). Fluss (Spec §5, Teil A):
+//! Der `SplitDriver` laeuft auf dem Config-Leader. Teil A bereitet die rechte
+//! Shard-Gruppe vor, OHNE etwas an der Config zu committen; Teil B committet
+//! den Plan und oeffnet beide Seiten. Fluss (Spec §5, Teil A):
 //!
 //! 1. Mutter-Leader erkunden (Stats-Sweep ueber die Replika-Adressen — der
 //!    Driver hostet die Muttergruppe nicht notwendigerweise selbst).
@@ -38,20 +39,79 @@
 //!    den Abort: Gate oeffnen, Learner zurueckziehen, rechte Instanzen
 //!    stoppen — alle Fehlerpfade verlassen den Cluster schreibend.
 //!
-//! Residuen (bewusst, T15-GC): abgebrochte rechte Gruppen lassen Zeilen und
-//! Log praefixiert in der `meta.redb` zurueck; die Route der gestoppten
-//! Gruppe bleibt als toter Handle in der Registry (kein unregister in
-//! raftbase — dasselbe Muster, das `sync_from` bereits dokumentiert).
+//! Residuen (bewusst, T15-GC): der COMMIT-Pfad raeumt die rechte Genesis per
+//! `split-reset` (Log/Zeilen/Metazeilen weg) zurueck, wenn er vor dem
+//! Map-Commit abbricht oder den Witness verliert. Nach einem Prozess-CRASH
+//! mitten im Fenster koennen verwaiste rechte Instanzen samt Zeilen in der
+//! `meta.redb` bleiben (kein Treiber mehr da, der raeumt); die Route der
+//! gestoppten Gruppe bleibt als toter Handle in der Registry (kein unregister
+//! in raftbase — dasselbe Muster, das `sync_from` bereits dokumentiert).
 //! Learner-Rueckzug ist best-effort: scheitert er (z. B. Fuehrungswechsel),
 //! bleibt der Learner-Eintrag in der Mutter-Mitgliedschaft — unschaedlich
 //! (reiner Nachzug, blockiert weder Commit noch Reads), GC mit T15.
+//!
+//! ## TEIL B (Task 14): Commit + Unquiesce
+//!
+//! `SplitDriver::commit(meta, config, plan)` committet den fertigen Plan und
+//! oeffnet die Mutter. Reihenfolge pro Versuch (`commit_once`):
+//!
+//! 1. WITNESS — der applied-Punkt JEDES Mutter-Replikats darf
+//!    `plan.stable_applied` nicht ueberschritten haben. applied > stable
+//!    heisst: das Gate war zwischendurch offen (Prozess-Crash im Gate,
+//!    TTL-Auto-Release, oder ein fehlgeschlagener Rollback hat weiter-
+//!    schreiben lassen) — es koennen GEACKTE Schreibungen ueber dem Impfpunkt
+//!    existieren, die die rechte Genesis-Gruppe nie gesehen hat. Dann: ABORT
+//!    (Rollback-Trichter, inkl. `split-reset` der rechten Instanzen, damit
+//!    der naechste Genesis-Install wieder auf PRISTINE-Log laeuft —
+//!    T13-Befund: ein Install <= lokaler committed wird ignoriert) und
+//!    RE-PREPARE (neu gate + frisch snapshotten). Warum die Regel exakt ist:
+//!    geackte Writes sind auf ALLEN Replikaten angewandt (all-applied-Ack,
+//!    T9), ein ackter Write ueber stable zeigt also auf JEDEM Replikat
+//!    applied > stable; applied < stable ist normale Straddle-Last (Watermark
+//!    je Knoten beim Gate-Set, T13-Gate-Doku) und KEIN Fehlschlag.
+//!    Loop-Schranke: maximal `COMMIT_ATTEMPTS` (3) Versuche; danach ist durch
+//!    den Rollback-Trichter geoeffnet (unquiesced) und der Lauf bricht mit
+//!    `Err` ab — die Mutter bedient weiter, die Map bleibt ungeteilt.
+//! 2. RE-GATE — jedes Mutter-Replikat bekommt ein frisches Gate (neue TTL),
+//!    damit zwischen Zeugnis und Map-Wirklichkeit kein Schreib-Ack durch die
+//!    geoeffnete TTL-Frist entkommt.
+//! 3. CONFIG-COMMIT — `ConfigCmd::SplitShard { old, split_key, right_replicas }`
+//!    am Config-Leader (T6: die SM rechnet die Kinder aus dem committeten
+//!    Map-Stand neu aus, client-gebotene Kinder zaehlen nicht). Ein
+//!    Timeout/Fehler kann einen dennoch committeten Eintrag verdecken — der
+//!    Shape-Check entscheidet.
+//! 4. SHAPE — die committete Map muss den Planformen gleichen
+//!    (`plan_matches`). War `resp.ok=true`, aber die Form weicht ab, hat eine
+//!    parallele Map-Aenderung gewonnen: die Map IST gespalten, UNQUIESCE ist
+//!    Pflicht (sonst stirbt die linke Haelfte), die rechte Instanz bleibt im
+//!    Frieden (kein reset auf map-aktiven Gruppen) — Fehler = Divergence.
+//!    Bei `ok=false` ohne Shape: nichts committet → voller Rollback.
+//! 5. FRESH-MAP-WAIT — vor dem Release muss jede Mutter-Adresse die neue Map
+//!    sehen (`/raft/{g}/owns` sagt: split_key liegt NICHT mehr in der
+//!    Mutter-Range). Sonst koennte ein noch veralteter Mutter-Leader
+//!    Rechts-Keys an die Mutter acken (Residuum mit 200 = linearisierbarkeits-
+//!    bruch). Frist 6 s; Timeout warnnt und laesst trotzdem oeffnen — ein
+//!    Knoten mit > 6 s abgestuerztem Watcher ist pathologisch, die
+//!    Fencing-Pfade (570) fangen ihn ab, soweit er traffic annimmt.
+//! 6. UNQUIESCE — Gate `gated:false` auf ALLEN linken Replikaten; die
+//!    geparkten Nachgate-Batches drainen in Order (committed-but-unacked —
+//!    ihre Rechts-Key-Zeilen bleiben als RESIDUEN in der Mutter, GC T15;
+//!    Reads sieht niemand, weil die frische Map jeden Schluessel exakt einem
+//!    Kind zuweist und list die Shard-Range filtert, api.rs).
+//! 7. LEARNER-RAEUMEN — best-effort an der Mutter (Route mit Voter-Guard).
+//!    Die Entfernen-Reihenfolge ist fuer die KORREKTHEIT egal: Ein Learner
+//!    (in unserer 3-Node-Geometrie ein Voter-Re-Add-Nop) repumpt Eintraege
+//!    in die MOTHER-Gruppen-Instanz der Rechts-Nodes — das faedt NICHT in
+//!    die rechte Gruppe. Deshalb bleiben Learner bis nach Commit + Release
+//!    (billig, harmlos); der client_write der Mitgliedschafts-Aenderung
+//!    laeuft ohnehin erst nach dem Drain durch (apply-Ordered).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use base64::prelude::BASE64_STANDARD;
 use base64::Engine as _;
-use nodaric_config::ShardWire;
+use nodaric_config::{ConfigCmd, ConfigRole, ShardMap, ShardWire};
 use nodaric_raftbase::{
     group_id_for_range, AppliedReport, GroupId, NodeId, NodeInfo, SnapshotEnvelope,
 };
@@ -76,6 +136,15 @@ const REQ_TIMEOUT: Duration = Duration::from_millis(2500);
 const APPLIED_WAIT: Duration = Duration::from_millis(1500);
 /// Poll-Intervall in den Warteschlaufen.
 const POLL_EVERY: Duration = Duration::from_millis(75);
+/// Loop-Schranke der Commit-Versuche (Modul-Doku TEIL B, Schritt 1): Witness-
+/// oder Commit-Fehler fuehren zu Abort + Re-Prepare; nach dem dritten Fehlschlag
+/// gibt der Treiber auf — die Mutter ist geoeffnet, die Map ungeteilt.
+pub const COMMIT_ATTEMPTS: usize = 3;
+/// Frist fuer den Fresh-Map-Wait (Commit-Schritt 5): der Watcher taellt alle
+/// 2 s; das Dreifache ist Puffer gegen Last.
+const FRESH_MAP_WAIT: Duration = Duration::from_secs(6);
+/// Klammer um den Config-`client_write` (keine eigene Frist in openraft).
+const EXECUTE_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error)]
 pub enum SplitError {
@@ -91,6 +160,18 @@ pub enum SplitError {
     Snapshot(String),
     #[error("install: {0}")]
     Install(String),
+    /// Witness-Fehlschlag (TEIL B Schritt 1): der Rollback-Trichter ist
+    /// bereits gelaufen, der Cluster bedient wieder — ein Re-Prepare loest.
+    #[error("witness: {0}")]
+    Witness(String),
+    /// Commit-Stufe fehlgeschlagen (re-gate / config-write / fresh-map) vor
+    /// dem Map-Commit; wie Witness zurueckgerollt und wiederholbar.
+    #[error("commit: {0}")]
+    Commit(String),
+    /// Die committete Map weicht vom Plan ab (parallele Aenderung). Nicht
+    /// wiederholbar: die Map ist gespalten, die Mutter wurde geoeffnet.
+    #[error("divergenz: {0}")]
+    Divergence(String),
 }
 
 /// Das Ergebnis von Teil A — der zur Committierung fertige Plan (T14), plus
@@ -198,7 +279,11 @@ impl SplitDriver {
 
         // (2) Learner an der Mutter (Spec §5). Nodes ohne Register-Adresse
         //     koennen nicht beglueckt werden — ueberspringen mit warn.
+        //     T14-M1: ein Fehlschlag raedt den teilweise gefuellten Learner-
+        //     Bestand durch den Rollback-Trichter (vorher: Leck — die schon
+        //     angehaengten Learner blieben ohne Gegenstelle zurueck).
         let mut learners: Vec<NodeId> = Vec::new();
+        let mut learner_fail: Option<SplitError> = None;
         for r in replicas_r {
             let Some(addr) = meta.member_addr(r).filter(|a| !a.is_empty()) else {
                 tracing::warn!("split: replika {r} ohne adresse — learner-schritt uebersprungen");
@@ -210,14 +295,36 @@ impl SplitDriver {
                 .json(&json!({ "node": r.to_string(), "addr": addr }))
                 .send()
                 .await
-                .map_err(|e| SplitError::Learner(format!("add-learner {r}: {e}")))?;
+                .map_err(|e| SplitError::Learner(format!("add-learner {r}: {e}")));
+            let res = match res {
+                Ok(res) => res,
+                Err(e) => {
+                    learner_fail = Some(e);
+                    break;
+                }
+            };
             if !res.status().is_success() {
-                return Err(SplitError::Learner(format!(
+                learner_fail = Some(SplitError::Learner(format!(
                     "add-learner {r}: HTTP {}",
                     res.status().as_u16()
                 )));
+                break;
             }
             learners.push(r);
+        }
+        if let Some(e) = learner_fail {
+            rollback(
+                meta,
+                &leader_addr,
+                &old_key,
+                &[],
+                &right_key,
+                &[],
+                &learners,
+                true,
+            )
+            .await;
+            return Err(e);
         }
 
         // (3)-(6) Gate, Snapshot, Ship, Verify — mit gemeinsamem Abort-Rumpf.
@@ -246,6 +353,7 @@ impl SplitDriver {
                 &right_key,
                 &started,
                 &learners,
+                true,
             )
             .await;
             return Err(e);
@@ -365,6 +473,21 @@ impl SplitDriver {
         };
         for r in replicas_r {
             let addr = nodes[&r].addr.clone();
+            // Reset-Vorlauf (Task 14, idempotent): eine stehengelassene
+            // Alt-Instanz/Alt-Log wuerde den Genesis-Install still
+            // "abgedeckt" lassen (openraft vergleicht LogId term-erst —
+            // api.rs split_reset-Doku). Best-effort: Fehler warnen, der
+            // Installweg haelt die Verifikation als Faenger.
+            let res = client
+                .post(format!("http://{addr}/raft/{right_key}/split-reset"))
+                .timeout(REQ_TIMEOUT)
+                .send()
+                .await;
+            if let Ok(r) = &res {
+                if !r.status().is_success() && r.status().as_u16() != 409 {
+                    tracing::warn!("split: reset @{addr}: HTTP {}", r.status().as_u16());
+                }
+            }
             let res = client
                 .post(format!("http://{addr}/raft/{right_key}/split-start"))
                 .timeout(REQ_TIMEOUT)
@@ -418,23 +541,295 @@ impl SplitDriver {
         plan.stable_applied = stable;
         Ok(())
     }
+
+    /// TEIL B, ein Schritt (Modul-Doku): Witness -> re-gate -> Config-Commit ->
+    /// Shape -> Fresh-Map-Wait -> Unquiesce -> Learner. Bei allen Fehlern VOR
+    /// dem Map-Commit laeuft der Rollback-Trichter (Cluster bleibt bedienbar);
+    /// Divergence ist der einzige Fehler nach dem Commit — Map gespalten,
+    /// Mutter geoeffnet, rechte Instanz bleibt (sie ist map-aktiv).
+    async fn commit_once(
+        meta: &MetaService,
+        config: &ConfigRole,
+        plan: &SplitPlan,
+    ) -> Result<(), SplitError> {
+        let old = plan.left.id;
+        let split_key = plan.left.end.clone();
+        let old_key = meta_group_key(old);
+        let right_key = meta_group_key(plan.right.id);
+        let client = meta.raft_client();
+
+        let mut laddrs: Vec<String> = Vec::with_capacity(3);
+        for r in plan.left.replicas {
+            let a = meta
+                .member_addr(r)
+                .filter(|a| !a.is_empty())
+                .ok_or_else(|| SplitError::Commit(format!("mutter-replika {r} ohne adresse")))?;
+            if !laddrs.contains(&a) {
+                laddrs.push(a);
+            }
+        }
+        let mut raddrs: Vec<String> = Vec::with_capacity(3);
+        for r in plan.right.replicas {
+            if let Some(a) = meta.member_addr(r).filter(|a| !a.is_empty()) {
+                if !raddrs.contains(&a) {
+                    raddrs.push(a);
+                }
+            }
+        }
+        let leader_addr = find_leader(meta, old, &laddrs)
+            .await
+            .map_err(|e| SplitError::Commit(format!("mutter-leader: {e}")))?;
+        let learners: Vec<NodeId> = plan.right.replicas.to_vec();
+
+        // (1) Witness: kein Replikat darf ueber dem Impfpunkt angewandt haben.
+        let mut pts = Vec::with_capacity(laddrs.len());
+        for addr in &laddrs {
+            pts.push(applied_of(client, addr, &old_key).await);
+        }
+        if let Some(i) = witness_matches(&pts, plan.stable_applied) {
+            rollback(
+                meta,
+                &leader_addr,
+                &old_key,
+                &laddrs,
+                &right_key,
+                &raddrs,
+                &learners,
+                true,
+            )
+            .await;
+            return Err(SplitError::Witness(format!(
+                "replika {}: applied {} > stable {} — gate war offen, re-prepare noetig",
+                i, pts[i], plan.stable_applied
+            )));
+        }
+
+        // (2) Re-gate mit frischer TTL: zwischen Zeugnis und Map-Wirklichkeit
+        //     darf kein Ack durch eine abgelaufene Frist entkommen.
+        for addr in &laddrs {
+            let res = client
+                .post(format!("http://{addr}/raft/{old_key}/quiesce"))
+                .timeout(REQ_TIMEOUT)
+                .json(&json!({ "gated": true }))
+                .send()
+                .await;
+            let reason = match res {
+                Ok(r) if r.status().is_success() => None,
+                Ok(r) => Some(format!("HTTP {}", r.status().as_u16())),
+                Err(e) => Some(e.to_string()),
+            };
+            if let Some(reason) = reason {
+                rollback(
+                    meta,
+                    &leader_addr,
+                    &old_key,
+                    &laddrs,
+                    &right_key,
+                    &raddrs,
+                    &learners,
+                    true,
+                )
+                .await;
+                return Err(SplitError::Commit(format!("re-gate {addr}: {reason}")));
+            }
+        }
+
+        // (3) Config-Commit (client_write ohne eigene Frist -> geklammert). Ein
+        //     Timeout/Fehler kann einen dennoch committeten Eintrag verdecken:
+        //     entschieden wird ueber die Shape der committeten Map.
+        let cmd = ConfigCmd::SplitShard {
+            old,
+            split_key: split_key.clone(),
+            right_replicas: plan.right.replicas,
+        };
+        let exec = tokio::time::timeout(EXECUTE_WAIT, config.execute(cmd)).await;
+
+        // (4) Shape-Check mit kurzem Nachpollen (apply laeuft nach).
+        let mut shape;
+        let mut right_live;
+        let wait = tokio::time::Instant::now();
+        loop {
+            let map = config.local_shard_map().await;
+            shape = plan_matches(&map, plan);
+            right_live = map.shards.contains_key(&plan.right.id);
+            if shape || wait.elapsed() >= APPLIED_WAIT {
+                break;
+            }
+            tokio::time::sleep(POLL_EVERY).await;
+        }
+        if !shape {
+            if right_live || matches!(&exec, Ok(Ok(resp)) if resp.ok) {
+                // Map ist gespalten, aber anders als geplant (parallele
+                // Aenderung): Unquiesce ist Pflicht, rechte Instanz bleibt.
+                unquiesce_all(meta, &laddrs, &old_key).await;
+                return Err(SplitError::Divergence(format!(
+                    "committete map weicht vom plan ab (exec: {exec:?})"
+                )));
+            }
+            let reason = match &exec {
+                Err(_elapsed) => "execute-frist abgelaufen".to_string(),
+                Ok(Err(e)) => e.to_string(),
+                Ok(Ok(r)) => r.reason.clone().unwrap_or_else(|| "ok=false".into()),
+            };
+            rollback(
+                meta,
+                &leader_addr,
+                &old_key,
+                &laddrs,
+                &right_key,
+                &raddrs,
+                &learners,
+                true,
+            )
+            .await;
+            return Err(SplitError::Commit(format!(
+                "config-commit fehlgeschlagen: {reason}"
+            )));
+        }
+
+        // (5) Fresh-Map-Wait: jede Mutter-Adresse muss die verengte Range sehen,
+        //     bevor Writes wieder fliessen (sonst koennte ein veralteter
+        //     Mutter-Leader Rechts-Keys an die Mutter acken). Timeout: warn +
+        //     oeffnen — 570-Fencing haelt, soweit der Knoten Verkehr annimmt.
+        for addr in &laddrs {
+            let deadline = tokio::time::Instant::now() + FRESH_MAP_WAIT;
+            loop {
+                let fresh = match client
+                    .get(format!("http://{addr}/raft/{old_key}/owns"))
+                    .timeout(REQ_TIMEOUT)
+                    .query(&[("key_b64", BASE64_STANDARD.encode(&split_key))])
+                    .send()
+                    .await
+                {
+                    Ok(r) if r.status().is_success() => {
+                        r.json::<serde_json::Value>()
+                            .await
+                            .ok()
+                            .and_then(|v| v["in_range"].as_bool())
+                            == Some(false)
+                    }
+                    _ => false,
+                };
+                if fresh {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    tracing::warn!(
+                        "split-commit: {addr} sieht die neue map nicht binnen {FRESH_MAP_WAIT:?} — \
+                         unreleased trotzdem geoeffnet (570-fencing traegt es)"
+                    );
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        }
+
+        // (6) Unquiesce auf allen linken Replikaten — geparkte Batches drainen
+        //     in Order; Rechts-Key-Zeilen bleiben Residuen (Modul-Doku).
+        unquiesce_all(meta, &laddrs, &old_key).await;
+
+        // (7) Learner best-effort entfernen (Voter-Guard in der Route). Die
+        //     Reihenfolge ist korrektursfrei: Learner-Nachzug fuellt nie die
+        //     rechte Gruppe; der client_write laeuft hinter dem drain durch.
+        for node in &learners {
+            let res = client
+                .post(format!(
+                    "http://{leader_addr}/raft/{old_key}/remove-learner"
+                ))
+                .timeout(REQ_TIMEOUT)
+                .json(&json!({ "node": node.to_string() }))
+                .send()
+                .await;
+            if let Err(e) = res {
+                tracing::warn!(
+                    "split-commit: remove-learner {node}: {e} (rest unschaedlich, t15-gc)"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// TEIL B-Einstieg: committet einen (aus split-prepare mitgebrachten) Plan.
+    /// Witness-/Commit-Fehler sind nach Rollback RE-PREPARE-bar: der Plan wird
+    /// neu erzeugt und erneut versucht — hoechstens `COMMIT_ATTEMPTS` mal
+    /// (Modul-Doku TEIL B Schritt 1: danach ist die Mutter geoeffnet und der
+    /// Lauf bricht mit `Err` ab, nie blind committet).
+    pub async fn commit(
+        meta: &MetaService,
+        config: &ConfigRole,
+        plan: &SplitPlan,
+    ) -> Result<SplitPlan, SplitError> {
+        let mut plan = plan.clone();
+        for attempt in 1..=COMMIT_ATTEMPTS {
+            let err = match Self::commit_once(meta, config, &plan).await {
+                Ok(()) => return Ok(plan),
+                Err(e) => e,
+            };
+            let retryable = matches!(err, SplitError::Witness(_) | SplitError::Commit(_));
+            if !retryable || attempt == COMMIT_ATTEMPTS {
+                return Err(err);
+            }
+            tracing::warn!(
+                "split-commit versuch {attempt}/{COMMIT_ATTEMPTS} fehlgeschlagen — re-prepare: {err}"
+            );
+            plan = Self::start(
+                meta,
+                plan.left.id,
+                plan.left.end.clone(),
+                plan.left.replicas,
+                plan.right.replicas,
+            )
+            .await?;
+        }
+        unreachable!("die schleife endet mit rueckgabe im letzten versuch");
+    }
+
+    /// One-shot prepare + commit (Seam POST /v1/config/split; T16-CLI ruft
+    /// dasselbe). Rueckgabe = der schliesslich wirksame Plan (nach Re-Prepare
+    /// kann sich `stable_applied` verschoben haben).
+    pub async fn run(
+        meta: &MetaService,
+        config: &ConfigRole,
+        old: GroupId,
+        split_key: Vec<u8>,
+        replicas_l: [NodeId; 3],
+        replicas_r: [NodeId; 3],
+    ) -> Result<SplitPlan, SplitError> {
+        let plan = Self::start(meta, old, split_key, replicas_l, replicas_r).await?;
+        Self::commit(meta, config, &plan).await
+    }
 }
 
-/// Fahrt das Gate zurueck und nimmt Teil-A-Spuren best-effort zurueck.
-/// Reihenfolge: erst Gate auf (der Learner-Rueckzug ist ein client_write,
-/// der durchlaufen muss), dann Learner entfernen, dann rechte Instanzen
-/// stoppen. Alle Fehlerpfade enden bedienbar.
-async fn rollback(
-    meta: &MetaService,
-    leader_addr: &str,
-    old_key: &str,
-    gated: &[String],
-    right_key: &str,
-    started: &[String],
-    learners: &[NodeId],
-) {
+/// Witness-Entscheidung (TEIL B Schritt 1, pur und unit-testbar): Some(Index)
+/// wenn ein Replikat ueber dem Impfpunkt angewandt hat — das Gate war offen
+/// und geackte (oder committede) Writes liegen jenseits der Genesis der
+/// rechten Gruppe. `applied < stable` ist Straddle-Last (Watermark je Knoten,
+/// T13-Gate-Doku) und KEIN Zeugenfehler.
+pub fn witness_matches(applied: &[u64], stable: u64) -> Option<usize> {
+    applied.iter().position(|a| *a > stable)
+}
+
+/// Passt die committete Map zum Plan (TEIL B Schritt 4)? Links pruefen die
+/// Felder, die die Config-SM schreibt (T6 verengt ende und hebt epoch; die
+/// Replikate bleiben die der Mutter). Rechts die volle Form (T6 rechnet es
+/// aus Grenze + right_replicas neu aus — weicht es ab, zaehlt eine parallele
+/// Map-Aenderung).
+pub fn plan_matches(map: &ShardMap, plan: &SplitPlan) -> bool {
+    let Some(l) = map.shards.get(&plan.left.id) else {
+        return false;
+    };
+    let Some(r) = map.shards.get(&plan.right.id) else {
+        return false;
+    };
+    l.end == plan.left.end && l.epoch == plan.left.epoch && *r == plan.right
+}
+
+/// Oeffnet die Gate auf allen gegebenen Adressen (idempotent; ein Fehler
+/// warnt nur — die Gate-TTL (sm.rs) ist der Backstop: kein Write-Stau bleibt
+/// laenger als die Frist stehen).
+async fn unquiesce_all(meta: &MetaService, addrs: &[String], old_key: &str) {
     let client = meta.raft_client();
-    for addr in gated {
+    for addr in addrs {
         let res = client
             .post(format!("http://{addr}/raft/{old_key}/quiesce"))
             .timeout(REQ_TIMEOUT)
@@ -445,6 +840,30 @@ async fn rollback(
             tracing::warn!("split-rollback: unquiesce {addr}: {e}");
         }
     }
+}
+
+/// Fahrt das Gate zurueck und nimmt Teil-A-Spuren best-effort zurueck.
+/// Reihenfolge: erst Gate auf (der Learner-Rueckzug ist ein client_write,
+/// der durchlaufen muss), dann Learner entfernen, dann rechte Instanzen
+/// stoppen. `reset_right` (T14) loescht zusaetzlich die redb-Spuren der
+/// rechten Gruppe, damit ein Re-Prepare den Genesis-Install wieder auf eine
+/// PRISTINE-Gruppe setzt (T13-Befund: ein Install <= lokal committet wird
+/// ignoriert); die Reset-Route vergibt 409, falls die Gruppe inzwischen in
+/// der Map steht — map-aktive Gruppen werden nie gepurged. Alle Fehlerpfade
+/// enden bedienbar.
+#[allow(clippy::too_many_arguments)]
+async fn rollback(
+    meta: &MetaService,
+    leader_addr: &str,
+    old_key: &str,
+    gated: &[String],
+    right_key: &str,
+    started: &[String],
+    learners: &[NodeId],
+    reset_right: bool,
+) {
+    unquiesce_all(meta, gated, old_key).await;
+    let client = meta.raft_client();
     for node in learners {
         let res = client
             .post(format!(
@@ -466,6 +885,16 @@ async fn rollback(
             .await;
         if let Err(e) = res {
             tracing::warn!("split-rollback: drop {addr}: {e}");
+        }
+        if reset_right {
+            let res = client
+                .post(format!("http://{addr}/raft/{right_key}/split-reset"))
+                .timeout(REQ_TIMEOUT)
+                .send()
+                .await;
+            if let Err(e) = res {
+                tracing::warn!("split-rollback: reset {addr}: {e} (orphan bleibt bei t15-gc)");
+            }
         }
     }
 }
@@ -598,5 +1027,64 @@ mod tests {
         assert_eq!(plan.right.start, b"b");
         assert_eq!(plan.right.end, b"m");
         assert_eq!((plan.left.epoch, plan.right.epoch), (8, 8));
+    }
+
+    /// Task 14 (Witness, Schritt 1): NUR `applied > stable` Zeugenfehler —
+    /// Straddle-Last (`applied < stable`, Watermark je Knoten) ist normal und
+    /// darf nicht endlos re-preparen lassen.
+    #[test]
+    fn witness_zeigt_ueber_stable_und_nicht_straddle() {
+        assert_eq!(witness_matches(&[7, 7, 7], 7), None);
+        assert_eq!(
+            witness_matches(&[5, 7, 6], 7),
+            None,
+            "straddle-last ist okay"
+        );
+        assert_eq!(
+            witness_matches(&[7, 8, 7], 7),
+            Some(1),
+            "geacked ueber stable"
+        );
+        assert_eq!(witness_matches(&[9], 0), Some(0), "gate war offen ab 0");
+        assert_eq!(
+            witness_matches(&[], 4),
+            None,
+            "leere Menge: kein Zeuge widerlegt"
+        );
+    }
+
+    /// Task 14 (Shape, Schritt 4): T6-Semantik — links Ende/epoch verengt,
+    /// rechts volle Form aus Grenze + right_replicas. Abweichungen (parallele
+    /// Map-Aenderung, fehlendes Kind) sind Divergenz, nicht Erfolg.
+    #[test]
+    fn plan_matches_committed_form() {
+        let old = mother(b"", b"", 1);
+        let plan = compute_plan(
+            &old,
+            b"m",
+            [nid(1), nid(2), nid(3)],
+            [nid(1), nid(2), nid(3)],
+        )
+        .unwrap();
+        let mut sm = nodaric_config::StateMachineData::default();
+        sm.apply(&ConfigCmd::AddShard { shard: old.clone() })
+            .unwrap();
+        assert!(
+            !plan_matches(&sm.shard_map(), &plan),
+            "vor dem commit: kein match"
+        );
+        sm.apply(&ConfigCmd::SplitShard {
+            old: old.id,
+            split_key: b"m".to_vec(),
+            right_replicas: plan.right.replicas,
+        })
+        .unwrap();
+        assert!(plan_matches(&sm.shard_map(), &plan), "commit-form == plan");
+        // Parallele Aenderung: Epoch der Mutter weiter — Form passt nicht.
+        sm.shards.get_mut(&old.id).unwrap().epoch = 5;
+        assert!(
+            !plan_matches(&sm.shard_map(), &plan),
+            "divergenz zeigt sich im shape"
+        );
     }
 }

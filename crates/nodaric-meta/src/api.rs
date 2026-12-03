@@ -44,6 +44,24 @@
 //!    der MERGE ueber mehrere Shards ist KEIN globales Snapshot-lesen —
 //!    parallel laufende Schreibungen koennen binnen einer Seite sichtbar
 //!    werden oder fehlen (S3 bietet dieselbe Atome-Grenze pro Key).
+//! 7. Fencing (Task 14, Spec §5B): Split-versoergelte Requests tragen ihre
+//!    Vermutung als Header — `X-Nodar-Meta-Group` (Gruppe, an die der Anrufer
+//!    routete) und optional `X-Nodar-Meta-Epoch` (Epoch dieser Gruppe im
+//!    Anrufer-Map). Die Handlers pruefen sie gegen die lokal committete Map
+//!    (`check_ownership`): nennt die frische Map ein anderes Kind oder weicht
+//!    die Epoch, antwortet der Node `570` JSON `{ "shard": <GroupId>,
+//!    "epoch": <u64> }` — die oeffentliche Flaeche UND node-to-node. Der
+//!    interne Forward-Pfad frisst die 570 nicht: der aufrufende Node refetcht
+//!    genau einmal (sein Watcher ist bis <= 2 s alt — zumeist bloss
+//!    umroute) und wiederholt genau einmal; zweite 570 -> 503 mit
+//!    Idempotenz-Hinweis (nie ein dritter Blindflug). Ohne Pin-/Epoch-Header
+//!    self-healt jeder Node bereits, weil `route(key)` ueber die frische Map
+//!    geht — die 570 traegt die Korrektur zu Anrufern, die eine Gruppe
+//!    pinnen (interner Forward, spaeter S3-Map-Cache). Residuen: die
+//!    Mutter-Gruppe laesst nach dem Split Rechts-Key-Zeilen in ihrer redb
+//!    (Superset, kein Drop-Mechanismus im SM); die list-Pfade filtern je
+//!    Shard auf dessen Map-Range, Point-Reads routen per frischer Map —
+//!    Residuen sind nach aussen unsichtbar und Muell fuer T15-GC.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -60,6 +78,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use futures::future::join_all;
+use nodaric_config::ShardWire;
 use nodaric_raftbase::http::{BoxFuture, RAFT_AUTH_HEADER};
 use nodaric_raftbase::{AppliedReport, NodeInfo, SnapshotEnvelope};
 use openraft::async_runtime::WatchReceiver;
@@ -68,7 +87,7 @@ use openraft::impls::ChangeMembers;
 use openraft::{LinearizerOption, ReadPolicy};
 
 use crate::service::{meta_group_key, MetaService, StatsResp};
-use crate::sm::{ListEntry, MetaCmd, MetaRaft, MetaTypeConfig, MetaValue};
+use crate::sm::{ListEntry, MetaCmd, MetaRaft, MetaTypeConfig, MetaValue, GATE_TTL};
 use nodaric_raftbase::GroupId;
 
 /// Kanonischer NUL-Trenner zwischen Bucket und Pfad (Spec §1).
@@ -94,6 +113,23 @@ impl MetaKey {
 /// zweiter Forward ist verboten (max. 2 Ausfuehrungen; Schleifen- und
 /// Latenz-Schutz gegenueber dem 2-s-Ack-Budget).
 pub const META_HOP_HEADER: &str = "x-nodar-meta-hop";
+
+/// Fencing-Pin (Task 14): die Gruppe, an die der Anrufer laut SEINER Map
+/// routet (u64-Dezimal). Intern setzt der Forward-Pfad ihn immer; externe
+/// Clients (S3-Ebene mit Map-Cache) setzen ihn, wenn sie eine Vermutung
+/// haben. Weicht die lokal committete Map ab -> 570 (siehe Modul-Doku 7).
+pub const META_GROUP_HEADER: &str = "x-nodar-meta-group";
+
+/// Fencing-Epoch (Task 14, optional): die Epoch, die der Anrufer fuer die
+/// gepinnte Gruppe kennt. Abweichung gegen die lokale Map -> 570 (Spec §5
+/// "oder stimmt die epoch nicht").
+pub const META_EPOCH_HEADER: &str = "x-nodar-meta-epoch";
+
+/// Status des Fencing-Redirects (Spec §5B `570 NotShardOwner`).
+pub const FENCED_STATUS: u16 = 570;
+
+/// Text des 503 nach erschöpftem 570-Refetch (Kontrakt: genau ein Versuch).
+const FENCE_EXHAUSTED: &str = "fencing: 570 twice — shard map still stale after refetch";
 
 /// Header des 204-Responses: Log-Index des Loesch-Eintrags. Ueber ein 204
 /// laesst sich sonst kein Body unterbringen; der Index ist die einzige
@@ -157,6 +193,8 @@ pub fn leader_router(meta: Arc<MetaService>) -> Router {
         .route("/raft/{group_key}/remove-learner", post(remove_learner_h))
         .route("/raft/{group_key}/split-start", post(split_start_h))
         .route("/raft/{group_key}/split-drop", post(split_drop_h))
+        .route("/raft/{group_key}/split-reset", post(split_reset_h))
+        .route("/raft/{group_key}/owns", get_method(owns_h))
         .with_state(meta)
 }
 
@@ -260,56 +298,74 @@ async fn get_h(
     let Some(key) = MetaKey::encode(&q.bucket, &q.path) else {
         return err400("bucket und path duerfen kein NUL-Byte enthalten");
     };
-    let (gid, _raft) = match api.local_group(&key).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-    let Some(handle) = api.service.handle(gid).await else {
-        return err503("meta-shard wird nicht lokal repliziert");
-    };
-    // Linearisierbarkeit: ReadIndex bestaetigt die Fuehrung per Quorum-Rundflug
-    // am Leader (Spec §2: Point-Reads nur ueber den Leader, kein stale-Read-
-    // Fallback). Kostenpunkt pro GET: ein Majoritaets-Roundtrip — dafuer gilt
-    // garantiert: was vor diesem GET committet (und geacked) wurde, ist im
-    // Lesestand. Task 13 (Quiesce): barrier = relaxter ReadIndex — der
-    // Quorum-Rundflug laeuft wie bisher, aber gewartet wird nur der
-    // Amts-Noop, nicht jeder committede Nachgate-Eintrag; deren Schreibung
-    // ist nie geacked und muss nicht sichtbar sein. Die Lesung selbst geht
-    // am SM-Klon DIREKT (der `with_state_machine`-Graben haengt hinter dem
-    // parkenden Apply-Batch), und der direkte redb-Stand traegt genau den
-    // fsyncierten applied-Punkt — identisch zum Graben-Les.
-    match handle.raft.ensure_linearizable(relaxed_read_index()).await {
-        Ok(_) => {
-            let read = handle.sm.get(&key);
-            match read {
-                Ok(Some(v)) => value_response(&q.bucket, &q.path, v),
-                Ok(None) => err404(),
-                Err(e) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("state-machine: {e}"),
-                )
-                    .into_response(),
-            }
-        }
-        Err(e) => match e.forward_to_leader() {
-            Some(fwd) => {
-                let Some(raft) = api.service.group(gid).await else {
-                    return err503("meta-shard wird nicht lokal repliziert");
+    // 570-Verbraucherschleife wie beim Write (Modul-Doku 7): genau ein
+    // Refetch/Retry; die zweite 570 -> 503. Reads fuehren nie etwas aus —
+    // ein Retry ist immer sicher.
+    let mut refetched = false;
+    loop {
+        let gid = match api.fence(&headers, &key) {
+            Fence::Reply(r) => return r,
+            Fence::Serve(g) => g,
+        };
+        let Some(handle) = api.service.pinned_handle(gid).await else {
+            return err503("meta-shard wird nicht lokal repliziert");
+        };
+        // Linearisierbarkeit: ReadIndex bestaetigt die Fuehrung per Quorum-Rundflug
+        // am Leader (Spec §2: Point-Reads nur ueber den Leader, kein stale-Read-
+        // Fallback). Kostenpunkt pro GET: ein Majoritaets-Roundtrip — dafuer gilt
+        // garantiert: was vor diesem GET committet (und geacked) wurde, ist im
+        // Lesestand. Task 13 (Quiesce): barrier = relaxter ReadIndex — der
+        // Quorum-Rundflug laeuft wie bisher, aber gewartet wird nur der
+        // Amts-Noop, nicht jeder committede Nachgate-Eintrag; deren Schreibung
+        // ist nie geacked und muss nicht sichtbar sein. Die Lesung selbst geht
+        // am SM-Klon DIREKT (der `with_state_machine`-Graben haengt hinter dem
+        // parkenden Apply-Batch), und der direkte redb-Stand traegt genau den
+        // fsyncierten applied-Punkt — identisch zum Graben-Les.
+        match handle.raft.ensure_linearizable(relaxed_read_index()).await {
+            Ok(_) => {
+                let read = handle.sm.get(&key);
+                return match read {
+                    Ok(Some(v)) => value_response(&q.bucket, &q.path, v),
+                    Ok(None) => err404(),
+                    Err(e) => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("state-machine: {e}"),
+                    )
+                        .into_response(),
                 };
-                api.forward(
-                    &headers,
-                    &raft,
-                    fwd,
-                    reqwest::Method::GET,
-                    "/v1/meta/get",
-                    uri.query(),
-                    Vec::new(),
-                    /*retry_note=*/ false,
-                )
-                .await
             }
-            None => err503(format!("linearisierbare lesung: {e}")),
-        },
+            Err(e) => match e.forward_to_leader() {
+                Some(fwd) => {
+                    let Some(raft) = api.service.pinned_group(gid).await else {
+                        return err503("meta-shard wird nicht lokal repliziert");
+                    };
+                    match api
+                        .forward(
+                            &headers,
+                            &raft,
+                            fwd,
+                            gid,
+                            reqwest::Method::GET,
+                            "/v1/meta/get",
+                            uri.query(),
+                            Vec::new(),
+                            /*retry_note=*/ false,
+                        )
+                        .await
+                    {
+                        ForwardOutcome::Done(r) => return r,
+                        ForwardOutcome::Redirect570 => {
+                            if refetched {
+                                return err503(FENCE_EXHAUSTED);
+                            }
+                            refetched = true;
+                            continue;
+                        }
+                    }
+                }
+                None => return err503(format!("linearisierbare lesung: {e}")),
+            },
+        }
     }
 }
 
@@ -692,7 +748,13 @@ async fn list_h(State(api): State<MetaApi>, uri: Uri, Query(q): Query<ListQuery>
     // Leader je Shard: aus lokalem Handle (current_leader) + committeter
     // Membership-Adresse — dieselbe Quelle wie T9-Forwards. Fehlende
     // Lokalitaet/Fuehrung/Adresse -> 503 (kein Beweis, keine halbe Liste).
-    let mut leaders: Vec<(String, String)> = Vec::with_capacity(shards.len());
+    // Task 14: die Range des Map-Eintrags wird mitgenommen — der Fetch filtert
+    // die Treffer auf [start, end) des Shards. Die Mutter-Gruppe laesst nach
+    // einem Split Rechts-Key-Zeilen als RESIDUEN in ihrer redb (SM hat keinen
+    // Drop-Mechanismus); ohne diesen Filter erschiene solch ein Key zweimal
+    // (links gefiltert aus, rechts korrekt) bzw. als Schatten — mit Filter ist
+    // die Union ueber die Map-Kinder exakt einmal.
+    let mut leaders: Vec<(String, String, Vec<u8>, Vec<u8>)> = Vec::with_capacity(shards.len());
     for s in shards {
         let gid = s.id;
         let raft = match api.service.group(gid).await {
@@ -704,7 +766,7 @@ async fn list_h(State(api): State<MetaApi>, uri: Uri, Query(q): Query<ListQuery>
             None => return err503(format!("meta-shard {gid:?}: kein leader bekannt")),
         };
         match api.service.member_addr(lid) {
-            Some(a) if !a.is_empty() => leaders.push((meta_group_key(gid), a)),
+            Some(a) if !a.is_empty() => leaders.push((meta_group_key(gid), a, s.start, s.end)),
             _ => return err503(format!("leader-adresse unbekannt fuer shard {gid:?}")),
         }
     }
@@ -715,7 +777,7 @@ async fn list_h(State(api): State<MetaApi>, uri: Uri, Query(q): Query<ListQuery>
                           start: Option<Vec<u8>>,
                           lim: usize|
           -> BoxFuture<'static, Result<Vec<ListEntry>, String>> {
-        let (gkey, addr) = leaders[i].clone();
+        let (gkey, addr, sstart, send) = leaders[i].clone();
         let client = client.clone();
         let mut params: Vec<(String, String)> = vec![
             ("prefix".into(), prefix_param.clone()),
@@ -740,8 +802,20 @@ async fn list_h(State(api): State<MetaApi>, uri: Uri, Query(q): Query<ListQuery>
                     .json::<LeaderListResp>()
                     .await
                     .map(|r| {
+                        // Range-Fence (Task 14): Treffer auBerhalb der
+                        // Map-Range dieses Shards sind Residuen (z. B.
+                        // Rechts-Key-Zeilen der Mutter nach Split) und werden
+                        // hier verworfen — der Nachbar-Shard liefert sie
+                        // korrekt. Nach dem Filter bleibt der Rest sortiert
+                        // und luckenlos: Residuen liegen geschlossen jenseits
+                        // der Grenze, die Exhaustions-Heuristik (Seite <
+                        // Batch) bleibt korrekt.
                         r.entries
                             .into_iter()
+                            .filter(|h| {
+                                let k = h.key.as_bytes();
+                                k >= sstart.as_slice() && (send.is_empty() || k < send.as_slice())
+                            })
                             .map(|h| ListEntry {
                                 key: h.key.into_bytes(),
                                 version: h.version,
@@ -964,6 +1038,10 @@ fn relaxed_read_index() -> LinearizerOption {
 #[derive(Debug, Deserialize)]
 struct QuiesceReq {
     gated: bool,
+    /// Optionale, ausdrueckliche Gate-Frist in ms (Task 14 Backstop-Test);
+    /// ohne Feld gilt die Standard-TTL (sm.rs `GATE_TTL`). Klemme [1, 3600000].
+    #[serde(default)]
+    ttl_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1017,7 +1095,14 @@ async fn quiesce_h(
         Ok(w) => w,
         Err(fatal) => return err503(format!("raft-state: {fatal}")),
     };
-    handle.sm.gate().quiesce(watermark);
+    handle.sm.gate().quiesce_ttl(
+        watermark,
+        Duration::from_millis(
+            req.ttl_ms
+                .unwrap_or(GATE_TTL.as_millis() as u64)
+                .clamp(1, 3_600_000),
+        ),
+    );
     (
         StatusCode::OK,
         axum::Json(json!({ "gated": true, "watermark": watermark })),
@@ -1202,24 +1287,126 @@ async fn split_drop_h(
     (StatusCode::OK, axum::Json(json!({ "stopped": stopped }))).into_response()
 }
 
+/// POST `/raft/{group}/split-reset` (Task 14): Instanz beenden UND redb-Spuren
+/// der Gruppe loeschen (Log, Log-Zustand, SM-Zeilen, Marker) — fuer den
+/// Rollback-Trichter des Splitdrivers und als Vorlauf jedes Genesis-Ships,
+/// damit der Install wieder eine PRISTINE-Gruppe trifft. Warum noetig
+/// (openraft-0.10.2, following_handler::install_full_snapshot): ein Snapshot
+/// mit `last_log_id <= local_committed` wird STILL verworfen, und LogId
+/// vergleicht ZUERST den Fuehrer-Term — die rechte Genesis-Gruppe hat nach
+/// der ersten Impfung selbst gewaehlt (Term 2), die Mutter-Snapshot traegt
+/// Term 1: der zweite Install waere als "schon abgedeckt" ignoriert und die
+/// Gruppe mit altem applied-Zeiger zurueckgelassen. Guard: Gruppen, die die
+/// committete Map nennt, sind unverletzlich (409 — nie map-aktive Daten
+/// loeschen); fehlende Instanz wird trotzdem gepurged (der Plattenrest ist
+/// genau die Vergiftungsquelle — auf leerer DB ist der Purge ein No-op).
+async fn split_reset_h(
+    State(meta): State<Arc<MetaService>>,
+    headers: HeaderMap,
+    Path(group_key): Path<String>,
+) -> Response {
+    if g1_denied(&meta, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(gid) = parse_meta_group_key(&group_key) else {
+        return (
+            StatusCode::NOT_FOUND,
+            format!("unbekannte Raft-Gruppe: {group_key}"),
+        )
+            .into_response();
+    };
+    if meta.shard(gid).is_some() {
+        return (
+            StatusCode::CONFLICT,
+            axum::Json(
+                json!({ "error": format!("gruppe {gid:?} ist in der map — reset verboten") }),
+            ),
+        )
+            .into_response();
+    }
+    let stopped = meta.stop_group(gid).await;
+    match meta.purge_group(gid).await {
+        Ok(()) => (
+            StatusCode::OK,
+            axum::Json(json!({ "stopped": stopped, "purged": true })),
+        )
+            .into_response(),
+        Err(e) => err503(format!("split-reset {gid:?}: {e}")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct OwnsQuery {
+    key_b64: String,
+}
+
+/// GET `/raft/{group}/owns?key_b64=` (Task 14): Map-Zeugnis ohne Konsens —
+/// nennt die lokal committete Map diese Gruppe noch als Inhaber des Keys
+/// (`in_range`), und welchen Owner/Epoch sie stattdessen sieht? Der
+/// Split-Treiber wartet damit vor dem Unquiesce auf die frische Map JEDER
+/// Mutter-Adresse (split.rs TEIL B Schritt 5); auch Diagnosewerkzeug fuer
+/// Routing-Fragen.
+async fn owns_h(
+    State(meta): State<Arc<MetaService>>,
+    headers: HeaderMap,
+    Path(group_key): Path<String>,
+    Query(q): Query<OwnsQuery>,
+) -> Response {
+    if g1_denied(&meta, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(gid) = parse_meta_group_key(&group_key) else {
+        return (
+            StatusCode::NOT_FOUND,
+            format!("unbekannte Raft-Gruppe: {group_key}"),
+        )
+            .into_response();
+    };
+    use base64::Engine as _;
+    let Ok(key) = base64::prelude::BASE64_STANDARD.decode(&q.key_b64) else {
+        return err400("key_b64 ist kein gueltiges base64");
+    };
+    let owner = meta.shard_for(&key);
+    (
+        StatusCode::OK,
+        axum::Json(json!({
+            "in_range": owner.as_ref().is_some_and(|o| o.id == gid),
+            "owner": owner.as_ref().map(|o| o.id.0),
+            "epoch": owner.as_ref().map(|o| o.epoch),
+        })),
+    )
+        .into_response()
+}
+
 // ---------------------------------------------------------------------------
 // Kern: lokale Ausführung, Forward, all-applied-Ack
 // ---------------------------------------------------------------------------
 
 impl MetaApi {
-    /// Shard fuer den Key bestimmen und lokal laufende Gruppe holen;
-    /// beides als 503 beantwortbar (Map ohne Match / Node repliziert nicht).
-    async fn local_group(&self, key: &[u8]) -> Result<(GroupId, Arc<MetaRaft>), Response> {
-        let gid = self
-            .service
-            .route(key)
-            .ok_or_else(|| err503("kein shard fuer key (shard map ohne match)"))?;
-        let raft = self
-            .service
-            .group(gid)
-            .await
-            .ok_or_else(|| err503("meta-shard wird nicht lokal repliziert"))?;
-        Ok((gid, raft))
+    /// Fencing-Einlass (Task 14): Zielgruppe des Requests bestimmen und die
+    /// Pin-Vermutung des Anrufers gegen die lokal committete Map pruefen.
+    /// `Fence::Reply` = fertig (570/503 — der Anrufer ist nachweislich
+    /// veraltet bzw. die Map loechrig); `Fence::Serve(gid)` = ausfuehren:
+    /// ohne Pin ueber die eigene Map geroutet (self-heal), mit bekanntem Pin
+    /// nach Pin (gleiche Gruppe, sonst waere es Redirect), mit unbekanntem
+    /// Pin nach Pin — hier ist die Anrufer-Map mutmasslich FRISCHER als die
+    /// meine (rechte Genesis vor Map-Commit); der Write-Pad holt sich die
+    /// Gruppe nur mit Genesis-Vormerkung (`pinned_group`).
+    fn fence(&self, headers: &HeaderMap, key: &[u8]) -> Fence {
+        let pin = header_u64(headers, META_GROUP_HEADER).map(GroupId);
+        let epoch = header_u64(headers, META_EPOCH_HEADER);
+        let owner = self.service.shard_for(key);
+        let pin_entry = pin.and_then(|p| self.service.shard(p));
+        match check_ownership(pin, epoch, pin_entry.as_ref(), owner.as_ref()) {
+            Ownership::Serve => match pin.or_else(|| owner.as_ref().map(|o| o.id)) {
+                Some(gid) => Fence::Serve(gid),
+                None => Fence::Reply(err503("kein shard fuer key (shard map ohne match)")),
+            },
+            Ownership::Redirect { shard, epoch } => Fence::Reply(fence570(shard, epoch)),
+            Ownership::NoShard => {
+                Fence::Reply(err503("fencing: key ohne shard in der lokalen map"))
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1234,52 +1421,85 @@ impl MetaApi {
         query: Option<&str>,
         body: Vec<u8>,
     ) -> Response {
-        let (gid, raft) = match self.local_group(key).await {
-            Ok(v) => v,
-            Err(r) => return r,
-        };
-        // Ack-Frist auf dem client_write selbst (Task 13): ein geparktes
-        // Quiesce-Gate laesst den Apply nie durchlaufen — ohne diese Frist
-        // wuerde der Handler unbegrenzt haengen, statt fristgerecht 503 mit
-        // Idempotenz-Hinweis zu antworten (der Eintrag kann committet sein;
-        // identische Semantik zum Fehlerzweig unten).
-        match tokio::time::timeout(ACK_TIMEOUT, raft.client_write(cmd)).await {
-            Err(_elapsed) => err503(format!("write ack timeout: {RETRY_NOTE}")),
-            Ok(Ok(resp)) => {
-                let target = resp.log_id.index();
-                if !self.wait_all_applied(gid, target).await {
-                    return err503(format!("all-applied ack timeout: {RETRY_NOTE}"));
-                }
-                if is_delete {
-                    if resp.data.existed {
+        // 570-Verbraucherschleife (Modul-Doku 7): genau EIN Refetch — der
+        // Watcher ist <= 2 s alt, meist genuegt bloesses Umleiten ueber die
+        // nun frische Map. Zweite 570 -> 503 mit Idempotenz-Hinweis.
+        let mut refetched = false;
+        loop {
+            let gid = match self.fence(headers, key) {
+                Fence::Reply(r) => return r,
+                Fence::Serve(g) => g,
+            };
+            // Zielgruppe lokal holen (Task 14): map-bekannte Gruppen wie
+            // bisher; ein Unbekanntes Pin-Ziel nur mit Genesis-Vormerkung des
+            // Treibers (`pinned_group`) — nie ein Blindflug in fremde
+            // Logpraefixe.
+            let raft = match self.service.pinned_group(gid).await {
+                Some(r) => r,
+                None => return err503("meta-shard wird nicht lokal repliziert"),
+            };
+            // Ack-Frist auf dem client_write selbst (Task 13): ein geparktes
+            // Quiesce-Gate laesst den Apply nie durchlaufen — ohne diese Frist
+            // wuerde der Handler unbegrenzt haengen, statt fristgerecht 503 mit
+            // Idempotenz-Hinweis zu antworten (der Eintrag kann committet sein;
+            // identische Semantik zum Fehlerzweig unten).
+            match tokio::time::timeout(ACK_TIMEOUT, raft.client_write(cmd.clone())).await {
+                Err(_elapsed) => return err503(format!("write ack timeout: {RETRY_NOTE}")),
+                Ok(Ok(resp)) => {
+                    let target = resp.log_id.index();
+                    if !self.wait_all_applied(gid, &raft, target).await {
+                        return err503(format!("all-applied ack timeout: {RETRY_NOTE}"));
+                    }
+                    return if is_delete {
+                        if resp.data.existed {
+                            (
+                                StatusCode::NO_CONTENT,
+                                [(META_VERSION_HEADER, resp.data.version.to_string())],
+                            )
+                                .into_response()
+                        } else {
+                            err404()
+                        }
+                    } else {
                         (
-                            StatusCode::NO_CONTENT,
-                            [(META_VERSION_HEADER, resp.data.version.to_string())],
+                            StatusCode::OK,
+                            axum::Json(json!({"version": resp.data.version})),
                         )
                             .into_response()
-                    } else {
-                        err404()
+                    };
+                }
+                Ok(Err(e)) => match e.forward_to_leader() {
+                    Some(fwd) => {
+                        match self
+                            .forward(
+                                headers,
+                                &raft,
+                                fwd,
+                                gid,
+                                method.clone(),
+                                path,
+                                query,
+                                body.clone(),
+                                /*retry_note=*/ true,
+                            )
+                            .await
+                        {
+                            ForwardOutcome::Done(r) => return r,
+                            ForwardOutcome::Redirect570 => {
+                                if refetched {
+                                    return err503(format!("{FENCE_EXHAUSTED}; {RETRY_NOTE}"));
+                                }
+                                refetched = true;
+                                continue;
+                            }
+                        }
                     }
-                } else {
-                    (
-                        StatusCode::OK,
-                        axum::Json(json!({"version": resp.data.version})),
-                    )
-                        .into_response()
-                }
+                    // Jeder fehlgeschlagene Schreib-Versuch KANN committet sein
+                    // (z. B. Leader-Wechsel nach Log-Append) — Note nur fuer
+                    // Writes, nie fuer Reads.
+                    None => return err503(format!("write: {e}; {RETRY_NOTE}")),
+                },
             }
-            Ok(Err(e)) => match e.forward_to_leader() {
-                Some(fwd) => {
-                    self.forward(
-                        headers, &raft, fwd, method, path, query, body, /*retry_note=*/ true,
-                    )
-                    .await
-                }
-                // Jeder fehlgeschlagene Schreib-Versuch KANN committet sein
-                // (z. B. Leader-Wechsel nach Log-Append) — Note nur fuer
-                // Writes, nie fuer Reads.
-                None => err503(format!("write: {e}; {RETRY_NOTE}")),
-            },
         }
     }
 
@@ -1287,26 +1507,33 @@ impl MetaApi {
     /// Traegt der eingehende Request bereits den Hop-Header, ist Schluss (503).
     /// `retry_note` nur fuer Writes: deren fehlgeschlagener Forward kann einen
     /// am Leader ausgefuehrten Eintrag verdeckt haben — ein GET sagt niemals
-    /// „write may be committed".
+    /// „write may be committed". Task 14: der Forward pinnt seine Gruppe
+    /// (`X-Nodar-Meta-Group`) — sieht das Ziel laut seiner (frischeren) Map ein
+    /// anderes Kind, kommt 570 zurueck, die der Aufrufer als `Redirect570`
+    /// verbraucht (Refetch genau einmal); die 570 wird nie nach aussen relae.
+    #[allow(clippy::too_many_arguments)] // pin + hop + relay-Semantik verlangen die volle Request-Form
     async fn forward(
         &self,
         headers: &HeaderMap,
         raft: &MetaRaft,
         fwd: &ForwardToLeader<MetaTypeConfig>,
+        pin: GroupId,
         method: reqwest::Method,
         path: &'static str,
         query: Option<&str>,
         body: Vec<u8>,
         retry_note: bool,
-    ) -> Response {
+    ) -> ForwardOutcome {
         match hop_action(headers.contains_key(META_HOP_HEADER)) {
             HopAction::TooManyHops => {
-                return err503("hop limit reached: request was already forwarded")
+                return ForwardOutcome::Done(err503(
+                    "hop limit reached: request was already forwarded",
+                ))
             }
             HopAction::ForwardOnce => {}
         }
         let Some(addr) = self.leader_addr(raft, fwd).await else {
-            return err503("leader address unknown");
+            return ForwardOutcome::Done(err503("leader address unknown"));
         };
         let mut url = format!("http://{addr}{path}");
         if let Some(q) = query {
@@ -1316,17 +1543,23 @@ impl MetaApi {
         let mut req = self
             .forward_client
             .request(method, url)
-            .header(META_HOP_HEADER, "1");
+            .header(META_HOP_HEADER, "1")
+            .header(META_GROUP_HEADER, pin.0.to_string());
         if !body.is_empty() {
             req = req.body(body);
         }
         match req.send().await {
-            Ok(res) => relay(res).await,
+            // 570 nicht-relay-Klausel: der pinntreibende Aufrufer entscheidet
+            // ueber Refetch/503, der Koenper geht nie durch.
+            Ok(res) if res.status().as_u16() == FENCED_STATUS => ForwardOutcome::Redirect570,
+            Ok(res) => ForwardOutcome::Done(relay(res).await),
             // Timeout/Connection-Refused: der Leader ist moeglicherweise tot —
             // fuer den Client nicht von einem spaeteren 503 zu unterscheiden.
             // Die Idempotenzzusage gilt nur fuer Writes (retry_note).
-            Err(e) if retry_note => err503(format!("forward to leader failed: {e}; {RETRY_NOTE}")),
-            Err(e) => err503(format!("forward to leader failed: {e}")),
+            Err(e) if retry_note => ForwardOutcome::Done(err503(format!(
+                "forward to leader failed: {e}; {RETRY_NOTE}"
+            ))),
+            Err(e) => ForwardOutcome::Done(err503(format!("forward to leader failed: {e}"))),
         }
     }
 
@@ -1352,17 +1585,27 @@ impl MetaApi {
     }
 
     /// Ack-Pfad: alle Replikate der Gruppe müssen applied >= target melden.
-    async fn wait_all_applied(&self, gid: GroupId, target: u64) -> bool {
-        let Some(shard) = self.service.shard(gid) else {
-            return false;
+    /// Normale Quelle: die committete Map. Fehlender Map-Eintrag (Task 14:
+    /// gepinnte Genesis-Gruppe auf einem Knoten mit noch alter Map) -> die
+    /// committete Mitgliedschaft der RAFT-Gruppe selbst ist maßgebend — ihre
+    /// Nodes traegen dieselben Adressen (split.rs Metazeile).
+    async fn wait_all_applied(&self, gid: GroupId, raft: &MetaRaft, target: u64) -> bool {
+        let addrs: Vec<String> = match self.service.shard(gid) {
+            Some(shard) => shard
+                .replicas
+                .iter()
+                .map(|r| self.service.member_addr(*r).unwrap_or_default())
+                .collect(),
+            None => raft
+                .metrics()
+                .borrow_watched()
+                .committed_membership_config
+                .nodes()
+                .map(|(_id, node)| node.addr.clone())
+                .collect(),
         };
         // Unbekannte Mitgliederadresse -> leerer String -> Request scheitert
         // -> Timeout (bewusst konservativ: ohne Beweis kein 200).
-        let addrs: Vec<String> = shard
-            .replicas
-            .iter()
-            .map(|r| self.service.member_addr(*r).unwrap_or_default())
-            .collect();
         wait_all_applied(
             self.service.raft_client(),
             &meta_group_key(gid),
@@ -1388,6 +1631,114 @@ fn hop_action(hop_seen: bool) -> HopAction {
     } else {
         HopAction::ForwardOnce
     }
+}
+
+// ---------------------------------------------------------------------------
+// Task 14 (Fencing, Spec §5B): 570 not_shard_owner — Entscheidung, Koerper
+// und Refetch-Regel. Der Forward-Pfad ist interner Verbraucher; auf der
+// oeffentlichen Flaeche antwortet derselbe 570-Koerper an pinnende Clients.
+// ---------------------------------------------------------------------------
+
+/// Ergebnis des Ownership-Checks gegen die lokal committete Map.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Ownership {
+    /// Diese Map nennt die gepinnte Gruppe (und, wenn gegeben, die bekannte
+    /// Epoch stimmt) — lokal bedienen bzw. self-heal-routen.
+    Serve,
+    /// Der Key gehoert laut frischer Map zu einem ANDEREN Kind: 570 mit
+    /// Ziel-Shard und dessen Epoch (Client refetcht die Map, retryt einmal).
+    Redirect { shard: GroupId, epoch: u64 },
+    /// Map-Loch: kein Shard beansprucht den Key (nach Pin-Request) — 503.
+    NoShard,
+}
+
+/// Zeugnis der lokal committeten Map fuer einen gepinnten Request (pur,
+/// unit-testbar). `pin_entry` = `map.shard(pinned)`, `owner` =
+/// `map.shard_for(key)`; `pinned`/`epoch_known` = die Vermutung des Anrufers.
+/// Regeln (Spec §5B):
+///
+/// * Pin unbekannt (`pin_entry = None`) -> Serve: MEINE Map kann aermer sein
+///   als die des Anrufers (rechte Genesis vor Map-Commit, eigener Watcher-Lag)
+///   — ein Knoten, der die gepinnte Gruppe nicht kennt, darf dem Anrufer die
+///   Inhaberschaft nicht aberkennen; er bedient nach Pin (Schreibpfad nur mit
+///   Genesis-Vormerkung, service.rs `pinned_group`).
+/// * Pin bekannt, Owner != Pin -> Redirect — die Range der gepinnten Gruppe
+///   hat den Schluessel verlassen: Anrufer veraltet, Ziel = Owner mit DESSEN
+///   epoch.
+/// * Pin bekannt, Owner == Pin, abweichende bekannte Epoch -> Redirect auf
+///   dieselbe Gruppe (Spec: "oder stimmt die epoch nicht").
+/// * Pin bekannt, kein Owner ueberhaupt -> NoShard (Map-Loch) — 503.
+/// * Ohne Pin: epoch-only gegen den Owner pruefen; ohne beide Header nichts
+///   zu pruefen — der Handler routet ueber `owner` und self-healt damit
+///   bereits gegen die frische Map.
+pub fn check_ownership(
+    pinned: Option<GroupId>,
+    epoch_known: Option<u64>,
+    pin_entry: Option<&ShardWire>,
+    owner: Option<&ShardWire>,
+) -> Ownership {
+    if pinned.is_none() {
+        return match owner {
+            Some(o) if epoch_known.is_some_and(|e| e != o.epoch) => Ownership::Redirect {
+                shard: o.id,
+                epoch: o.epoch,
+            },
+            _ => Ownership::Serve,
+        };
+    };
+    let Some(pe) = pin_entry else {
+        return Ownership::Serve;
+    };
+    match owner {
+        Some(o) if o.id != pe.id => Ownership::Redirect {
+            shard: o.id,
+            epoch: o.epoch,
+        },
+        Some(_) => {
+            if epoch_known.is_some_and(|e| e != pe.epoch) {
+                Ownership::Redirect {
+                    shard: pe.id,
+                    epoch: pe.epoch,
+                }
+            } else {
+                Ownership::Serve
+            }
+        }
+        None => Ownership::NoShard,
+    }
+}
+
+/// 570-Antwortkoerper (Kontrakt beider Flaechen): `{ "shard": <u64>, "epoch": <u64> }`.
+fn fence570(shard: GroupId, epoch: u64) -> Response {
+    let status = StatusCode::from_u16(FENCED_STATUS).expect("570 ist gueltiger Status");
+    (
+        status,
+        axum::Json(json!({ "shard": shard.0, "epoch": epoch })),
+    )
+        .into_response()
+}
+
+/// u64-Header lesen (Pin-Formate sind dezimal); muellhafter Wert -> None.
+fn header_u64(headers: &HeaderMap, name: &str) -> Option<u64> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+/// Zielentscheidung des Fencing-Einlasses: ausfuehren auf `gid` (eigene Map
+/// oder bekanntes/unbekanntes Pin-Ziel) oder fertig geantwortet (570/503).
+enum Fence {
+    Serve(GroupId),
+    Reply(Response),
+}
+
+/// Outcome eines Forwards: fertige Antwort ODER verbrauchbare 570 (der
+/// Aufrufer refetcht genau einmal und wiederholt; nie als 570 nach aussen
+/// relae — das ist nur Einlass-Check, wenn der Client selbst pinnt).
+enum ForwardOutcome {
+    Done(Response),
+    Redirect570,
 }
 
 /// Pollt die Applied-Indizes ALLER Replikate (Route `/raft/{group}/applied`,
@@ -1981,6 +2332,115 @@ mod tests {
         assert_eq!(hop_action(true), HopAction::TooManyHops);
         // Header-Name konsistent kleingeschrieben (HTTP/2-Kanonik).
         assert_eq!(META_HOP_HEADER, META_HOP_HEADER.to_lowercase());
+    }
+
+    // --- Task 14 (Fencing): Ownership, 570-Koerper, Pin-Parsing ---
+
+    fn wire(id_start: &[u8], start: &[u8], end: &[u8], epoch: u64) -> ShardWire {
+        ShardWire {
+            id: nodaric_raftbase::group_id_for_range(id_start),
+            start: start.to_vec(),
+            end: end.to_vec(),
+            replicas: [nodaric_raftbase::NodeId([1; 16]); 3],
+            epoch,
+        }
+    }
+
+    #[test]
+    fn check_ownership_matrix() {
+        let left = wire(b"b", b"b", b"m", 2);
+        let right = wire(b"m", b"m", b"", 2);
+        // Unpinned (normaler Client): nichts zu pruefen, Serve auf route().
+        assert_eq!(
+            check_ownership(None, None, None, Some(&left)),
+            Ownership::Serve
+        );
+        // Pin passt (linker Key bei links): Serve.
+        assert_eq!(
+            check_ownership(Some(left.id), None, Some(&left), Some(&left)),
+            Ownership::Serve
+        );
+        // Pin veraltet (rechter Key, Caller pinnt die Mutter): Redirect auf
+        // das rechte Kind MIT DESSEN epoch — exakt der 570-Fall.
+        assert_eq!(
+            check_ownership(Some(left.id), None, Some(&left), Some(&right)),
+            Ownership::Redirect {
+                shard: right.id,
+                epoch: 2
+            }
+        );
+        // UNKNOWN PIN (frischer Anrufer, eigene Map noch aermer — rechte
+        // Genesis vor Map-Commit): NIE ablehnen, nach Pin bedienen.
+        assert_eq!(
+            check_ownership(Some(right.id), None, None, Some(&left)),
+            Ownership::Serve
+        );
+        // Gleiche Gruppe, fremde epoch (Spec §5 "oder stimmt die epoch
+        // nicht"): Redirect — der Caller refetcht die Map.
+        assert_eq!(
+            check_ownership(Some(left.id), Some(1), Some(&left), Some(&left)),
+            Ownership::Redirect {
+                shard: left.id,
+                epoch: 2
+            }
+        );
+        // Epoch-only-Pin ohne Gruppe (reine Versionsvermutung): gegen den
+        // Owner pruefen — abweichend -> Redirect, passend -> Serve.
+        assert_eq!(
+            check_ownership(None, Some(2), None, Some(&left)),
+            Ownership::Serve
+        );
+        assert_eq!(
+            check_ownership(None, Some(7), None, Some(&left)),
+            Ownership::Redirect {
+                shard: left.id,
+                epoch: 2
+            }
+        );
+        // Pin bekannt, aber kein Owner ueberhaupt: Map-Loch -> NoShard (503).
+        assert_eq!(
+            check_ownership(Some(left.id), None, Some(&left), None),
+            Ownership::NoShard
+        );
+    }
+
+    #[test]
+    fn fenced_koerper_und_header_kanonik() {
+        // Kontrakt (Interfaces-Zeile des Briefs): 570-Body { shard, epoch }.
+        let right = wire(b"m", b"m", b"", 9);
+        let resp = fence570(right.id, right.epoch);
+        assert_eq!(resp.status().as_u16(), FENCED_STATUS, "570 not_shard_owner");
+        // Header-Namen kleingeschrieben (HTTP/2-Kanonik, wie META_HOP_HEADER).
+        assert_eq!(META_GROUP_HEADER, META_GROUP_HEADER.to_lowercase());
+        assert_eq!(META_EPOCH_HEADER, META_EPOCH_HEADER.to_lowercase());
+    }
+
+    #[tokio::test]
+    async fn fenced_koerper_json_form() {
+        let gid = nodaric_raftbase::group_id_for_range(b"m");
+        let resp = fence570(gid, 9);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["shard"], json!(gid.0), "shard als u64-Dezimal");
+        assert_eq!(body["epoch"], json!(9));
+    }
+
+    #[test]
+    fn header_u64_dezimal_und_muellstill() {
+        let mut h = HeaderMap::new();
+        h.insert(META_GROUP_HEADER, "42".parse().unwrap());
+        assert_eq!(header_u64(&h, META_GROUP_HEADER), Some(42));
+        assert_eq!(header_u64(&h, META_EPOCH_HEADER), None, "fehlend = None");
+        h.insert(META_EPOCH_HEADER, "nicht".parse().unwrap());
+        assert_eq!(header_u64(&h, META_EPOCH_HEADER), None, "muell = None");
+        h.insert(META_EPOCH_HEADER, " 7 ".parse().unwrap());
+        assert_eq!(
+            header_u64(&h, META_EPOCH_HEADER),
+            Some(7),
+            "whitespace-tolerant"
+        );
     }
 
     #[tokio::test]

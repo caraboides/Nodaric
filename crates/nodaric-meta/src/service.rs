@@ -10,17 +10,23 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::ops::Bound;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use nodaric_config::{ShardMap, ShardWire};
+use nodaric_raftbase::log_store::STATE_TABLE;
 use nodaric_raftbase::{
     authenticated_client, GroupId, HttpFactory, LogStore, NodeId, NodeInfo, RaftHttpState,
     RaftInstance,
 };
-use nodaric_store::Store;
+use nodaric_store::{group_bounds, Store, LOG_TABLE, SM_TABLE};
+use redb::ReadableTable;
 use serde::{Deserialize, Serialize};
 
-use crate::sm::{read_counters, MetaRaft, MetaStateMachine, MetaTypeConfig, SnapshotData};
+use crate::sm::{
+    read_counters, MetaRaft, MetaStateMachine, MetaTypeConfig, SnapshotData, SM_STATE_TABLE,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum MetaError {
@@ -90,6 +96,11 @@ pub struct MetaService {
     /// darf sie beim sync_from nicht als stale beenden. Residuen nach Crash
     /// zwischen Prepare und Commit sammelt Task 15 als Orphan ein (Spec §5).
     split_pending: tokio::sync::Mutex<std::collections::BTreeSet<GroupId>>,
+    /// Test-Seam (Task 14 e2e): gefrorene Map-Sync — `sync_from` ueberspringt
+    /// alles, der Node behaelt seine (dann veraltete) Sicht wie ein Knoten mit
+    /// haengendem Watcher. Nur fuer die Stale-Client-Simulation der Fencing-
+    /// Tests; im Normalbetrieb nie gesetzt.
+    map_frozen: AtomicBool,
 }
 
 /// Konfiguration der Meta-Shard-Gruppen: dieselbe offene Heartbeat-/Wahl-Taktung
@@ -139,6 +150,7 @@ impl MetaService {
             groups: tokio::sync::Mutex::new(BTreeMap::new()),
             map: RwLock::new(ShardMap::default()),
             split_pending: tokio::sync::Mutex::new(std::collections::BTreeSet::new()),
+            map_frozen: AtomicBool::new(false),
         }
     }
 
@@ -181,6 +193,30 @@ impl MetaService {
         self.groups.lock().await.get(&id).map(|h| h.raft.clone())
     }
 
+    /// Handle fuer ein Fencing-Ziel (Task 14): map-bekannte Gruppen wie
+    /// `group`; eine Gruppe, die die Map NICHT nennt, nur mit
+    /// Split-Vormerkung (Genesis der rechten Gruppe vor ihrem Map-Commit —
+    /// ein pinnender Anrufer mit FRISCHERER Map darf bedient werden, ein
+    /// erfundener Pin findet kein Handle).
+    pub async fn pinned_group(&self, id: GroupId) -> Option<Arc<MetaRaft>> {
+        if !self.pinnable(id).await {
+            return None;
+        }
+        self.group(id).await
+    }
+
+    /// Handle plus SM-Klon mit denselben Regeln wie `pinned_group`.
+    pub async fn pinned_handle(&self, id: GroupId) -> Option<GroupHandle> {
+        if !self.pinnable(id).await {
+            return None;
+        }
+        self.handle(id).await
+    }
+
+    async fn pinnable(&self, id: GroupId) -> bool {
+        self.shard(id).is_some() || self.split_pending.lock().await.contains(&id)
+    }
+
     /// Raft-Handle plus SM-Klon einer lokal laufenden Gruppe (Task 13:
     /// Quiesce/Snapshot ohne den Apply-Kanal).
     pub async fn handle(&self, id: GroupId) -> Option<GroupHandle> {
@@ -196,6 +232,61 @@ impl MetaService {
             .shards
             .get(&id)
             .cloned()
+    }
+
+    /// Shard-Eintrag, den die committete Map fuer einen KEY nennt (Task 14
+    /// Fencing: Gegenstuück zu `shard(gid)` im `check_ownership`).
+    pub fn shard_for(&self, key: &[u8]) -> Option<nodaric_config::ShardWire> {
+        self.map
+            .read()
+            .expect("MetaService map lock")
+            .shard_for(key)
+            .cloned()
+    }
+
+    /// Test-Seam (Task 14 e2e): `true` gefriert die Map-Sync — der Node
+    /// routet mit seiner alten Sicht weiter, wie ein Knoten mit haengendem
+    /// Watcher. Nur fuer die Stale-Client-Simulation des Fencings.
+    pub fn set_map_frozen(&self, frozen: bool) {
+        self.map_frozen.store(frozen, Ordering::SeqCst);
+    }
+
+    /// Task 14 (Commit-Wiederholung): Instanz der Gruppe beenden UND ihre
+    /// redb-Spuren (Log, SM-Zeilen, Log-Zustand, Marker) loeschen — die
+    /// Gruppe wird dadurch wieder PRISTINE, sodass der Genesis-Install des
+    /// naechsten Prepare nicht mehr gegen eine eigene (noop-)Log-Historie
+    /// anlaeuft (T13-Befund: ein Install <= lokal committet wird ignoriert).
+    /// Gruppe OHNE Map-Eintrag bestimmt (Route-Guard 409); die Aufrufer
+    /// garantieren, dass keine lebende Gruppe geloescht wird.
+    pub async fn purge_group(&self, gid: GroupId) -> Result<(), MetaError> {
+        let _groups = self.groups.lock().await;
+        let (start, end) = group_bounds(gid.0);
+        let range: (Bound<&[u8]>, Bound<&[u8]>) = (
+            Bound::Included(&start[..]),
+            end.as_ref()
+                .map_or(Bound::Unbounded, |e| Bound::Excluded(&e[..])),
+        );
+        let tx = self.store.writer().map_err(storage_err)?;
+        for def in [LOG_TABLE, SM_TABLE] {
+            let mut table = tx.open_table(def).map_err(storage_err)?;
+            let keys: Vec<Vec<u8>> = table
+                .range::<&[u8]>(range)
+                .map_err(storage_err)?
+                .map(|r| r.map(|(k, _)| k.value().to_vec()))
+                .collect::<Result<_, _>>()
+                .map_err(storage_err)?;
+            for k in keys {
+                table.remove(&k[..]).map_err(storage_err)?;
+            }
+        }
+        // Die Meta-Zeilen sind exakt das reine Gruppen-Praefix (state_key /
+        // marker-Schluessel aus raftbase/sm.rs).
+        for def in [STATE_TABLE, SM_STATE_TABLE] {
+            let mut table = tx.open_table(def).map_err(storage_err)?;
+            table.remove(&start[..]).map_err(storage_err)?;
+        }
+        tx.commit().map_err(storage_err)?;
+        Ok(())
     }
 
     /// RPC-Adresse eines Config-Mitglieds aus der synchronisierten Map
@@ -250,6 +341,10 @@ impl MetaService {
     /// 2 s). Rueckgabe = erstem Fehler; bereits gestartete Gruppen bleiben
     /// stehen und der naechste Takt versucht den Rest.
     pub async fn sync_from(&self, map: &ShardMap) -> Result<(), MetaError> {
+        if self.map_frozen.load(Ordering::SeqCst) {
+            tracing::debug!("meta-sync: Map-Sync gefroren (test-seam) — takt uebersprungen");
+            return Ok(());
+        }
         *self.map.write().expect("MetaService map lock") = map.clone();
         let desired: BTreeMap<GroupId, &ShardWire> = map
             .shards
@@ -624,6 +719,111 @@ mod tests {
         .await
         .expect("leader ueberlebt learner-add/-remove");
 
+        svc.shutdown().await;
+    }
+
+    /// Task 14: `purge_group` loescht die komplette redb-Spur einer Gruppe
+    /// (Log-Zeilen, SM-Zeilen, Log-Zustand, Marker) — Nachbargruppen bleiben
+    /// unangetastet. Grundlage des split-reset: die rechte Genesis-Gruppe
+    /// wird wieder PRISTINE, damit der erneute Install nach Re-Prepare nicht
+    /// gegen eine eigene noop-Historie anlaeuft.
+    #[tokio::test]
+    async fn purge_group_loescht_nur_eigene_spuren() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("meta.redb")).unwrap());
+        let me = nid(1);
+        let svc = MetaService::new(
+            me,
+            "127.0.0.1:9999".parse().unwrap(),
+            store.clone(),
+            [7u8; 32],
+        );
+        let (gid, nachbar) = (GroupId(500), GroupId(501));
+        {
+            let tx = store.writer().unwrap();
+            {
+                let mut log = tx.open_table(LOG_TABLE).unwrap();
+                log.insert(&nodaric_store::log_key(gid.0, 3)[..], b"e".as_slice())
+                    .unwrap();
+                log.insert(&nodaric_store::log_key(nachbar.0, 3)[..], b"n".as_slice())
+                    .unwrap();
+            }
+            {
+                let mut sm = tx.open_table(SM_TABLE).unwrap();
+                sm.insert(&nodaric_store::group_key(gid.0, b"k")[..], b"v".as_slice())
+                    .unwrap();
+                sm.insert(
+                    &nodaric_store::group_key(nachbar.0, b"k")[..],
+                    b"n".as_slice(),
+                )
+                .unwrap();
+            }
+            {
+                let mut st = tx.open_table(STATE_TABLE).unwrap();
+                st.insert(&gid.0.to_be_bytes()[..], b"{}".as_slice())
+                    .unwrap();
+                st.insert(&nachbar.0.to_be_bytes()[..], b"{}".as_slice())
+                    .unwrap();
+            }
+            {
+                let mut mk = tx.open_table(SM_STATE_TABLE).unwrap();
+                mk.insert(&gid.0.to_be_bytes()[..], b"{}".as_slice())
+                    .unwrap();
+                mk.insert(&nachbar.0.to_be_bytes()[..], b"{}".as_slice())
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        svc.purge_group(gid).await.unwrap();
+
+        let rx = store.reader().unwrap();
+        for def in [LOG_TABLE, SM_TABLE] {
+            let t = rx.open_table(def).unwrap();
+            let (s, e) = group_bounds(gid.0);
+            let e = e.unwrap();
+            assert_eq!(
+                t.range::<&[u8]>(&s[..]..&e[..]).unwrap().count(),
+                0,
+                "purged: datentabelle leer"
+            );
+        }
+        for def in [STATE_TABLE, SM_STATE_TABLE] {
+            let t = rx.open_table(def).unwrap();
+            assert!(
+                t.get(&gid.0.to_be_bytes()[..]).unwrap().is_none(),
+                "purged: meta-zeile weg"
+            );
+        }
+        // Nachbar bleibt vollstaendig.
+        let log = rx.open_table(LOG_TABLE).unwrap();
+        assert!(log
+            .get(&nodaric_store::log_key(nachbar.0, 3)[..])
+            .unwrap()
+            .is_some());
+        let sm = rx.open_table(SM_TABLE).unwrap();
+        assert!(sm
+            .get(&nodaric_store::group_key(nachbar.0, b"k")[..])
+            .unwrap()
+            .is_some());
+    }
+
+    /// Task 14 (e2e-Seam): gefrorener Sync haert die Map-Sicht zurueck —
+    /// `route` bleibt auf dem alten Stand, Gruppen starten nicht; nach
+    /// Auftauen holt der naechste Takt alles nach.
+    #[tokio::test]
+    async fn map_frozen_haelt_sync_zurueck() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("meta.redb")).unwrap());
+        let me = nid(1);
+        let svc = MetaService::new(me, "127.0.0.1:9999".parse().unwrap(), store, [7u8; 32]);
+        let mine = map_with(Some(shard([me, nid(2), nid(3)])));
+        svc.set_map_frozen(true);
+        svc.sync_from(&mine).await.unwrap();
+        assert_eq!(svc.route(b"key"), None, "gefroren: map unveraendert");
+        assert!(svc.groups().await.is_empty(), "gefroren: keine gruppe");
+        svc.set_map_frozen(false);
+        svc.sync_from(&mine).await.unwrap();
+        assert!(svc.route(b"key").is_some(), "aufgetaut: sync wirkt wieder");
         svc.shutdown().await;
     }
 }

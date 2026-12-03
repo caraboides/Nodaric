@@ -140,21 +140,36 @@ pub struct MetaStateMachine {
     gate: QuiesceGate,
 }
 
-/// Quiesce-Gate einer Gruppe (Task 13): `Some(w)` parkt am Apply-Kopf jeden
-/// Batch, dessen ERSTER Eintrag ueber `w` liegt — Batches, die schon laufen
-/// oder bei `<= w` starten, laufen ganz durch (straddle: der applied-Zeiger
-/// darf ueber den Watermark hinausschießen; die rechte Gruppe wird spaeter
-/// aus dem Snapshot am stabilen applied-Punkt geimpft, nicht aus der
-/// Watermark-Zahl). `None` = offen. Das Parken geschieht OHNE inneres Mutex
-/// und OHNE Writer-Tx, deshalb laufen Reads (`get`/`list`), Stats und
+/// Quiesce-Gate einer Gruppe (Task 13): `Some((w, expires))` parkt am Apply-Kopf
+/// jeden Batch, dessen ERSTER Eintrag ueber `w` liegt — Batches, die schon
+/// laufen oder bei `<= w` starten, laufen ganz durch (straddle: der
+/// applied-Zeiger darf ueber den Watermark hinausschießen; die rechte Gruppe
+/// wird spaeter aus dem Snapshot am stabilen applied-Punkt geimpft, nicht aus
+/// der Watermark-Zahl). `None` = offen. Das Parken geschieht OHNE inneres
+/// Mutex und OHNE Writer-Tx, deshalb laufen Reads (`get`/`list`), Stats und
 /// Snapshot-Bau waehrend des Quiesce weiter. Geteilte Klemme: der Clone der
 /// SM (und damit die Route auf jedem Knoten, der die Gruppe hostet) schaltet
 /// dasselbe Gate — Quiesce muss auf ALLEN Replikaten gesetzt werden, damit
 /// bei Fuehrungswechsel im Fenster kein ungegatester Nachfolger acken kann.
+///
+/// Task 14 (Haertung gegen den T13-Rest „rollback-POST-Fehler -> Gate bleibt
+/// zu"): das Gate traegt eine ABLAUFFRIST. Laeuft sie ab, entlaesst sich das
+/// Gate selbst (warn) und die Writes fliessen weiter — ein Quiesce war nie
+/// dafuer gedacht, einen lebenden Treiber zu ueberleben. Sicherheit: die
+/// Auto-Entlassung oeffnet das Crash-Fenster erneut, aber der Witness-Check
+/// des Commits (`applied > stable => re-prepare`, split.rs) schliesst es vor
+/// jedem Map-COMMIT wieder — eine geackte Schreibung ueber dem Impfpunkt wird
+/// nie blind committet.
 #[derive(Clone)]
 pub struct QuiesceGate {
-    tx: Arc<tokio::sync::watch::Sender<Option<u64>>>,
+    tx: Arc<tokio::sync::watch::Sender<Option<(u64, tokio::time::Instant)>>>,
 }
+
+/// Standard-Ablauffrist eines Gates (Task 14 Backstop). Deutlich ueber einem
+/// normalen Prepare+Commit-Durchlauf (~2–6 s), weit unter menschlicher
+/// Reaktionszeit — ein hängengebliebener Treiber blockiert die Gruppe nicht
+/// dauerhaft.
+pub const GATE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl Default for QuiesceGate {
     fn default() -> Self {
@@ -165,9 +180,17 @@ impl Default for QuiesceGate {
 }
 
 impl QuiesceGate {
-    /// Gate schliessen: neue Batches mit Start > `watermark` parken.
+    /// Gate schliessen: neue Batches mit Start > `watermark` parken bis zum
+    /// Release oder bis die Standard-TTL ablaeuft (Auto-Release mit warn).
     pub fn quiesce(&self, watermark: u64) {
-        self.tx.send_replace(Some(watermark));
+        self.quiesce_ttl(watermark, GATE_TTL);
+    }
+
+    /// Gate mit ausdruecklicher Frist schliessen (Test-Seam der
+    /// Quiesce-Route: `ttl_ms`; der Treiber nutzt die Standard-TTL).
+    pub fn quiesce_ttl(&self, watermark: u64, ttl: std::time::Duration) {
+        let expires = tokio::time::Instant::now() + ttl;
+        self.tx.send_replace(Some((watermark, expires)));
     }
 
     /// Gate oeffnen: geparkte Batches laufen in Order ab.
@@ -179,7 +202,7 @@ impl QuiesceGate {
         self.tx.borrow().is_some()
     }
 
-    fn subscribe(&self) -> tokio::sync::watch::Receiver<Option<u64>> {
+    fn subscribe(&self) -> tokio::sync::watch::Receiver<Option<(u64, tokio::time::Instant)>> {
         self.tx.subscribe()
     }
 }
@@ -624,11 +647,13 @@ impl RaftStateMachine<MetaTypeConfig> for MetaStateMachine {
         // Gate sich oeffnet: ohne Mutex, ohne Tx — Reads, Stats und
         // Snapshot-Bau bleiben moeglich, und der Worker haelt die Entries im
         // Aufruf (nichts geht verloren, der Nachlauf bleibt in Order, weil
-        // openraft die Apply-Kommandos sequenziell speist).
+        // openraft die Apply-Kommandos sequenziell speist). Task 14: die
+        // Park-Schleife respektiert die Gate-TTL — Ablauf => Auto-Release mit
+        // warn (der Witness-Check des Commits haelt die Korrektur bereit).
         let mut rx = self.gate.subscribe();
         let mut head: Vec<EntryResponder<MetaTypeConfig>> = Vec::new();
         loop {
-            let Some(watermark) = *rx.borrow_and_update() else {
+            let Some((watermark, expires)) = *rx.borrow_and_update() else {
                 break; // offen
             };
             if head.is_empty() {
@@ -640,8 +665,22 @@ impl RaftStateMachine<MetaTypeConfig> for MetaStateMachine {
             if head[0].0.log_id().index() <= watermark {
                 break; // straddle- oder unterhalb: Batch laeuft komplett
             }
-            if rx.changed().await.is_err() {
-                break; // Absender gefallen: nicht fuer immer blockieren
+            let now = tokio::time::Instant::now();
+            if now >= expires {
+                tracing::warn!(
+                    "quiesce-gate {}: TTL abgelaufen — auto-release (wasser {watermark})",
+                    self.group.0
+                );
+                self.gate.resume();
+                break;
+            }
+            tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        break; // Absender gefallen: nicht fuer immer blockieren
+                    }
+                }
+                _ = tokio::time::sleep_until(expires) => {}
             }
         }
         let batch = futures::stream::iter(head.into_iter().map(Ok)).chain(entries);
@@ -1281,6 +1320,38 @@ mod tests {
                 (b"e".to_vec(), 5),
             ]
         );
+    }
+
+    /// Task 14 (Haertung 5b): die Gate-TTL entlaesst ein vergessenes Gate.
+    /// Ein geparkter Batch laeuft nach Fristablauf automatisch ab (warn),
+    /// ohne dass jemand `resume` ruft — writes fließen wieder. Bewusst kurz
+    /// getaktet (ttl_ms-Seam), damit der Test nicht auf der 10-s-Standardfrist
+    /// sitzt. Sicherheit begruendet die Gate-Doku: der Commit-Witness-Check
+    /// (split.rs) faengt die wiedereroeffnete Differenz beim naechsten Mal ab.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gate_ttl_entlaesst_parkenden_batch_auto() {
+        let dir = TempDir::new().unwrap();
+        let store = test_store(&dir);
+        let mut sm = MetaStateMachine::open(store.clone(), GroupId(8)).unwrap();
+        let gate = sm.gate();
+        gate.quiesce_ttl(0, std::time::Duration::from_millis(400));
+        let mut parked = sm.clone();
+        let h = tokio::spawn(async move {
+            apply_batch(&mut parked, 1, &[(1, put(b"a", b"1"))]).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(gate.is_gated(), "vor der Frist noch zu");
+        assert_eq!(sm.get(b"a").unwrap(), None, "batch parkt noch");
+        // Auto-Release: der Worker entlaesst sich selbst nach TTL.
+        tokio::time::timeout(std::time::Duration::from_secs(5), h)
+            .await
+            .expect("TTL entlaesst den Worker ohne resume")
+            .expect("kein Panic");
+        assert_eq!(sm.get(b"a").unwrap().map(|v| v.version), Some(1));
+        assert!(!gate.is_gated(), "Gate ist nach Auto-Release offen");
+        // Nach dem Release: weiterer Write laeuft sofort durch (writes fließen).
+        apply_batch(&mut sm, 1, &[(2, put(b"b", b"2"))]).await;
+        assert_eq!(sm.get(b"b").unwrap().map(|v| v.version), Some(2));
     }
 
     /// Task 13: der Split-Filter auf dem Mutter-Snapshot — Zeilen >= split_key

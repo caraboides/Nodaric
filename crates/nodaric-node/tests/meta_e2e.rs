@@ -1132,3 +1132,636 @@ async fn split_prepare_success_quiesced_writes_hang_then_read_works() {
         h.shutdown().await;
     }
 }
+
+// ---------------------------------------------------------------------------
+// Task 14 e2e: Split-Commit (prepare->commit Zwei-Phasen + One-Shot-Seam),
+// Fencing (570, Refetch genau einmal, Erschoepfung -> 503) und das
+// Routen-Verhalten nach der Map-Aenderung.
+// ---------------------------------------------------------------------------
+
+/// Map-Zeugnis einer Adresse: nennt MetaService diese Gruppe laut seiner
+/// (watcher-synced) Map noch als Inhaber des Keys? `GET /raft/{g}/owns` (G1).
+/// true = der Knoten sieht die ALTE Range — Zeuge fuer Stale-Simulationen.
+async fn owns_in_range(h: &NodeHandle, gkey: &str, key: &[u8]) -> bool {
+    let (_code, body) = g1_get(h, &format!("/raft/{gkey}/owns"), &[("key_b64", b64(key))]).await;
+    body["in_range"].as_bool().unwrap_or(true)
+}
+
+/// Fuehrender Index der Meta-Gruppe ueber die Hop-Regel (Muster aus
+/// `write_auf_follow_wird_einmal_geforwardet`): hop-markierter PUT dient nur
+/// am Leader (200), Followers antworten 503.
+async fn meta_leader_idx(handles: &[NodeHandle], bucket: &str) -> usize {
+    let mut leader: Option<usize> = None;
+    for (i, h) in handles.iter().enumerate() {
+        let res = put_raw(
+            h,
+            &json!({ "bucket": bucket, "path": "probe/leader", "etag": "\"p\"" }),
+            true,
+        )
+        .await;
+        match res.status().as_u16() {
+            200 => {
+                assert!(leader.is_none(), "genau ein leader dient hop-markiert");
+                leader = Some(i);
+            }
+            503 => {}
+            s => panic!("hop-put an node {i}: unerwarteter status {s}"),
+        }
+    }
+    leader.expect("ein fuehrender knoten erkannt")
+}
+
+/// Kernzusage Task 14 (Brief Schritt 1 + Deliverables 2/4/7): Drei-Node-
+/// Cluster, Seedschluessel ueber die kunftige Split-Kante, Zwei-Phasen-Split
+/// (prepare -> commit) ueber die G1-Seams. Beweist:
+///
+/// * Routing nach frischer Map: linker PUT wendet die MUTTER (applied der
+///   Mutter steigt, die rechte Gruppe bleibt exakt stehen), rechter PUT
+///   wendet die rechte Gruppe auf ALLEN drei Replikaten, Mutter bleibt;
+/// * Stale-Node-Fencing: ein in der Map-Sync ANGEHALTENER Node (Seam
+///   `set_map_frozen` — die einzige saubere Injektion ohne Produktions-Umweg,
+///   dokumentiert) pinnt im Forward die alte Mutter; das frische Ziel antwortet
+///   570, der Anrufer refetcht genau einmal, die zweite 570 -> 503 — und der
+///   Schluessel wurde nirgends ausgefuehrt. Nach dem Auftauen landet derselbe
+///   Schluessel korrekt im rechten Kind;
+/// * externe 570-Sichtbarkeit: pinnt ein Client am Mutter-Leader direkt die
+///   Mutter fuer einen Rechts-Key, antwortet die oeffentliche Flaeche
+///   `570 { "shard": <rechts>, "epoch": 2 }`; der kontrakttreue Retry (ohne
+///   Pin) bekommt 200;
+/// * Gate-Fenster-503 -> Retry nach Commit landet rechts; die Mutter traegt
+///   das alte RESIDUUM (G1-Rohtest mit dem alten etag sichtbar), die
+///   oeffentliche Lesung liefert den neuen Wert — Residuen beschatten nicht;
+/// * List (T10-nachtraeglich, Deliverable 7): Cursor-Schleifen ueber beide
+///   Kinder liefern jeden Schluessel GENAU EINMAL; die Common-Prefix-Gruppe
+///   "dir/" spannt die Split-Kante und erscheint genau einmal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn split_routes_writes_correctly() {
+    let (_dir, handles) = cluster_with_shard().await;
+    let bucket = "b";
+    let probe_bucket = "probe";
+    let split_key: Vec<u8> = b"b\x00dir/az".to_vec();
+    let gid = group_id_for_range(b"");
+    let gkey = meta_group_key(gid);
+    let right_gid = group_id_for_range(&split_key);
+    let rkey = meta_group_key(right_gid);
+
+    // Seeds vor dem Split: links a, dir/a; rechts dir/b, z. (dir/-Gruppe
+    // spannt spaeter die Kante: dir/a links, dir/b rechts.)
+    let mut last_v = 0u64;
+    for path in ["a", "dir/a", "dir/b", "z"] {
+        let v = put_ok(&handles[0], bucket, path, "\"s\"").await;
+        last_v = v["version"].as_u64().unwrap();
+    }
+
+    let li = config_leader_idx(&handles).await;
+    let ml = meta_leader_idx(&handles, probe_bucket).await;
+    // Stale-Simulation: ein NICHT-fuehrender Mutter-Knoten haelt seinen
+    // Meta-Map-Sync fest; seine Writes muessen als pinnende Forwards in die
+    // 570-Kette laufen.
+    let stale = (ml + 1) % handles.len();
+    let fresh = (stale + 1) % handles.len();
+    handles[stale].meta().unwrap().set_map_frozen(true);
+
+    // --- TEIL A ueber die Seam ---
+    let replicas_r: Vec<String> = handles
+        .iter()
+        .map(|h| RaftNodeId::from(&h.node_id).to_string())
+        .collect();
+    let (code, plan) = g1_post(
+        &handles[li],
+        "/v1/config/split-prepare",
+        &json!({
+            "group": gid.0,
+            "split_key_b64": b64(&split_key),
+            "replicas_r": replicas_r,
+        }),
+    )
+    .await;
+    assert_eq!(code, 200, "prepare gelingt: {plan}");
+    let stable = plan["stable_applied"].as_u64().unwrap();
+    assert!(stable >= last_v, "impfpunkt >= letzter ackter write");
+
+    // Im Gate-Fenster: PUT haengt an der Ack-Frist -> 503 mit Idempotenz-
+    // hinweis. Der Eintrag wird dennoch committet (das Gate parkt nur den
+    // Apply) — nach dem Release drainet er als RESIDUUM in die Mutter.
+    let r = put_raw(
+        &handles[li],
+        &json!({"bucket": bucket, "path": "late", "etag": "\"old\""}),
+        false,
+    )
+    .await;
+    assert_eq!(r.status(), 503, "write haengt am gate");
+    assert!(r.text().await.unwrap_or_default().contains("retry"));
+
+    // --- TEIL B ueber die Seam ---
+    let t0 = std::time::Instant::now();
+    let (code, cplan) = g1_post(
+        &handles[li],
+        "/v1/config/split-commit",
+        &json!({ "plan": plan }),
+    )
+    .await;
+    assert_eq!(code, 200, "commit gelingt: {cplan} — {:?}", t0.elapsed());
+    // Zeuge aus TEIL A bleibt untere Schranke; ein (legitimer) Re-Prepare
+    // unter Last verschiebt den Impfpunkt nach oben, nie nach unten.
+    let cstable = cplan["stable_applied"].as_u64().unwrap();
+    assert!(
+        cstable >= stable,
+        "commit-zeuge monoton: {cstable} >= {stable}"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(30),
+        "commit haelt das fenster eng: {:?}",
+        t0.elapsed()
+    );
+
+    // Frische Map auf allen nicht-angehaltenen Knoten; der angehaltene haelt
+    // bewusst die alte Sicht (Injektions-Zeuge).
+    wait_until(Duration::from_secs(30), || async {
+        let mut fresh_all = true;
+        for (i, h) in handles.iter().enumerate() {
+            if i == stale {
+                continue;
+            }
+            if owns_in_range(h, &gkey, &split_key).await {
+                fresh_all = false;
+                break;
+            }
+        }
+        fresh_all
+    })
+    .await;
+    assert!(
+        owns_in_range(&handles[stale], &gkey, &split_key).await,
+        "angehaltener node haelt die alte map"
+    );
+
+    // --- applied-Beweise des Routings ---
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut base_r = Vec::new();
+    for h in handles.iter() {
+        base_r.push(applied_at(h, &rkey).await);
+    }
+    // Linker Schluessel: die Mutter rueckt, die rechte Gruppe bleibt stehen.
+    let v = put_ok(&handles[fresh], bucket, "after1", "\"L\"").await;
+    let vg = v["version"].as_u64().unwrap();
+    for (i, h) in handles.iter().enumerate() {
+        assert!(
+            applied_at(h, &gkey).await >= vg,
+            "node {}: linker write wendet die MUTTER bis {vg}",
+            h.rpc_addr
+        );
+        assert_eq!(
+            applied_at(h, &rkey).await,
+            base_r[i],
+            "node {}: linker write laesst die rechte gruppe exakt stehen",
+            h.rpc_addr
+        );
+    }
+    // Rechter Schluessel: die rechte Gruppe rueckt auf ALLEN drei Replikaten
+    // (Log-Replikation braucht keinen frischen Map-Sync), die Mutter nicht.
+    let v = put_ok(&handles[fresh], bucket, "zafter", "\"R\"").await;
+    let vr = v["version"].as_u64().unwrap();
+    for h in handles.iter() {
+        assert!(
+            applied_at(h, &rkey).await >= vr,
+            "node {}: rechter write wendet die RECHTE gruppe bis {vr}",
+            h.rpc_addr
+        );
+        assert_eq!(
+            applied_at(h, &gkey).await,
+            vg,
+            "node {}: rechter write ruehrt nicht an der mutter",
+            h.rpc_addr
+        );
+    }
+
+    // --- Residuum: in der Mutter vorhanden, der oeffentlichen Sicht fremd ---
+    // G1-Rohtest der Mutter am Leader: Rechts-Keys (dir/b, z und das
+    // gate-503-"late" mit ALT etag) stehen weiter in der Mutter-redb.
+    let (_c, raw) = g1_get(
+        &handles[ml],
+        &format!("/raft/{gkey}/list"),
+        &[("prefix", format!("{bucket}\u{0}")), ("limit", "50".into())],
+    )
+    .await;
+    let hits: Vec<(&str, &str)> = raw["entries"]
+        .as_array()
+        .expect("rohe mutter-liste")
+        .iter()
+        .map(|e| {
+            (
+                e["key"].as_str().unwrap_or(""),
+                e["value"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert!(
+        hits.iter().any(|(k, _)| *k == "b\0dir/b"),
+        "residuum dir/b: {hits:?}"
+    );
+    assert!(
+        hits.iter().any(|(k, _)| *k == "b\0z"),
+        "residuum z: {hits:?}"
+    );
+    assert!(
+        hits.iter()
+            .any(|(k, v)| *k == "b\0late" && v.contains("old")),
+        "gate-503-write drainet als ALTRESIDUUM in die mutter: {hits:?}"
+    );
+    // Retry des 503-Writes NACH dem Commit: landet im RECHTEN Kind (frische
+    // Map); die oeffentliche Lesung sieht nur den neuen Wert — die
+    // Mutter-Zeile beschattet nichts.
+    let v2 = put_ok(&handles[fresh], bucket, "late", "\"new\"").await;
+    let v2n = v2["version"].as_u64().unwrap();
+    for h in handles.iter() {
+        assert!(
+            applied_at(h, &rkey).await >= v2n,
+            "node {}: retry-write wendet die rechte gruppe",
+            h.rpc_addr
+        );
+    }
+    for h in handles.iter() {
+        let res = get_raw(h, bucket, "late").await;
+        if h.rpc_addr == handles[stale].rpc_addr {
+            // Der angehaltene Knoten ist GERECHTFERTIGG fenced: seine alte Map
+            // pinnt die Mutter, die frischen Ziele antworten 570 -> nach dem
+            // einen Refetch 503. Der Retry nach dem Auftauen prueft unten.
+            assert_eq!(
+                res.status(),
+                503,
+                "stale node liest rechts-range key nicht von der mutter"
+            );
+            continue;
+        }
+        assert_eq!(res.status(), 200);
+        let body: Value = res.json().await.unwrap();
+        assert_eq!(
+            body["etag"], "\"new\"",
+            "oeffentliche lesung = rechts-neu an {}",
+            h.rpc_addr
+        );
+    }
+
+    // --- Externe 570-Sichtbarkeit (oeffentliche Flaeche, gepinnt) ---
+    let res = reqwest::Client::new()
+        .post(url(&handles[ml], "/v1/meta/put"))
+        .header("x-nodar-meta-group", gid.0.to_string())
+        .json(&json!({"bucket": bucket, "path": "pinprobe", "etag": "\"P\""}))
+        .send()
+        .await
+        .expect("node antwortet");
+    let code = res.status().as_u16();
+    let body: Value = res.json().await.unwrap_or_default();
+    assert_eq!(code, 570, "570 not_shard_owner: {body}");
+    assert_eq!(body["shard"], json!(right_gid.0), "ziel = das rechte kind");
+    assert_eq!(
+        body["epoch"],
+        json!(2),
+        "epoch des ziels aus der frischen map"
+    );
+    // 570 fuehrt NICHTS aus: der Key existiert nirgends.
+    assert_eq!(
+        get_raw(&handles[fresh], bucket, "pinprobe").await.status(),
+        404
+    );
+    // Kontrakttreuer Client: Map refetchen, einmal wiederholen (ohne pin) -> 200.
+    let v = put_ok(&handles[ml], bucket, "pinprobe", "\"P2\"").await;
+    assert!(v["version"].as_u64().unwrap() >= 1);
+
+    // --- Angehaltener Node: pinn-forward -> 570 -> einmal refetch -> 570 -> 503 ---
+    let r = put_raw(
+        &handles[stale],
+        &json!({"bucket": bucket, "path": "r1", "etag": "\"V1\""}),
+        false,
+    )
+    .await;
+    let code = r.status();
+    let text = r.text().await.unwrap_or_default();
+    assert_eq!(code, 503, "570x2 erschoepft den refetch: {text}");
+    assert!(text.contains("fencing"), "grund nennt das fencing: {text}");
+    assert!(
+        text.contains("retry"),
+        "idempotenz-hinweis bleibt am write-503: {text}"
+    );
+    assert_eq!(
+        get_raw(&handles[fresh], bucket, "r1").await.status(),
+        404,
+        "der erschöpfte versuch fuehrte zu keinem eintrag"
+    );
+
+    // --- Auftauen: Map + rechte Gruppe holen nach, Retry landet rechts ---
+    handles[stale].meta().unwrap().set_map_frozen(false);
+    wait_until(Duration::from_secs(30), || async {
+        !owns_in_range(&handles[stale], &gkey, &split_key).await
+            && handles[fresh].meta().unwrap().shard(right_gid).is_some()
+            && handles[stale].meta().unwrap().shard(right_gid).is_some()
+    })
+    .await;
+    let v = put_ok(&handles[stale], bucket, "r1", "\"V1\"").await;
+    let vr1 = v["version"].as_u64().unwrap();
+    for h in handles.iter() {
+        assert!(
+            applied_at(h, &rkey).await >= vr1,
+            "node {}: aufgetauter write wendet die rechte gruppe",
+            h.rpc_addr
+        );
+        assert_eq!(
+            applied_at(h, &gkey).await,
+            vg,
+            "mutter bleibt auf dem links-stand {vg}"
+        );
+    }
+
+    // --- Konsistenz ueber alle Nodes ---
+    for path in [
+        "a", "dir/a", "dir/b", "z", "after1", "zafter", "late", "r1", "pinprobe",
+    ] {
+        let want: Value = get_raw(&handles[fresh], bucket, path)
+            .await
+            .json()
+            .await
+            .unwrap();
+        for h in handles.iter() {
+            let res = get_raw(h, bucket, path).await;
+            assert_eq!(res.status(), 200, "get {path} an {}", h.rpc_addr);
+            let body: Value = res.json().await.unwrap();
+            assert_eq!(body["etag"], want["etag"], "wert konsistent: {path}");
+            assert_eq!(body["version"], want["version"]);
+        }
+    }
+
+    // --- List ueber beide Kinder (T10-Boundary, Deliverable 7) ---
+    let all = list_all(&handles[fresh], bucket, "", "", 3).await;
+    let paths: Vec<String> = all.iter().map(entry_path).collect();
+    let mut expect_raw: Vec<String> = [
+        "a", "after1", "dir/a", "dir/b", "late", "pinprobe", "r1", "z", "zafter",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    expect_raw.sort();
+    assert_eq!(paths, expect_raw, "union ueber beide kinder: exakt einmal");
+    // Delimiter: die Gruppe "dir/" SPANNT die Split-Kante (dir/a links,
+    // dir/b rechts) — ueber jede Seitengroesse hinweg genau EIN cp-Eintrag.
+    for mk in 1..=3usize {
+        let got = list_all(&handles[fresh], bucket, "", "/", mk).await;
+        let cps: Vec<&str> = got
+            .iter()
+            .filter(|e| e["prefix"].is_string())
+            .map(|e| e["prefix"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            cps,
+            vec!["dir/"],
+            "cp 'dir/' genau einmal bei max_keys={mk}"
+        );
+    }
+
+    // --- One-Shot-Seam (T16-CLI-Ruf): verketteter Split des rechten Kinds ---
+    let (code, p2) = g1_post(
+        &handles[li],
+        "/v1/config/split",
+        &json!({
+            "group": right_gid.0,
+            "split_key_b64": b64(b"b\x00z"),
+            "replicas_r": replicas_r,
+        }),
+    )
+    .await;
+    assert_eq!(code, 200, "one-shot split auf rechts: {p2}");
+    assert_eq!(p2["left"]["id"], json!(right_gid.0));
+    assert_eq!(p2["right"]["id"], json!(group_id_for_range(b"b\x00z").0));
+    assert_eq!(
+        p2["left"]["epoch"],
+        json!(3),
+        "zweiter split hebt die epoch erneut"
+    );
+    wait_until(Duration::from_secs(30), || async {
+        let mut drei = true;
+        for h in handles.iter() {
+            if status(h).await["shards"] != json!(3) {
+                drei = false;
+                break;
+            }
+        }
+        drei
+    })
+    .await;
+    // "zafter"/"z" (>= b\0z) wohnen jetzt in Kind Nr. 3, "late" bleibt im
+    // linken — Lesungen unveraendert, die Union bleibt exakt einmal.
+    let body: Value = get_raw(&handles[fresh], bucket, "zafter")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["etag"], "\"R\"");
+    let body: Value = get_raw(&handles[fresh], bucket, "late")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["etag"], "\"new\"");
+    let all = list_all(&handles[fresh], bucket, "", "", 2).await;
+    let paths: Vec<String> = all.iter().map(entry_path).collect();
+    assert_eq!(paths, expect_raw, "union ueber drei kinder: exakt einmal");
+
+    for h in handles {
+        h.shutdown().await;
+    }
+}
+
+/// T13-Pflichtluecke (a) — CRASH IM GATE: das Gate ist RAM-only; ein Restart
+/// (hier simuliert durch manuelles Unquiesce auf allen drei Knoten) oeffnet es
+/// und ackt Schreibungen ueber `stable_applied` hinaus. Der Commit darf dann
+/// NICHT blind committen: Witness -> Abort -> Re-Prepare -> Commit. Beweist:
+/// der returnierte Plan traegt einen hoeheren Impfpunkt, und die im
+/// Wiedereroeffnet-Fenster geackte Schreibung steckt in der Genesis der
+/// rechten Gruppe (oeffentliche Lesung nach dem Split) — kein Datenverlust,
+/// kein Blindflug.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn split_commit_reprepares_after_gate_reopen() {
+    let (_dir, handles) = cluster_with_shard().await;
+    let bucket = "g";
+    let split_key: Vec<u8> = b"g\x00m".to_vec();
+    let gid = group_id_for_range(b"");
+    let gkey = meta_group_key(gid);
+    let right_gid = group_id_for_range(&split_key);
+    let rkey = meta_group_key(right_gid);
+    for path in ["a1", "z9"] {
+        put_ok(&handles[0], bucket, path, "\"s\"").await;
+    }
+
+    let li = config_leader_idx(&handles).await;
+    let replicas_r: Vec<String> = handles
+        .iter()
+        .map(|h| RaftNodeId::from(&h.node_id).to_string())
+        .collect();
+    let (code, plan) = g1_post(
+        &handles[li],
+        "/v1/config/split-prepare",
+        &json!({
+            "group": gid.0,
+            "split_key_b64": b64(&split_key),
+            "replicas_r": replicas_r,
+        }),
+    )
+    .await;
+    assert_eq!(code, 200, "prepare: {plan}");
+    let stable = plan["stable_applied"].as_u64().unwrap();
+
+    // Crash-Simulation: Gate auf allen Knoten von Hand oeffnen (nach einem
+    // echten Restart waere es ohnehin offen — es ist nicht persistiert).
+    for h in handles.iter() {
+        let (c, _b) = g1_post(
+            h,
+            &format!("/raft/{gkey}/quiesce"),
+            &json!({ "gated": false }),
+        )
+        .await;
+        assert_eq!(c, 200);
+    }
+    // ... und eine RECHTE Schreibung wird im offenen Fenster geackt: sie liegt
+    // ueber stable und fehlt der alten rechten Genesis.
+    let v = put_ok(&handles[li], bucket, "n2", "\"mid\"").await;
+    let sn = v["version"].as_u64().unwrap();
+    assert!(
+        sn > stable,
+        "ack im wiedereroeffneten fenster ueber stable: {sn} > {stable}"
+    );
+
+    // Commit mit dem VERALTETEN Plan: Witness fails -> Abort (inkl. reset der
+    // rechten Gruppe) -> Re-Prepare -> Commit. 200 mit frischem stable.
+    let (code, p2) = g1_post(
+        &handles[li],
+        "/v1/config/split-commit",
+        &json!({ "plan": plan }),
+    )
+    .await;
+    assert_eq!(code, 200, "witness-zyklus committet zuletzt: {p2}");
+    let stable2 = p2["stable_applied"].as_u64().unwrap();
+    assert!(
+        stable2 >= sn,
+        "re-prepare impft den AKTUELLEN stand: {stable2} >= {sn}"
+    );
+    assert_ne!(
+        stable2, stable,
+        "plan wurde ausgetauscht (beweis: re-prepare)"
+    );
+
+    // Nach dem Split: die im Fenster geackte Schreibung ist in der Genesis des
+    // rechten Kinds — oeffentliche Lesung an allen Nodes liefert "mid".
+    wait_until(Duration::from_secs(30), || async {
+        let mut zwei = true;
+        for h in handles.iter() {
+            if status(h).await["shards"] != json!(2) {
+                zwei = false;
+                break;
+            }
+        }
+        zwei
+    })
+    .await;
+    for h in handles.iter() {
+        let res = get_raw(h, bucket, "n2").await;
+        assert_eq!(res.status(), 200, "n2 lesbar an {}", h.rpc_addr);
+        let body: Value = res.json().await.unwrap();
+        assert_eq!(
+            body["etag"], "\"mid\"",
+            "kein datenverlust durch crash-in-gate"
+        );
+    }
+    // Writes fliessen weiter, beide Kinder werden korrekt adressiert.
+    let vl = put_ok(&handles[0], bucket, "a2", "\"L\"").await;
+    put_ok(&handles[0], bucket, "zz", "\"R\"").await;
+    let a2 = vl["version"].as_u64().unwrap();
+    for h in handles.iter() {
+        assert!(applied_at(h, &gkey).await >= a2, "links wendet die mutter");
+        assert!(
+            applied_at(h, &rkey).await >= stable2,
+            "rechte gruppe dient ab ihrem impfpunkt"
+        );
+    }
+
+    for h in handles {
+        h.shutdown().await;
+    }
+}
+
+/// T13-Pflichtluecke (b) — FESTGEKAEMTES GATE: der Rollback-POST kann
+/// scheitern (Netz/Multi-Timeout), ohne TTL bliebe die Mutter fuer immer
+/// blockiert. Beweist den Backstop: ein vergessenes Gate entlaesst sich nach
+/// seiner Frist selbst (hier via `ttl_ms` verkuerzt), Writes fliessen wieder,
+/// und die Map bleibt unveraendert (Auto-Release ist kein Split).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gate_ttl_releases_abandoned_gate() {
+    let (_dir, handles) = cluster_with_shard().await;
+    let bucket = "g";
+    let gid = group_id_for_range(b"");
+    let gkey = meta_group_key(gid);
+    let last = put_ok(&handles[0], bucket, "a1", "\"s\"").await;
+    let lv = last["version"].as_u64().unwrap();
+
+    let li = config_leader_idx(&handles).await;
+    let (code, _plan) = g1_post(
+        &handles[li],
+        "/v1/config/split-prepare",
+        &json!({
+            "group": gid.0,
+            "split_key_b64": b64(b"g\x00m"),
+            "replicas_r": handles
+                .iter()
+                .map(|h| RaftNodeId::from(&h.node_id).to_string())
+                .collect::<Vec<_>>(),
+        }),
+    )
+    .await;
+    assert_eq!(code, 200, "prepare gated die mutter");
+    // Kein Commit, kein Unquiesce — der Treiber ist "abgestuerzt". Stattdessen
+    // setzt die Seam die Frist von Hand kurz (ttl_ms; Normalbetrieb: 10 s).
+    for h in handles.iter() {
+        let (c, _b) = g1_post(
+            h,
+            &format!("/raft/{gkey}/quiesce"),
+            &json!({ "gated": true, "ttl_ms": 700 }),
+        )
+        .await;
+        assert_eq!(c, 200);
+    }
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+
+    // Auto-Release: die Mutter schreibt wieder, ohne dass jemand sie geoeffnet
+    // haette — und ohne jede Map-Aenderung.
+    let res = put_raw(
+        &handles[0],
+        &json!({ "bucket": bucket, "path": "after-ttl", "etag": "\"flow\"" }),
+        false,
+    )
+    .await;
+    let code = res.status();
+    let text = res.text().await.unwrap_or_default();
+    assert_eq!(code, 200, "gate TTL entlaesst, writes fliessen: {text}");
+    let v = serde_json::from_str::<Value>(&text).unwrap();
+    assert!(v["version"].as_u64().unwrap() > lv);
+    for h in handles.iter() {
+        assert_eq!(
+            status(h).await["shards"],
+            json!(1),
+            "keine map-aenderung durch ttl"
+        );
+        assert!(
+            owns_in_range(h, &gkey, b"g\x00m").await,
+            "range unveraendert"
+        );
+    }
+    let body: Value = get_raw(&handles[0], bucket, "after-ttl")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["etag"], "\"flow\"");
+
+    for h in handles {
+        h.shutdown().await;
+    }
+}

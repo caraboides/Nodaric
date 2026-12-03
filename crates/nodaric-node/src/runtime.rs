@@ -84,7 +84,14 @@ impl NodeHandle {
     /// und spaetere Admin-Pfade: T9-e2e committet damit einen Shard von Hand;
     /// im Normalbetrieb legt der Planner (T11) den Init-Shard automatisch an.
     pub fn config_role(&self) -> Option<&ConfigRole> {
-        self.raft.as_ref().map(|p| &p.role)
+        self.raft.as_ref().map(|p| p.role.as_ref())
+    }
+
+    /// MetaService-Referenz dieses Nodes. Test-/Admin-Seam (Task 14): die
+    /// Fencing-e2e-Pfade brauchen Zugriff auf `set_map_frozen` (Stale-Map-
+    /// Simulation) und die Gruppe-Handles; Normalbetrieb laeuft ueber HTTP.
+    pub fn meta(&self) -> Option<&MetaService> {
+        self.raft.as_ref().map(|p| p.meta.as_ref())
     }
 }
 
@@ -352,7 +359,7 @@ fn spawn_dead_check(client: reqwest::Client, state: Arc<AppState>) -> JoinHandle
 /// `meta.redb` (Gruppen-Präfixe halten die Tabellen getrennt, in T7 bewiesen),
 /// dazu die geteilte Route-Registry und die HTTP-Leseansicht.
 struct RaftPlane {
-    role: ConfigRole,
+    role: Arc<ConfigRole>,
     meta: Arc<MetaService>,
     view: Arc<RaftView>,
     store: Arc<Store>,
@@ -439,7 +446,8 @@ impl RaftPlane {
         role.maybe_bootstrap(true)
             .await
             .map_err(|e| NodeError::Raft(format!("bootstrap: {e}")))?;
-        let view = Arc::new(RaftView::new(http, meta.clone()));
+        let role = Arc::new(role);
+        let view = Arc::new(RaftView::new(http, meta.clone(), role.clone()));
         Ok(Self {
             role,
             meta,

@@ -10,7 +10,7 @@ use std::time::Instant;
 use axum::extract::connect_info::ConnectInfo;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -45,6 +45,9 @@ pub struct RaftView {
     pub http: RaftHttpState,
     /// Der Gruppen-Lebenszyklus-Dienst hinter der `/v1/meta`-API (Task 9).
     pub(crate) meta: Arc<nodaric_meta::MetaService>,
+    /// Die Config-Rolle dieses Nodes (Arc, damit die Split-Seams des
+    /// Config-Leaders `ConfigCmd::SplitShard` committen koennen, Task 14).
+    pub(crate) role: Arc<nodaric_config::ConfigRole>,
     pub(crate) state: std::sync::RwLock<ConfigView>,
     /// Der Endpoint sendet den verifizierten Eintrag an den Runtime-Konsumenten,
     /// der ihn an der eigenen Rolle committet (Leader hier -> OK, sonst 503).
@@ -69,11 +72,16 @@ pub(crate) struct ConfigView {
 }
 
 impl RaftView {
-    pub fn new(http: RaftHttpState, meta: Arc<nodaric_meta::MetaService>) -> Self {
+    pub fn new(
+        http: RaftHttpState,
+        meta: Arc<nodaric_meta::MetaService>,
+        role: Arc<nodaric_config::ConfigRole>,
+    ) -> Self {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
             http,
             meta,
+            role,
             state: std::sync::RwLock::new(ConfigView::default()),
             join_tx: tx,
             join_rx: tokio::sync::Mutex::new(rx),
@@ -185,6 +193,8 @@ pub fn rpc_app(state: Arc<AppState>) -> Router {
                 Router::new()
                     .route("/v1/config/join", post(config_join))
                     .route("/v1/config/split-prepare", post(split_prepare))
+                    .route("/v1/config/split-commit", post(split_commit))
+                    .route("/v1/config/split", post(split_one_shot))
                     .with_state(state),
             ),
     }
@@ -366,62 +376,71 @@ pub struct SplitPrepareRequest {
     pub replicas_r: Vec<String>,
 }
 
-/// Test-/Admin-Seam für Split TEIL A (Task 13): fährt den `SplitDriver`
-/// gegen die laufenden Gruppen und liefert den fertigen Plan als JSON —
-/// OHNE ihn zu committen (Commit + Unquiesce ist Task 14). Jeder Fehlschlag
-/// (Timeout, unerreichbares Replika) läuft im Driver in den Abort und kommt
-/// als 500 mit Grund zurück; die Mutter bedient danach wieder Schreibungen.
-///
-/// Zugangsform bewusst G1 (Raft-Secret-Header) statt Admin-Token: der Seam
+/// Gemeinsame Einlass-Pflicht der Split-Seams (Task 13/14): G1 (Raft-Secret
+/// wie die /raft-Routes — Zugangsform bewusst G1 statt Admin-Token: der Seam
 /// ist intern (Cluster-Mitglied nur) und wird auf S3/Admin-Ebene (Plan 3)
-/// nach oben gereicht — dokumentierte Zwischenlösung, kein öffentlicher
-/// Endpunkt. Ausgeführt nur auf dem Config-Leader (Watcher-Sicht ≤ 2 s,
-/// Leader-Wechsel -> 503 wie beim Join-Pfad).
-async fn split_prepare(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(req): Json<SplitPrepareRequest>,
-) -> impl IntoResponse {
+/// nach oben gereicht — dokumentierte Zwischenloesung) und Config-Leaderschaft
+/// (Watcher-Sicht <= 2 s; Leader-Wechsel -> 503 wie beim Join-Pfad). Rueckgabe:
+/// MetaService + ConfigRole dieses Knotens.
+/// Die beiden Handles, die alle Split-Seams brauchen (MetaService + Rolle).
+type SplitGuards = (
+    Arc<nodaric_meta::MetaService>,
+    Arc<nodaric_config::ConfigRole>,
+);
+
+fn split_guard(state: &AppState, headers: &HeaderMap) -> Result<SplitGuards, Response> {
     let Some(view) = &state.raft else {
-        return StatusCode::NOT_FOUND.into_response();
+        return Err(StatusCode::NOT_FOUND.into_response());
     };
-    // G1-Pflicht wie die /raft-Routes: nur Clustermitglieder mit Secret.
     let given = headers
         .get(nodaric_raftbase::http::RAFT_AUTH_HEADER)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if !view.http.verify_secret(given) {
-        return StatusCode::UNAUTHORIZED.into_response();
+        return Err(StatusCode::UNAUTHORIZED.into_response());
     }
-    // Seam auf dem Config-Leader (Driver-Entwurf: Teil A läuft dort).
     let is_leader = {
         let g = view.state.read().expect("RaftView lock");
         g.leader == Some(state.self_entry.node_id)
     };
     if !is_leader {
-        return (
+        return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({"error": "not config leader"})),
         )
-            .into_response();
+            .into_response());
     }
+    Ok((view.meta.clone(), view.role.clone()))
+}
+
+/// Parsen des Seam-Bodys (split-prepare und split one-shot): Mutter-Gruppe,
+/// split_key (base64), optionale rechte Replikate (Hex-NodeIds; leer = wie
+/// Mutter). Fehler sind 400 mit Grund — die Seam-Form ist Admin-Interface
+/// (Task-16-CLI ruft sie).
+/// (Mutter-Gruppe, split_key, linke Replikate, rechte Replikate) aus dem Seam-Body.
+type SplitTarget = (GroupId, Vec<u8>, [RaftNodeId; 3], [RaftNodeId; 3]);
+
+fn parse_split_request(
+    meta: &nodaric_meta::MetaService,
+    req: &SplitPrepareRequest,
+) -> Result<SplitTarget, Response> {
     let split_key = match BASE64_STANDARD.decode(&req.split_key_b64) {
         Ok(k) => k,
         Err(e) => {
-            return (
+            return Err((
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({"error": format!("split_key_b64: {e}")})),
             )
-                .into_response()
+                .into_response())
         }
     };
     let old = GroupId(req.group);
-    let Some(shard) = view.meta.shard(old) else {
-        return (
+    let Some(shard) = meta.shard(old) else {
+        return Err((
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": format!("shard {} fehlt in der map", old.0)})),
         )
-            .into_response();
+            .into_response());
     };
     let replicas_r: Option<[RaftNodeId; 3]> = if req.replicas_r.len() == 3 {
         match req
@@ -432,25 +451,47 @@ async fn split_prepare(
         {
             Ok(v) => Some([v[0], v[1], v[2]]),
             Err(e) => {
-                return (
+                return Err((
                     StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({"error": format!("replicas_r: {e}")})),
                 )
-                    .into_response()
+                    .into_response())
             }
         }
     } else if req.replicas_r.is_empty() {
         None
     } else {
-        return (
+        return Err((
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": "replicas_r braucht genau 3 Node-Ids (hex)"})),
         )
-            .into_response();
+            .into_response());
     };
     let replicas_r = replicas_r.unwrap_or(shard.replicas);
+    Ok((old, split_key, shard.replicas, replicas_r))
+}
+
+/// Test-/Admin-Seam für Split TEIL A (Task 13): fährt den `SplitDriver`
+/// gegen die laufenden Gruppen und liefert den fertigen Plan als JSON —
+/// OHNE ihn zu committen (Commit + Unquiesce ist `split-commit`). Jeder
+/// Fehlschlag (Timeout, unerreichbares Replika) läuft im Driver in den Abort
+/// und kommt als 500 mit Grund zurück; die Mutter bedient danach wieder
+/// Schreibungen.
+async fn split_prepare(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SplitPrepareRequest>,
+) -> impl IntoResponse {
+    let (meta, _role) = match split_guard(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let (old, split_key, replicas_l, replicas_r) = match parse_split_request(&meta, &req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     let plan: SplitPlan =
-        match SplitDriver::start(&view.meta, old, split_key, shard.replicas, replicas_r).await {
+        match SplitDriver::start(&meta, old, split_key, replicas_l, replicas_r).await {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!("split-prepare abgebrochen: {e}");
@@ -462,6 +503,70 @@ async fn split_prepare(
             }
         };
     (StatusCode::OK, Json(serde_json::json!(plan))).into_response()
+}
+
+/// Body von `/v1/config/split-commit`: der (aus `split-prepare` mitgebrachte)
+/// Plan. Witness-Parameter und Re-Prepare leitet der Driver daraus ab.
+#[derive(Debug, Deserialize)]
+pub struct SplitCommitRequest {
+    pub plan: SplitPlan,
+}
+
+/// Seam für Split TEIL B (Task 14): committet einen vorbereiteten Plan —
+/// Witness-Check gegen `stable_applied`, bounded Re-Prepare (max.
+/// COMMIT_ATTEMPTS), Config-Commit, Fresh-Map-Wait, Unquiesce, Learner-
+/// Räumen. 200 = der schliesslich wirksame Plan (nach Re-Prepare mit frischem
+/// `stable_applied`); 500 = abgebrochen, Mutter geoeffnet (bei Divergence ist
+/// die Map gespalten — Grund im Fehlerfeld).
+async fn split_commit(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SplitCommitRequest>,
+) -> impl IntoResponse {
+    let (meta, role) = match split_guard(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match SplitDriver::commit(&meta, &role, &req.plan).await {
+        Ok(plan) => (StatusCode::OK, Json(serde_json::json!(plan))).into_response(),
+        Err(e) => {
+            tracing::warn!("split-commit fehlgeschlagen: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": e.to_string()})),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// One-Shot-Seam (Task 14): prepare + commit in einem Aufruf — der Ablauf,
+/// den Planner-Loop und das Debug-CLI (Task 16) nutzen. Body wie bei
+/// `split-prepare`; 200 traegt den wirksamen Plan.
+async fn split_one_shot(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SplitPrepareRequest>,
+) -> impl IntoResponse {
+    let (meta, role) = match split_guard(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let (old, split_key, replicas_l, replicas_r) = match parse_split_request(&meta, &req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match SplitDriver::run(&meta, &role, old, split_key, replicas_l, replicas_r).await {
+        Ok(plan) => (StatusCode::OK, Json(serde_json::json!(plan))).into_response(),
+        Err(e) => {
+            tracing::warn!("split one-shot fehlgeschlagen: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": e.to_string()})),
+            )
+                .into_response()
+        }
+    }
 }
 
 async fn shuffle(
