@@ -173,6 +173,10 @@ struct PutReq {
     meta_json: Option<serde_json::Value>,
 }
 
+/// shortcut: GET/DELETE lesen bucket/path noch ueber axums verlustbehaftetes
+/// Query-Decoding (defekte UTF-8-Bytes -> U+FFFD statt 400; PUT ist ueber den
+/// JSON-Body streng) — strenge Roheit wie in `list_h` etabliert, T10-Review-
+/// Auslage; Wandern auf `strict_query_string` in einer spaeteren Runde.
 #[derive(Debug, Deserialize)]
 struct KeyQuery {
     bucket: String,
@@ -303,24 +307,26 @@ async fn delete_h(
 // List (Task 10): Parameter, Merge, oeffentliche und Leader-Route
 // ---------------------------------------------------------------------------
 
+/// Axum-seitige Form nur fuer die wohlgeformten Rest-Parameter (delimiter/
+/// max_keys — numerisch bzw. gegen feste Werte validiert, verlustbehaftetes
+/// Decoding kann hier keinen Silent-Miss erzeugen). Alle STRING-Parameter des
+/// Suchraums (bucket/prefix/start_after) liest `list_h` streng ueber
+/// `strict_query_string` aus dem rohen Query-String.
 #[derive(Debug, Deserialize)]
 struct ListQuery {
-    bucket: String,
-    #[serde(default)]
-    prefix: String,
     #[serde(default)]
     delimiter: String,
     #[serde(default)]
     max_keys: Option<usize>,
 }
 
-/// Strenge Cursor-Lesung (Regel 5): `start_after` wird PERCENT-dekodiert aus
-/// dem rohen Query-String genommen und auf gueltiges UTF-8 gepueft — axums
-/// `Query<String>`-Decoding verlaeuft verlustBEHAFTET (defekte Bytes werden
-/// zu U+FFFD ersetzt, statt abgelehnt), und ein verfaelschter Cursor wuerde
-/// die naechste Seite falsch aufschneiden. Form-Regel wie ueblich: rohes
-/// `'+'` = Leerzeichen, kodiertes `%2B` = Plus; NUL (`%00`) dekodiert sauber
-/// und faellt danach an der T9-NUL-Grenze (400).
+/// Strenge String-Lesung aus dem rohen Query-String (Regel 5, generalisiert):
+/// PERCENT-dekodiert und auf gueltiges UTF-8 gepueft — axums `Query<String>`
+/// dekodiert verlustBEHAFTET (defekte Bytes -> U+FFFD, statt 400), und ein
+/// verfaelschter bucket/praefix waere ein Silent-Miss: die Seite kaeme leer
+/// mit truncated=false zurueck. Erste Parameter-Stelle zaehlt. Form-Regel wie
+/// ueblich: rohes `'+'` = Leerzeichen, kodiertes `%2B` = Plus; NUL (`%00`)
+/// dekodiert sauber und faellt danach an der T9-NUL-Grenze (400).
 fn strict_query_string(raw_query: Option<&str>, want: &str) -> Result<Option<String>, ()> {
     let Some(qs) = raw_query else {
         return Ok(None);
@@ -355,8 +361,16 @@ struct ListParams {
 /// `'/'` oder leer (S3-Halbwaisen wie `?` abseits hier bewusst 400 — Doku im
 /// Task-Report); max_keys auf [1, 1000] geklemmt; Cursor und Praefix werden
 /// mit `bucket ++ [0]` kodiert (kein Cross-Bucket-Leak, path-Form nach aussen).
-fn validate_list(q: &ListQuery, start_after: Option<&str>) -> Result<ListParams, &'static str> {
-    if q.bucket.contains('\0') || q.prefix.contains('\0') {
+/// bucket/prefix/start_after kommen vorgelaagert aus der strengen
+/// Roheits-Dekodierung (`strict_query_string`), defekte UTF-8-Bytes sind dort
+/// bereits 400.
+fn validate_list(
+    q: &ListQuery,
+    bucket: &str,
+    prefix: &str,
+    start_after: Option<&str>,
+) -> Result<ListParams, &'static str> {
+    if bucket.contains('\0') || prefix.contains('\0') {
         return Err("bucket und prefix duerfen kein NUL-Byte enthalten");
     }
     if start_after.is_some_and(|s| s.contains('\0')) {
@@ -367,17 +381,17 @@ fn validate_list(q: &ListQuery, start_after: Option<&str>) -> Result<ListParams,
         "/" => Some(b'/'),
         _ => return Err("delimiter unterstuetzt nur '/' oder leer"),
     };
-    let prefix = MetaKey::encode(&q.bucket, &q.prefix).ok_or("bucket/prefix fehlerhaft")?;
+    let encoded = MetaKey::encode(bucket, prefix).ok_or("bucket/prefix fehlerhaft")?;
     let start_after = match start_after {
         None => None,
-        Some(s) => Some(MetaKey::encode(&q.bucket, s).ok_or("start_after fehlerhaft")?),
+        Some(s) => Some(MetaKey::encode(bucket, s).ok_or("start_after fehlerhaft")?),
     };
     let max_keys = q
         .max_keys
         .unwrap_or(LIST_DEFAULT_MAX_KEYS)
         .clamp(1, LIST_MAX_KEYS_CAP);
     Ok(ListParams {
-        prefix,
+        prefix: encoded,
         start_after,
         delimiter,
         max_keys,
@@ -505,6 +519,10 @@ where
         let mut best: Option<usize> = None;
         for i in 0..shard_count {
             if let Some(h) = shards[i].pending.front() {
+                // shortcut: strikt-es '<' — duplizierte Keys ueber Shards
+                // hinweg (Split-Residual, T14-Fencing macht es unmoeglich)
+                // emittieren zweimal; gleichrangige Koepfe bleiben stabil am
+                // kleineren Index.
                 let kleiner = match best {
                     None => true,
                     Some(b) => h.key < shards[b].pending.front().unwrap().key,
@@ -592,11 +610,24 @@ struct LeaderListResp {
 /// `GET /v1/meta/list` — siehe Modul-Kopf Punkte 5/6. Kein Hop-Forward:
 /// jeder Node liest die Shard-Leader direkt (G1-Route) und merged hier.
 async fn list_h(State(api): State<MetaApi>, uri: Uri, Query(q): Query<ListQuery>) -> Response {
-    let start_after = match strict_query_string(uri.query(), "start_after") {
+    // Regel 5 an der ganzen String-Grenze: bucket/prefix/start_after streng
+    // dekodiert — defekte UTF-8-Bytes (z. B. prefix=a%ff) duerfen keinen
+    // Silent-Miss (leere Seite, truncated=false) aus U+FFFD-Ersatz erzeugen.
+    let raw = uri.query();
+    let bucket = match strict_query_string(raw, "bucket") {
+        Ok(Some(s)) => s,
+        Ok(None) => return err400("bucket ist Pflicht-Parameter"),
+        Err(()) => return err400("bucket muss gueltiges UTF-8 sein"),
+    };
+    let prefix = match strict_query_string(raw, "prefix") {
+        Ok(s) => s.unwrap_or_default(),
+        Err(()) => return err400("prefix muss gueltiges UTF-8 sein"),
+    };
+    let start_after = match strict_query_string(raw, "start_after") {
         Ok(s) => s,
         Err(()) => return err400("start_after muss gueltiges UTF-8 sein"),
     };
-    let p = match validate_list(&q, start_after.as_deref()) {
+    let p = match validate_list(&q, &bucket, &prefix, start_after.as_deref()) {
         Ok(v) => v,
         Err(e) => return err400(e),
     };
@@ -688,7 +719,7 @@ async fn list_h(State(api): State<MetaApi>, uri: Uri, Query(q): Query<ListQuery>
         Err(e) => return err503(e),
     };
     // Roh -> API-Sicht: `bucket ++ [0]` absneiden, Record fuer etag/size lesen.
-    let strip = q.bucket.len() + 1;
+    let strip = bucket.len() + 1;
     let mut entries: Vec<serde_json::Value> = Vec::with_capacity(outcome.entries.len());
     for e in outcome.entries {
         match e {
@@ -1508,25 +1539,36 @@ mod tests {
         assert_eq!(parse_meta_group_key("meta-"), None);
     }
 
-    fn lq(bucket: &str, prefix: &str, delim: &str, max: Option<usize>) -> ListQuery {
+    fn lq(delim: &str, max: Option<usize>) -> ListQuery {
         ListQuery {
-            bucket: bucket.into(),
-            prefix: prefix.into(),
             delimiter: delim.into(),
             max_keys: max,
         }
     }
 
     #[test]
-    fn strict_cursor_auf_der_grenze_utf8_pflicht() {
-        // Regel 5: defekte Prozent-Bytes -> Err (Handler: 400), nicht U+FFFD.
+    fn strict_grenzparameter_utf8_pflicht() {
+        // Regel 5 an der ganzen String-Grenze: defekte Prozent-Bytes in
+        // start_after, prefix UND bucket -> Err (Handler: 400), nicht U+FFFD.
         assert!(strict_query_string(Some("bucket=b&start_after=%ff"), "start_after").is_err());
-        // Fehlender Parameter -> None; fehlender Query-String -> None.
+        assert!(
+            strict_query_string(Some("bucket=b&prefix=a%ff"), "prefix").is_err(),
+            "prefix=%ff darf keinen Silent-Miss (leere Seite) liefern"
+        );
+        assert!(strict_query_string(Some("bucket=%ff&prefix=x"), "bucket").is_err());
+        // Fehlender Parameter -> None (Handler: 400 bei bucket-Pflicht);
+        // fehlender Query-String -> None.
         assert_eq!(
             strict_query_string(Some("bucket=b"), "start_after").unwrap(),
             None
         );
         assert_eq!(strict_query_string(None, "start_after").unwrap(), None);
+        assert_eq!(
+            strict_query_string(Some("bucket=b"), "bucket")
+                .unwrap()
+                .as_deref(),
+            Some("b")
+        );
         // Form-Regeln: rohes '+' = Leerzeichen, %2B = Plus, %00 = NUL (gueltig
         // dekodiert; die NUL-Verwerfung uebernimmt validate_list).
         assert_eq!(
@@ -1561,38 +1603,38 @@ mod tests {
     #[test]
     fn validate_list_grenzregeln() {
         // Kodierung: bucket ++ [0] ++ pfad; Cursor ebenfalls bucket-lokal.
-        let ok = validate_list(&lq("b", "dir/", "/", Some(5)), Some("dir/y")).unwrap();
+        let ok = validate_list(&lq("/", Some(5)), "b", "dir/", Some("dir/y")).unwrap();
         assert_eq!(ok.prefix, b"b\x00dir/");
         assert_eq!(ok.start_after.as_deref(), Some(&b"b\x00dir/y"[..]));
         assert_eq!(ok.delimiter, Some(b'/'));
         assert_eq!(ok.max_keys, 5);
         // NUL ueberall 400 (T9-Regel, auf prefix/start_after erweitert).
-        assert!(validate_list(&lq("b\0", "", "", None), None).is_err());
-        assert!(validate_list(&lq("b", "p\0q", "", None), None).is_err());
-        assert!(validate_list(&lq("b", "", "", None), Some("x\0")).is_err());
+        assert!(validate_list(&lq("", None), "b\0", "", None).is_err());
+        assert!(validate_list(&lq("", None), "b", "p\0q", None).is_err());
+        assert!(validate_list(&lq("", None), "b", "", Some("x\0")).is_err());
         // Delimiter: nur '/' oder leer.
         assert_eq!(
-            validate_list(&lq("b", "", "", None), None)
+            validate_list(&lq("", None), "b", "", None)
                 .unwrap()
                 .delimiter,
             None
         );
-        assert!(validate_list(&lq("b", "", "?", None), None).is_err());
+        assert!(validate_list(&lq("?", None), "b", "", None).is_err());
         // max_keys: Default 1000, Klemme [1, 1000].
         assert_eq!(
-            validate_list(&lq("b", "", "", None), None)
+            validate_list(&lq("", None), "b", "", None)
                 .unwrap()
                 .max_keys,
             1000
         );
         assert_eq!(
-            validate_list(&lq("b", "", "", Some(0)), None)
+            validate_list(&lq("", Some(0)), "b", "", None)
                 .unwrap()
                 .max_keys,
             1
         );
         assert_eq!(
-            validate_list(&lq("b", "", "", Some(9999)), None)
+            validate_list(&lq("", Some(9999)), "b", "", None)
                 .unwrap()
                 .max_keys,
             1000

@@ -532,6 +532,27 @@ async fn list_order_and_cursor() {
         .await
         .unwrap();
     assert_eq!(res.status(), 400, "start_after muss gueltiges UTF-8 sein");
+    // Review Important 1: dieselbe strenge Grenze fuer prefix UND bucket —
+    // defekte Bytes duerfen keinen Silent-Miss (200, leer, truncated=false)
+    // aus U+FFFD-Ersatz erzeugen.
+    let res = reqwest::Client::new()
+        .get(format!(
+            "{}?bucket=listbucket&prefix=a%ff",
+            url(&handles[0], "/v1/meta/list")
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400, "prefix muss gueltiges UTF-8 sein");
+    let res = reqwest::Client::new()
+        .get(format!(
+            "{}?bucket=%ff&prefix=x",
+            url(&handles[0], "/v1/meta/list")
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400, "bucket muss gueltiges UTF-8 sein");
 
     // G1-Leader-Route: ohne Secret 401 (nie Handlerkontakt), mit Secret 200
     // am Leader — rohe, praefix-gefiltert sortierte Keys inkl. `bucket\0`;
