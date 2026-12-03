@@ -638,6 +638,141 @@ async fn list_order_and_cursor() {
     }
 }
 
+/// Task 12 Kernzusage: SM-Zaehler -> GET /v1/meta/stats -> Config-Poll ->
+/// Planner-Tick -> /v1/status. Nach 100 PUTs meldet der Config-Leader in seinem
+/// Status die Gruppe mit writes_1s > 0 und size_bytes >= der exakten
+/// Byte-Summe aus bekannten Payloads (Schluessel `bucket++[0]++path` plus
+/// MetaRecord-JSON). Zusaetzlich die Form der Stats-Route und is_leader:
+/// genau ein Node meldet true, die gelesenen Groessen sind auf allen drei
+/// gleich (all-applied-Ack => identische Marker auf allen Replikaten).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stats_flow_to_config_status() {
+    let (_dir, handles) = boot_3().await;
+
+    // T11-Muster: der Planner legt den Init-Shard ohne Seed an.
+    wait_until(Duration::from_secs(25), || async {
+        for h in handles.iter() {
+            if status(h).await["shards"] != json!(1) {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+
+    let bucket = "statsbucket";
+    let etag = "\"e\"";
+    // Exakte Groessen-Basis: der API legt MetaRecord{etag, size, meta_json} als
+    // JSON ab; die Laenge ist unabhaengig von der Feldreihenfolge.
+    let value_len = serde_json::to_vec(&json!({
+        "etag": etag, "size": Value::Null, "meta_json": Value::Null
+    }))
+    .unwrap()
+    .len();
+    let mut expected_size: u64 = 0;
+    for i in 0..100 {
+        let path = format!("k{i:03}");
+        let res = put_raw(
+            &handles[0],
+            &json!({ "bucket": bucket, "path": path, "etag": etag }),
+            false,
+        )
+        .await;
+        assert_eq!(res.status(), 200, "put {i}");
+        expected_size += (bucket.len() + 1 + path.len() + value_len) as u64;
+    }
+
+    // Der Config-Leader ist uebers Status-Feld identifizierbar (node_id ==
+    // config_leader); nur dort pollt der Stats-Loop, nur dort erscheinen
+    // meta_stats.
+    async fn config_leader(handles: &[NodeHandle]) -> Option<usize> {
+        for (i, h) in handles.iter().enumerate() {
+            let st = status(h).await;
+            if st["config_leader"]
+                .as_str()
+                .is_some_and(|l| Some(l) == st["node_id"].as_str())
+            {
+                return Some(i);
+            }
+        }
+        None
+    }
+    wait_until(Duration::from_secs(20), || async {
+        config_leader(&handles).await.is_some()
+    })
+    .await;
+    let li = config_leader(&handles).await.unwrap();
+
+    // Der Poll-Takt ist 10 s; damit zwei aufeinanderfolgende Tastschriften
+    // garantiert einen Delta sehen, rieselt der Test waehrend des Wartens
+    // Weitereschreibungen nach (Cell: geteilte Leihgabe, AsyncFn-tauglich).
+    let gid0 = group_id_for_range(b"").0;
+    let probe = std::cell::Cell::new(0usize);
+    wait_until(Duration::from_secs(45), || async {
+        probe.set(probe.get() + 1);
+        let _ = put_raw(
+            &handles[li],
+            &json!({ "bucket": bucket, "path": format!("probe{}", probe.get() % 7) }),
+            false,
+        )
+        .await;
+        let st = status(&handles[li]).await;
+        st["meta_stats"].as_array().is_some_and(|a| {
+            a.iter().any(|e| {
+                e["group_id"] == json!(gid0)
+                    && e["writes_1s"].as_u64().unwrap_or(0) > 0
+                    && e["size_bytes"].as_u64().unwrap_or(0) >= expected_size
+            })
+        })
+    })
+    .await;
+
+    // Ab hier ohne weitere Schreibungen: die Form der Stats-Route und
+    // is_leader an allen drei Nodes. Nach dem letzten all-applied-Ack liegen
+    // die Marker identisch auf allen Replikaten.
+    let mut leader_hits = 0usize;
+    let mut sizes: Vec<u64> = Vec::new();
+    for h in handles.iter() {
+        let res = reqwest::Client::new()
+            .get(format!("http://{}/v1/meta/stats", h.rpc_addr))
+            .query(&[("group", gid0.to_string())])
+            .send()
+            .await
+            .expect("stats-Route antwortet");
+        assert_eq!(res.status(), 200, "stats an jedem Node bedienbar");
+        let body: Value = res.json().await.unwrap();
+        let arr = body["stats"].as_array().expect("stats-Feld (Array)");
+        assert_eq!(arr.len(), 1, "?group= filtert auf die eine Gruppe");
+        let e = &arr[0];
+        assert_eq!(e["group"], json!(gid0));
+        assert!(e["size_bytes"].as_u64().unwrap() >= expected_size);
+        assert!(
+            e["writes_total"].as_u64().unwrap() >= 100,
+            "kumulative Zaehler >= 100 applied puts: {e}"
+        );
+        if e["is_leader"].as_bool().unwrap() {
+            leader_hits += 1;
+        }
+        sizes.push(e["size_bytes"].as_u64().unwrap());
+    }
+    assert_eq!(leader_hits, 1, "genau ein Node meldet is_leader=true");
+    assert_eq!(sizes[0], sizes[1], "replizierte Zaehler gleich");
+    assert_eq!(sizes[1], sizes[2]);
+
+    // 400-Grenze des Filters: group muss eine Zahl sein.
+    let res = reqwest::Client::new()
+        .get(format!("http://{}/v1/meta/stats", handles[0].rpc_addr))
+        .query(&[("group", "keine-zahl")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400, "group-Filter numerisch");
+
+    for h in handles {
+        h.shutdown().await;
+    }
+}
+
 /// Task 11 Kernzusage: drei [raft]-Nodes ohne jeden manuellen Schritt — der
 /// Planner (Config-Leader, 10-s-Takt) committet den Init-Shard, und die
 /// 3-Replika-Meta-Gruppe bildet sich darauf WIRKLICH ueber alle drei Nodes:

@@ -37,9 +37,9 @@ openraft::declare_raft_types!(
 /// `Raft`-Alias dieser Gruppe (Form wie `ConfigRaft` in nodaric-config).
 pub type MetaRaft = Raft<MetaTypeConfig, MetaStateMachine>;
 
-/// Marker-Zeile pro Gruppe: die JSON {last_applied, last_membership}-Zeile, die
-/// der State-Machine beim Start liest (Analogon zur `STATE`-Zeile der
-/// Config-Gruppe, aber eigene Tabelle, damit `SM_TABLE` reine Daten enthält).
+/// Marker-Zeile pro Gruppe: die JSON {last_applied, last_membership, counters}
+/// -Zeile, die der State-Machine beim Start liest (Analogon zur `STATE`-Zeile
+/// der Config-Gruppe, aber eigene Tabelle, damit `SM_TABLE` reine Daten enthält).
 pub const SM_STATE_TABLE: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("meta_sm_state");
 
 /// Kommando einer Meta-Shard-Gruppe. Der Schlüssel ist das kodierte MetaKey
@@ -95,11 +95,28 @@ pub struct ListEntry {
 struct SmInner {
     last_applied: Option<LogIdOf<MetaTypeConfig>>,
     last_membership: StoredMembershipOf<MetaTypeConfig>,
+    /// Zähler dieser Gruppe (Task 12); wird im selben Apply-Tx wie die
+    /// Datenzeilen in der Marker-Zeile haltbar.
+    counters: SmCounters,
     /// Zuletzt gebaut/instalierte Snapshot-Daten (RAM-Cache). Nach Restart ist
     /// er leer; `get_current_snapshot` baut den Snapshot dann faul aus redb
     /// nach (kein persistierter Snapshot-Zeiger — fuer Task 13/18 genuegt der
     /// Nachbau, sonst auf Dateiablage hochziehen).
     snapshot: Option<(SnapshotMetaOf<MetaTypeConfig>, Vec<u8>)>,
+}
+
+/// Gruppen-Zaehler fuer den Planner (Task 12, Spec §6 Auto-Split-Eingaben).
+/// Haltbarkeit: dieselbe Marker-Zeile wie `last_applied` (ein Tx pro Batch),
+/// Replikationsgleichheit: alle Replikate wenden dieselben Entries an, der
+/// Stand auf allen ist identisch. `size_bytes` ist die AKTUELLE Speichergroesse
+/// (Summe key.len()+value.len() ueber die Zeilen), `writes_total` die
+/// kumulative Zahl angewandter Put+Delete-Kommandos.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmCounters {
+    #[serde(default)]
+    pub writes_total: u64,
+    #[serde(default)]
+    pub size_bytes: u64,
 }
 
 /// Persistierte Marker-Zeile des angewandten Zustands.
@@ -108,6 +125,8 @@ struct SmInner {
 struct SmPersist {
     last_applied: Option<LogIdOf<MetaTypeConfig>>,
     last_membership: StoredMembershipOf<MetaTypeConfig>,
+    #[serde(default)]
+    counters: SmCounters,
 }
 
 /// Die persistierte State-Machine einer Meta-Shard-Gruppe.
@@ -250,40 +269,66 @@ impl MetaStateMachine {
 
     /// Wendet ein Kommando auf eine offene Schreibtransaktion an und liefert die
     /// Antwort (Versionsnummer = Log-Index). Ein Batch-`apply` und die Tests
-    /// nutzen genau diesen Schritt.
+    /// nutzen genau diesen Schritt. Die Zaehler (Task 12) laufen HIER mit —
+    /// derselbe Tx wie die Zeilen, also dauerhaft mit der Schreibung verwurzelt.
+    /// Exaktheit: `size_bytes` bleibt stets die Summe `key.len()+value.len()`
+    /// ueber die vorhandenen Zeilen — beim Ueberschreiben werden die ALTEN
+    /// Wertbytes abgezogen, ein Delete mindert nur bei vorhandener Zeile.
     fn exec(
         tx: &mut redb::WriteTransaction,
         group: GroupId,
         log_index: u64,
         cmd: &MetaCmd,
+        counters: &mut SmCounters,
     ) -> Result<MetaResp, io::Error> {
         let mut table = tx.open_table(SM_TABLE).map_err(io_err)?;
+        counters.writes_total += 1;
         match cmd {
             MetaCmd::Put { key, value } => {
                 let row_key = group_key(group.0, key);
-                let existed = table.get(&row_key[..]).map_err(io_err)?.is_some();
+                // Alte Wertlaenge (ohne Versions-Praefix) holen; das Guard
+                // faellt am Ende des Ausdrucks, ehe `insert` mutable braucht.
+                let old = table
+                    .get(&row_key[..])
+                    .map_err(io_err)?
+                    .map(|g| g.value().len().saturating_sub(8) as u64);
                 let encoded = encode_row_value(log_index, value);
                 table
                     .insert(&row_key[..], encoded.as_slice())
                     .map_err(io_err)?;
+                match old {
+                    None => counters.size_bytes += key.len() as u64 + value.len() as u64,
+                    Some(o) => {
+                        counters.size_bytes = counters
+                            .size_bytes
+                            .saturating_sub(o)
+                            .saturating_add(value.len() as u64)
+                    }
+                }
                 Ok(MetaResp {
                     version: log_index,
-                    existed,
+                    existed: old.is_some(),
                 })
             }
             MetaCmd::Delete { key } => {
                 let row_key = group_key(group.0, key);
-                let existed = table.remove(&row_key[..]).map_err(io_err)?.is_some();
+                let removed = table
+                    .remove(&row_key[..])
+                    .map_err(io_err)?
+                    .map(|g| g.value().len().saturating_sub(8) as u64);
+                if let Some(o) = removed {
+                    counters.size_bytes = counters.size_bytes.saturating_sub(key.len() as u64 + o);
+                }
                 Ok(MetaResp {
                     version: log_index,
-                    existed,
+                    existed: removed.is_some(),
                 })
             }
         }
     }
 
-    /// Schreibt die Marker-Zeile (last_applied + last_membership) in eine
-    /// offene Transaktion; Commit (fsync) uebernimmt der Aufrufer.
+    /// Schreibt die Marker-Zeile (last_applied + last_membership + Zaehler) in
+    /// eine offene Transaktion; Commit (fsync) uebernimmt der Aufrufer.
     fn write_marker(
         tx: &mut redb::WriteTransaction,
         group: GroupId,
@@ -292,6 +337,7 @@ impl MetaStateMachine {
         let json = serde_json::to_vec(&SmPersist {
             last_applied: inner.last_applied,
             last_membership: inner.last_membership.clone(),
+            counters: inner.counters,
         })
         .map_err(io_err)?;
         let key = group_bounds(group.0).0;
@@ -299,12 +345,19 @@ impl MetaStateMachine {
         table.insert(&key[..], json.as_slice()).map_err(io_err)?;
         Ok(())
     }
+
+    /// Zählerstand dieser Gruppe von Platte (Marker-Zeile) — Lesequelle der
+    /// Stats-Route (Task 12); fehlt die Zeile (nie angewandt): Nullen.
+    pub fn counters(&self) -> Result<SmCounters, io::Error> {
+        read_counters(&self.store, self.group)
+    }
 }
 
-fn load_persisted(store: &Store, group: GroupId) -> Result<SmInner, io::Error> {
+/// Die Marker-Zeile einer Gruppe lesen (None = nie angewandt).
+fn load_persist_row(store: &Store, group: GroupId) -> Result<Option<SmPersist>, io::Error> {
     let rx = store.reader().map_err(io_err)?;
     let Some(table) = read_table(&rx, SM_STATE_TABLE)? else {
-        return Ok(SmInner::default());
+        return Ok(None);
     };
     let key = group_bounds(group.0).0;
     let Some(json) = table
@@ -312,19 +365,40 @@ fn load_persisted(store: &Store, group: GroupId) -> Result<SmInner, io::Error> {
         .map_err(io_err)?
         .map(|v| v.value().to_vec())
     else {
-        return Ok(SmInner::default());
+        return Ok(None);
     };
-    let persist: SmPersist = serde_json::from_slice(&json).map_err(io_err)?;
-    Ok(SmInner {
-        last_applied: persist.last_applied,
-        last_membership: persist.last_membership,
-        snapshot: None,
+    Ok(Some(serde_json::from_slice(&json).map_err(io_err)?))
+}
+
+/// Zählerstand einer Gruppe direkt von Platte (Marker-Zeile, Task 12).
+pub fn read_counters(store: &Store, group: GroupId) -> Result<SmCounters, io::Error> {
+    Ok(load_persist_row(store, group)?
+        .map(|p| p.counters)
+        .unwrap_or_default())
+}
+
+fn load_persisted(store: &Store, group: GroupId) -> Result<SmInner, io::Error> {
+    Ok(match load_persist_row(store, group)? {
+        Some(persist) => SmInner {
+            last_applied: persist.last_applied,
+            last_membership: persist.last_membership,
+            counters: persist.counters,
+            snapshot: None,
+        },
+        None => SmInner::default(),
     })
 }
 
 /// Snapshot-Kodierung: u64 BE Anzahl, dann je (u32 BE klen, key, u32 BE vlen,
-/// wertbytes inkl. Versions-Präfix), Abschluss u64 BE last_applied (Index).
-fn encode_snapshot(rows: &[(Vec<u8>, Vec<u8>)], last_applied: u64) -> Result<Vec<u8>, io::Error> {
+/// wertbytes inkl. Versions-Präfix), Abschluss u64 BE last_applied (Index)
+/// ++ u64 BE writes_total (Task-12-Zaehler — nach Log-Purge gibt es keine
+/// Replay-Quelle mehr, also muss der Snapshot ihn traegen; size_bytes wird am
+/// Install aus den Zeilen nachgerechnet und ist damit immer exakt).
+fn encode_snapshot(
+    rows: &[(Vec<u8>, Vec<u8>)],
+    last_applied: u64,
+    writes_total: u64,
+) -> Result<Vec<u8>, io::Error> {
     let mut out = Vec::new();
     out.extend_from_slice(&(rows.len() as u64).to_be_bytes());
     for (key, value) in rows {
@@ -336,13 +410,15 @@ fn encode_snapshot(rows: &[(Vec<u8>, Vec<u8>)], last_applied: u64) -> Result<Vec
         out.extend_from_slice(value);
     }
     out.extend_from_slice(&last_applied.to_be_bytes());
+    out.extend_from_slice(&writes_total.to_be_bytes());
     Ok(out)
 }
 
 /// Strenger Parser: jeder Strukturen-Fehler (abgeschnitten, muell, Anhang) wird
 /// `InvalidData`, BEOR das Ziel angefasst wird. Die Trailler-Last-Applied wird
 /// gelesen (Format), der maßgebliche Zeiger kommt aus der Snapshot-Metazeile.
-fn parse_snapshot(data: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, io::Error> {
+/// Rueckgabe: (Zeilen, writes_total aus dem Trailler).
+fn parse_snapshot(data: &[u8]) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, u64), io::Error> {
     let mut cur = SnapshotCursor::new(data);
     let count = cur.u64()?;
     let mut rows = Vec::new();
@@ -352,10 +428,11 @@ fn parse_snapshot(data: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, io::Error> {
         rows.push((key, value));
     }
     let _trailer = cur.u64()?;
+    let writes_total = cur.u64()?;
     if !cur.done() {
         return Err(invalid_data("Snapshot: Anhang nach Trailler"));
     }
-    Ok(rows)
+    Ok((rows, writes_total))
 }
 
 struct SnapshotCursor<'a> {
@@ -424,7 +501,7 @@ impl RaftSnapshotBuilder<MetaTypeConfig> for MetaStateMachine {
             .as_ref()
             .map(|id| id.index())
             .unwrap_or(0);
-        let data = encode_snapshot(&rows, last_applied)?;
+        let data = encode_snapshot(&rows, last_applied, inner.counters.writes_total)?;
         let meta = SnapshotMetaOf::<MetaTypeConfig> {
             last_log_id: inner.last_applied,
             last_membership: inner.last_membership.clone(),
@@ -468,9 +545,13 @@ impl RaftStateMachine<MetaTypeConfig> for MetaStateMachine {
             let log_id = entry.log_id();
             inner.last_applied = Some(log_id);
             let resp = match entry.payload {
-                EntryPayload::Normal(cmd) => {
-                    MetaStateMachine::exec(&mut tx, self.group, log_id.index(), &cmd)?
-                }
+                EntryPayload::Normal(cmd) => MetaStateMachine::exec(
+                    &mut tx,
+                    self.group,
+                    log_id.index(),
+                    &cmd,
+                    &mut inner.counters,
+                )?,
                 EntryPayload::Membership(mem) => {
                     inner.last_membership = StoredMembership::new(Some(log_id), mem);
                     MetaResp::for_log(log_id.index())
@@ -498,7 +579,13 @@ impl RaftStateMachine<MetaTypeConfig> for MetaStateMachine {
         let data = snapshot.into_inner();
         // Streng parsen, BEV etwas geschrieben wird: defekter Snapshot = Fehler,
         // der bestehende Zustand bleibt unangetastet.
-        let rows = parse_snapshot(&data)?;
+        let (rows, writes_total) = parse_snapshot(&data)?;
+        // Task 12: size_bytes am Install aus den Zeilen nachgerechnet — exakt,
+        // auch nach Log-Purge (keine Replay-Quelle). writes_total kommt aus dem
+        // Trailler (Stand des Build-Knotens; identische Entries, also korrekt).
+        let size_bytes = rows.iter().fold(0u64, |acc, (k, v)| {
+            acc + k.len() as u64 + v.len().saturating_sub(8) as u64
+        });
         let mut inner = self.inner.lock().await;
         let mut tx = self.store.writer().map_err(io_err)?;
         {
@@ -523,6 +610,10 @@ impl RaftStateMachine<MetaTypeConfig> for MetaStateMachine {
         }
         inner.last_applied = meta.last_log_id;
         inner.last_membership = meta.last_membership.clone();
+        inner.counters = SmCounters {
+            writes_total,
+            size_bytes,
+        };
         inner.snapshot = Some((meta.clone(), data));
         MetaStateMachine::write_marker(&mut tx, self.group, &inner)?;
         tx.commit().map_err(io_err)
@@ -626,15 +717,128 @@ mod tests {
 
         // existed-Semantik am reinen Apply-Schritt (uncommittet, eigene Tx).
         let mut tx = store.writer().unwrap();
-        let r = MetaStateMachine::exec(&mut tx, GroupId(1), 5, &put(b"c", b"x")).unwrap();
+        let mut c = SmCounters::default();
+        let r = MetaStateMachine::exec(&mut tx, GroupId(1), 5, &put(b"c", b"x"), &mut c).unwrap();
         assert_eq!((r.version, r.existed), (5, false), "neuer Schluessel");
-        let r = MetaStateMachine::exec(&mut tx, GroupId(1), 6, &put(b"c", b"y")).unwrap();
+        let r = MetaStateMachine::exec(&mut tx, GroupId(1), 6, &put(b"c", b"y"), &mut c).unwrap();
         assert_eq!((r.version, r.existed), (6, true), "Ueberschreiben");
-        let r = MetaStateMachine::exec(&mut tx, GroupId(1), 7, &del(b"c")).unwrap();
+        let r = MetaStateMachine::exec(&mut tx, GroupId(1), 7, &del(b"c"), &mut c).unwrap();
         assert_eq!((r.version, r.existed), (7, true), "Delete vorhanden");
-        let r = MetaStateMachine::exec(&mut tx, GroupId(1), 8, &del(b"c")).unwrap();
+        let r = MetaStateMachine::exec(&mut tx, GroupId(1), 8, &del(b"c"), &mut c).unwrap();
         assert_eq!((r.version, r.existed), (8, false), "Delete fehlend");
+        // Zaehler am selben Schritt: 4 Writes, Groesse endet bei 0 (alle raus).
+        assert_eq!((c.writes_total, c.size_bytes), (4, 0), "delta am exec");
         tx.abort().unwrap();
+    }
+
+    /// Task 12: die Zaehler laufen exakt mit — Put, Ueberschreiben (alte
+    /// Zeilenbytes ABZIEHEN, nicht doppelt zaehlen), Delete vorhanden (Groesse
+    /// schwindet), Delete fehlend (unveraendert, zaehlt trotzdem als Write) —
+    /// und sie ueberleben einen Neustart ueber die Marker-Zeile.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn counters_exact_through_put_delete_and_reload() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("meta.redb");
+        let store = Arc::new(Store::open(&path).unwrap());
+        let mut sm = MetaStateMachine::open(store.clone(), GroupId(1)).unwrap();
+        apply_batch(
+            &mut sm,
+            1,
+            &[
+                (1, put(b"a", b"v1")),   // + (1+2) = 3
+                (2, put(b"a", b"")),     // ueberschreibt: alte 2 Wertbytes raus -> 1
+                (3, put(b"bb", b"xyz")), // + (2+3) = 6
+                (4, del(b"a")),          // - (1+0) = 5
+                (5, del(b"missing")),    // keine Groessen-Aenderung, Zaehlung +1
+            ],
+        )
+        .await;
+        let c = sm.counters().unwrap();
+        assert_eq!(
+            (c.size_bytes, c.writes_total),
+            (5, 5),
+            "size = Summe ueber Zeilen (bb: 2+3), writes = Put+Delete angewandt"
+        );
+
+        // Neustart: die Marker-Zeile traegt die Zaehler (derselbe Tx wie die
+        // Datenzeilen), read_counters liest sie direkt von Platte.
+        drop(sm);
+        drop(store);
+        let store = Arc::new(Store::open(&path).unwrap());
+        assert_eq!(
+            read_counters(&store, GroupId(1)).unwrap(),
+            SmCounters {
+                writes_total: 5,
+                size_bytes: 5
+            },
+            "Marker-Reload traegt die Zaehler exakt"
+        );
+        let sm = MetaStateMachine::open(store.clone(), GroupId(1)).unwrap();
+        assert_eq!(sm.counters().unwrap().size_bytes, 5);
+
+        // Gruppe ohne Marker-Zeile (nie angewandt) = Null, kein Fehler.
+        assert_eq!(
+            read_counters(&store, GroupId(9)).unwrap(),
+            SmCounters::default()
+        );
+    }
+
+    /// Task 12: Snapshot-Bau/-Install traegt die Zaehler — `size_bytes` wird am
+    /// Install aus den Zeilen EXAKT nachgerechnet (nach Log-Purge gibt es keine
+    /// Replay-Quelle mehr), `writes_total` kommt im Trailler mit. Ein Install
+    /// UEBERSCHREIBT eigene Zaehler des Ziels (wie die Zeilen), und die
+    /// Zielgruppe zehlt danach ab dem Snapshot-Stand weiter.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn snapshot_install_carries_counters() {
+        let dir = TempDir::new().unwrap();
+        let store = test_store(&dir);
+        let mut a = MetaStateMachine::open(store.clone(), GroupId(12)).unwrap();
+        apply_batch(
+            &mut a,
+            1,
+            &[(1, put(b"x", b"1")), (2, put(b"y", b"22")), (3, del(b"x"))],
+        )
+        .await;
+        let ca = a.counters().unwrap();
+        assert_eq!((ca.size_bytes, ca.writes_total), (3, 3));
+        let snap = a.build_snapshot().await.unwrap();
+
+        let mut b = MetaStateMachine::open(store.clone(), GroupId(13)).unwrap();
+        apply_batch(
+            &mut b,
+            7,
+            &[(100, put(b"old", b"junk")), (101, put(b"muell", b"xx"))],
+        )
+        .await;
+        assert!(
+            b.counters().unwrap().size_bytes > 3,
+            "Muell zaehlt vorher mit"
+        );
+        b.install_snapshot(&snap.meta, snap.snapshot.clone())
+            .await
+            .unwrap();
+        let cb = b.counters().unwrap();
+        assert_eq!(
+            (cb.size_bytes, cb.writes_total),
+            (3, 3),
+            "Install: size aus Snapshot-Zeilen exakt, writes aus dem Trailler"
+        );
+
+        // Weiterzaehlen ab Snapshot-Stand.
+        apply_batch(&mut b, 7, &[(200, put(b"z", b"abc"))]).await;
+        let cb = b.counters().unwrap();
+        assert_eq!((cb.size_bytes, cb.writes_total), (7, 4));
+
+        // Und der Stand liegt auf Platte (Marker im Install-/Apply-Tx):
+        let sm = MetaStateMachine::open(store.clone(), GroupId(13)).unwrap();
+        assert_eq!(
+            (
+                sm.counters().unwrap().size_bytes,
+                sm.counters().unwrap().writes_total
+            ),
+            (7, 4),
+            "Zaehler nach Reload persistent"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -704,10 +908,10 @@ mod tests {
     async fn snapshot_roundtrip_empty_and_single_key() {
         let dir = TempDir::new().unwrap();
         let store = test_store(&dir);
-        // Leerer Zustand: nur Anzahl + Trailler.
+        // Leerer Zustand: nur Anzahl + Trailler (last_applied, writes_total).
         let mut a = MetaStateMachine::open(store.clone(), GroupId(20)).unwrap();
         let snap = a.build_snapshot().await.unwrap();
-        assert_eq!(snap.snapshot.clone().into_inner().len(), 16);
+        assert_eq!(snap.snapshot.clone().into_inner().len(), 24);
         let mut b = MetaStateMachine::open(store.clone(), GroupId(21)).unwrap();
         b.install_snapshot(&snap.meta, snap.snapshot.clone())
             .await
@@ -811,7 +1015,7 @@ mod tests {
             before.snapshot.clone().into_inner(),
             "Nachbau ist inhaltsgleich (Schluessel+Versionen)"
         );
-        let rows = parse_snapshot(&rebuilt).unwrap();
+        let rows = parse_snapshot(&rebuilt).unwrap().0;
         assert_eq!(
             rows.iter().map(|(k, _)| k.as_slice()).collect::<Vec<_>>(),
             vec![b"k2"],
@@ -823,7 +1027,7 @@ mod tests {
         let next = a.build_snapshot().await.unwrap();
         assert_eq!(next.meta.last_log_id.as_ref(), Some(&log_id(2, 4)));
         assert_eq!(
-            parse_snapshot(&next.snapshot.into_inner()).unwrap().len(),
+            parse_snapshot(&next.snapshot.into_inner()).unwrap().0.len(),
             2
         );
     }

@@ -13,8 +13,8 @@ pub mod service;
 pub mod sm;
 
 pub use nodaric_raftbase::{GroupId, NodeId, NodeInfo};
-pub use service::{meta_group_key, MetaError, MetaService};
+pub use service::{meta_group_key, GroupStats, MetaError, MetaService, StatsResp};
 pub use sm::{
-    ListEntry, MetaCmd, MetaRaft, MetaResp, MetaStateMachine, MetaTypeConfig, MetaValue,
-    SnapshotData, SM_STATE_TABLE,
+    read_counters, ListEntry, MetaCmd, MetaRaft, MetaResp, MetaStateMachine, MetaTypeConfig,
+    MetaValue, SmCounters, SnapshotData, SM_STATE_TABLE,
 };

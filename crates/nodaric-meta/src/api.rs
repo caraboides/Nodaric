@@ -65,7 +65,7 @@ use nodaric_raftbase::AppliedReport;
 use openraft::errors::ForwardToLeader;
 use openraft::ReadPolicy;
 
-use crate::service::{meta_group_key, MetaService};
+use crate::service::{meta_group_key, MetaService, StatsResp};
 use crate::sm::{ListEntry, MetaCmd, MetaRaft, MetaTypeConfig, MetaValue};
 use nodaric_raftbase::GroupId;
 
@@ -129,6 +129,7 @@ pub fn router(meta: Arc<MetaService>) -> Router {
         .route("/get", get_method(get_h))
         .route("/delete", delete_method(delete_h))
         .route("/list", get_method(list_h))
+        .route("/stats", get_method(stats_h))
         .with_state(MetaApi {
             service: meta,
             forward_client: client,
@@ -301,6 +302,26 @@ async fn delete_h(
         Vec::new(),
     )
     .await
+}
+
+/// `GET /v1/meta/stats[?group=<u64>]` (Task 12): Zaehler je LOKAL replizierter
+/// Gruppe aus der SM (Marker-Zeile von Platte) plus `is_leader` nach lokaler
+/// Raft-Metrik. Kein Konsens, kein Forward — jeder Replikant antwortet; der
+/// Config-Poller filtert die Leader-Eintraege selbst heraus. Unbekannte/
+/// numerisch defekte Filter: 400 auf Muell, leere Liste auf unbekannte ID
+/// (die Route ist eine Leseoberflaeche, keine Autoritaet). group-Parameter
+/// streng dekodiert (Regel 5 wie beim List).
+async fn stats_h(State(api): State<MetaApi>, uri: Uri) -> Response {
+    let filter = match strict_query_string(uri.query(), "group") {
+        Ok(None) => None,
+        Ok(Some(s)) => match s.parse::<u64>() {
+            Ok(n) => Some(GroupId(n)),
+            Err(_) => return err400("group muss eine u64-Zahl sein"),
+        },
+        Err(()) => return err400("group muss gueltiges UTF-8 sein"),
+    };
+    let stats = api.service.stats(filter).await;
+    (StatusCode::OK, axum::Json(StatsResp { stats })).into_response()
 }
 
 // ---------------------------------------------------------------------------

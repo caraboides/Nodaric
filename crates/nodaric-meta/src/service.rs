@@ -18,8 +18,9 @@ use nodaric_raftbase::{
     RaftInstance,
 };
 use nodaric_store::Store;
+use serde::{Deserialize, Serialize};
 
-use crate::sm::{MetaRaft, MetaStateMachine, MetaTypeConfig, SnapshotData};
+use crate::sm::{read_counters, MetaRaft, MetaStateMachine, MetaTypeConfig, SnapshotData};
 
 #[derive(Debug, thiserror::Error)]
 pub enum MetaError {
@@ -40,6 +41,23 @@ fn raft_err<E: std::fmt::Display>(e: E) -> MetaError {
 /// Gruppen-Key einer Meta-Shard-Gruppe auf dem HTTP-Transport.
 pub fn meta_group_key(id: GroupId) -> String {
     format!("meta-{}", id.0)
+}
+
+/// Stats-Eintrag einer lokal replizierten Gruppe (`GET /v1/meta/stats`, T12):
+/// die SM-Zaehler von Platte plus die lokale Fuehrungssicht. Gelesen ohne
+/// Konsens — jeder Replikant antwortet; der Poller filtert ueber `is_leader`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupStats {
+    pub group: GroupId,
+    pub size_bytes: u64,
+    pub writes_total: u64,
+    pub is_leader: bool,
+}
+
+/// Antwort-Koerper der Stats-Route.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatsResp {
+    pub stats: Vec<GroupStats>,
 }
 
 /// Holds all meta-raft groups this node replicates and their HTTP registrations.
@@ -147,6 +165,31 @@ impl MetaService {
 
     pub async fn groups(&self) -> BTreeMap<GroupId, Arc<MetaRaft>> {
         self.groups.lock().await.clone()
+    }
+
+    /// Lokale Gruppen-Stats (Task 12): Zaehler aus den Marker-Zeilen (Platte,
+    /// kein raft-Queue-Kontakt — die Stats-Route haengt nie hinter einem
+    /// langen Apply-Batch), `is_leader` aus der lokalen Raft-Metrik.
+    /// `filter` = nur diese Gruppe. Speicherfehler an einer Gruppe uebergehen
+    /// wir mit Warnung — die Route soll partial antworten koennen.
+    pub async fn stats(&self, filter: Option<GroupId>) -> Vec<GroupStats> {
+        let mut out = Vec::new();
+        for (gid, raft) in self.groups().await {
+            if filter.is_some_and(|f| f != gid) {
+                continue;
+            }
+            let Ok(counters) = read_counters(&self.store, gid) else {
+                tracing::warn!("meta-stats: Marker-Zeile {gid:?} unlesbar");
+                continue;
+            };
+            out.push(GroupStats {
+                group: gid,
+                size_bytes: counters.size_bytes,
+                writes_total: counters.writes_total,
+                is_leader: raft.current_leader().await == Some(self.node),
+            });
+        }
+        out
     }
 
     /// Startet/stopt Gruppen passend zur Map; idempotent (Watcher-Aufruf alle
@@ -318,6 +361,43 @@ mod tests {
         assert!(svc.groups().await.is_empty());
         assert_eq!(svc.route(b"key"), None);
 
+        svc.shutdown().await;
+    }
+
+    /// Task 12: `stats` liest die Zaehler aus den Marker-Zeilen der lokal
+    /// laufenden Gruppen (kein Konsens needed) und meldet `is_leader` nach der
+    /// lokalen Raft-Metrik. Fremde Filter-IDs Antwort leer.
+    #[tokio::test]
+    async fn stats_liest_marker_und_zeigt_eigene_fuehrung() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("meta.redb")).unwrap());
+        let me = nid(1);
+        let svc = MetaService::new(me, "127.0.0.1:9999".parse().unwrap(), store, [7u8; 32]);
+        assert!(svc.stats(None).await.is_empty(), "ohne Gruppen: leer");
+
+        let mine = map_with(Some(shard([me, me, me])));
+        svc.sync_from(&mine).await.unwrap();
+        let gid = mine.shards.values().next().unwrap().id;
+
+        // Einzel-Knoten-Stifter: Fuehrung nach der (kurzen) Wahl.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let got = loop {
+            let s = svc.stats(Some(gid)).await;
+            if s.iter().any(|g| g.is_leader) || std::time::Instant::now() >= deadline {
+                break s;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        assert_eq!(got.len(), 1, "genau die gefilterte Gruppe");
+        let g = &got[0];
+        assert_eq!(g.group, gid);
+        assert!(g.is_leader, "Gründer meldet eigene Führung: {g:?}");
+        assert_eq!(
+            (g.size_bytes, g.writes_total),
+            (0, 0),
+            "noch keine Daten-Anwendung: Nullen aus der Marker-Zeile"
+        );
+        assert!(svc.stats(Some(GroupId(4242))).await.is_empty());
         svc.shutdown().await;
     }
 }

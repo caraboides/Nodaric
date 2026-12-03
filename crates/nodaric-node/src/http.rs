@@ -47,6 +47,10 @@ pub struct RaftView {
     /// der ihn an der eigenen Rolle committet (Leader hier -> OK, sonst 503).
     pub(crate) join_tx: tokio::sync::mpsc::UnboundedSender<ConfigJoin>,
     pub(crate) join_rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<ConfigJoin>>,
+    /// Letzter Stats-Poll des Planner-Loops (Task 12): nur auf dem
+    /// Config-Leader gefüllt, dort die Quelle des `meta_stats`-Statusfelds —
+    /// der Endpunkt fanning-out nie selbst.
+    pub(crate) meta_stats: std::sync::RwLock<Vec<nodaric_config::planner::ShardStats>>,
 }
 
 /// Ein verifizierter Config-Join aus dem HTTP-Endpunkt.
@@ -70,6 +74,7 @@ impl RaftView {
             state: std::sync::RwLock::new(ConfigView::default()),
             join_tx: tx,
             join_rx: tokio::sync::Mutex::new(rx),
+            meta_stats: std::sync::RwLock::new(Vec::new()),
         }
     }
 
@@ -79,6 +84,12 @@ impl RaftView {
             map: map.clone(),
             leader,
         };
+    }
+
+    /// Letzten Stats-Poll des Planner-Loops ablegen (Task 12); der
+    /// Status-Endpunkt liest nur diesen Cache, ohne eigenen HTTP-Fan-out.
+    pub(crate) fn set_stats(&self, stats: &[nodaric_config::planner::ShardStats]) {
+        *self.meta_stats.write().expect("RaftView stats lock") = stats.to_vec();
     }
 }
 
@@ -109,6 +120,19 @@ pub struct StatusResponse {
     pub shard_map_version: u64,
     /// Leader der Config-Gruppe (Hex-NodeId); null ohne `[raft]` oder Leader.
     pub config_leader: Option<String>,
+    /// Task 12: letzte Stats-Polls (Groessen/Schreibrate je Shard) — nur auf dem
+    /// Config-Leader gefuellt, weil nur dort der Planner-Loop pollt; sonst null.
+    /// billiger Cache-Les, kein Fan-out im Endpunkt.
+    pub meta_stats: Option<Vec<MetaStatEntry>>,
+}
+
+/// Ein Status-Eintrag aus dem letzten Stats-Poll (Gruppe als Zahl, wie die
+/// ShardMap-IDs sonst auch nach aussen zeigen).
+#[derive(Debug, Serialize)]
+pub struct MetaStatEntry {
+    pub group_id: u64,
+    pub size_bytes: u64,
+    pub writes_1s: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -194,6 +218,20 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
             )
         }
     };
+    let meta_stats = state.raft.as_ref().and_then(|view| {
+        let s = view.meta_stats.read().expect("RaftView stats lock");
+        // null statt leerer Liste, bevor der erste Poll lief — konsistent mit
+        // den null-artigen Raft-Feldern ohne [raft].
+        (!s.is_empty()).then(|| {
+            s.iter()
+                .map(|x| MetaStatEntry {
+                    group_id: x.group.0,
+                    size_bytes: x.size_bytes,
+                    writes_1s: x.writes_1s,
+                })
+                .collect()
+        })
+    });
     Json(StatusResponse {
         node_id: state.self_entry.node_id.to_string(),
         cluster_id: state.config.cluster.id.clone(),
@@ -206,6 +244,7 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
         shards,
         shard_map_version,
         config_leader,
+        meta_stats,
     })
 }
 

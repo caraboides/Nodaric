@@ -12,7 +12,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nodaric_config::planner::Planner;
+use nodaric_config::planner::{Planner, ShardStats};
 use nodaric_config::{
     config_group, raft_config, ConfigRaft, ConfigRole, PeerWire, SnapshotData as CfgSnapshot,
     StateMachineStore, TypeConfig as CfgType, HTTP_GROUP,
@@ -38,6 +38,10 @@ pub const SHARD_SYNC_INTERVAL: Duration = Duration::from_secs(2);
 /// Test-Override nötig — die e2e-Budgets (wait_until) sind auf 10 s Takt
 /// plus 2 s Watcher ausgelegt.
 pub const PLANNER_INTERVAL: Duration = Duration::from_secs(10);
+/// Einzel-Request-Frist des Stats-Polls (Task 12): deutlich unter dem 10-s-
+/// Takt — ein toter Shard-Leader blockiert hoechstens seine Replika-Sweep-
+/// Runde, nie den Planner selbst.
+const STAT_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, thiserror::Error)]
 pub enum NodeError {
@@ -539,22 +543,175 @@ fn spawn_config_join_server(plane: Arc<RaftPlane>) -> JoinHandle<()> {
     })
 }
 
-/// Planner (Task 11, Spec §6): alle 10 s ein Takt gegen die Config-Rolle —
-/// nur der Leader plant, alle anderen No-op. Fehler (Fuehrungswechsel, keine
+/// Planner (Task 11, Spec §6) plus Stats-Poll (Task 12): alle 10 s ein Takt
+/// gegen die Config-Rolle — nur der Leader pollt und plant, alle anderen sind
+/// No-op (und leeren den Stats-Cache, damit nach Fuehrungsuebergabe keine
+/// veralteten Zahlen im Status stehen). Fehler (Fuehrungswechsel, keine
 /// Mehrheit) werden nur protokolliert; der naechste Takt versucht erneut.
 /// Shutdown: wie beim Watcher — `NodeHandle::shutdown` bricht den Task ab.
 fn spawn_planner(plane: Arc<RaftPlane>) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(PLANNER_INTERVAL);
+        let client = reqwest::Client::builder()
+            .timeout(STAT_POLL_TIMEOUT)
+            .build()
+            .expect("reqwest-Client baut");
+        let mut samples: BTreeMap<nodaric_raftbase::GroupId, PollSample> = BTreeMap::new();
         loop {
             tick.tick().await;
-            // shortcut: Stats bleiben bis Task 12 leer — die Init-Shard-Regel
-            // braucht sie nicht; T12 reportet die echten Zahlen hierher.
-            if let Err(e) = Planner::tick(&plane.role, &[]).await {
+            if !plane.role.is_leader().await {
+                samples.clear();
+                plane.view.set_stats(&[]);
+                continue;
+            }
+            let stats = poll_shard_stats(&plane, &client, &mut samples).await;
+            plane.view.set_stats(&stats);
+            if let Err(e) = Planner::tick(&plane.role, &stats).await {
                 tracing::warn!("planner: {e}");
             }
         }
     })
+}
+
+/// Letzter erfolgreicher Poll-Tastbefund je Gruppe: Zeitstempel und
+/// kumulative Zaehler fuer die Rate, dazu die zuletzt gemeldeten Werte fuer
+/// die ein-Takt-Ueberbrueckung (siehe `poll_shard_stats`).
+#[derive(Clone)]
+struct PollSample {
+    at: Instant,
+    misses: u32,
+    writes_total: u64,
+    size_bytes: u64,
+    writes_1s: u64,
+}
+
+/// Rate aus Delta und verstrichener Zeit (e2e-unabhaengig testbar):
+/// Zaehler-Ruecklauf (Neustart/Install mit Snapshot eines aelteren Stands,
+/// Gruppe neu angelegt) => 0, keine negative Zeitstrahl-Rate; keine verstrichene
+/// Zeit => 0; nach oben saettigend statt Panic.
+fn writes_per_sec(prev_total: u64, cur_total: u64, elapsed: Duration) -> u64 {
+    if elapsed.is_zero() {
+        return 0;
+    }
+    let delta = cur_total.saturating_sub(prev_total);
+    u64::try_from(u128::from(delta) * 1_000_000 / elapsed.as_micros()).unwrap_or(u64::MAX)
+}
+
+/// Pollt die Stats aller Shards der (leader-gelesenen) Config-Map und macht aus
+/// den kumulativen Zaehlern Schreibraten pro Sekunde. Ausfall-Politik (Report):
+/// kein erreichbarer Leader -> ueberspringen mit Warnung; der letzte bekannte
+/// Wert ueberbrueckt GENAU EINEN Takt, danach faellt die Probe und die Rate
+/// startet aus zwei frischen Tastbefunden neu.
+async fn poll_shard_stats(
+    plane: &RaftPlane,
+    client: &reqwest::Client,
+    samples: &mut BTreeMap<nodaric_raftbase::GroupId, PollSample>,
+) -> Vec<ShardStats> {
+    let map = plane.role.local_shard_map().await;
+    // Shards, die die Map verlassen haben (Drop/Split), nehmen ihre Proben mit.
+    samples.retain(|g, _| map.shards.contains_key(g));
+    let mut out = Vec::with_capacity(map.shards.len());
+    for shard in map.shards.values() {
+        let gid = shard.id;
+        match fetch_leader_stats(client, plane, shard).await {
+            Some(gs) => {
+                let now = Instant::now();
+                let rate = samples
+                    .get(&gid)
+                    .map(|p| {
+                        writes_per_sec(p.writes_total, gs.writes_total, now.duration_since(p.at))
+                    })
+                    .unwrap_or(0);
+                out.push(ShardStats {
+                    group: gid,
+                    size_bytes: gs.size_bytes,
+                    writes_1s: rate,
+                });
+                samples.insert(
+                    gid,
+                    PollSample {
+                        at: now,
+                        misses: 0,
+                        writes_total: gs.writes_total,
+                        size_bytes: gs.size_bytes,
+                        writes_1s: rate,
+                    },
+                );
+            }
+            None => {
+                tracing::warn!("stats-poll: shard {gid:?} ohne erreichbaren Leader");
+                match samples.get_mut(&gid) {
+                    Some(p) if p.misses == 0 => {
+                        p.misses = 1;
+                        out.push(ShardStats {
+                            group: gid,
+                            size_bytes: p.size_bytes,
+                            writes_1s: p.writes_1s,
+                        });
+                    }
+                    _ => {
+                        samples.remove(&gid);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Fuehrende Stats einer Shard-Gruppe: erst ueber den lokalen Handle-Befund
+/// (current_leader + committete Membership-Adresse — dasselbe Muster wie die
+/// T9-Forwards), unbekannte Fuehrung oder kein lokaler Handle -> Sweep der
+/// Replika-Adressen, bis eine `is_leader` meldet. Die Zaehler sind auf allen
+/// Replikaten gleich (identische Entries), gefragt wird trotzdem der Leader:
+/// neuester Stand und ein klares Fuehrungs-Zeugnis fuer den Planner.
+async fn fetch_leader_stats(
+    client: &reqwest::Client,
+    plane: &RaftPlane,
+    shard: &nodaric_config::ShardWire,
+) -> Option<nodaric_meta::GroupStats> {
+    let mut addrs: Vec<String> = Vec::new();
+    if let Some(raft) = plane.meta.group(shard.id).await {
+        if let Some(l) = raft.current_leader().await {
+            if let Some(a) = plane.meta.member_addr(l) {
+                if !a.is_empty() {
+                    addrs.push(a);
+                }
+            }
+        }
+    }
+    for r in shard.replicas {
+        if let Some(a) = plane.meta.member_addr(r) {
+            if !a.is_empty() && !addrs.contains(&a) {
+                addrs.push(a);
+            }
+        }
+    }
+    for addr in addrs {
+        let Ok(res) = client
+            .get(format!("http://{addr}/v1/meta/stats"))
+            .query(&[("group", shard.id.0.to_string())])
+            .send()
+            .await
+            .map(|r| r.status().is_success().then_some(r))
+        else {
+            continue;
+        };
+        let Some(res) = res else { continue };
+        match res.json::<nodaric_meta::StatsResp>().await {
+            Ok(body) => {
+                if let Some(gs) = body
+                    .stats
+                    .into_iter()
+                    .find(|g| g.is_leader && g.group == shard.id)
+                {
+                    return Some(gs);
+                }
+            }
+            Err(e) => tracing::debug!("stats-antwort von {addr}: {e}"),
+        }
+    }
+    None
 }
 
 /// Watcher (Ruling: kein Push in Plan 2): lokal angewandte Config-Map alle 2 s
@@ -576,4 +733,28 @@ fn spawn_shard_watcher(plane: Arc<RaftPlane>) -> JoinHandle<()> {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::writes_per_sec;
+    use std::time::Duration;
+
+    /// Task 12: Rate aus Delta/verstrichener Zeit — Inklusive Gegenprobe auf
+    /// Zaehler-Ruecklauf (Neustart/Install mit jüngerem Snapshot) und
+    /// Sättigung statt Panic.
+    #[test]
+    fn writes_per_sec_delta_reset_und_saettigung() {
+        assert_eq!(writes_per_sec(100, 150, Duration::from_secs(10)), 5);
+        assert_eq!(writes_per_sec(50, 50, Duration::from_secs(10)), 0);
+        assert_eq!(writes_per_sec(0, 5, Duration::from_millis(500)), 10);
+        // Counter-Reset (restart/reinstall) -> 0, nie negativ.
+        assert_eq!(writes_per_sec(150, 100, Duration::from_secs(10)), 0);
+        // No elapsed time, no rate (division guard).
+        assert_eq!(writes_per_sec(0, 5, Duration::ZERO), 0);
+        assert_eq!(
+            writes_per_sec(0, u64::MAX, Duration::from_micros(1)),
+            u64::MAX
+        );
+    }
 }
