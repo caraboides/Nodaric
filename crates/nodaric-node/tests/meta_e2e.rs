@@ -1765,3 +1765,257 @@ async fn gate_ttl_releases_abandoned_gate() {
         h.shutdown().await;
     }
 }
+
+/// T14-Review C1 (Regression): der Reset-/Drop-Guard muss die COMMITTETE
+/// Config-Map lesen, nicht die <=2-s-Watcher-Kopie. Nach einem echten Commit
+/// steht die rechte Gruppe in beiden Karten — split-reset und split-drop auf
+/// ihren Knoten muessen 409 geben UND die Zeilen muessen unangetastet bleiben
+/// (Datenzerstoerungs-Klasse: ein Guard gegen die aermere Karte liess den
+/// Purge durch).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn split_reset_refuses_map_live_group() {
+    let (_dir, handles) = cluster_with_shard().await;
+    let bucket = "g";
+    let split_key: Vec<u8> = b"g\x00m".to_vec();
+    let gid = group_id_for_range(b"");
+    let right_gid = group_id_for_range(&split_key);
+    let rkey = meta_group_key(right_gid);
+    put_ok(&handles[0], bucket, "a1", "s").await;
+    let _ = put_ok(&handles[0], bucket, "z9", "keep").await;
+
+    let li = config_leader_idx(&handles).await;
+    let replicas_r: Vec<String> = handles
+        .iter()
+        .map(|h| RaftNodeId::from(&h.node_id).to_string())
+        .collect();
+    let (code, plan) = g1_post(
+        &handles[li],
+        "/v1/config/split-prepare",
+        &json!({ "group": gid.0, "split_key_b64": b64(&split_key), "replicas_r": replicas_r }),
+    )
+    .await;
+    assert_eq!(code, 200, "prepare: {plan}");
+    let (code, _c) = g1_post(
+        &handles[li],
+        "/v1/config/split-commit",
+        &json!({ "plan": plan }),
+    )
+    .await;
+    assert_eq!(code, 200, "commit");
+    wait_until(Duration::from_secs(30), || async {
+        let mut zwei = true;
+        for h in handles.iter() {
+            if status(h).await["shards"] != json!(2) {
+                zwei = false;
+            }
+        }
+        zwei
+    })
+    .await;
+
+    // Baseline: rechte Gruppe dient und traegt ihre Zeilen.
+    let mut base_applied = Vec::new();
+    for h in handles.iter() {
+        base_applied.push(applied_at(h, &rkey).await);
+    }
+    let mut leader_hits = 0usize;
+    for h in handles.iter() {
+        let (c, body) = g1_get(
+            h,
+            &format!("/raft/{rkey}/list"),
+            &[("prefix", format!("{bucket}\u{0}")), ("limit", "10".into())],
+        )
+        .await;
+        if c == 200 {
+            leader_hits += 1;
+            let keys: Vec<&str> = body["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["key"].as_str().unwrap_or(""))
+                .collect();
+            assert_eq!(
+                keys,
+                vec!["g\0z9"],
+                "rechte zeilen vor dem versuch: {keys:?}"
+            );
+        }
+    }
+    assert_eq!(leader_hits, 1, "genau ein right-leader listet");
+
+    // Reset/Drop-Versuche auf JEDEM Knoten: beide Verben muessen 409 geben.
+    for h in handles.iter() {
+        let (c, body) = g1_post(h, &format!("/raft/{rkey}/split-reset"), &json!({})).await;
+        assert_eq!(c, 409, "reset auf map-aktive gruppe: {body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("committeten map"),
+            "grund nennt die committete map: {body}"
+        );
+        let (c, _b) = g1_post(h, &format!("/raft/{rkey}/split-drop"), &json!({})).await;
+        assert_eq!(c, 409, "drop auf map-aktive gruppe");
+    }
+
+    // Bewei der Unversehrtheit: applied unveraendert, Leader listet dieselbe
+    // Zeile, neuer Rechts-Write dient weiter (Gruppe weder gestoppt noch
+    // gepurged), Oeffentliche Lesung korrekt.
+    for (i, h) in handles.iter().enumerate() {
+        assert_eq!(
+            applied_at(h, &rkey).await,
+            base_applied[i],
+            "node {}: applied unveraendert nach 409",
+            h.rpc_addr
+        );
+    }
+    let v = put_ok(&handles[0], bucket, "z10", "R").await;
+    let vz = v["version"].as_u64().unwrap();
+    for h in handles.iter() {
+        assert!(
+            applied_at(h, &rkey).await >= vz,
+            "rechte gruppe dient weiter"
+        );
+    }
+    let g = get_raw(&handles[0], bucket, "z9").await;
+    let body: Value = g.json().await.unwrap();
+    assert_eq!(body["etag"], "keep");
+
+    for h in handles {
+        h.shutdown().await;
+    }
+}
+
+/// T14-Review C1 (Treiber-Ebene): ein zweiter Prepare fuer dieselbe
+/// (old, split_key) NACH dem Commit — der Knoten sieht mit angehaltener
+/// Watcher-Kopie noch die volle Mutter-Range und liesse compute_plan
+/// passieren — muss am Ship-Vorlauf am 409 des Autoritets-Guards HART
+/// abbrechen: kein split-start, kein Install, keine Purge auf der
+/// lebenden rechten Gruppe; Rolle-oefnend zurueck (Rollback-Trichter) und
+/// die Mutter schreibt sofort wieder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn second_prepare_after_commit_aborts_not_purges() {
+    let (_dir, handles) = cluster_with_shard().await;
+    let bucket = "g";
+    let split_key: Vec<u8> = b"g\x00m".to_vec();
+    let gid = group_id_for_range(b"");
+    let gkey = meta_group_key(gid);
+    let right_gid = group_id_for_range(&split_key);
+    let rkey = meta_group_key(right_gid);
+    put_ok(&handles[0], bucket, "a1", "s").await;
+    let _ = put_ok(&handles[0], bucket, "z9", "keep").await;
+
+    let li = config_leader_idx(&handles).await;
+    let replicas_r: Vec<String> = handles
+        .iter()
+        .map(|h| RaftNodeId::from(&h.node_id).to_string())
+        .collect();
+    let (code, plan) = g1_post(
+        &handles[li],
+        "/v1/config/split-prepare",
+        &json!({ "group": gid.0, "split_key_b64": b64(&split_key), "replicas_r": replicas_r }),
+    )
+    .await;
+    assert_eq!(code, 200, "prepare: {plan}");
+
+    // Watcher-Kopie des Treiber-Knotens einfrieren, DANN committen: li sieht
+    // die alte (volle) Range fuer alle Zeit — der zweite Prepare laeuft also
+    // deterministisch mit veralteter Sicht gegen die frische Config-Map.
+    handles[li].meta().unwrap().set_map_frozen(true);
+    let (code, _c) = g1_post(
+        &handles[li],
+        "/v1/config/split-commit",
+        &json!({ "plan": plan }),
+    )
+    .await;
+    assert_eq!(code, 200, "commit (fresh-map-timeout auf li inbegriffen)");
+    assert!(
+        owns_in_range(&handles[li], &gkey, &split_key).await,
+        "li haelt die alte range (Injektion wirkt)"
+    );
+
+    // Baseline der rechten Gruppe.
+    let mut base_applied = Vec::new();
+    for h in handles.iter() {
+        base_applied.push(applied_at(h, &rkey).await);
+    }
+
+    // Zweiter Prepare, gleiche (old, split_key): Ship-Vorlauf trifft 409 ->
+    // HARTER Abbruch (500), nicht Warnung + Weitermarsch.
+    let (code, body) = g1_post(
+        &handles[li],
+        "/v1/config/split-prepare",
+        &json!({ "group": gid.0, "split_key_b64": b64(&split_key), "replicas_r": replicas_r }),
+    )
+    .await;
+    assert_eq!(code, 500, "zweiter prepare bricht hart ab: {body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("in der committeten map"),
+        "grund: rechte gruppe ist map-aktiv: {body}"
+    );
+
+    // Unversehrtheit: rechte applied unveraendert (kein stop/purge/rewrite),
+    // ihre Zeile dient, Map unveraendert, und die Mutter schreibt SOFORT
+    // wieder (Abort durchlief den Rollback-Trichter — kein Warten auf die
+    // Gate-TTL).
+    for (i, h) in handles.iter().enumerate() {
+        assert_eq!(
+            applied_at(h, &rkey).await,
+            base_applied[i],
+            "node {}: rechte gruppe ueberlebt unveraendert",
+            h.rpc_addr
+        );
+    }
+    let mut right_served = false;
+    for h in handles.iter() {
+        let (c, body) = g1_get(
+            h,
+            &format!("/raft/{rkey}/list"),
+            &[("prefix", format!("{bucket}\u{0}")), ("limit", "10".into())],
+        )
+        .await;
+        if c == 200 {
+            let keys: Vec<&str> = body["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["key"].as_str().unwrap_or(""))
+                .collect();
+            assert!(keys.contains(&"g\0z9"), "rechte zeile intact: {keys:?}");
+            right_served = true;
+        }
+    }
+    assert!(right_served, "rechte gruppe dient weiter");
+    let t = std::time::Instant::now();
+    let v = put_ok(&handles[(li + 1) % handles.len()], bucket, "a2", "L").await;
+    assert!(
+        t.elapsed() < Duration::from_secs(5),
+        "mutter schreibt sofort nach abort (kein TTL-zwang): {:?}",
+        t.elapsed()
+    );
+    let va = v["version"].as_u64().unwrap();
+    for h in handles.iter() {
+        assert!(
+            applied_at(h, &gkey).await >= va,
+            "rollback hat alle gates geoeffnet"
+        );
+    }
+    wait_until(Duration::from_secs(20), || async {
+        let mut zwei = true;
+        for h in handles.iter() {
+            if status(h).await["shards"] != json!(2) {
+                zwei = false;
+            }
+        }
+        zwei
+    })
+    .await;
+
+    handles[li].meta().unwrap().set_map_frozen(false);
+    for h in handles {
+        h.shutdown().await;
+    }
+}

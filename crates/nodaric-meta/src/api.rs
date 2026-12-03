@@ -78,7 +78,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use futures::future::join_all;
-use nodaric_config::ShardWire;
+use nodaric_config::{ConfigRole, ShardWire};
 use nodaric_raftbase::http::{BoxFuture, RAFT_AUTH_HEADER};
 use nodaric_raftbase::{AppliedReport, NodeInfo, SnapshotEnvelope};
 use openraft::async_runtime::WatchReceiver;
@@ -177,14 +177,18 @@ pub fn router(meta: Arc<MetaService>) -> Router {
 /// Router-Fabrik fuer die G1-geschuetzten internen Routes auf der Gruppe:
 /// `/raft/{group}/list` (Task 10) plus die Split-Verben aus Task 13
 /// (`quiesce`, `snapshot`, `add-learner`, `remove-learner`, `split-start`,
-/// `split-drop`). Sie leben im Meta-Crate (nicht in raftbases generischem
+/// `split-drop`, `split-reset`, `owns`). Sie leben im Meta-Crate (nicht in raftbases generischem
 /// `raft_router`), weil nur hier der typisierte `MetaStateMachine`-Zugriff
 /// noetig ist; der Node mountet sie neben `raft_router` auf demselben
 /// RPC-Listener. G1-Pflicht wie dort: ohne korrekten `X-Nodar-Raft`-Header
 /// antwortet der Router 401, bevor ein Handle angefasst wird
 /// (RaftHttpState::verify_secret). Der Snapshot-POST (Install) ist bereits
 /// in raftbases `raft_router` — der Split-Driver nutzt ihn unveraendert.
-pub fn leader_router(meta: Arc<MetaService>) -> Router {
+pub fn leader_router(meta: Arc<MetaService>, config: Arc<ConfigRole>) -> Router {
+    let admin = AdminState {
+        meta: meta.clone(),
+        config,
+    };
     Router::new()
         .route("/raft/{group_key}/list", get_method(leader_list_h))
         .route("/raft/{group_key}/quiesce", post(quiesce_h))
@@ -192,10 +196,28 @@ pub fn leader_router(meta: Arc<MetaService>) -> Router {
         .route("/raft/{group_key}/add-learner", post(add_learner_h))
         .route("/raft/{group_key}/remove-learner", post(remove_learner_h))
         .route("/raft/{group_key}/split-start", post(split_start_h))
-        .route("/raft/{group_key}/split-drop", post(split_drop_h))
-        .route("/raft/{group_key}/split-reset", post(split_reset_h))
-        .route("/raft/{group_key}/owns", get_method(owns_h))
         .with_state(meta)
+        .merge(
+            Router::new()
+                .route("/raft/{group_key}/split-drop", post(split_drop_h))
+                .route("/raft/{group_key}/split-reset", post(split_reset_h))
+                .route("/raft/{group_key}/owns", get_method(owns_h))
+                .with_state(admin),
+        )
+}
+
+/// State der kartenmaßgeblichen Verwaltungs-Routes (split-drop, split-reset,
+/// owns): neben dem Gruppen-Handle (MetaService) die lokale Config-Rolle. Der
+/// Map-Guard liest die COMMITTETE Config-State-Machine (Apply-Lag
+/// Millisekunden), NICHT die <= 2 s alte Watcher-Kopie des MetaService —
+/// nur das macht "map-aktive Gruppen sind unverletzlich" fuer jeden
+/// Anrufzeitpunkt wahr (T14-Review C1: ein zweiter Prepare innerhalb des
+/// Watcher-Fensters sah sonst die rechte Gruppe als "nicht in der Map" und
+/// purged lebende Daten).
+#[derive(Clone)]
+struct AdminState {
+    meta: Arc<MetaService>,
+    config: Arc<ConfigRole>,
 }
 
 /// G1-Pflicht fuer alle internen Meta-Routes ausserhalb des raft_router —
@@ -1268,12 +1290,16 @@ async fn split_start_h(
 
 /// POST `/raft/{group}/split-drop`: lokale Instanz der Gruppe beenden
 /// (Abort-Raeumen). Log/Zeilen bleiben in der `meta.redb` — GC ist Task 15.
+/// `split-drop` traegt denselben Guard wie `split-reset`: eine Gruppe, die die
+/// committete Config-Map nennt, wird nicht beendet (409) — sonst konnte ein
+/// Rollback mit veralteter Sicht eine lebende Shard-Gruppe aus dem Dienst
+/// nehmen (Verueglichkeits-Klasse zu C1).
 async fn split_drop_h(
-    State(meta): State<Arc<MetaService>>,
+    State(admin): State<AdminState>,
     headers: HeaderMap,
     Path(group_key): Path<String>,
 ) -> Response {
-    if g1_denied(&meta, &headers) {
+    if g1_denied(&admin.meta, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let Some(gid) = parse_meta_group_key(&group_key) else {
@@ -1283,7 +1309,20 @@ async fn split_drop_h(
         )
             .into_response();
     };
-    let stopped = meta.stop_group(gid).await;
+    if admin
+        .config
+        .local_shard_map()
+        .await
+        .shards
+        .contains_key(&gid)
+    {
+        return (
+            StatusCode::CONFLICT,
+            axum::Json(json!({ "error": format!("gruppe {gid:?} ist in der committeten map — drop verboten") })),
+        )
+            .into_response();
+    }
+    let stopped = admin.meta.stop_group(gid).await;
     (StatusCode::OK, axum::Json(json!({ "stopped": stopped }))).into_response()
 }
 
@@ -1296,16 +1335,19 @@ async fn split_drop_h(
 /// vergleicht ZUERST den Fuehrer-Term — die rechte Genesis-Gruppe hat nach
 /// der ersten Impfung selbst gewaehlt (Term 2), die Mutter-Snapshot traegt
 /// Term 1: der zweite Install waere als "schon abgedeckt" ignoriert und die
-/// Gruppe mit altem applied-Zeiger zurueckgelassen. Guard: Gruppen, die die
-/// committete Map nennt, sind unverletzlich (409 — nie map-aktive Daten
-/// loeschen); fehlende Instanz wird trotzdem gepurged (der Plattenrest ist
-/// genau die Vergiftungsquelle — auf leerer DB ist der Purge ein No-op).
+/// Gruppe mit altem applied-Zeiger zurueckgelassen.
+/// Guard gegen die COMMITTETE Config-Map (`ConfigRole::local_shard_map`,
+/// Apply-Lag Millisekunden): Gruppen, die sie nennt, sind unverletzlich
+/// (409 — nie map-aktive Daten loeschen; die Treiber-Seite bricht bei 409
+/// HART ab, split.rs Ship-Vorlauf). Fehlende Instanz wird trotzdem gepurged
+/// (der Plattenrest ist genau die Vergiftungsquelle — auf leerer DB ist der
+/// Purge ein No-op).
 async fn split_reset_h(
-    State(meta): State<Arc<MetaService>>,
+    State(admin): State<AdminState>,
     headers: HeaderMap,
     Path(group_key): Path<String>,
 ) -> Response {
-    if g1_denied(&meta, &headers) {
+    if g1_denied(&admin.meta, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let Some(gid) = parse_meta_group_key(&group_key) else {
@@ -1315,17 +1357,21 @@ async fn split_reset_h(
         )
             .into_response();
     };
-    if meta.shard(gid).is_some() {
+    if admin
+        .config
+        .local_shard_map()
+        .await
+        .shards
+        .contains_key(&gid)
+    {
         return (
             StatusCode::CONFLICT,
-            axum::Json(
-                json!({ "error": format!("gruppe {gid:?} ist in der map — reset verboten") }),
-            ),
+            axum::Json(json!({ "error": format!("gruppe {gid:?} ist in der committeten map — reset verboten") })),
         )
             .into_response();
     }
-    let stopped = meta.stop_group(gid).await;
-    match meta.purge_group(gid).await {
+    let stopped = admin.meta.stop_group(gid).await;
+    match admin.meta.purge_group(gid).await {
         Ok(()) => (
             StatusCode::OK,
             axum::Json(json!({ "stopped": stopped, "purged": true })),
@@ -1340,19 +1386,21 @@ struct OwnsQuery {
     key_b64: String,
 }
 
-/// GET `/raft/{group}/owns?key_b64=` (Task 14): Map-Zeugnis ohne Konsens —
-/// nennt die lokal committete Map diese Gruppe noch als Inhaber des Keys
-/// (`in_range`), und welchen Owner/Epoch sie stattdessen sieht? Der
-/// Split-Treiber wartet damit vor dem Unquiesce auf die frische Map JEDER
-/// Mutter-Adresse (split.rs TEIL B Schritt 5); auch Diagnosewerkzeug fuer
-/// Routing-Fragen.
+/// GET `/raft/{group}/owns?key_b64=` (Task 14): Map-Zeugnis ohne Konsens,
+/// aus BEIDEN Karten: `in_range`/`owner`/`epoch` stammen aus der
+/// watcher-synced ROUTING-Sicht des MetaService — genau die, nach der die
+/// Handlers entscheiden (der Split-Treiber wartet auf ihr Umblättern, bevor
+/// er unquiesct: split.rs Schritt 5); `authoritative_owner`/
+/// `authoritative_epoch` aus der COMMITTETEN Config-State-Machine
+/// (Apply-Lag ms) — die verbindliche Karte. Die beiden differieren maximal
+/// um den Watcher-Takt (2 s); Diagnoese und Treiber lesen, was sie brauchen.
 async fn owns_h(
-    State(meta): State<Arc<MetaService>>,
+    State(admin): State<AdminState>,
     headers: HeaderMap,
     Path(group_key): Path<String>,
     Query(q): Query<OwnsQuery>,
 ) -> Response {
-    if g1_denied(&meta, &headers) {
+    if g1_denied(&admin.meta, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let Some(gid) = parse_meta_group_key(&group_key) else {
@@ -1366,13 +1414,17 @@ async fn owns_h(
     let Ok(key) = base64::prelude::BASE64_STANDARD.decode(&q.key_b64) else {
         return err400("key_b64 ist kein gueltiges base64");
     };
-    let owner = meta.shard_for(&key);
+    let owner = admin.meta.shard_for(&key);
+    let auth_map = admin.config.local_shard_map().await;
+    let auth = auth_map.shard_for(&key);
     (
         StatusCode::OK,
         axum::Json(json!({
             "in_range": owner.as_ref().is_some_and(|o| o.id == gid),
             "owner": owner.as_ref().map(|o| o.id.0),
             "epoch": owner.as_ref().map(|o| o.epoch),
+            "authoritative_owner": auth.as_ref().map(|o| o.id.0),
+            "authoritative_epoch": auth.as_ref().map(|o| o.epoch),
         })),
     )
         .into_response()

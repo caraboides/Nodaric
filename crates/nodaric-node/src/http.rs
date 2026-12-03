@@ -187,7 +187,10 @@ pub fn rpc_app(state: Arc<AppState>) -> Router {
         None => router(state),
         Some(view) => router(state.clone())
             .merge(raft_router(view.http.clone()))
-            .merge(nodaric_meta::api::leader_router(view.meta.clone()))
+            .merge(nodaric_meta::api::leader_router(
+                view.meta.clone(),
+                view.role.clone(),
+            ))
             .nest("/v1/meta", nodaric_meta::api::router(view.meta.clone()))
             .merge(
                 Router::new()

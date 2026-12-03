@@ -473,20 +473,34 @@ impl SplitDriver {
         };
         for r in replicas_r {
             let addr = nodes[&r].addr.clone();
-            // Reset-Vorlauf (Task 14, idempotent): eine stehengelassene
-            // Alt-Instanz/Alt-Log wuerde den Genesis-Install still
-            // "abgedeckt" lassen (openraft vergleicht LogId term-erst —
-            // api.rs split_reset-Doku). Best-effort: Fehler warnen, der
-            // Installweg haelt die Verifikation als Faenger.
+            // Reset-Vorlauf (Task 14): eine stehengelassene Alt-Instanz/
+            // Alt-Log wuerde den Genesis-Install still "abgedeckt" lassen
+            // (openraft vergleicht LogId term-erst — api.rs split_reset-
+            // Doku). Ein 409 sagt: die Gruppe steht bereits in der
+            // COMMITTETEN Config-Map — dieser Prepare laeuft mit veralteter
+            // Sicht und WUERDE mit split-start+install eine lebende Gruppe
+            // ueberschreiben (Clobber-Pfad, T14-Review C1). Deshalb ist 409
+            // ein HARTER Abbruch (Precondition), kein Weitermarsch: der
+            // Aufrufer faellt in den Rollback-Trichter, `started` ist noch
+            // leer, die rechte Gruppe bleibt ungeaendert dienen. Sonstige
+            // Reset-Fehler warnen best-effort (die Verifikation danach
+            // faengt ein zu altes Genesis-Bild).
             let res = client
                 .post(format!("http://{addr}/raft/{right_key}/split-reset"))
                 .timeout(REQ_TIMEOUT)
                 .send()
                 .await;
-            if let Ok(r) = &res {
-                if !r.status().is_success() && r.status().as_u16() != 409 {
+            match &res {
+                Ok(r) if r.status().as_u16() == 409 => {
+                    return Err(SplitError::Precondition(format!(
+                        "rechte gruppe {right_key} steht bereits in der committeten map — ship abgebrochen"
+                    )));
+                }
+                Ok(r) if !r.status().is_success() => {
                     tracing::warn!("split: reset @{addr}: HTTP {}", r.status().as_u16());
                 }
+                Err(e) => tracing::warn!("split: reset @{addr}: {e}"),
+                _ => {}
             }
             let res = client
                 .post(format!("http://{addr}/raft/{right_key}/split-start"))
@@ -545,6 +559,8 @@ impl SplitDriver {
     /// TEIL B, ein Schritt (Modul-Doku): Witness -> re-gate -> Config-Commit ->
     /// Shape -> Fresh-Map-Wait -> Unquiesce -> Learner. Bei allen Fehlern VOR
     /// dem Map-Commit laeuft der Rollback-Trichter (Cluster bleibt bedienbar);
+    /// schon die Adress-/Leader-Erkundung oeffnet vorab das Prepare-Gate
+    /// (I2), damit keine Fehlerpfad-Kombination die Mutter TTL-lang sperrt;
     /// Divergence ist der einzige Fehler nach dem Commit — Map gespalten,
     /// Mutter geoeffnet, rechte Instanz bleibt (sie ist map-aktiv).
     async fn commit_once(
@@ -560,10 +576,19 @@ impl SplitDriver {
 
         let mut laddrs: Vec<String> = Vec::with_capacity(3);
         for r in plan.left.replicas {
-            let a = meta
-                .member_addr(r)
-                .filter(|a| !a.is_empty())
-                .ok_or_else(|| SplitError::Commit(format!("mutter-replika {r} ohne adresse")))?;
+            let Some(a) = meta.member_addr(r).filter(|a| !a.is_empty()) else {
+                // I2 (T14-Review): die Mutter ist aus dem Prepare noch GATED —
+                // ein Fruhfehler darf sie nicht bis zur Gate-TTL verriegeln.
+                // Die bereits Aufloesbaren werden geoeffnet (Rollback-Trichter-
+                // Teil); ohne Leader sind Learner-/Reset-Raeumen nicht
+                // moeglich — die Restspuren sind nachweislich unschaedlich.
+                if !laddrs.is_empty() {
+                    unquiesce_all(meta, &laddrs, &old_key).await;
+                }
+                return Err(SplitError::Commit(format!(
+                    "mutter-replika {r} ohne adresse"
+                )));
+            };
             if !laddrs.contains(&a) {
                 laddrs.push(a);
             }
@@ -576,9 +601,16 @@ impl SplitDriver {
                 }
             }
         }
-        let leader_addr = find_leader(meta, old, &laddrs)
-            .await
-            .map_err(|e| SplitError::Commit(format!("mutter-leader: {e}")))?;
+        let leader_addr = match find_leader(meta, old, &laddrs).await {
+            Ok(a) => a,
+            // I2 wie oben: Fruhfehler entlaesst zuerst das Gate aller
+            // bekannten Mutter-Adressen — der Fehlerweg endet bedienbar,
+            // nicht TTL-abhaengig.
+            Err(e) => {
+                unquiesce_all(meta, &laddrs, &old_key).await;
+                return Err(SplitError::Commit(format!("mutter-leader: {e}")));
+            }
+        };
         let learners: Vec<NodeId> = plan.right.replicas.to_vec();
 
         // (1) Witness: kein Replikat darf ueber dem Impfpunkt angewandt haben.
@@ -848,9 +880,11 @@ async fn unquiesce_all(meta: &MetaService, addrs: &[String], old_key: &str) {
 /// stoppen. `reset_right` (T14) loescht zusaetzlich die redb-Spuren der
 /// rechten Gruppe, damit ein Re-Prepare den Genesis-Install wieder auf eine
 /// PRISTINE-Gruppe setzt (T13-Befund: ein Install <= lokal committet wird
-/// ignoriert); die Reset-Route vergibt 409, falls die Gruppe inzwischen in
-/// der Map steht — map-aktive Gruppen werden nie gepurged. Alle Fehlerpfade
-/// enden bedienbar.
+/// ignoriert); die Reset-Route vergibt 409, falls die Gruppe in der
+/// COMMITTETEN Config-Map steht (Guard gegen die Rolle, nicht gegen die
+/// <=2-s-Watcher-Kopie — T14-Review C1: map-aktive Gruppen werden nie
+/// gepurged; der Ship-Vorlauf bricht bei 409 hart ab statt weiterzulaufen).
+/// Alle Fehlerpfade enden bedienbar.
 #[allow(clippy::too_many_arguments)]
 async fn rollback(
     meta: &MetaService,
@@ -1086,5 +1120,136 @@ mod tests {
             !plan_matches(&sm.shard_map(), &plan),
             "divergenz zeigt sich im shape"
         );
+    }
+
+    /// T14-Review I2 (Regression): Fruhfehler der Commit-Erkundung darf die
+    /// Mutter nicht bis zur Gate-TTL verriegeln — der Unquiesce-Teil des
+    /// Rollback-Trichters laeuft auf dem Pfad „Replik ohne Adresse".
+    /// Aufbau: echte, GATEDe Ein-Knoten-Gruppe hinter einem leader_router;
+    /// der Plan nennt zusaetzlich ein Replikat, das im Mitglieder-Register
+    /// fehlt -> commit_once bricht an der Adressaufloesung ab, die erreichbare
+    /// Adresse muss das Gate sofort geoeffnet haben.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn commit_fruhfehler_oefnet_gate_sofort() {
+        use nodaric_config::{PeerWire, ShardMap};
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            std::sync::Arc::new(nodaric_store::Store::open(&dir.path().join("meta.redb")).unwrap());
+        let me = nid(1);
+        let meta = std::sync::Arc::new(MetaService::new(
+            me,
+            "127.0.0.1:0".parse().unwrap(),
+            store.clone(),
+            [9u8; 32],
+        ));
+        // Eigene Gruppe mit Lauf-Adresse starten (Map + members auf den
+        // spaeteren Listener-Port).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv = listener.local_addr().unwrap().to_string();
+        let mut map = ShardMap::default();
+        map.members.insert(
+            me.to_string(),
+            PeerWire {
+                node_id: me.to_string(),
+                public_key: "k".into(),
+                addr: srv.clone(),
+                metadata_weight: 5,
+                data_weight: 5,
+                generation: 1,
+            },
+        );
+        let shard = ShardWire {
+            id: GroupId(4242),
+            start: vec![],
+            end: vec![],
+            replicas: [me, me, me],
+            epoch: 1,
+        };
+        map.shards.insert(shard.id, shard.clone());
+        meta.sync_from(&map).await.unwrap();
+        let role = std::sync::Arc::new(
+            nodaric_config::ConfigRole::start(
+                nid(9),
+                "127.0.0.1:0".parse().unwrap(),
+                BTreeMap::new(),
+                &dir.path().join("cfg"),
+                [9u8; 32],
+            )
+            .await
+            .unwrap(),
+        );
+        let router = crate::api::leader_router(meta.clone(), role.clone());
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.ok();
+        });
+
+        // Prepare-Gate simulieren: echte Gruppe gated, applied steht still.
+        let handle = meta.handle(GroupId(4242)).await.unwrap();
+        handle.sm.gate().quiesce(0);
+        assert!(handle.sm.gate().is_gated());
+
+        // Plan mit einem Replikat OHNE Register-Eintrag: commit_once failt an
+        // der Adressaufloesung (I2-Pfad) — die erreichbare Adresse muss das
+        // Gate geoeffnet haben, bevor der Fehler zurueckkommt.
+        let ghost = nid(77);
+        let mut bad = shard.clone();
+        bad.replicas = [me, ghost, ghost];
+        bad.end = b"m".to_vec(); // split_key streng in der (echten) Mutter-Range
+        let plan = SplitPlan {
+            left: bad,
+            right: ShardWire {
+                id: GroupId(4243),
+                start: b"m".to_vec(),
+                end: vec![],
+                replicas: [me, me, me],
+                epoch: 2,
+            },
+            stable_applied: 0,
+        };
+        let err = SplitDriver::commit(&meta, &role, &plan).await;
+        // Fruhfehler-Klasse: commit_once meldet Commit (I2-Pfad), der Re-Prepare
+        // des Loops desselben Plans meldet Precondition — beide sind Fruh-
+        // Fehlerpfade, die das Gate NICHT verriegeln duerfen. Ein Success oder
+        // eine andere Kategorie waere ein Regress.
+        assert!(
+            matches!(
+                err,
+                Err(SplitError::Commit(_) | SplitError::Precondition(_))
+            ),
+            "ghost-replika: frueher Fehler erwartet, bekam {err:?}"
+        );
+        // Nur der Retry-Pfad (3 Versuche) durchlaufen; Gate ist offen.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while meta
+                    .handle(GroupId(4242))
+                    .await
+                    .unwrap()
+                    .sm
+                    .gate()
+                    .is_gated()
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .is_ok(),
+            "gate SOFORT entlassen (I2), nicht TTL-variant"
+        );
+        // Schreibfaehigkeit bewiesen: client_write der Ein-Knoten-Gruppe geht
+        // durch (waere das Gate zu, wuerde das hier haengen).
+        handle
+            .raft
+            .client_write(crate::MetaCmd::Put {
+                key: b"k".to_vec(),
+                value: b"v".to_vec(),
+            })
+            .await
+            .expect("writes fliessen nach fruehfehler");
+        // Der ConfigRole-Kern (nur fuer den Map-Guard der Routes montiert)
+        // bleibt bis Prozessende stehen — shutdown verbraucht self aus dem Arc.
+        meta.shutdown().await;
     }
 }

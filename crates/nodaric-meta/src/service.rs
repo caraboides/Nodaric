@@ -256,8 +256,9 @@ impl MetaService {
     /// Gruppe wird dadurch wieder PRISTINE, sodass der Genesis-Install des
     /// naechsten Prepare nicht mehr gegen eine eigene (noop-)Log-Historie
     /// anlaeuft (T13-Befund: ein Install <= lokal committet wird ignoriert).
-    /// Gruppe OHNE Map-Eintrag bestimmt (Route-Guard 409); die Aufrufer
-    /// garantieren, dass keine lebende Gruppe geloescht wird.
+    /// Gruppe OHNE Eintrag in der COMMITTETEN Config-Map bestimmt
+    /// (Route-Guard 409 gegen die Config-Rolle, T14-Review C1); die
+    /// Route stoppt vor dem Purge zusaetzlich die lokale Instanz.
     pub async fn purge_group(&self, gid: GroupId) -> Result<(), MetaError> {
         let _groups = self.groups.lock().await;
         let (start, end) = group_bounds(gid.0);
