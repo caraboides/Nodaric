@@ -1055,7 +1055,9 @@ fn parse_meta_group_key(key: &str) -> Option<GroupId> {
 /// null Zeilen, und die Range nennt die Gruppe nicht mehr). 409 statt 400,
 /// weil die Anforderung wohlgeformt ist und der GRUPPEN-ZUSTAND den Split
 /// verbietet; der Planner behandelt beides als "kein Beschluss fuer diesen
-/// Takt".
+/// Takt". Der Scan liest den fsyncierten SM-Stand direkt (T13-Lesemuster)
+/// und waere auch an einer gequiescten Gruppe moeglich — der Planner-Flug
+/// fragt aber VOR jedem Quiesce an, die Route bleibt davon unberuehrt.
 async fn split_key_h(
     State(meta): State<Arc<MetaService>>,
     headers: HeaderMap,
@@ -1096,7 +1098,7 @@ async fn split_key_h(
         None => (&[][..], None),
     };
     use base64::Engine as _;
-    match handle.sm.median_key(start, end, crate::sm::MEDIAN_SCAN_BOUND) {
+    match handle.sm.median_key(start, end) {
         Ok(Some(key)) => (
             StatusCode::OK,
             axum::Json(json!({ "split_key_b64": base64::prelude::BASE64_STANDARD.encode(&key) })),

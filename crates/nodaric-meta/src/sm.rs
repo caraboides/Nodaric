@@ -171,13 +171,6 @@ pub struct QuiesceGate {
 /// dauerhaft.
 pub const GATE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Scan-Grenze des Median-Key (Task 16): höchstens so viele Schluessel
-/// laeuft `MetaStateMachine::median_key` voll mit. 10k Schluessel x
-/// Meta-Zeilengroessen im KB-Bereich bleiben als Schluessel-Vektoren klein;
-/// darueber hinaus gilt die shortcut-Doku dort (log2-Wiederholung statt
-/// exaktem globalen Median).
-pub const MEDIAN_SCAN_BOUND: usize = 10_000;
-
 impl Default for QuiesceGate {
     fn default() -> Self {
         Self {
@@ -485,27 +478,30 @@ impl MetaStateMachine {
         encode_snapshot(&kept, trailer_applied, writes_total)
     }
 
-    /// Median-Split-Key (Task 16, Spec §6): aufsteigender Scan NUR der
-    /// Schluessel dieser Gruppe innerhalb der Shard-Range `[start, end)`
-    /// (Werte werden nicht entkodiert), hoechstens `bound` Treffer; zurueck
-    /// der mittlere Schluessel. Damit sind BEIDE Kinder nicht-leer: links
-    /// liegen die ersten `bound`-Haelfte-Schluessel, rechts der Mittelwert
-    /// selbst und alles Groessere. Unter zwei verschiedenen Schluesseln in der
-    /// Range -> `None` (degeneriert: ein Kind waere leer — der Planner darf
-    /// nicht splitten). Range-Grenze schliesst Mutter-Residuen jenseits der
-    /// committeten Range aus (T14-Superset): ein Split-Key aus dem Residuum
+    /// Median-Split-Key (Task 16, Spec §6): der EXAKTE Schluessel-Median
+    /// dieser Gruppe innerhalb der Shard-Range `[start, end)` — zwei Paelle
+    /// ueber den sortierten Scan (Werte werden nie entkodiert, O(1)
+    /// Rueckhalt): Pass 1 zaehlt, Pass 2 behaelt nur den Schluessel am Index
+    /// `count / 2` (bei gerader Zahl die OBERE Mitte — Contract wie bisher:
+    /// n=5 -> Index 2, n=6 -> Index 3). Beide Kinder sind nicht-leer und der
+    /// Schnitt ist balanciert, egal wie die Zeilen ueber die Range liegen
+    /// (Review I1: ein first-N-Fenster hätte bei KB-Zeilen schon bei ~10k
+    /// Zeilen — laengst unter 64 MiB — einen linksschiefen Median geliefert).
+    /// Unter zwei verschiedenen Schluesseln in der Range -> `None`
+    /// (degeneriert: ein Kind waere leer — der Planner darf nicht splitten).
+    /// Die Range-Grenze haelt Mutter-Residuen jenseits der committeten Range
+    /// (T14-Superset) außen vor: ein Split-Key aus dem Residuum
     /// waere ausserhalb `[start, end)` und von `compute_plan` verworfen.
     ///
-    /// shortcut: Bei Shardgroesse ueber `MEDIAN_SCAN_BOUND` ist der Mittelwert
-    /// der ERSTEN N Schluessel nicht der globale Median — das linke Kind wird
-    /// klein, das rechter bleibt gross und splittet spaeter erneut (log2,
-    /// gewollt). Exakter Median waere ein Zaehlscan ueber alle Zeilen; fuer
-    /// Riesen-Shards auf redb-Statistiken oder Counter-Suche hochziehen.
+    /// shortcut: O(2n) Schluessel-Iterationen je Split-Entscheidung, der
+    /// Speicher waechst nicht mit n — fuer Shards bis zur Groessenschwelle
+    /// (~64 MiB, bei KB-Zeilen bis ~64k Schluessel) billig; erst bei
+    /// deutlich groesseren Gruppen auf persistenten Zaehler oder
+    /// Counter-Suche hochziehen.
     pub fn median_key(
         &self,
         start: &[u8],
         end: Option<&[u8]>,
-        bound: usize,
     ) -> Result<Option<Vec<u8>>, io::Error> {
         let rx = self.store.reader().map_err(io_err)?;
         let Some(table) = read_table(&rx, SM_TABLE)? else {
@@ -516,27 +512,45 @@ impl MetaStateMachine {
             Some(e) => Bound::Excluded(e),
             None => Bound::Unbounded,
         };
-        let mut keys: Vec<Vec<u8>> = Vec::new();
-        let mut iter = table
-            .range::<&[u8]>((Bound::Included(gstart.as_slice()), high))
-            .map_err(io_err)?;
+        let range = (Bound::Included(gstart.as_slice()), high);
+        // Pass 1: nur zaehlen — Range-Semantik wie im Einzelscan zuvor
+        // (sortiert, Abbruch am Range-Ende).
+        let mut count = 0usize;
+        {
+            let mut iter = table.range::<&[u8]>(range).map_err(io_err)?;
+            while let Some((k, _)) = iter.next().transpose().map_err(io_err)? {
+                let inner = &k.value()[8..];
+                if inner < start {
+                    continue;
+                }
+                if end.is_some_and(|e| inner >= e) {
+                    break; // sortiert: Range verlassen
+                }
+                count += 1;
+            }
+        }
+        if count < 2 {
+            return Ok(None);
+        }
+        // Pass 2: nur der mittlere Schluessel. Ein `None` am Ende ist
+        // unerreichbar (der Zaehler hat Index count/2 garantiert passiert).
+        let want = count / 2;
+        let mut seen = 0usize;
+        let mut iter = table.range::<&[u8]>(range).map_err(io_err)?;
         while let Some((k, _)) = iter.next().transpose().map_err(io_err)? {
             let inner = &k.value()[8..];
             if inner < start {
                 continue;
             }
             if end.is_some_and(|e| inner >= e) {
-                break; // sortiert: Range verlassen
+                break;
             }
-            keys.push(inner.to_vec());
-            if keys.len() >= bound {
-                break; // Bound am Scan, nicht danach
+            if seen == want {
+                return Ok(Some(inner.to_vec()));
             }
+            seen += 1;
         }
-        if keys.len() < 2 {
-            return Ok(None);
-        }
-        Ok(Some(keys[keys.len() / 2].clone()))
+        Ok(None)
     }
 }
 
@@ -1540,21 +1554,20 @@ mod tests {
         assert!(a.list(b"", None, 0).unwrap().is_empty(), "limit 0 = leer");
     }
 
-    /// Task 16: Median-Split-Key. Ungerade (5 keys -> Mitte = 3.) und gerade
-    /// (4 keys -> Index n/2 = 3.) Anzahl, beide Kinder nicht-leer; degeneriert
-    /// (0/1 Schluessel) -> None; Range-Grenze schliesst Residuen ausserhalb
-    /// `[start, end)` aus dem Median aus; Bound kappt den Scan (Mittelwert der
-    /// ERSTEN bound keys, shortcut-Doku).
+    /// Task 16: Median-Split-Key (Zweipass, exakt). Ungerade (5 keys -> Mitte
+    /// = Index 2) und gerade (Index n/2 = OBERE Mitte) Anzahl, beide Kinder
+    /// nicht-leer; degeneriert (0/1 Schluessel) -> None; Range-Grenze
+    /// schliesst Residuen ausserhalb `[start, end)` aus dem Median aus.
     #[tokio::test(flavor = "multi_thread")]
     async fn median_key_wahlt_mitte_und_verwirft_degeneriert() {
         let dir = TempDir::new().unwrap();
         let store = test_store(&dir);
         let mut sm = MetaStateMachine::open(store.clone(), GroupId(60)).unwrap();
         // Leere Gruppe: kein Split-Key moeglich.
-        assert_eq!(sm.median_key(b"", None, 10).unwrap(), None);
+        assert_eq!(sm.median_key(b"", None).unwrap(), None);
         // Ein Schluessel: degeneriert (ein Kind waere leer).
         apply_batch(&mut sm, 1, &[(1, put(b"k1", b"v"))]).await;
-        assert_eq!(sm.median_key(b"", None, 10).unwrap(), None);
+        assert_eq!(sm.median_key(b"", None).unwrap(), None);
         // 5 keys (ungerade): Mitte = Index 2 -> "k3". Beide Seiten belegt.
         apply_batch(
             &mut sm,
@@ -1568,28 +1581,23 @@ mod tests {
         )
         .await;
         assert_eq!(
-            sm.median_key(b"", None, 10).unwrap().as_deref(),
+            sm.median_key(b"", None).unwrap().as_deref(),
             Some(&b"k3"[..])
         );
-        // 4 keys im Bereich (Range [k1, k5) lasst k5 weg -> n=4): Index 2 = "k3".
+        // 4 keys im Bereich (Range [k1, k5) laesst k5 weg -> n=4): Index 2 = "k3".
         assert_eq!(
-            sm.median_key(b"", Some(b"k5"), 10).unwrap().as_deref(),
+            sm.median_key(b"", Some(b"k5")).unwrap().as_deref(),
             Some(&b"k3"[..]),
             "gerade Zahl im gefilterten Bereich"
         );
         // Range-Grenze: Residuen >= end zaehlen nicht mit — [k4, ∞) sieht nur
         // {k4, k5} -> Median "k5" (links k4, rechts k5: beide nicht-leer).
         assert_eq!(
-            sm.median_key(b"k4", None, 10).unwrap().as_deref(),
+            sm.median_key(b"k4", None).unwrap().as_deref(),
             Some(&b"k5"[..])
         );
-        // Bound kappt den Scan: nur {k1, k2} gesehen -> Median "k2".
-        assert_eq!(
-            sm.median_key(b"", None, 2).unwrap().as_deref(),
-            Some(&b"k2"[..])
-        );
         // Geloeschte Schluessel sind raus: alle fuenf loeschen bis auf zwei ->
-        // Median der verbleibenden {k1, k5} = "k5".
+        // Median der verbleibenden {a, d} = "d".
         let mut sm2 = MetaStateMachine::open(store.clone(), GroupId(61)).unwrap();
         apply_batch(
             &mut sm2,
@@ -1605,11 +1613,53 @@ mod tests {
         )
         .await;
         assert_eq!(
-            sm2.median_key(b"", None, 10).unwrap().as_deref(),
+            sm2.median_key(b"", None).unwrap().as_deref(),
             Some(&b"d"[..])
         );
         // Nachbargruppe sieht die Zeilen nicht (Gruppen-Praefix-Isolation).
         let nachbar = MetaStateMachine::open(store.clone(), GroupId(62)).unwrap();
-        assert_eq!(nachbar.median_key(b"", None, 10).unwrap(), None);
+        assert_eq!(nachbar.median_key(b"", None).unwrap(), None);
+    }
+
+    /// Task 16 Review I1: der Zaehler-Median ist EXAKT, auch jenseits eines
+    /// frueheren 10k-Fensters. 12_001 Schluessel -> true Median Index 6000 =
+    /// "k06000"; ein first-10k-Sampling haette "k05000" (Mitte des Fensters)
+    /// geliefert und das linke Kind auf ~40% der Zeilen verhungern lassen
+    /// (linearer Split-Walk statt log2). Range-Vorschnitt verschiebt den
+    /// Median entsprechend mit (Count ueber den GEFILTERTEN Bereich).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn median_key_balanciert_grosse_und_schiefe_bereiche() {
+        let dir = TempDir::new().unwrap();
+        let store = test_store(&dir);
+        let mut sm = MetaStateMachine::open(store.clone(), GroupId(63)).unwrap();
+        let batch: Vec<(u64, MetaCmd)> = (0..12_001u64)
+            .map(|i| (i + 1, put(format!("k{i:05}").as_bytes(), b"v")))
+            .collect();
+        apply_batch(&mut sm, 1, &batch).await;
+        assert_eq!(
+            sm.median_key(b"", None).unwrap().as_deref(),
+            Some(&b"k06000"[..]),
+            "true count-median ueber 12001 keys (nicht Fenstermitte k05000)"
+        );
+        // Schiefer Bereich: nur [k10000, ∞) sieht 2001 keys -> Median "k11000".
+        assert_eq!(
+            sm.median_key(b"k10000", None).unwrap().as_deref(),
+            Some(&b"k11000"[..]),
+            "median folgt dem gefilterten Bereich, nicht der Gesamtzahl"
+        );
+        // Und der Report-Fall: ein KB-schwerer Ausreisser am oberen Rand
+        // verschiebt den Zaehler-Median nur um eine Position (n=12002 ->
+        // obere Mitte Index 6001), NICHT um die halbe Datenmenge.
+        apply_batch(
+            &mut sm,
+            1,
+            &[(12_002, put(b"z\x00outlier", &vec![9u8; 4096]))],
+        )
+        .await;
+        assert_eq!(
+            sm.median_key(b"", None).unwrap().as_deref(),
+            Some(&b"k06001"[..]),
+            "obere Mitte bei gerader Zahl, Ausreisser zaehlt als ein key"
+        );
     }
 }

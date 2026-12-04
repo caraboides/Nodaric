@@ -806,6 +806,12 @@ async fn poll_shard_stats(
                 tracing::warn!("stats-poll: shard {gid:?} ohne erreichbaren Leader");
                 match samples.get_mut(&gid) {
                     Some(p) if p.misses == 0 => {
+                        // shortcut: Die ein-Takt-Ueberbrueckung kann nach einem
+                        // frischen Split den ALTEN (uebergrossen) Wert der Mutter
+                        // fuer die Links-Kind-Gruppe (alte ID bleibt) zeigen ->
+                        // ein zusaetzlicher Split des linken Kindes moeglich;
+                        // selbstlimitierend (Kinder werden kleiner), keine
+                        // Plan-2-Korrektur.
                         p.misses = 1;
                         out.push(ShardStats {
                             group: gid,

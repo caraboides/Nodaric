@@ -20,7 +20,7 @@ pub use nodaric_raftbase::{GroupId, NodeId, NodeInfo};
 pub use service::{meta_group_key, GroupHandle, GroupStats, MetaError, MetaService, StatsResp};
 pub use sm::{
     read_counters, ListEntry, MetaCmd, MetaRaft, MetaResp, MetaStateMachine, MetaTypeConfig,
-    MetaValue, QuiesceGate, SmCounters, SnapshotData, GATE_TTL, MEDIAN_SCAN_BOUND, SM_STATE_TABLE,
+    MetaValue, QuiesceGate, SmCounters, SnapshotData, GATE_TTL, SM_STATE_TABLE,
 };
 pub use split::{
     compute_plan, find_leader, plan_matches, witness_matches, SplitDriver, SplitError, SplitPlan,
