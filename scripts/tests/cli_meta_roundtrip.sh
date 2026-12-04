@@ -15,6 +15,8 @@ RUN_LOG="$DIR/test-cluster.log"
 ADDR="127.0.0.1:9101"
 BUCKET="cli-test"
 CLUSTER_PID=""
+WATCHDOG=""
+TMP=""
 
 fail() {
   echo "FAIL: $*"
@@ -38,27 +40,33 @@ stop_cluster() {
 
 cleanup() {
   stop_cluster
+  # Erst die Kinder des Watchdogs toeten (deren sleep haelt die Pipe-Enden),
+  # dann den Watchdog selbst; WATCHDOG ist vor dem trap initialisiert.
+  pkill -P "$WATCHDOG" 2>/dev/null || true
   kill "$WATCHDOG" 2>/dev/null || true
   rm -rf "$TMP"
 }
 trap cleanup EXIT
 
-# Hartes Gesamttimeout: Notausgang, falls ein Schritt haengt; der EXIT-Trap
-# raeumt ein, fail() liefert die Diagnose.
-(
-  sleep 300
-  echo "TIMEOUT nach 300 s — killere Cluster-Prozesse" >&2
-  pkill -f "node.toml" 2>/dev/null || true
-  stop_cluster
-) &
-WATCHDOG=$!
-
-TMP=$(mktemp -d)
-
 # 1) Frischer State (Plan-1-Reset-Pfad wird mitgetestet).
 ./scripts/dev-cluster-reset.sh
 [[ ! -d "$DIR" ]] || fail "dev-cluster-reset.sh hat .dev-cluster nicht geloescht"
 mkdir -p "$DIR"
+TMP=$(mktemp -d)
+
+# Hartes Gesamttimeout: Notausgang, falls ein Schritt haengt; der EXIT-Trap
+# raeumt ein, fail() liefert die Diagnose. Ausgabe fest in RUN_LOG umgeleitet:
+# der geerbte stdout/err des Unter-Shells wuerde sonst die Schreibseite einer
+# Test-Pipe (`... | tee`, `$(...)`, CI) bis zu 300 s offenhalten — der
+# Konsument haengt nach Script-Ende. Laeuft NACH mkdir (RUN_LOG-Eltern-
+# verzeichnis) und nutzt das praezise Muster "$DIR/node-" (kein System-kill).
+(
+  sleep 300
+  echo "TIMEOUT nach 300 s — killere Cluster-Prozesse"
+  pkill -f "$DIR/node-" 2>/dev/null || true
+  stop_cluster
+) > "$RUN_LOG" 2>&1 &
+WATCHDOG=$!
 
 # 2) Cluster starten (Hintergrund; dev-cluster.sh wartet intern auf Bereitschaft).
 command -v curl >/dev/null || fail "curl fehlt"
@@ -92,7 +100,9 @@ grep -q "hello.txt" <<<"$OUT" || fail "list: hello.txt fehlt: $OUT"
 grep -q "dir/inner.txt" <<<"$OUT" || fail "list: dir/inner.txt fehlt: $OUT"
 OUT=$(timeout 20 "$BIN" meta list --addr "$ADDR" --bucket "$BUCKET" --delimiter) \
   || fail "meta list --delimiter fehlgeschlagen"
-grep -q "dir/" <<<"$OUT" || fail "list --delimiter: Common-Prefix dir/ fehlt: $OUT"
+# Genau eine Common-Prefix-Zeile (kein Doppel-Collaps, kein verlorener Zweig).
+(( $(grep -c 'dir/  (praefix)' <<<"$OUT") == 1 )) \
+  || fail "list --delimiter: Common-Prefix dir/ nicht genau einmal: $OUT"
 if grep -q "dir/inner.txt" <<<"$OUT"; then
   fail "list --delimiter: Key trotz Collaps einzeln: $OUT"
 fi
