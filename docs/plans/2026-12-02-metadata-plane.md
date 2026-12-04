@@ -290,6 +290,7 @@
 - `kill_9_during_writes_recovers_no_loss`: 500 puts, dabei random node SIGKILL → alle committeten values sichtbar (Manifest der puts), 503-Fenster toleriert.
 - `kill_during_split`: Split anstoßen, Mutter-Node killen → Map unverändert oder vollständig gesplittet, kein Mittelding.
 - `leader_transfer_stability`: 100 puts über 60 s mit zufälligem `transfer_leader` → keine Doppelversion, linear ordering pro key.
+- **Runbook-Aufgabe (T15-Handoff):** `docs/runbook-dev-cluster.md` muss den Replace-Crash-Punkt (i) nennen — `change_membership` committet, `UpdateShardReplicas` verloren → alle Writes 503; **Recovery = `nodaric replace` erneut ausführen** (idempotent, siehe `nodaric-meta/src/replace.rs` Crash-Fenster (i)).
 
 - [ ] **Step 1:** Tests schreiben, fehlende Robustheit soll failen.
 - [ ] **Step 2–5:** RED → Fixes/Anpassungen → GREEN → Runbook + Commit `test(meta): crash matrix and runbook`.

@@ -646,8 +646,9 @@ async fn gc_once(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl
     if !view.http.verify_secret(given) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let map = view.role.local_shard_map().await;
-    let rep = view.meta.gc_tick(&map).await;
+    // gc_tick liest die AUTHORITATIVE Map selbst und huelt sie als Re-Read vor
+    // jeder Tilgung (Minor 8) — hier reicht die Rollen-Referenz.
+    let rep = view.meta.gc_tick(&view.role).await;
     let orphans: Vec<u64> = rep.orphans.iter().map(|g| g.0).collect();
     let learners: Vec<String> = rep
         .learners

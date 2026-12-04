@@ -39,10 +39,11 @@
 //! die gate-/pending-Signale der jeweiligen Gruppe, keine globale Treiber-Tabelle.
 
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::time::Duration;
 
 use nodaric_config::{config_group, ShardMap};
-use nodaric_store::{Store, SM_TABLE};
+use nodaric_store::Store;
 use openraft::async_runtime::WatchReceiver;
 use openraft::impls::ChangeMembers;
 use redb::ReadableTable;
@@ -111,8 +112,22 @@ impl MetaService {
     /// Der GC-Pass. `committed` = die authoritative committete Map (aufrufend
     /// von `ConfigRole::local_shard_map()`); `grace` = Waisen-Karenz (Test kann
     /// sie verkleinern); `now` = Taktuhr seit Dienststart (Test kann sie
-    /// vorziehen, statt zu sleepen).
-    pub async fn gc_pass(&self, committed: &ShardMap, grace: Duration, now: Duration) -> GcReport {
+    /// vorziehen, statt zu sleepen); `fresh_authority` = ein Re-Read der
+    /// committeten Map, den der Pass DIREKT VOR jeder Waisen-Tilgung huelt
+    /// (Minor 8): schliesst das Rennen, in dem ein Split/Replace genau
+    /// zwischen Pass-Map-Lesung und stop_group die Gruppe (wieder) in die Map
+    /// gesetzt haette — die Tilgung wird dann uebersprungen.
+    pub async fn gc_pass<F, Fut>(
+        &self,
+        committed: &ShardMap,
+        grace: Duration,
+        now: Duration,
+        fresh_authority: F,
+    ) -> GcReport
+    where
+        F: Fn(nodaric_raftbase::GroupId) -> Fut,
+        Fut: Future<Output = bool>,
+    {
         let mut rep = GcReport::default();
 
         // 1) Orphan-Waisen: lokal vorhanden (Handle oder redb-Zeile), aber nicht
@@ -142,6 +157,13 @@ impl MetaService {
                 continue;
             }
             if !self.orphan_matured(gid, grace, now).await {
+                continue;
+            }
+            // Minor 8: Re-Read der Authoritaet unmittelbar vor der Tilgung —
+            // haette ein Commit die Gruppe seit der Pass-Map-Lesung (wieder)
+            // legitimiert, ist sie keine Waise mehr und bleibt stehen.
+            if fresh_authority(gid).await {
+                self.orphan_forget(gid).await;
                 continue;
             }
             // Reifer Orphan: Instanz stoppen (falls laufend), Spuren tilgen,
@@ -189,6 +211,11 @@ impl MetaService {
         // 3) Feststeckende Learner auf lebenden, UNGEQUIETEN Gruppen ohne
         //    laufendes Split (Vormerkung leer): Nachzuege eines fehlgeschlagenen
         //    Learner-Rueckzugs. Nur der Fuehrende kann membership aendern.
+        //    Karenz-Reife (I1): ein Learner muss ueber >=2 Paelaenge hinweg
+        //    (> grace) als uberfluessig gesehen werden, ehe er faellt. Damit
+        //    trifft der 10-s-Takt NIEMALS einen Replace-Learner im Catch-up
+        //    (60 s Karenz > 20 s Catch-up-Frist). Nur so weit entfernte, echte
+        //    Abbruch-Rest learners werden gezogen.
         if !pending_any {
             for shard in committed.shards.values() {
                 let Some(handle) = self.handle(shard.id).await else {
@@ -205,11 +232,21 @@ impl MetaService {
                 let voters: BTreeSet<_> = mem.voter_ids().collect();
                 // Learner = bekannter Knoten, der in KEINER Voter-Config steht
                 // (T13-Befund; openraft 0.10 heisst das non_write_voter).
-                let victims: BTreeSet<_> = mem
+                let current: BTreeSet<_> = mem
                     .nodes()
                     .map(|(id, _)| *id)
                     .filter(|id| !voters.contains(id))
                     .collect();
+                // Buchhaltung bereinigen: Knoten, die nicht mehr Learner sind
+                // (beendet, befoerdert), fallen aus der Karenz-Tabelle.
+                self.learner_prune(shard.id, &current).await;
+                // Reife Kandidaten: > grace seit Erstsicht beobachtet.
+                let mut victims: BTreeSet<_> = BTreeSet::new();
+                for id in &current {
+                    if self.learner_matured(shard.id, *id, grace, now).await {
+                        victims.insert(*id);
+                    }
+                }
                 if victims.is_empty() {
                     continue;
                 }
@@ -241,6 +278,7 @@ mod tests {
     use super::*;
     use nodaric_config::ShardWire;
     use nodaric_raftbase::{group_id_for_range, GroupId, NodeId};
+    use nodaric_store::SM_TABLE;
     use std::sync::Arc;
 
     fn nid(n: u8) -> NodeId {
@@ -299,14 +337,24 @@ mod tests {
         let empty = ShardMap::default();
         // Erster Pass: Karenz noch nicht abgelaufen — Waise bleibt.
         let r1 = svc
-            .gc_pass(&empty, Duration::from_secs(60), Duration::from_secs(0))
+            .gc_pass(
+                &empty,
+                Duration::from_secs(60),
+                Duration::from_secs(0),
+                |_| async { false },
+            )
             .await;
         assert!(r1.orphans.is_empty(), "frische Waise bleibt (Karenz)");
         assert!(svc.handle(orphan).await.is_some() || store_has(&store, orphan));
 
         // Zweiter Pass, Uhr 61 s vor der Karenz: reif → stop + purge + unregister.
         let r2 = svc
-            .gc_pass(&empty, Duration::from_secs(60), Duration::from_secs(61))
+            .gc_pass(
+                &empty,
+                Duration::from_secs(60),
+                Duration::from_secs(61),
+                |_| async { false },
+            )
             .await;
         assert_eq!(r2.orphans, vec![orphan], "reife Waise wird getilgt");
         assert!(!store_has(&store, orphan), "redb-Zeilen der Waise sind weg");
@@ -317,6 +365,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(after.status(), 404, "Registry bereinigt");
+
+        // Minor 6: die gleiche Gruppe darf danach wieder legitim laufen —
+        // sync_from mit ihr in der Map startet Instanz + Route neu, die
+        // Registry-Antwort ist wieder 200 (GC tilgt nur Waisen, nie Dauerzustand).
+        let mut again = ShardMap::default();
+        again.shards.insert(
+            orphan,
+            ShardWire {
+                id: orphan,
+                start: vec![],
+                end: vec![],
+                replicas: [me, me, me],
+                epoch: 1,
+            },
+        );
+        svc.sync_from(&again).await.unwrap();
+        let back = client
+            .get(format!("{base}/raft/{key}/applied"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            back.status(),
+            200,
+            "re-add ueber sync_from: Route lebt wieder"
+        );
+
         svc.shutdown().await;
     }
 
@@ -347,7 +422,12 @@ mod tests {
         );
         svc.sync_from(&map).await.unwrap();
         let r = svc
-            .gc_pass(&map, Duration::from_secs(60), Duration::from_secs(999))
+            .gc_pass(
+                &map,
+                Duration::from_secs(60),
+                Duration::from_secs(999),
+                |_| async { false },
+            )
             .await;
         assert!(r.orphans.is_empty(), "Map-Lebende ist keine Waise");
         assert!(svc.handle(gid).await.is_some(), "Gruppe laeuft weiter");
@@ -395,7 +475,12 @@ mod tests {
             tx.commit().unwrap();
         }
         let r = svc
-            .gc_pass(&map, Duration::from_secs(60), Duration::from_secs(1))
+            .gc_pass(
+                &map,
+                Duration::from_secs(60),
+                Duration::from_secs(1),
+                |_| async { false },
+            )
             .await;
         assert_eq!(r.residue_rows, 1, "genau die Rechts-Zeile >= 'm' faellt");
         let rx = store.reader().unwrap();
@@ -452,10 +537,146 @@ mod tests {
         let h = svc.handle(gid).await.unwrap();
         h.sm.gate().quiesce_ttl(0, Duration::from_secs(3600));
         let r = svc
-            .gc_pass(&map, Duration::from_secs(60), Duration::from_secs(1))
+            .gc_pass(
+                &map,
+                Duration::from_secs(60),
+                Duration::from_secs(1),
+                |_| async { false },
+            )
             .await;
         assert_eq!(r.residue_rows, 0, "gequietete Mutter bleibt verschont");
         h.sm.gate().resume();
+        svc.shutdown().await;
+    }
+
+    /// I1: ein Learner wird erst nach Karenz-Reife (>=2 Paelaenge > grace)
+    /// entfernt. Ein Pass sieht ihn einmal — er bleibt. Ein zweiter Pass (Uhr
+    /// > grace) zieht ihn ab. Ein Replace-Learner im Catch-up (<20 s) faellt so
+    /// nie dem 10-s-Takt zum Opfer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn learner_gc_erst_nach_karenz_reife() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let me = nid(1);
+        let svc = MetaService::new(
+            me,
+            "127.0.0.1:9999".parse().unwrap(),
+            store.clone(),
+            [7u8; 32],
+        );
+        let gid = group_id_for_range(b"");
+        let mut map = ShardMap::default();
+        map.shards.insert(
+            gid,
+            ShardWire {
+                id: gid,
+                start: vec![],
+                end: vec![],
+                replicas: [me, me, me],
+                epoch: 1,
+            },
+        );
+        svc.sync_from(&map).await.unwrap();
+        let raft = svc.group(gid).await.unwrap();
+
+        // Fuehrung abwarten, dann einen fremden Learner anhaengen.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while raft.current_leader().await != Some(me) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(raft.current_leader().await, Some(me), "einwaehler fuehrt");
+        let learner = nid(0xab);
+        raft.add_learner(
+            learner,
+            nodaric_raftbase::NodeInfo {
+                addr: "127.0.0.1:9998".into(),
+            },
+            false,
+        )
+        .await
+        .expect("learner angehaengt");
+
+        // Pass 1 (Uhr 0): Erstsicht — Learner bleibt, keine Entfernung.
+        let r1 = svc
+            .gc_pass(
+                &map,
+                Duration::from_secs(60),
+                Duration::from_secs(0),
+                |_| async { false },
+            )
+            .await;
+        assert!(r1.learners.is_empty(), "frischer learner ueberlebt pass 1");
+        let m = raft.metrics().borrow_watched().clone();
+        assert!(
+            m.membership_config
+                .membership()
+                .get_node(&learner)
+                .is_some(),
+            "learner noch da"
+        );
+
+        // Pass 2 (Uhr 61 s > grace): reif — change_membershipRemoveNodes.
+        let r2 = svc
+            .gc_pass(
+                &map,
+                Duration::from_secs(60),
+                Duration::from_secs(61),
+                |_| async { false },
+            )
+            .await;
+        assert_eq!(
+            r2.learners,
+            vec![(gid, learner)],
+            "reifer learner wird abgezogen"
+        );
+        let m = raft.metrics().borrow_watched().clone();
+        assert!(
+            m.membership_config
+                .membership()
+                .get_node(&learner)
+                .is_none(),
+            "learner aus mitgliedschaft entfernt"
+        );
+        // Voter (der eigene Knoten) bleibt unangetastet.
+        assert!(
+            m.membership_config
+                .membership()
+                .voter_ids()
+                .any(|v| v == me),
+            "voter bleibt (retain=true)"
+        );
+        svc.shutdown().await;
+    }
+
+    /// Minor 8: ein mid-pass Re-Add — die Map-Snapshot nennt die Gruppe nicht,
+    /// der Re-Read (fresh_authority) aber schon — ueberspringt die Tilgung.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gc_recheck_ueberspringt_wiederkehrende_gruppe() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let me = nid(1);
+        let svc = MetaService::new(
+            me,
+            "127.0.0.1:9999".parse().unwrap(),
+            store.clone(),
+            [7u8; 32],
+        );
+        let gid = GroupId(808_001);
+        svc.start_group_local(gid).await.unwrap();
+        svc.forget_split_pending(gid).await;
+        let empty = ShardMap::default();
+        // Karenz abgelaufen (Uhr weit vor), ABER der Re-Read meldet die Gruppe
+        // als in-der-Map (simuliert den Commit zwischen Lese- und Tilgezeitpunkt).
+        let r = svc
+            .gc_pass(
+                &empty,
+                Duration::from_secs(60),
+                Duration::from_secs(9999),
+                |g| async move { g == gid },
+            )
+            .await;
+        assert!(r.orphans.is_empty(), "re-read legitimiert → keine tilgung");
+        assert!(svc.handle(gid).await.is_some(), "gruppe laeuft weiter");
         svc.shutdown().await;
     }
 
@@ -496,7 +717,12 @@ mod tests {
         }
         let empty = ShardMap::default();
         let r = svc
-            .gc_pass(&empty, Duration::from_secs(0), Duration::from_secs(9999))
+            .gc_pass(
+                &empty,
+                Duration::from_secs(0),
+                Duration::from_secs(9999),
+                |_| async { false },
+            )
             .await;
         assert!(
             r.orphans.is_empty(),

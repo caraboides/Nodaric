@@ -344,7 +344,7 @@ impl StateMachineData {
                 }
                 for r in replicas {
                     if !self.members.contains_key(&r.to_string()) {
-                        return Err(format!("replica {r} ist keinmitglied"));
+                        return Err(format!("replica {r} ist kein Mitglied"));
                     }
                 }
                 shard.replicas = *replicas;
@@ -1208,8 +1208,8 @@ mod tests {
                 group: shard.id,
                 replicas: [NodeId([1; 16]), NodeId([2; 16]), NodeId([9; 16])],
             })
-            .expect_err("kein-mitglied muss ablehnen");
-        assert!(err.contains("mitglied"), "Grund: {err}");
+            .expect_err("kein Mitglied muss ablehnen");
+        assert!(err.contains("Mitglied"), "Grund: {err}");
 
         // Duplikat-Replikat -> abgelehnt.
         let err = sm

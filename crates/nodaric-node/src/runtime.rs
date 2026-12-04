@@ -762,8 +762,7 @@ fn spawn_group_gc(plane: Arc<RaftPlane>) -> JoinHandle<()> {
         let mut tick = tokio::time::interval(GC_INTERVAL);
         loop {
             tick.tick().await;
-            let map = plane.role.local_shard_map().await;
-            let rep = plane.meta.gc_tick(&map).await;
+            let rep = plane.meta.gc_tick(&plane.role).await;
             if !rep.orphans.is_empty() || rep.residue_rows > 0 || !rep.learners.is_empty() {
                 tracing::info!(
                     "group-gc: {} waisen, {} residuen-zeilen, {} learner",

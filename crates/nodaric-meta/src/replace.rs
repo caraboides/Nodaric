@@ -29,12 +29,45 @@
 //!    Ein Catch-up-Punkt ist per all-applied-Ack bereits auf allen ueberlebenden
 //!    Replikaten angewandt, bevor ueberhaupt umgeroutet wird.
 //!
+//! ## Crash-Fenster (i): Membership committet, Map-Commit verloren
+//!
+//! Stirbt der Treiber nach Schritt (3), aber bevor `UpdateShardReplicas`
+//! committet ist, widersprechen sich die beiden Ebenen: die Gruppe hat bereits
+//! die neue Mitgliedschaft (`{A,B,new}`), die committete Map nennt aber noch das
+//! alte Set (`{A,B,alt}` — der Tote als Replikat). Folge: jeder all-applied-Ack
+//! pollt die Map-Replikate, trifft den entfernten (`wait_all_applied` haelt ihn
+//! fuer ein Replikat) und kann nie `applied >= target` beweisen → JEDE
+//! Schreibung antwortet 503, bis ein Manuell den Map-Commit nachholt. Kein
+//! automatischer Reconcile-Loop in Plan 2 — bewusst NICHT gebaut (eine
+//! Map-Schreib-Route ohne Leader-Konsens waere ein Riss in der
+//! Config-Autoritaet).
+//!
+//! **Recovery = der Replace-Rerun, und er ist idempotent.** Der Treiber liest
+//! die aktuelle (richtige) Gruppen-Memberschaft erneut und setzt die Map auf das
+//! neue Set — die Gruppen-Memberschaft-Aenderung laeuft dabei ins Leere:
+//! `add_learner` auf einen bereits vorhandenen Voter/Learner ist ein
+//! wohlgeformter Re-Add ohne Rollenwechsel (T13-Befund; `ChangeMembers::AddNodes`
+//! „WON'T replace existing node“, change_members.rs:63-66,262), und
+//! `change_membership(ReplaceAllVoters(selbes Set))` committet einen
+//! Membership-Eintrag, der den Zustand unveraendert laesst
+//! (change_members.rs:58-59 — das Ziel ist genau die eine Voter-Menge). Danach
+//! wirkt `UpdateShardReplicas` und der Ack-Loop hoert auf, den Toten zu befragen.
+//! Fuer Operator/T18-Runbook: **replace-member erneut aufrufen** — das ist der
+//! komplette Wiederherstellungspfad.
+//!
 //! Das TOTE Replikat: seine Zeilen sind fuer den Replace egal — der neue Knoten
-//! zieht aus der Gruppe nach, nicht von dem Toten. Kehrt der Tote zurueck und
-//! hostet eine Gruppe, der er laut Map nicht mehr angehoert, sammelt ihn die
-//! per-Node-Orphan-GC ein (group_gc.rs). Sein LogStore/SM behaelt stale Zeilen —
-//! in Plan 2 tragfaehig (Ledger-Notiz), da er kein Voter ist und keine Reads
-//! mehr bedient.
+//! zieht aus der Gruppe nach, nicht von dem Toten. Der Orphan-GC tilgt sie aber
+//! NICHT, solange die Gruppe LEBT (in der committeten Map ist): der per-Node
+//! Waisen-Scan ueberspringt jede Gruppe, die die Map nennt (kein False-Positive
+//! gegen Inhaber-Knoten), und der Mutter-Residuen-Pfad laeuft nur auf
+//! Replikats-Knoten (`replicas.contains(self)`) — der Entfernte ist keins mehr.
+//! Seine LogStore-/SM-Zeilen einer LEBENDEN Gruppe bleiben damit in Plan 2
+//! liegen und haben KEINEN Zurueckforderer (Ledger: Residual-Klasse 4). Die
+//! Zeilen sind unschaedlich (der Knoten ist kein Voter, bedient keine Reads),
+//! aber physisch vorhanden. Plan 3 (Objekt-Ebene) erbt sie als eigene
+//! Aueraeum-Klasse. Kehrt der Knoten zurueck und hostet eine Gruppe, die die Map
+//! GAR nicht mehr nennt (z. B. nach Drop/gescheiterter-Range-Aenderung),
+//! uebernimmt der per-Node Orphan-GC.
 
 use std::collections::BTreeSet;
 use std::time::Duration;

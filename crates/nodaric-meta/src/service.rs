@@ -8,7 +8,7 @@
 //! bewiesen). Die Raft-Routes landen unter dem Gruppen-Key `meta-<u64>` im
 //! geteilten `RaftHttpState`, das der Node auf dem RPC-Listener mountet.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -108,6 +108,12 @@ pub struct MetaService {
     /// (`grace`) beobachtet wurde — ein uebersehener Treiber-Commit in der
     /// Map-Propagationslaufzeit soll nicht nach 2 s weggepurged werden.
     orphan_since: tokio::sync::Mutex<BTreeMap<GroupId, Duration>>,
+    /// Task 15 (Learner-GC, Review I1): Erstsicht jedes Learners `(Gruppe,
+    /// Knoten)`, der bei einem GC-Pass als "dient keinem Zweck" auffiel. Ein
+    /// Learner wird erst nach Karenz-Reife entfernt — so trifft der 10-s-Takt
+    /// NIEMALS einen mitten im Catch-up-Fenster (<20 s) laufenden
+    /// Replace-Learner, denn 60 s Karenz > 20 s Catch-up-Frist.
+    learner_since: tokio::sync::Mutex<BTreeMap<(GroupId, NodeId), Duration>>,
     /// monotone Uhr-Referenz (T0) fuer die GC-Karenz: `clock()` liefert die
     /// seit Bau verstrichene Zeitspanne; der GC-Pass traegt sie als `now` ein.
     clock_origin: std::time::Instant,
@@ -162,6 +168,7 @@ impl MetaService {
             split_pending: tokio::sync::Mutex::new(std::collections::BTreeSet::new()),
             map_frozen: AtomicBool::new(false),
             orphan_since: tokio::sync::Mutex::new(BTreeMap::new()),
+            learner_since: tokio::sync::Mutex::new(BTreeMap::new()),
             clock_origin: std::time::Instant::now(),
         }
     }
@@ -338,13 +345,20 @@ impl MetaService {
         self.clock_origin.elapsed()
     }
 
-    /// Produktions-Einstieg des GC-Passes (Node-Runtime, periodisch): nutzt die
-    /// interne Taktuhr und die Standard-Karenz. Der Node-Ruft den Pass mit der
-    /// AUTHORITATIVEN committeten Map (`ConfigRole::local_shard_map`).
-    pub async fn gc_tick(&self, committed: &ShardMap) -> crate::group_gc::GcReport {
+    /// Produktions-Einstieg des GC-Passes (Node-Runtime, periodisch): liest die
+    /// AUTHORITATIVE committete Map (`ConfigRole::local_shard_map`) und huelt
+    /// dieselbe Rolle als Re-Read vor jeder Tilgung (Minor 8). `now` = interne
+    /// Taktuhr, `grace` = Standard-Karenz.
+    pub async fn gc_tick(&self, config: &nodaric_config::ConfigRole) -> crate::group_gc::GcReport {
+        let committed = config.local_shard_map().await;
         let now = self.clock();
-        self.gc_pass(committed, crate::group_gc::ORPHAN_GRACE, now)
-            .await
+        self.gc_pass(
+            &committed,
+            crate::group_gc::ORPHAN_GRACE,
+            now,
+            |gid| async move { config.local_shard_map().await.shards.contains_key(&gid) },
+        )
+        .await
     }
 
     /// Test-Seam (Task 15 e2e): die Split-Vormerkung einer Gruppe LOESEN, ohne
@@ -389,6 +403,43 @@ impl MetaService {
     /// steht (kein endloser Waisen-Zaehler).
     pub(crate) async fn orphan_forget(&self, gid: GroupId) {
         self.orphan_since.lock().await.remove(&gid);
+    }
+
+    /// Karenz-Reife eines Learners: meldet `true`, erst NACHDEM der Knoten
+    /// ueber mehr als `grace` hinweg (>=2 Paelaenge) als uberfluessiger Learner
+    /// von `gid` beobachtet wurde (I1). Erstsicht zaehlt nur, entfernt nicht.
+    pub(crate) async fn learner_matured(
+        &self,
+        gid: GroupId,
+        node: NodeId,
+        grace: Duration,
+        now: Duration,
+    ) -> bool {
+        let mut seen = self.learner_since.lock().await;
+        let key = (gid, node);
+        match seen.get(&key) {
+            Some(first) => {
+                if now.saturating_sub(*first) >= grace {
+                    seen.remove(&key);
+                    true
+                } else {
+                    false
+                }
+            }
+            None => {
+                seen.insert(key, now);
+                false
+            }
+        }
+    }
+
+    /// Karenz-Tabelle einer Gruppe auf die JETZT vorhandenen Learner verengen:
+    /// Knoten, die befoerdert/entfernt wurden, verlieren ihre Erstsicht.
+    pub(crate) async fn learner_prune(&self, gid: GroupId, alive: &BTreeSet<NodeId>) {
+        self.learner_since
+            .lock()
+            .await
+            .retain(|(g, n), _| *g != gid || alive.contains(n));
     }
 
     pub async fn groups(&self) -> BTreeMap<GroupId, GroupHandle> {
@@ -614,9 +665,11 @@ impl MetaService {
     }
 
     /// Task 13: lokale Instanz einer Gruppe sauber beenden (Abort-Raeumen).
-    /// Rueckgabe `true` = Instanz existierte. Log/Zeilen bleiben in der
-    /// `meta.redb` zurueck — Orphan-GC ist Task 15 (`shortcut:` wie beim
-    /// sync_from-Rest: die Route lebt als toter Handle in der Registry).
+    /// Rueckgabe `true` = Instanz existierte. Der Registry-Handle wird mit
+    /// entfernt (Task 15 — der in Task 8 geparkte Tote-Handle-Leak ist damit an
+    /// jeder Halt-Stelle geschlossen). Log/Zeilen bleiben in der `meta.redb`
+    /// zurueck — deren physische Freigabe ist Aufgabe des Orphan-GC
+    /// (`purge_group`), der die Waise nach Karenz tilgt.
     pub async fn stop_group(&self, gid: GroupId) -> bool {
         let mut pending = self.split_pending.lock().await;
         pending.remove(&gid);
