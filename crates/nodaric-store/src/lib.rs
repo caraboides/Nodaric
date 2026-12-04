@@ -43,10 +43,31 @@ pub struct Store {
 
 impl Store {
     /// Oeffnet die Datenbank in `path`; legt sie an, wenn die Datei fehlt.
+    ///
+    /// redb haelt die Exklusiv-Sperre nicht im `Database`-Handle allein,
+    /// sondern in dessen Transaktions-Referenzgraph: Nach dem letzten
+    /// `Arc<Store>`-Drop (shutdown-Warteschleife) kann die Freigabe um
+    /// Scheduler-Fristen verspaetet sein — unter CPU-Last fiel ein
+    /// sofortiger Re-Open schon als `DatabaseAlreadyOpen` durch (Ledger
+    /// cluster_http-Flake). Daher: genau dieser Fehler wird bounded
+    /// nachgewaehlt (die Halter werden gelaufen, der Sperr-Release ist
+    /// synchron zum Drop); alle anderen Fehler propagieren sofort. Bleibt
+    /// die Sperre dauerhaft belegt (zwei echte Halter auf derselben
+    /// Datei), kommt der Fehler nach der Frist unveraendert.
     pub fn open(path: &Path) -> Result<Self, Error> {
-        Ok(Self {
-            db: redb::Database::create(path)?,
-        })
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match redb::Database::create(path) {
+                Ok(db) => return Ok(Self { db }),
+                Err(e @ redb::DatabaseError::DatabaseAlreadyOpen) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(Error::Database(e));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => return Err(Error::Database(e)),
+            }
+        }
     }
 
     /// Beginnt eine Schreibtransaktion. Committen (inkl. fsync) ueber
@@ -127,5 +148,22 @@ mod tests {
         let (start2, end2) = group_bounds(2);
         let end2 = end2.unwrap();
         assert_eq!(log.range(&start2[..]..&end2[..]).unwrap().count(), 0);
+    }
+
+    /// Task 18 (cluster_http-Flake-Klasse): ein Open auf eine noch gesperrte
+    /// Datei muss die FRIST durchhalten, bis der Halter faellt — hier: der
+    /// Holder-Drop aus einem anderen Thread nach ~200 ms.
+    #[test]
+    fn open_wartet_bounded_auf_lockfreigabe() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.redb");
+        let holder = Store::open(&path).unwrap();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(holder);
+        });
+        let reopened = Store::open(&path).expect("open waitet die Freigabe ab");
+        t.join().unwrap();
+        drop(reopened);
     }
 }

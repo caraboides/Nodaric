@@ -198,6 +198,7 @@ pub fn leader_router(meta: Arc<MetaService>, config: Arc<ConfigRole>) -> Router 
         .route("/raft/{group_key}/add-learner", post(add_learner_h))
         .route("/raft/{group_key}/remove-learner", post(remove_learner_h))
         .route("/raft/{group_key}/change-voters", post(change_voters_h))
+        .route("/raft/{group_key}/transfer-leader", post(transfer_leader_h))
         .route("/raft/{group_key}/split-start", post(split_start_h))
         .with_state(meta)
         .merge(
@@ -1388,6 +1389,51 @@ async fn change_voters_h(
         )
             .into_response(),
         Err(e) => err503(format!("change-voters {gid:?}: {e}")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TransferReq {
+    /// Ziel-Voter in kanonischer Hex-Form.
+    node: nodaric_raftbase::NodeId,
+}
+
+/// POST `/raft/{group}/transfer-leader {node}` (Task 18): dem laufenden
+/// Leader die Fuhrung entziehen und dem Ziel-Voter uebertragen — die
+/// duenne Admin-Seam fuer die Crash-Matrix (`Raft::trigger()
+/// .transfer_leader`, openraft 0.10.2). Ruft ein Follow an, scheitert der
+/// Trigger (kein Leader-Core) und die Route antwortet 503; der Aufrufer
+/// waehlt wie bei allen Leader-Routes den Fuehrenden (Hop-Regel-Muster).
+async fn transfer_leader_h(
+    State(meta): State<Arc<MetaService>>,
+    headers: HeaderMap,
+    Path(group_key): Path<String>,
+    axum::Json(req): axum::Json<TransferReq>,
+) -> Response {
+    if g1_denied(&meta, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(gid) = parse_meta_group_key(&group_key) else {
+        return (
+            StatusCode::NOT_FOUND,
+            format!("unbekannte Raft-Gruppe: {group_key}"),
+        )
+            .into_response();
+    };
+    let Some(handle) = meta.handle(gid).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            format!("meta-gruppe {gid:?} nicht lokal repliziert"),
+        )
+            .into_response();
+    };
+    match handle.raft.trigger().transfer_leader(req.node).await {
+        Ok(()) => (
+            StatusCode::OK,
+            axum::Json(json!({ "transferred": req.node.to_string() })),
+        )
+            .into_response(),
+        Err(e) => err503(format!("transfer-leader {gid:?} -> {}: {e}", req.node)),
     }
 }
 
