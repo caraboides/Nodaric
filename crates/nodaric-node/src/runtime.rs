@@ -12,7 +12,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nodaric_config::planner::{Planner, ShardStats};
+use nodaric_config::planner::{Planner, ShardStats, SplitThresholds};
 use nodaric_config::{
     config_group, raft_config, ConfigRaft, ConfigRole, PeerWire, SnapshotData as CfgSnapshot,
     StateMachineStore, TypeConfig as CfgType, HTTP_GROUP,
@@ -20,8 +20,10 @@ use nodaric_config::{
 use nodaric_core::config::{NodeConfig, RaftSection};
 use nodaric_core::identity::NodeIdentity;
 use nodaric_membership::view::{PeerEntry, ShuffleRequest, ShuffleResponse};
-use nodaric_meta::MetaService;
-use nodaric_raftbase::{authenticated_client, HttpFactory, LogStore, NodeId as RaftId, NodeInfo};
+use nodaric_meta::{find_leader, meta_group_key, MetaService, SplitDriver, SplitPlan};
+use nodaric_raftbase::{
+    authenticated_client, GroupId, HttpFactory, LogStore, NodeId as RaftId, NodeInfo,
+};
 use nodaric_store::Store;
 use rand::RngExt;
 use tokio::task::JoinHandle;
@@ -370,6 +372,18 @@ struct RaftPlane {
     meta: Arc<MetaService>,
     view: Arc<RaftView>,
     store: Arc<Store>,
+    /// Task 16: Auto-Split-Schwellen aus `[raft]` (Defaults 64 MiB / 500/s).
+    split_th: SplitThresholds,
+    /// Task 16: Handle des laufenden Split-Flugs — SINGLE-FLIGHT (Ledger T14
+    /// Regel B): waehrend ein Flug laeuft, ueberspringt der Planner-Takt alle
+    /// Split-Entscheidungen; der erledigte Flug wird beim naechsten Takt
+    /// abgeerntet (ok -> info, Fehler -> warn, naechster Takt retryt mit dem
+    /// natuerlichen Backoff von einem Intervall; die Abort-Pfade des Drivers
+    /// haben den Cluster schon zurueck in den Bedienzustand gebracht, keine
+    /// Planner-Seitige Nachraeumarbeit). Kein zweiter Treiberpfad: der Flug
+    /// ruft ausschliesslich `SplitDriver::run` — dieselbe prepare+commit-
+    /// Pipeline wie POST /v1/config/split.
+    split_task: tokio::sync::Mutex<Option<JoinHandle<Result<SplitPlan, String>>>>,
 }
 
 impl RaftPlane {
@@ -460,6 +474,11 @@ impl RaftPlane {
             meta,
             view,
             store,
+            split_th: SplitThresholds {
+                size_bytes: section.split_size_bytes(),
+                writes_per_s: section.split_writes_per_s(),
+            },
+            split_task: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -469,6 +488,15 @@ impl RaftPlane {
     /// (deren Arc<Raft>-Handles sonst bis zum letzten Drop leben).
     async fn shutdown(plane: Arc<Self>) -> Result<(), NodeError> {
         let weak = Arc::downgrade(&plane.store);
+        // Task 16: einen laufenden Split-Flug abbrechen, ehe die Gruppen
+        // sterben — der Treiber wuerde sonst gegen Shutdown-Handles laufen.
+        // Ein mitten im Prepare gekillter Flug hinterlaesst geoeffnete Gates
+        // ueber die Gate-TTL (T14-Backstop) und rechte Genesis-Reste ueber
+        // den Orphan-GC (T15); beides eingepasste Raeumwege, kein Planner-
+        // Nachlauf noetig.
+        if let Some(h) = plane.split_task.lock().await.take() {
+            h.abort();
+        }
         if let Err(e) = plane.role.raft().shutdown().await {
             tracing::debug!("config-raft shutdown: {e}");
         }
@@ -558,15 +586,21 @@ fn spawn_config_join_server(plane: Arc<RaftPlane>) -> JoinHandle<()> {
     })
 }
 
-/// Planner (Task 11, Spec §6) plus Stats-Poll (Task 12): alle 10 s ein Takt
-/// gegen die Config-Rolle — nur der Leader pollt und plant, alle anderen sind
-/// No-op (und leeren den Stats-Cache, damit nach Fuehrungsuebergabe keine
-/// veralteten Zahlen im Status stehen). Fehler (Fuehrungswechsel, keine
-/// Mehrheit) werden nur protokolliert; der naechste Takt versucht erneut.
-/// Shutdown: wie beim Watcher — `NodeHandle::shutdown` bricht den Task ab.
+/// Planner (Task 11, Spec §6) plus Stats-Poll (Task 12) plus Auto-Split
+/// (Task 16): alle 10 s ein Takt gegen die Config-Rolle — nur der Leader
+/// pollt und plant, alle anderen sind No-op (und leeren den Stats-Cache,
+/// damit nach Fuehrungsuebergabe keine veralteten Zahlen im Status stehen).
+/// Fehler (Fuehrungswechsel, keine Mehrheit) werden nur protokolliert; der
+/// naechste Takt versucht erneut. Shutdown: wie beim Watcher —
+/// `NodeHandle::shutdown` bricht den Task ab (und raeumt den Split-Flug,
+/// siehe `RaftPlane::shutdown`).
 fn spawn_planner(plane: Arc<RaftPlane>) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(PLANNER_INTERVAL);
+        // Nach einem langen Takt (Split-Pipeline bis ~15 s) nicht sofort
+        // nachholen: Delay = garantierter Ein-Intervall-Backoff fuer den
+        // naechsten Beschluss (auch nach einem Split-Flug mit Fehler).
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let client = reqwest::Client::builder()
             .timeout(STAT_POLL_TIMEOUT)
             .build()
@@ -584,8 +618,123 @@ fn spawn_planner(plane: Arc<RaftPlane>) -> JoinHandle<()> {
             if let Err(e) = Planner::tick(&plane.role, &stats).await {
                 tracing::warn!("planner: {e}");
             }
+            auto_split_tick(&plane, &stats).await;
         }
     })
+}
+
+/// Auto-Split-Taktphase (Task 16): erledigten Flug aberten, dann bei
+/// ueberschrittener Schwelle den Flug starten. SINGLE-FLIGHT (Ledger T14
+/// Regel B): ein laufender Flug ueberspringt ALLE Split-Entscheidungen
+/// (`plan_split` mit `inflight`); der Init-Beschluss ist unberuehrt — er
+/// laeuft in `Planner::tick` vor dieser Phase und no-oppt bei nicht-leerer
+/// Map. Ein Split pro Takt hoechstens (plan_split); Kinder ueber Schwelle
+/// splitten spaeter erneut — log2, gewollt (Split-Sturm-Schutz: die Map muss
+/// sich erst ueber den Watcher <= 2 s und einen frischen Stats-Takt
+/// bestaetigen).
+async fn auto_split_tick(plane: &RaftPlane, stats: &[ShardStats]) {
+    let mut flight = plane.split_task.lock().await;
+    if flight.as_ref().is_some_and(|h| h.is_finished()) {
+        if let Some(h) = flight.take() {
+            match h.await {
+                Ok(Ok(plan)) => tracing::info!(
+                    "planner: auto-split committet: {} + {} — split-key {:?} (median), stable applied {}",
+                    plan.left.id.0,
+                    plan.right.id.0,
+                    String::from_utf8_lossy(&plan.left.end),
+                    plan.stable_applied
+                ),
+                Ok(Err(e)) => {
+                    tracing::warn!("planner: auto-split fehlgeschlagen — naechster takt retryt (backoff = ein intervall): {e}")
+                }
+                Err(e) => {
+                    tracing::warn!("planner: auto-split-task abgebrochen (shutdown/fuhrungswechsel?): {e}")
+                }
+            }
+        }
+    }
+    let inflight = flight.is_some();
+    let map = plane.role.local_shard_map().await;
+    if let Some(gid) = Planner::plan_split(&map, stats, &plane.split_th, inflight) {
+        let meta = plane.meta.clone();
+        let role = plane.role.clone();
+        *flight = Some(tokio::spawn(run_auto_split(meta, role, gid)));
+    }
+}
+
+/// Ausfuehrung eines Auto-Split-Flugs (Task 16) auf dem Config-Leader:
+/// Loesung des Mutter-Leaders per Stats-Sweep (wiederverwendet T13s
+/// `find_leader` ueber dieselbe `MetaService`; Replika-Adressen aus dem
+/// Mitglieder-Register — keine zweite Erkundungslogik), dann Median-Split-Key
+/// per G1-Route `GET /raft/{group}/split-key` AM LEADER mit kurzer Frist
+/// (2 s) — ein unerreichbarer Leader beendet den Flug, der Cluster bleibt
+/// unveraendert bedienbar.
+///
+/// Ausfuehrung durch `SplitDriver::run` — dieselbe One-Shot-Pipeline
+/// (prepare+commit) wie POST /v1/config/split, in-process auf der eigenen
+/// Rolle (der Driver uebernimmt cross-node HTTP selbst; keine
+/// Parallelimplementierung). Rechte Replikate = Mutter-Replikate (Spec §2:
+/// kein Rebalancing in Plan 2). Fehlerpfade: der Driver raeumt selbst ab
+/// (Gate-TTL-Backstop, T14); der Planner wiederholt beim naechsten Takt,
+/// solange die Schwelle ueberschritten bleibt — kontinuierliches
+/// Nachsplitten ist intendiert.
+async fn run_auto_split(
+    meta: Arc<MetaService>,
+    role: Arc<ConfigRole>,
+    gid: GroupId,
+) -> Result<SplitPlan, String> {
+    let map = role.local_shard_map().await;
+    let shard = map
+        .shards
+        .get(&gid)
+        .cloned()
+        .ok_or_else(|| format!("shard {gid:?} fehlt in der committeten map"))?;
+    let addrs: Vec<String> = shard
+        .replicas
+        .iter()
+        .filter_map(|r| meta.member_addr(*r))
+        .filter(|a| !a.is_empty())
+        .collect();
+    let leader = find_leader(&meta, gid, &addrs)
+        .await
+        .map_err(|e| e.to_string())?;
+    let res = meta
+        .raft_client()
+        .get(format!(
+            "http://{leader}/raft/{}/split-key",
+            meta_group_key(gid)
+        ))
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .map_err(|e| format!("split-key-abfrage an {leader}: {e}"))?;
+    let code = res.status();
+    if code == reqwest::StatusCode::CONFLICT {
+        // Degeneriert: unter zwei verschiedenen Schluesseln in der Range
+        // (z. B. ein einzelnes Riesenobjekt) — ein Split gewaehre ein leeres
+        // Kind und brächte nichts. Als Fehler gemeldet: der naechste Takt
+        // entscheidet neu, warn macht die Lage sichtbar.
+        return Err(format!(
+            "kein split-key fuer {gid:?}: unter zwei schluesseln in der range (409)"
+        ));
+    }
+    if !code.is_success() {
+        return Err(format!("split-key-route an {leader}: HTTP {code}"));
+    }
+    let body: serde_json::Value = res
+        .json()
+        .await
+        .map_err(|e| format!("split-key-antwort unlesbar: {e}"))?;
+    use base64::Engine as _;
+    let Some(b64) = body["split_key_b64"].as_str() else {
+        return Err("split-key-antwort ohne split_key_b64".into());
+    };
+    let split_key = base64::prelude::BASE64_STANDARD
+        .decode(b64)
+        .map_err(|e| format!("split_key_b64: {e}"))?;
+    SplitDriver::run(&meta, &role, gid, split_key, shard.replicas, shard.replicas)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Letzter erfolgreicher Poll-Tastbefund je Gruppe: Zeitstempel und

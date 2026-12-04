@@ -51,6 +51,14 @@ fn default_ui_dir() -> PathBuf {
     PathBuf::from("ui/dist")
 }
 
+/// Auto-Split-Groessenschwelle des Planners (Spec §6), falls `[raft]` sie
+/// nicht setzt: ein Shard mit `size_bytes` UBER diesem Wert ist
+/// Split-Kandidat.
+pub const DEFAULT_META_SPLIT_SIZE_BYTES: u64 = 64 * 1024 * 1024;
+/// Auto-Split-Schreibrate (Spec §6): `writes_1s` UBER diesem Wert loest den
+/// Split aus. Zaeahlt werden angewandte Put+Delete-Kommandos pro Sekunde.
+pub const DEFAULT_META_SPLIT_WRITES_PER_S: u64 = 500;
+
 /// Optionale `[raft]`-Sektion: Konsens-Ebene (Config-Gruppe + Meta-Shards).
 /// Fehlt die Sektion, läuft der Node mitgliedschaftlich-only (Plan-1-Verhalten).
 #[derive(Debug, Clone, Deserialize)]
@@ -66,6 +74,16 @@ pub struct RaftSection {
     /// niedrigste Node-ID (Spec §4).
     #[serde(default)]
     pub members: Vec<String>,
+    /// Auto-Split (Task 16, Spec §6): Schwellgroesse eines Shards in Bytes.
+    /// Default 64 MiB; Pflicht > 0 wenn gesetzt (0 wuerde den Planner in
+    /// Dauersplit jagen). Strenges `>` — der Defaultwert selbst traegt nicht.
+    #[serde(default)]
+    pub meta_split_size_bytes: Option<u64>,
+    /// Auto-Split (Task 16, Spec §6): Schreibrate-Schwelle in Writes/s pro
+    /// Shard. Default 500; Pflicht > 0 wenn gesetzt. Gleiche strenge
+    /// Groesser-Regel.
+    #[serde(default)]
+    pub meta_split_writes_per_s: Option<u64>,
 }
 
 impl RaftSection {
@@ -98,6 +116,35 @@ impl RaftSection {
             })
             .collect()
     }
+
+    /// Effektive Auto-Split-Groessenschwelle (Task 16): Feld oder Default.
+    pub fn split_size_bytes(&self) -> u64 {
+        self.meta_split_size_bytes
+            .unwrap_or(DEFAULT_META_SPLIT_SIZE_BYTES)
+    }
+
+    /// Effektive Auto-Split-Schreibrate (Task 16): Feld oder Default.
+    pub fn split_writes_per_s(&self) -> u64 {
+        self.meta_split_writes_per_s
+            .unwrap_or(DEFAULT_META_SPLIT_WRITES_PER_S)
+    }
+
+    /// Task 16-Validierung: beide Schwellen (falls gesetzt) strikt > 0.
+    /// Eine 0-Schwelle wuerde den Planner im Dauertrigger laufen lassen —
+    /// lieber frueh fail-fast wie beim Secret.
+    fn validate_split_thresholds(&self) -> Result<(), ConfigError> {
+        if self.meta_split_size_bytes == Some(0) {
+            return Err(ConfigError::Parse(
+                "[raft] meta_split_size_bytes muss > 0 sein".to_string(),
+            ));
+        }
+        if self.meta_split_writes_per_s == Some(0) {
+            return Err(ConfigError::Parse(
+                "[raft] meta_split_writes_per_s muss > 0 sein".to_string(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -129,6 +176,7 @@ impl NodeConfig {
         if let Some(raft) = &cfg.raft {
             // Frueh gegen spaete Runtime-Abstuerze: Secret-Form hier pruefen.
             raft.secret_bytes()?;
+            raft.validate_split_thresholds()?;
         }
         Ok(cfg)
     }
@@ -231,11 +279,41 @@ members = [
         let raft = cfg.raft.expect("[raft] vorhanden");
         assert_eq!(raft.secret_bytes().unwrap(), [7u8; 32]);
         assert_eq!(raft.store_dir, None);
+        // Task 16: Split-Schwellen fehlen -> Defaults (64 MiB / 500 Writes/s).
+        assert_eq!(raft.meta_split_size_bytes, None);
+        assert_eq!(raft.split_size_bytes(), 64 * 1024 * 1024);
+        assert_eq!(raft.split_writes_per_s(), 500);
         // 32-Hex-ID + ":" + Adresse; die ID bleibt als String stehen.
         let members = raft.parsed_members().unwrap();
         assert_eq!(members.len(), 1);
         assert_eq!(members[0].0, "a".repeat(32));
         assert_eq!(members[0].1.to_string(), "127.0.0.1:9001");
+    }
+
+    #[test]
+    fn raft_split_schwellen_lesen_und_validieren() {
+        let ok = WITH_RAFT.replace(
+            "secret = \"",
+            "meta_split_size_bytes = 1024\nmeta_split_writes_per_s = 7\nsecret = \"",
+        );
+        let cfg = NodeConfig::from_toml_str(&ok).expect("gueltige Schwellen");
+        let raft = cfg.raft.unwrap();
+        assert_eq!(
+            (raft.split_size_bytes(), raft.split_writes_per_s()),
+            (1024, 7)
+        );
+        // 0 ist kein sinnvoller Trigger (Dauersplit) -> Parse-Fehler.
+        let zero = WITH_RAFT.replace("secret = \"", "meta_split_size_bytes = 0\nsecret = \"");
+        assert!(matches!(
+            NodeConfig::from_toml_str(&zero),
+            Err(ConfigError::Parse(_))
+        ));
+        let zero_rate =
+            WITH_RAFT.replace("secret = \"", "meta_split_writes_per_s = 0\nsecret = \"");
+        assert!(matches!(
+            NodeConfig::from_toml_str(&zero_rate),
+            Err(ConfigError::Parse(_))
+        ));
     }
 
     #[test]

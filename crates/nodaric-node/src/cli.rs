@@ -58,6 +58,30 @@ pub enum Command {
         #[arg(long)]
         secret: String,
     },
+    /// Meta-Shard-Verwaltung (Task 16).
+    Meta {
+        #[command(subcommand)]
+        action: MetaAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MetaAction {
+    /// Median-Split-Key einer Shard-Gruppe abfragen (dieselbe G1-Route, die
+    /// der Auto-Split-Planner benutzt). `--addr` muss den GRUPPEN-Leader
+    /// treffen — ein Follower antwortet 503. Erfolg: JSON mit
+    /// `split_key_b64`; 409 = unter zwei verschiedenen Schluesseln in der
+    /// Range (ein Split waere ein leeres Kind).
+    SplitKey {
+        #[arg(long)]
+        addr: std::net::SocketAddr,
+        /// Shard-Gruppen-ID (u64).
+        #[arg(long)]
+        group: u64,
+        /// Raft-Secret (Hex, 64 Zeichen) — G1-Header der internen Route.
+        #[arg(long)]
+        secret: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -181,6 +205,33 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                 .into())
             }
         }
+        Command::Meta {
+            action:
+                MetaAction::SplitKey {
+                    addr,
+                    group,
+                    secret,
+                },
+        } => {
+            let key = nodaric_meta::meta_group_key(nodaric_meta::GroupId(group));
+            let res = reqwest::Client::new()
+                .get(format!("http://{addr}/raft/{key}/split-key"))
+                .header("x-nodar-raft", secret)
+                .send()
+                .await?;
+            let status = res.status();
+            let body: serde_json::Value = res.json().await.unwrap_or(serde_json::Value::Null);
+            if status.is_success() {
+                println!("{body}");
+                Ok(())
+            } else {
+                Err(format!(
+                    "split-key: HTTP {status} — {}",
+                    body["error"].as_str().unwrap_or("?")
+                )
+                .into())
+            }
+        }
         Command::Status { addr } => {
             let res = reqwest::get(format!("http://{addr}/v1/status"))
                 .await?
@@ -256,6 +307,47 @@ mod tests {
         assert_eq!(secret, "07".repeat(32));
         // Node-Ids parsebar in der Kanon-Form (32 Hex).
         assert!(old.parse::<nodaric_raftbase::NodeId>().is_ok());
+    }
+
+    #[test]
+    fn parses_meta_split_key_command() {
+        let cli = Cli::try_parse_from([
+            "nodaric",
+            "meta",
+            "split-key",
+            "--addr",
+            "127.0.0.1:9001",
+            "--group",
+            "4242",
+            "--secret",
+            &"07".repeat(32),
+        ])
+        .unwrap();
+        let Command::Meta {
+            action:
+                MetaAction::SplitKey {
+                    addr,
+                    group,
+                    secret,
+                },
+        } = cli.command
+        else {
+            panic!("falscher subcommand");
+        };
+        assert_eq!(addr.port(), 9001);
+        assert_eq!(group, 4242);
+        assert_eq!(secret, "07".repeat(32));
+        // Secret ist Pflicht: die Route steckt hinter G1, ohne Header 401.
+        assert!(Cli::try_parse_from([
+            "nodaric",
+            "meta",
+            "split-key",
+            "--addr",
+            "127.0.0.1:9001",
+            "--group",
+            "4242",
+        ])
+        .is_err());
     }
 
     #[test]

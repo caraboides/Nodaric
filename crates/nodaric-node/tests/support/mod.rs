@@ -145,6 +145,10 @@ pub fn raft_node_config(
         secret: SECRET.into(),
         store_dir: None,
         members: members.to_vec(),
+        // Task 16: Auto-Split-Defaults (64 MiB / 500/s); Tests ueberschreiben
+        // die Felder bei Bedarf direkt am zurueckgegebenen Config-Struct.
+        meta_split_size_bytes: None,
+        meta_split_writes_per_s: None,
     });
     // [raft]-Nodes brauchen ein Token: der Config-Join laeuft ueber den Leader
     // (Spec §4); ohne Seed ist der erste Node selbst moeglicher Leader.

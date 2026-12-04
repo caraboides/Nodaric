@@ -2321,3 +2321,214 @@ async fn second_prepare_after_commit_aborts_not_purges() {
         h.shutdown().await;
     }
 }
+
+// ---------------------------------------------------------------------------
+// Task 16 e2e: Auto-Split ueber die Planner-Schwelle (meta_split_size_bytes).
+// ---------------------------------------------------------------------------
+
+/// Drei [raft]-Nodes mit eigener Auto-Split-Groessenschwelle; uebrige
+/// Schwellen bleiben Default (500 Writes/s — hier nie erreicht).
+async fn boot_3_split(size: u64) -> (tempfile::TempDir, Vec<NodeHandle>) {
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = ClusterKey::generate();
+    let nodes = [
+        plan_node(dir.path(), "a1"),
+        plan_node(dir.path(), "a2"),
+        plan_node(dir.path(), "a3"),
+    ];
+    let members = members_of(&nodes);
+    let mut handles = Vec::new();
+    for n in nodes.iter() {
+        let mut cfg = raft_node_config(
+            n,
+            dir.path(),
+            &cluster,
+            &members,
+            handles.iter().map(|h: &NodeHandle| h.rpc_addr).collect(),
+        );
+        cfg.raft.as_mut().unwrap().meta_split_size_bytes = Some(size);
+        handles.push(start(cfg).await.unwrap());
+    }
+    wait_until(Duration::from_secs(30), || async {
+        for h in handles.iter() {
+            if config_version(h).await < 3 {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+    (dir, handles)
+}
+
+/// Minimal-PUT ohne etag/size/meta_json: der Zeilenwert ist exakt
+/// `{"etag":null,"size":null,"meta_json":null}` = 42 Bytes — damit ist die
+/// Gruppengroesse (key.len + value.len ueber alle Zeilen) im Test hart
+/// kontrollierbar. 36 Schluessel (7 B key) = 36 x 49 = 1764 B.
+async fn put_min(h: &NodeHandle, path: &str) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let res = put_raw(h, &json!({ "bucket": "b", "path": path }), false).await;
+        let status = res.status();
+        if status == 200 {
+            return res.json().await.unwrap();
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("put b/{path}: kein 200, letzter status {status}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Kernzusage Task 16: drei Nodes mit `meta_split_size_bytes = 1024`, ein
+/// Shard ueberschreitet die Schwelle — der Planner (Config-Leader, 10-s-Takt)
+/// holt den Median-Key beim Shard-Leader und fahret die BESTEHENDE
+/// Treiber-Pipeline; die Map zeigt genau zwei Kinder (Zeilen 18/18, je
+/// ~880 B < Schwelle — stabil, kein Nachsplit), Writes gehen weiter, sie
+/// landen beidseits des Medians beim richtigen Kind, und der Cursor-Walk
+/// ueber die Merge-Liste zeigt jeden Schluessel genau einmal.
+///
+/// Timing-Anker: der Test wartet auf einen FRISCHEN Stats-Tastbefund mit
+/// size 0 (direkt nach einem Planner-Takt) und schreibt erst dann die 36
+/// Schluessel — sie spaetestens in den naechsten 10 s durch sind, kann kein
+/// Split mitten im Schreibfenster mit Teilmenge starten (das wuerde die
+/// Median-Asserts verschieben und ein Kind ueber die Schwelle heben).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_split_schwelle() {
+    let (_dir, handles) = boot_3_split(1024).await;
+
+    // (1) Init-Shard vom Planner (T11-Pfad), ohne jeden manuellen Schritt.
+    wait_until(Duration::from_secs(30), || async {
+        for h in handles.iter() {
+            if status(h).await["shards"] != json!(1) {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+    let li = config_leader_idx(&handles).await;
+    let gid0 = group_id_for_range(b"");
+
+    // (2) Anker: frischer Stats-Takt mit size 0 (vor jedwedem Write).
+    wait_until(Duration::from_secs(45), || async {
+        status(&handles[li]).await["meta_stats"]
+            .as_array()
+            .is_some_and(|a| {
+                a.iter()
+                    .any(|e| e["group_id"] == json!(gid0.0) && e["size_bytes"] == json!(0))
+            })
+    })
+    .await;
+
+    // (3) 36 Schluessel x 49 B = 1764 B > 1024 (und < 2 x 1024: nach dem
+    // Median-Split liegen beide Kinder UNTER der Schwelle -> shards==2 ist
+    // der stabile Endstand, nicht ein Durchlaufposten).
+    for i in 0..36 {
+        put_min(&handles[0], &format!("k{i:04}")).await;
+    }
+
+    // (4) Der naechste Takt (10 s) sieht die Ueberschreitung, der Flug
+    // (Median-Query + prepare + commit) laeuft ~2-8 s. Budget 90 s: deckt
+    // auch einen verpatzten Erstflug mit Ein-Takt-Backoff ab.
+    wait_until(Duration::from_secs(90), || async {
+        status(&handles[li]).await["shards"] == json!(2)
+    })
+    .await;
+
+    // (5) Map-Form auf dem Config-Leader: links = Mutter-ID mit dem Median
+    // als Ende (Index 18 von 36 = k0018), rechts = neue ID aus der Grenze,
+    // beide epoch 2, Ranges lückenlos.
+    let map = handles[li].config_role().unwrap().local_shard_map().await;
+    assert_eq!(map.shards.len(), 2);
+    let left = &map.shards[&gid0];
+    let right_ids: Vec<_> = map.shards.keys().copied().filter(|k| *k != gid0).collect();
+    assert_eq!(right_ids.len(), 1);
+    let right = &map.shards[&right_ids[0]];
+    assert_eq!(
+        left.end,
+        b"b\x00k0018".to_vec(),
+        "split key = median der 36 schluessel (Index 18)"
+    );
+    assert_eq!(right.start, left.end);
+    assert!(left.start.is_empty() && right.end.is_empty());
+    assert_eq!(right.id, group_id_for_range(&left.end));
+    assert_eq!((left.epoch, right.epoch), (2, 2));
+
+    // (6) Writes laufen weiter und landen beidseits des Medians beim
+    // RICHTigen Kind: owns-Zeugnis an BEIDEN Kindern, all-applied-Ack
+    // direkt ueber die G1-Applied-Route je Kind bewiesen.
+    let vlo = put_min(&handles[0], "a0").await["version"]
+        .as_u64()
+        .unwrap();
+    let vhi = put_min(&handles[0], "zz").await["version"]
+        .as_u64()
+        .unwrap();
+    put_min(&handles[0], "fin").await;
+    let lkey = meta_group_key(gid0);
+    let rkey = meta_group_key(right.id);
+    assert!(
+        owns_in_range(&handles[li], &lkey, b"b\x00a0").await,
+        "links unter median"
+    );
+    assert!(
+        !owns_in_range(&handles[li], &rkey, b"b\x00a0").await,
+        "rechts sieht a0 nicht"
+    );
+    assert!(
+        owns_in_range(&handles[li], &rkey, b"b\x00zz").await,
+        "rechts ueber median"
+    );
+    assert!(
+        !owns_in_range(&handles[li], &lkey, b"b\x00zz").await,
+        "links sieht zz nicht"
+    );
+    for h in handles.iter() {
+        assert!(
+            applied_at(h, &lkey).await >= vlo,
+            "all-applied links ({}): {}",
+            h.rpc_addr,
+            vlo
+        );
+        assert!(
+            applied_at(h, &rkey).await >= vhi,
+            "all-applied rechts ({}): {}",
+            h.rpc_addr,
+            vhi
+        );
+        for p in ["a0", "zz"] {
+            let res = get_raw(h, "b", p).await;
+            assert_eq!(
+                res.status(),
+                200,
+                "get {p} an {}: geteilter keyspace",
+                h.rpc_addr
+            );
+        }
+    }
+
+    // (7) Cursor-Walk (max_keys 16, Merge ueber beide Kinder): alle 39
+    // Schluessel EXAKT einmal und sortiert — keine Duplikate an der Grenze,
+    // keine Verluste.
+    let seen: Vec<String> = list_all(&handles[0], "b", "", "", 16)
+        .await
+        .iter()
+        .map(entry_path)
+        .collect();
+    let mut expected: Vec<String> = (0..36).map(|i| format!("k{i:04}")).collect();
+    expected.extend(["a0".to_string(), "fin".to_string(), "zz".to_string()]);
+    expected.sort();
+    assert_eq!(
+        seen.len(),
+        expected.len(),
+        "keine duplikate/fehlstellen im walk"
+    );
+    assert_eq!(
+        seen, expected,
+        "vollstandiger sortierter keyspace ueber beide kinder"
+    );
+
+    for h in handles {
+        h.shutdown().await;
+    }
+}

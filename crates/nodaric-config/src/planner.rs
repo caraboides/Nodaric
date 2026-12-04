@@ -4,14 +4,21 @@
 //! Init-Shard ueber den ganzen Keyspace committet — Replikate sind die drei
 //! besten Metadaten-Nodes (Tie-Break: Node-ID aufsteigend).
 //!
+//! Task 16 ergaenzt die Auto-Split-Entscheidung [`Planner::plan_split`]: die
+//! Stats aus dem Poll (Task 12) treiben sie — `size_bytes` oder `writes_1s`
+//! einer Gruppe ueber der Schwelle (TOML `[raft]`, Defaults unten) bedeutet
+//! „splitte diese Gruppe". Die AUSFUEHRUNG (Median-Key beim Shard-Leader
+//! holen, `SplitDriver` fahren) liegt im Node-Runtime, weil der Treiber das
+//! Meta-Crate braucht — Config kann es nicht sehen (Zyklus). SINGLE-FLIGHT
+//! (Ledger T14 Regel B): der Planner fahrt nie zwei Prepare gleichzeitig;
+//! waehrend ein Flug laeuft, ueberspringt der Takt ALLE Split-Entscheidungen
+//! (`inflight`-Parameter). Ein Flug pro Takt hoch eins (log2-Verhalten: ein
+//! Kind ueber Schwelle splittet spaeter erneut).
+//!
 //! Keyspace-Darstellung folgt der T6-Konvention: die volle Range ist
 //! `{start: [], end: []}` (leeres `end` = +∞). Die Brief-Notation "0..FF"
 //! beschreibt dieselbe Range — 0x00 ist als Lower-Bound implizit (start leer)
 //! und ein "FF..Ende"-Sentinel existiert im Schema nicht.
-//!
-//! `ShardStats` sind fuer Task 12/13 vorbereitet (Split-Ausloeser
-//! `size_bytes > 64 MB` bzw. Writes/s); der Init-Plan nimmt und ignoriert sie
-//! bewusst — keine spekulative Split-Logik.
 
 use nodaric_raftbase::{group_id_for_range, GroupId};
 use serde::{Deserialize, Serialize};
@@ -27,6 +34,17 @@ pub struct ShardStats {
     pub writes_1s: u64,
 }
 
+/// Split-Schwellen (Spec §6): die verglichenen Einheiten sind die
+/// Stats-Felder — Bytes der Gruppe bzw. angewandte Writes pro Sekunde.
+/// Werte kommen aus `[raft] meta_split_size_bytes` /
+/// `meta_split_writes_per_s` (nodaric-core, Defaults dort dokumentiert:
+/// 64 MiB / 500); der Planner sieht nur diese Struktur.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplitThresholds {
+    pub size_bytes: u64,
+    pub writes_per_s: u64,
+}
+
 /// Replikate pro Shard (Global Constraint: 3).
 const REPLICAS: usize = 3;
 
@@ -39,7 +57,7 @@ impl Planner {
     /// der Runtime protokolliert Warnung und versucht es beim naechsten Takt
     /// erneut. Panic ist hier nie moeglich.
     pub async fn tick(config: &ConfigRole, stats: &[ShardStats]) -> Result<(), ConfigError> {
-        let _ = stats; // shortcut: Split-Ausloeser (Stats) leben ab Task 13.
+        let _ = stats; // Split-Ausloeser: hier uebergibt der Takt an plan_split (Runtime).
         if config.leader_id().await != Some(config.id()) {
             return Ok(());
         }
@@ -55,6 +73,39 @@ impl Planner {
             return Err(ConfigError::Write(resp.reason.unwrap_or_default()));
         }
         Ok(())
+    }
+
+    /// Reine Auto-Split-Entscheidung (Task 16, Unit-Test-Fundament): welche
+    /// Gruppe darf dieser Takt splitten — oder `None` (kein Beschluss). Regeln:
+    /// - `inflight` -> `None`: ein laufender Split blockiert ALLE
+    ///   Split-Entscheidungen (Single-Flight, Ledger T14 Regel B — nie zwei
+    ///   Prepare concurrently; Init-Plan ist davon unberuehrt, `tick` laeuft
+    ///   zuerst und no-oppt bei nicht-leerer Map ohnehin).
+    /// - Keine Stats fuer eine Gruppe (Leader unerreichbar) -> Gruppe
+    ///   ueberspringen: NIEMALS blind splitten.
+    /// - Trigger strikt `>` (Groesse oder Rate ueber Schwelle) — die
+    ///   Defaultgrenze selbst traegt nicht aus.
+    /// - Hochstens EIN Split pro Takt: die erste Gruppe in Map-Reihenfolge
+    ///   (Gruppen-ID aufsteigend), die ueberschreitet — kein Split-Sturm,
+    ///   Kinder werden spaeter erneut bewertet (log2, gewollt).
+    pub fn plan_split(
+        map: &ShardMap,
+        stats: &[ShardStats],
+        th: &SplitThresholds,
+        inflight: bool,
+    ) -> Option<GroupId> {
+        if inflight {
+            return None;
+        }
+        map.shards
+            .values()
+            .find(|shard| {
+                stats.iter().any(|s| {
+                    s.group == shard.id
+                        && (s.size_bytes > th.size_bytes || s.writes_1s > th.writes_per_s)
+                })
+            })
+            .map(|s| s.id)
     }
 
     /// Reine Init-Shard-Regel (Unit-Test-Fundament): leere Shard-Map und
@@ -232,5 +283,96 @@ mod tests {
         Planner::tick(&role, &stats).await.unwrap();
         assert_eq!(role.local_shard_map().await.shards.len(), 1);
         role.shutdown().await.unwrap();
+    }
+
+    // ---- Task 16: Auto-Split-Entscheidung (rein, ohne Rolle) ----
+
+    fn split_map(shards: &[(GroupId, &[u8], &[u8])]) -> ShardMap {
+        let mut map = ShardMap::default();
+        for (id, start, end) in shards {
+            map.shards.insert(
+                *id,
+                ShardWire {
+                    id: *id,
+                    start: start.to_vec(),
+                    end: end.to_vec(),
+                    replicas: [nid(1), nid(2), nid(3)],
+                    epoch: 1,
+                },
+            );
+        }
+        map
+    }
+
+    fn th(size: u64, rate: u64) -> SplitThresholds {
+        SplitThresholds {
+            size_bytes: size,
+            writes_per_s: rate,
+        }
+    }
+
+    fn stat(g: GroupId, size: u64, rate: u64) -> ShardStats {
+        ShardStats {
+            group: g,
+            size_bytes: size,
+            writes_1s: rate,
+        }
+    }
+
+    #[test]
+    fn plan_split_grenzen_und_single_flight() {
+        let a = GroupId(10);
+        let map = split_map(&[(a, b"", b"")]);
+        // Schwelle ueberschritten + Stats da -> Some(genau diese Gruppe).
+        assert_eq!(
+            Planner::plan_split(&map, &[stat(a, 1025, 0)], &th(1024, 500), false),
+            Some(a)
+        );
+        // Schreibrate loest ebenso aus.
+        assert_eq!(
+            Planner::plan_split(&map, &[stat(a, 10, 501)], &th(1024, 500), false),
+            Some(a)
+        );
+        // Strenges `>`: exakt an der Schwelle traegt nicht aus.
+        assert_eq!(
+            Planner::plan_split(&map, &[stat(a, 1024, 500)], &th(1024, 500), false),
+            None
+        );
+        // Stats fehlen (Leader unerreichbar) -> NIE splitten.
+        assert_eq!(Planner::plan_split(&map, &[], &th(1024, 500), false), None);
+        // Stats fuer eine ANDERE Gruppe zaehlen nicht fuer die Map-Gruppe.
+        assert_eq!(
+            Planner::plan_split(
+                &map,
+                &[stat(GroupId(99), 1 << 40, 1 << 40)],
+                &th(1024, 500),
+                false
+            ),
+            None
+        );
+        // Single-Flight: laufender Flug -> keine einzige Split-Entscheidung.
+        assert_eq!(
+            Planner::plan_split(&map, &[stat(a, 1 << 40, 1 << 40)], &th(1024, 500), true),
+            None
+        );
+    }
+
+    #[test]
+    fn plan_split_einer_pro_takt_in_map_reihenfolge() {
+        // Zwei Shards, einer uebergross -> nur der uebergrosse; beide
+        // uebergross -> die erste Map-Gruppe (GroupId aufsteigend): hochstens
+        // ein Split pro Takt (kein Sturm), der Rest faellt spaeter.
+        let map = split_map(&[(GroupId(20), b"m", b""), (GroupId(10), b"", b"m")]);
+        let stats = [stat(GroupId(10), 9, 9), stat(GroupId(20), 9999, 0)];
+        assert_eq!(
+            Planner::plan_split(&map, &stats, &th(1024, 500), false),
+            Some(GroupId(20)),
+            "die einzige ueberschrittene Gruppe gewinnt"
+        );
+        let stats = [stat(GroupId(10), 9999, 0), stat(GroupId(20), 9999, 0)];
+        assert_eq!(
+            Planner::plan_split(&map, &stats, &th(1024, 500), false),
+            Some(GroupId(10))
+        );
     }
 }

@@ -171,6 +171,13 @@ pub struct QuiesceGate {
 /// dauerhaft.
 pub const GATE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Scan-Grenze des Median-Key (Task 16): höchstens so viele Schluessel
+/// laeuft `MetaStateMachine::median_key` voll mit. 10k Schluessel x
+/// Meta-Zeilengroessen im KB-Bereich bleiben als Schluessel-Vektoren klein;
+/// darueber hinaus gilt die shortcut-Doku dort (log2-Wiederholung statt
+/// exaktem globalen Median).
+pub const MEDIAN_SCAN_BOUND: usize = 10_000;
+
 impl Default for QuiesceGate {
     fn default() -> Self {
         Self {
@@ -476,6 +483,60 @@ impl MetaStateMachine {
             .filter(|(key, _)| key.as_slice() >= split_key)
             .collect();
         encode_snapshot(&kept, trailer_applied, writes_total)
+    }
+
+    /// Median-Split-Key (Task 16, Spec §6): aufsteigender Scan NUR der
+    /// Schluessel dieser Gruppe innerhalb der Shard-Range `[start, end)`
+    /// (Werte werden nicht entkodiert), hoechstens `bound` Treffer; zurueck
+    /// der mittlere Schluessel. Damit sind BEIDE Kinder nicht-leer: links
+    /// liegen die ersten `bound`-Haelfte-Schluessel, rechts der Mittelwert
+    /// selbst und alles Groessere. Unter zwei verschiedenen Schluesseln in der
+    /// Range -> `None` (degeneriert: ein Kind waere leer — der Planner darf
+    /// nicht splitten). Range-Grenze schliesst Mutter-Residuen jenseits der
+    /// committeten Range aus (T14-Superset): ein Split-Key aus dem Residuum
+    /// waere ausserhalb `[start, end)` und von `compute_plan` verworfen.
+    ///
+    /// shortcut: Bei Shardgroesse ueber `MEDIAN_SCAN_BOUND` ist der Mittelwert
+    /// der ERSTEN N Schluessel nicht der globale Median — das linke Kind wird
+    /// klein, das rechter bleibt gross und splittet spaeter erneut (log2,
+    /// gewollt). Exakter Median waere ein Zaehlscan ueber alle Zeilen; fuer
+    /// Riesen-Shards auf redb-Statistiken oder Counter-Suche hochziehen.
+    pub fn median_key(
+        &self,
+        start: &[u8],
+        end: Option<&[u8]>,
+        bound: usize,
+    ) -> Result<Option<Vec<u8>>, io::Error> {
+        let rx = self.store.reader().map_err(io_err)?;
+        let Some(table) = read_table(&rx, SM_TABLE)? else {
+            return Ok(None);
+        };
+        let (gstart, gend) = group_bounds(self.group.0);
+        let high = match gend.as_deref() {
+            Some(e) => Bound::Excluded(e),
+            None => Bound::Unbounded,
+        };
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        let mut iter = table
+            .range::<&[u8]>((Bound::Included(gstart.as_slice()), high))
+            .map_err(io_err)?;
+        while let Some((k, _)) = iter.next().transpose().map_err(io_err)? {
+            let inner = &k.value()[8..];
+            if inner < start {
+                continue;
+            }
+            if end.is_some_and(|e| inner >= e) {
+                break; // sortiert: Range verlassen
+            }
+            keys.push(inner.to_vec());
+            if keys.len() >= bound {
+                break; // Bound am Scan, nicht danach
+            }
+        }
+        if keys.len() < 2 {
+            return Ok(None);
+        }
+        Ok(Some(keys[keys.len() / 2].clone()))
     }
 }
 
@@ -1477,5 +1538,78 @@ mod tests {
             "Cursor unterhalb des Praefix wird ignoriert (Praefixkopf gewinnt)"
         );
         assert!(a.list(b"", None, 0).unwrap().is_empty(), "limit 0 = leer");
+    }
+
+    /// Task 16: Median-Split-Key. Ungerade (5 keys -> Mitte = 3.) und gerade
+    /// (4 keys -> Index n/2 = 3.) Anzahl, beide Kinder nicht-leer; degeneriert
+    /// (0/1 Schluessel) -> None; Range-Grenze schliesst Residuen ausserhalb
+    /// `[start, end)` aus dem Median aus; Bound kappt den Scan (Mittelwert der
+    /// ERSTEN bound keys, shortcut-Doku).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn median_key_wahlt_mitte_und_verwirft_degeneriert() {
+        let dir = TempDir::new().unwrap();
+        let store = test_store(&dir);
+        let mut sm = MetaStateMachine::open(store.clone(), GroupId(60)).unwrap();
+        // Leere Gruppe: kein Split-Key moeglich.
+        assert_eq!(sm.median_key(b"", None, 10).unwrap(), None);
+        // Ein Schluessel: degeneriert (ein Kind waere leer).
+        apply_batch(&mut sm, 1, &[(1, put(b"k1", b"v"))]).await;
+        assert_eq!(sm.median_key(b"", None, 10).unwrap(), None);
+        // 5 keys (ungerade): Mitte = Index 2 -> "k3". Beide Seiten belegt.
+        apply_batch(
+            &mut sm,
+            1,
+            &[
+                (2, put(b"k2", b"v")),
+                (3, put(b"k3", b"v")),
+                (4, put(b"k4", b"v")),
+                (5, put(b"k5", b"v")),
+            ],
+        )
+        .await;
+        assert_eq!(
+            sm.median_key(b"", None, 10).unwrap().as_deref(),
+            Some(&b"k3"[..])
+        );
+        // 4 keys im Bereich (Range [k1, k5) lasst k5 weg -> n=4): Index 2 = "k3".
+        assert_eq!(
+            sm.median_key(b"", Some(b"k5"), 10).unwrap().as_deref(),
+            Some(&b"k3"[..]),
+            "gerade Zahl im gefilterten Bereich"
+        );
+        // Range-Grenze: Residuen >= end zaehlen nicht mit — [k4, ∞) sieht nur
+        // {k4, k5} -> Median "k5" (links k4, rechts k5: beide nicht-leer).
+        assert_eq!(
+            sm.median_key(b"k4", None, 10).unwrap().as_deref(),
+            Some(&b"k5"[..])
+        );
+        // Bound kappt den Scan: nur {k1, k2} gesehen -> Median "k2".
+        assert_eq!(
+            sm.median_key(b"", None, 2).unwrap().as_deref(),
+            Some(&b"k2"[..])
+        );
+        // Geloeschte Schluessel sind raus: alle fuenf loeschen bis auf zwei ->
+        // Median der verbleibenden {k1, k5} = "k5".
+        let mut sm2 = MetaStateMachine::open(store.clone(), GroupId(61)).unwrap();
+        apply_batch(
+            &mut sm2,
+            1,
+            &[
+                (1, put(b"a", b"v")),
+                (2, put(b"b", b"v")),
+                (3, put(b"c", b"v")),
+                (4, put(b"d", b"v")),
+                (5, del(b"b")),
+                (6, del(b"c")),
+            ],
+        )
+        .await;
+        assert_eq!(
+            sm2.median_key(b"", None, 10).unwrap().as_deref(),
+            Some(&b"d"[..])
+        );
+        // Nachbargruppe sieht die Zeilen nicht (Gruppen-Praefix-Isolation).
+        let nachbar = MetaStateMachine::open(store.clone(), GroupId(62)).unwrap();
+        assert_eq!(nachbar.median_key(b"", None, 10).unwrap(), None);
     }
 }

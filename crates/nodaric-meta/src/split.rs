@@ -935,8 +935,10 @@ async fn rollback(
 
 /// Fuehrende Adresse der Gruppe: Stats-Sweep ueber die Replika-Adressen,
 /// Muster aus T12 (`is_leader == true` am antwortenden Knoten). Auch fuer den
-/// Member-Replace-Treiber (Task 15) genutzt — daher crate-sichtbar.
-pub(crate) async fn find_leader(
+/// Member-Replace-Treiber (Task 15) und den Auto-Split-Planner (Task 16) —
+/// daher oeffentlich (der Node-Runtime loest damit den Mutter-Leader fuer
+/// die split-key-Abfrage auf).
+pub async fn find_leader(
     meta: &MetaService,
     gid: GroupId,
     addrs: &[String],

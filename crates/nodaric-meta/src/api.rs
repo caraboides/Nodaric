@@ -175,7 +175,8 @@ pub fn router(meta: Arc<MetaService>) -> Router {
 }
 
 /// Router-Fabrik fuer die G1-geschuetzten internen Routes auf der Gruppe:
-/// `/raft/{group}/list` (Task 10) plus die Split-Verben aus Task 13
+/// `/raft/{group}/list` (Task 10), `split-key` (Task 16, Median fuer den
+/// Auto-Split-Planner) plus die Split-Verben aus Task 13
 /// (`quiesce`, `snapshot`, `add-learner`, `remove-learner`, `split-start`,
 /// `split-drop`, `split-reset`, `owns`). Sie leben im Meta-Crate (nicht in raftbases generischem
 /// `raft_router`), weil nur hier der typisierte `MetaStateMachine`-Zugriff
@@ -193,6 +194,7 @@ pub fn leader_router(meta: Arc<MetaService>, config: Arc<ConfigRole>) -> Router 
         .route("/raft/{group_key}/list", get_method(leader_list_h))
         .route("/raft/{group_key}/quiesce", post(quiesce_h))
         .route("/raft/{group_key}/snapshot", get_method(snapshot_h))
+        .route("/raft/{group_key}/split-key", get_method(split_key_h))
         .route("/raft/{group_key}/add-learner", post(add_learner_h))
         .route("/raft/{group_key}/remove-learner", post(remove_learner_h))
         .route("/raft/{group_key}/change-voters", post(change_voters_h))
@@ -1039,6 +1041,78 @@ fn parse_meta_group_key(key: &str) -> Option<GroupId> {
     key.strip_prefix("meta-")
         .and_then(|n| n.parse::<u64>().ok())
         .map(GroupId)
+}
+
+/// GET `/raft/{group}/split-key` (Task 16): Median-Split-Key des Shards fuer
+/// den Planner und das Debug-CLI (`nodaric meta split-key`). G1 wie die
+/// ubrigen internen Gruppen-Routes; Fuehrungszeugnis wie `leader_list_h`
+/// (ein Nicht-Leader antwortet 503 — der Median soll aus der Leader-Sicht
+/// kommen, der kuerzeste Weg zu einem frischen Scan). Der Scan laeuft gegen
+/// die COMMITTETE Shard-Range des Watchers: Residuen frueherer Splits
+/// (Zeilen >= alter split_key in der Mutter) bleiben ausser Betracht.
+/// Antworten: 200 `{split_key_b64}`; 409 = degeneriert (unter zwei
+/// verschiedenen Schluesseln in der Range — ein Split waere ein Kind mit
+/// null Zeilen, und die Range nennt die Gruppe nicht mehr). 409 statt 400,
+/// weil die Anforderung wohlgeformt ist und der GRUPPEN-ZUSTAND den Split
+/// verbietet; der Planner behandelt beides als "kein Beschluss fuer diesen
+/// Takt".
+async fn split_key_h(
+    State(meta): State<Arc<MetaService>>,
+    headers: HeaderMap,
+    Path(group_key): Path<String>,
+) -> Response {
+    if g1_denied(&meta, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(gid) = parse_meta_group_key(&group_key) else {
+        return (
+            StatusCode::NOT_FOUND,
+            format!("unbekannte Raft-Gruppe: {group_key}"),
+        )
+            .into_response();
+    };
+    let Some(handle) = meta.handle(gid).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            format!("meta-gruppe {gid:?} nicht lokal repliziert"),
+        )
+            .into_response();
+    };
+    if let Err(e) = handle.raft.ensure_linearizable(relaxed_read_index()).await {
+        return err503(format!("linearisierbare leader-lesung fehlgeschlagen: {e}"));
+    }
+    let range = meta.shard(gid);
+    let (start, end) = match &range {
+        Some(shard) => (
+            shard.start.as_slice(),
+            if shard.end.is_empty() {
+                None
+            } else {
+                Some(shard.end.as_slice())
+            },
+        ),
+        // Gruppe ohne Map-Eintrag (Genesis vor Commit, manuelle CLI-Diagnose):
+        // volle Gruppe als Range — compute_plan prueft die echte Grenze.
+        None => (&[][..], None),
+    };
+    use base64::Engine as _;
+    match handle.sm.median_key(start, end, crate::sm::MEDIAN_SCAN_BOUND) {
+        Ok(Some(key)) => (
+            StatusCode::OK,
+            axum::Json(json!({ "split_key_b64": base64::prelude::BASE64_STANDARD.encode(&key) })),
+        )
+            .into_response(),
+        Ok(None) => (
+            StatusCode::CONFLICT,
+            axum::Json(json!({"error": "unter zwei verschiedene schluessel in der shard-range — ein split waere ein leeres kind"})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("state-machine: {e}"),
+        )
+            .into_response(),
+    }
 }
 
 /// ReadIndex mit relaxter applied-Barriere (Task 13): der Quorum-Rundflug
@@ -2646,5 +2720,125 @@ mod tests {
             !wait_all_applied(&client, "meta-1", &[], 1, Duration::from_millis(50)).await,
             "keine Beweiser -> kein Ack"
         );
+    }
+
+    /// Task 16: `GET /raft/{group}/split-key` am echten Knoten (leader_router
+    /// hinter G1). Beweist: 401 ohne Secret, 409 bei degenerierter Gruppe
+    /// (0/1 Schluessel), 200 mit Median bei ungerader UND gerader Anzahl
+    /// (n=5 -> Index 2 = "c"; n=6 -> Index 3 = "d") — Antwort base64.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn split_key_route_g1_median_und_degeneriert() {
+        use nodaric_config::{PeerWire, ShardMap};
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(nodaric_store::Store::open(&dir.path().join("meta.redb")).unwrap());
+        let me = nodaric_raftbase::NodeId([1u8; 16]);
+        let meta = Arc::new(MetaService::new(
+            me,
+            "127.0.0.1:0".parse().unwrap(),
+            store.clone(),
+            [9u8; 32],
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv = listener.local_addr().unwrap().to_string();
+        let mut map = ShardMap::default();
+        map.members.insert(
+            me.to_string(),
+            PeerWire {
+                node_id: me.to_string(),
+                public_key: "k".into(),
+                addr: srv.clone(),
+                metadata_weight: 5,
+                data_weight: 5,
+                generation: 1,
+            },
+        );
+        let shard = ShardWire {
+            id: GroupId(4242),
+            start: vec![],
+            end: vec![],
+            replicas: [me, me, me],
+            epoch: 1,
+        };
+        map.shards.insert(shard.id, shard.clone());
+        meta.sync_from(&map).await.unwrap();
+        let role = Arc::new(
+            nodaric_config::ConfigRole::start(
+                nodaric_raftbase::NodeId([9u8; 16]),
+                "127.0.0.1:0".parse().unwrap(),
+                BTreeMap::new(),
+                &dir.path().join("cfg"),
+                [9u8; 32],
+            )
+            .await
+            .unwrap(),
+        );
+        let router = leader_router(meta.clone(), role.clone());
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.ok();
+        });
+        let handle = meta.handle(GroupId(4242)).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while handle.raft.current_leader().await != Some(me) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(handle.raft.current_leader().await, Some(me));
+
+        let client = nodaric_raftbase::authenticated_client([9u8; 32]);
+        let url = format!("http://{srv}/raft/meta-4242/split-key");
+
+        // (1) G1: ohne Secret 401 — nie ein Handle-Kontakt.
+        let res = reqwest::Client::new().get(&url).send().await.unwrap();
+        assert_eq!(res.status(), 401, "G1-Pflicht");
+
+        // (2) Degeneriert: leere Gruppe -> 409 (kein Split-Key moeglich).
+        let res = client.get(&url).send().await.unwrap();
+        assert_eq!(res.status(), 409, "leere Gruppe: {url}");
+        // Ein Schluessel bleibt degeneriert (ein Kind waere leer).
+        handle
+            .raft
+            .client_write(MetaCmd::Put {
+                key: b"a".to_vec(),
+                value: b"v".to_vec(),
+            })
+            .await
+            .unwrap();
+        let res = client.get(&url).send().await.unwrap();
+        assert_eq!(res.status(), 409, "ein Schluessel: kein split");
+
+        // (3) Ungerade: a..e -> n=5, Index 2 = "c".
+        for k in [b"b", b"c", b"d", b"e"] {
+            handle
+                .raft
+                .client_write(MetaCmd::Put {
+                    key: k.to_vec(),
+                    value: b"v".to_vec(),
+                })
+                .await
+                .unwrap();
+        }
+        let body: serde_json::Value = client.get(&url).send().await.unwrap().json().await.unwrap();
+        use base64::Engine as _;
+        let got = base64::prelude::BASE64_STANDARD
+            .decode(body["split_key_b64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(got, b"c", "ungerader Median = mittlerer Schluessel");
+
+        // (4) Gerade: + f -> n=6, Index 3 = "d".
+        handle
+            .raft
+            .client_write(MetaCmd::Put {
+                key: b"f".to_vec(),
+                value: b"v".to_vec(),
+            })
+            .await
+            .unwrap();
+        let body: serde_json::Value = client.get(&url).send().await.unwrap().json().await.unwrap();
+        let got = base64::prelude::BASE64_STANDARD
+            .decode(body["split_key_b64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(got, b"d", "gerader Median = Index n/2");
+        meta.shutdown().await;
     }
 }
