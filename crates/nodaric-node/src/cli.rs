@@ -450,7 +450,7 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
 async fn meta_body(res: reqwest::Response) -> (reqwest::StatusCode, serde_json::Value) {
     let status = res.status();
     let text = res.text().await.unwrap_or_default();
-    let body = serde_json::from_str(&text).unwrap_or_else(|_| serde_json::Value::String(text));
+    let body = serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text));
     (status, body)
 }
 

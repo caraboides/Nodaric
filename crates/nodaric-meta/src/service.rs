@@ -78,7 +78,7 @@ pub struct GroupHandle {
     pub sm: MetaStateMachine,
 }
 
-/// Holds all meta-raft groups this node replicates and their HTTP registrations.
+/// Haelt alle Meta-Raft-Gruppen dieses Nodes samt ihrer HTTP-Registrierungen.
 pub struct MetaService {
     node: NodeId,
     self_addr: SocketAddr,
@@ -755,7 +755,8 @@ mod tests {
         let me = nid(1);
         let svc = MetaService::new(me, "127.0.0.1:9999".parse().unwrap(), store, [7u8; 32]);
 
-        // Fremde Replikate: Map known the shard, but starts no own group.
+        // Fremde Replikate: die Map kennt den Shard, aber ein Start einer
+        // eigenen Gruppe erfolgt nicht.
         let foreign = map_with(Some(shard([nid(8), nid(9), nid(10)])));
         svc.sync_from(&foreign).await.unwrap();
         assert_eq!(

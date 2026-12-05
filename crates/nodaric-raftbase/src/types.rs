@@ -6,7 +6,7 @@
 /// Lowercase-Hex. Ordnung/Hashing erfolgen über die Bytes.
 ///
 /// Identität bleibt immer der 16-Byte-Wert (design.md: keine u64-Ableitungen
-/// für Identität); `openraft_node_id` liefert höchstens eine Anzeige-Kennung.
+/// für Identität).
 /// Serde stabil als Hex-String, analog zu `nodaric-core::identity::NodeId`.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
@@ -106,16 +106,6 @@ pub fn group_id_for_range(start: &[u8]) -> GroupId {
     let mut bytes = [0u8; 8];
     bytes.copy_from_slice(&digest.as_bytes()[..8]);
     GroupId(u64::from_be_bytes(bytes))
-}
-
-/// u64-Kennung eines Nodes nur für Anzeige/Stats (Logs, Metriken).
-///
-/// Nicht für Identität oder Wire-Formate verwenden — dort zählt der
-/// 16-Byte-Wert (design.md: keine u64-Ableitungen für Identität).
-pub fn openraft_node_id(n: &NodeId) -> u64 {
-    let mut bytes = [0u8; 8];
-    bytes.copy_from_slice(&n.0[..8]);
-    u64::from_be_bytes(bytes)
 }
 
 #[cfg(test)]

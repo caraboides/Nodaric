@@ -47,7 +47,7 @@ async fn two_nodes_are_read_only_and_rejoin_restores_writes() {
     .await;
     assert_eq!(status(&a).await["writable"], true);
 
-    // c hart beenden: Tasks abbrechen, Ports schließen.
+    // c hart beenden: Tasks abbrechen, Ports schliessen.
     let c_addr = c.rpc_addr;
     c.shutdown().await;
 

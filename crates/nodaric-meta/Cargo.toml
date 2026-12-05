@@ -11,7 +11,7 @@ futures = "0.3"
 nodaric-config = { path = "../nodaric-config" }
 nodaric-raftbase = { path = "../nodaric-raftbase" }
 nodaric-store = { path = "../nodaric-store" }
-openraft = { version = "0.10", features = ["serde"] }
+openraft = { workspace = true }
 percent-encoding = "2"
 redb.workspace = true
 reqwest.workspace = true

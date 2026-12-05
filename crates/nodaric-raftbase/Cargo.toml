@@ -10,7 +10,7 @@ base64.workspace = true
 blake3.workspace = true
 nodaric-core = { path = "../nodaric-core" }
 nodaric-store = { path = "../nodaric-store" }
-openraft = { version = "0.10", features = ["serde"] }
+openraft = { workspace = true }
 redb.workspace = true
 reqwest.workspace = true
 serde.workspace = true

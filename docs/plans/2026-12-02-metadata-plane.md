@@ -19,7 +19,7 @@
 - Ein redb-Writer pro Datei; Apply-Pipelines laufen in einem Writer-Task mit Queue davor.
 - Raft-Routes unter `/raft/{group_id}/...` auf dem RPC-Listener; Meta-API unter `/v1/meta/...`.
 - E2E ohne Docker (Prozesse im Test bzw. echte Prozesse); Kommentare/Docs Deutsch, Bezeichner Englisch.
-- Fencing: Shard-Einträge tragen `epoch` (monoton); Gruppe antwortet 570 `not_shard_owner` bei Key außerhalb der eigenen Range oder falscher epoch-Version.
+- Fencing: Shard-Einträge tragen `epoch` (monoton); Gruppe antwortet 570 `not_shard_owner` bei Key ausserhalb der eigenen Range oder falscher epoch-Version.
 
 ## Review Focus
 
@@ -41,11 +41,11 @@
 - Produces: `Store { db: redb::Database }`; `Store::open(path: &Path) -> Result<Store, store::Error>`; `Store::writer(&self) -> Result<redb::WriteTransaction, Error>`; `Store::reader(&self) -> Result<redb::ReadTransaction, Error>`; Table-Definitionen als `redb::TableDefinition<u128, ...>`-Typalias `LOG_TABLE: TableDefinition<&[u8], &[u8]>` (Schlüssel = group(8B)+index(8B)), `SM_TABLE`, `META_TABLE(name: &str)` dynamisch via Präfix im Schlüssel.
 - Alle Raft-Tabellen präfixiert: `key = group_id(8) ++ inner`.
 
-- [ ] **Step 1:** Unit-Test `roundtrip_log_rows`: open(tempfile), 3 Zeilen schreiben (group 1), range-scan group 1 liefert 3, group 2 liefert 0.
-- [ ] **Step 2:** `cargo test -p nodaric-store` → FAIL.
-- [ ] **Step 3:** Implementieren; fsync über `tx.commit()`; kein WAL extra (redb).
-- [ ] **Step 4:** Test grün.
-- [ ] **Step 5:** Commit `feat(store): add redb access layer`.
+- [x] **Step 1:** Unit-Test `roundtrip_log_rows`: open(tempfile), 3 Zeilen schreiben (group 1), range-scan group 1 liefert 3, group 2 liefert 0.
+- [x] **Step 2:** `cargo test -p nodaric-store` → FAIL.
+- [x] **Step 3:** Implementieren; fsync über `tx.commit()`; kein WAL extra (redb).
+- [x] **Step 4:** Test grün.
+- [x] **Step 5:** Commit `feat(store): add redb access layer`.
 
 ---
 
@@ -59,8 +59,8 @@
 - Produces: `NodeId(pub [u8;16])` mit `Ord/Hash/Display(hex)/FromStr/Serde`; `NodeInfo { addr: String }` (serde, Clone); `GroupId(pub u64)` = u64 BE aus BLAKE3(range-start-Bytes)[..8]; `fn group_id_for_range(start: &[u8]) -> GroupId`; `fn openraft_node_id(n: &NodeId) -> u64` nur für Anzeige/Stats (dokumentiert, nicht für Identität).
 - `C::NodeId = NodeId`, `C::Node = NodeInfo` als Konventions-Kommentar.
 
-- [ ] **Step 1:** Test `node_id_roundtrip_hex`, `group_id_is_stable_and_range_order` (start A<B ⇒ group_ids unterschiedlich; Determinismus).
-- [ ] **Step 2–5:** RED → implementieren → GREEN → Commit `feat(raftbase): add node and group identity types`.
+- [x] **Step 1:** Test `node_id_roundtrip_hex`, `group_id_is_stable_and_range_order` (start A<B ⇒ group_ids unterschiedlich; Determinismus).
+- [x] **Step 2–5:** RED → implementieren → GREEN → Commit `feat(raftbase): add node and group identity types`.
 
 ---
 
@@ -74,11 +74,11 @@
 - Produces: `LogStore<C: RaftTypeConfig<NodeId = NodeId, Node = NodeInfo>> { store: Arc<Store> }` implementiert `RaftLogStorage<C>` + `RaftLogReader<C>`; `type LogReader = LogStore<C>`; Serialisierung: Entry per `serde_json` (Feature `serde` von openraft aktiv).
 - Tabellen: `LOG(group, index)`, `STATE(group) -> {last_purged, committed, vote}`.
 
-- [ ] **Step 1:** Test `suite_passes`: `openraft::testing::log::Suite::test_all(StoreBuilder)` mit temporärer redb (Suite-Test aus der Doku).
-- [ ] **Step 2:** RED (noch kein Store).
-- [ ] **Step 3:** Implementieren; alle Mutationen in EINEM `writer()` pro Aufruf; `append` ruft `callback.io_completed(Ok(()))` erst nach `tx.commit()` (fsync-priorität: flush-before-reply wie Doku verlangt).
-- [ ] **Step 4:** Suite grün.
-- [ ] **Step 5:** Commit `feat(raftbase): persistent raft log store on redb`.
+- [x] **Step 1:** Test `suite_passes`: `openraft::testing::log::Suite::test_all(StoreBuilder)` mit temporärer redb (Suite-Test aus der Doku).
+- [x] **Step 2:** RED (noch kein Store).
+- [x] **Step 3:** Implementieren; alle Mutationen in EINEM `writer()` pro Aufruf; `append` ruft `callback.io_completed(Ok(()))` erst nach `tx.commit()` (fsync-priorität: flush-before-reply wie Doku verlangt).
+- [x] **Step 4:** Suite grün.
+- [x] **Step 5:** Commit `feat(raftbase): persistent raft log store on redb`.
 
 ---
 
@@ -92,11 +92,11 @@
 - `pub fn raft_router(...) -> axum::Router` — mountet die Routes für eine (Gruppe→Raft)-Map: `RaftHttpState { groups: Arc<RwLock<BTreeMap<String, Arc<RaftHandle>>>> }` mit `trait RaftHandle` (vote/append/pre_vote/install/transfer als dyn-fähige Async-Trait, von `openraft::Raft` implementiert via Wrapper `RaftInstance<C, SM>`).
 - Fehler: nicht erreichbarer Host → `RPCError::Unreachable`; 4xx/5xx remote → `Unreachable` (Doku 0.10).
 
-- [ ] **Step 1:** In-Process-Integrationstest `two_rafts_over_loopback_tcp`: zwei echte axum-Listener auf :0, eine 2er… NEIN: 3-node test kommt in Task 5. Hier: `handler_decodes_vote_roundtrip` (HTTP-Request gegen Router mit Mock-Raft, Response-JSON gleich Deserialisierung des echten Raft-Typs).
-- [ ] **Step 2:** RED.
-- [ ] **Step 3:** Implementieren; `RPCOption.timeouts` → reqwest `timeout`.
-- [ ] **Step 4:** GREEN.
-- [ ] **Step 5:** Commit `feat(raftbase): http transport for openraft v2`.
+- [x] **Step 1:** In-Process-Integrationstest `two_rafts_over_loopback_tcp`: zwei echte axum-Listener auf :0, eine 2er… NEIN: 3-node test kommt in Task 5. Hier: `handler_decodes_vote_roundtrip` (HTTP-Request gegen Router mit Mock-Raft, Response-JSON gleich Deserialisierung des echten Raft-Typs).
+- [x] **Step 2:** RED.
+- [x] **Step 3:** Implementieren; `RPCOption.timeouts` → reqwest `timeout`.
+- [x] **Step 4:** GREEN.
+- [x] **Step 5:** Commit `feat(raftbase): http transport for openraft v2`.
 
 ---
 
@@ -111,11 +111,11 @@
 - `ConfigRole::join(entry)`, `ConfigRole::shard_map()` wie bisher (über Leader-Redirect: kein Leader hier → Fehler `ConfigError::ForwardToLeader(leader_id)`).
 - Config SM: bleibt JSON-State, jetzt mit `LogStore`-Persistenz; `Raft<CfgTypeConfig, ...>` nutzt `C::NodeId = raftbase::NodeId`.
 
-- [ ] **Step 1:** Test `three_roles_form_group_and_survive_restart`: drei Rollen in einem Tokio-Runtime mit je eigener Store-Datei + HTTP-Router, join→map sichtbar; Rolle 3 killen (Drop+Router aus), Neustart mit derselben Datei, map weiterhin sichtbar.
-- [ ] **Step 2:** RED.
-- [ ] **Step 3:** Umstellen; Bootstrap-Regel; Redirect-Fehler durchreichen.
-- [ ] **Step 4:** GREEN (max. 30 s).
-- [ ] **Step 5:** Commit `refactor(config): persistent multi-process config group`.
+- [x] **Step 1:** Test `three_roles_form_group_and_survive_restart`: drei Rollen in einem Tokio-Runtime mit je eigener Store-Datei + HTTP-Router, join→map sichtbar; Rolle 3 killen (Drop+Router aus), Neustart mit derselben Datei, map weiterhin sichtbar.
+- [x] **Step 2:** RED.
+- [x] **Step 3:** Umstellen; Bootstrap-Regel; Redirect-Fehler durchreichen.
+- [x] **Step 4:** GREEN (max. 30 s).
+- [x] **Step 5:** Commit `refactor(config): persistent multi-process config group`.
 
 ---
 
@@ -128,8 +128,8 @@
 - Produces: `ShardWire { id: GroupId, start: Vec<u8>, end: Vec<u8>, replicas: [NodeId; 3], epoch: u64 }`; `ConfigCmd::{AddShard{shard}, SplitShard{ old: GroupId, left: ShardWire, right: ShardWire }, DropShard{ id }, AddBucket{name, owner}, RemoveBucket{name}, Leave{node_id} }`; `ShardMap { members, shards: BTreeMap<GroupId, ShardWire>, buckets: BTreeMap<String, BucketInfo> }`; SM-Apply-Regeln: Split ersetzt old-Eintrag durch left(rechte Range entfernt)+right, epoch von old + 1; `BucketInfo { created_at: u64, owner: String }`.
 - Lookup-Helfer: `ShardMap::shard_for(key: &[u8]) -> Option<&ShardWire>` (BTreeMap range_by_suffix).
 
-- [ ] **Step 1:** Unit-Tests: `add_shard_visible_after_commit`, `split_replaces_entry_and_bumps_epoch`, `bucket_add_remove`, `shard_for_picks_correct_range` (Grenzen halboffen [start,end)).
-- [ ] **Step 2–5:** RED → impl (Apply-Aste) → GREEN → Commit `feat(config): shard map and bucket register`.
+- [x] **Step 1:** Unit-Tests: `add_shard_visible_after_commit`, `split_replaces_entry_and_bumps_epoch`, `bucket_add_remove`, `shard_for_picks_correct_range` (Grenzen halboffen [start,end)).
+- [x] **Step 2–5:** RED → impl (Apply-Aste) → GREEN → Commit `feat(config): shard map and bucket register`.
 
 ---
 
@@ -142,11 +142,11 @@
 - Produces: `MetaCmd::{ Put { key: Vec<u8>, value: Vec<u8> }, Delete { key: Vec<u8> } }`; `MetaResp { version: u64 }`; `MetaStateMachine { store: Arc<Store>, group: GroupId }` implementiert `RaftStateMachine` + `RaftSnapshotBuilder`: SM in `SM_TABLE(group, key) -> (version, value)`; applied-pointer in STATE; Snapshot = Sequenz (key,value,version)-Paare + trailer `last_applied`, als Cursor/Vec für v1, Streaming-Builder via Iterator.
 - `MetaTypeConfig` via `declare_raft_types!` mit `NodeId/NodeInfo` aus raftbase.
 
-- [ ] **Step 1:** Tests: `apply_put_delete_order`, `build_then_install_snapshot_matches_state`, `restart_replays_committed_entries` (LogStore+SM auf einer Store-Datei; zweites SM-Objekt liest).
-- [ ] **Step 2:** RED.
-- [ ] **Step 3:** Implementieren (Snapshot-Transfer nutzt Task-4-Staging).
-- [ ] **Step 4:** GREEN.
-- [ ] **Step 5:** Commit `feat(meta): raft state machine over redb`.
+- [x] **Step 1:** Tests: `apply_put_delete_order`, `build_then_install_snapshot_matches_state`, `restart_replays_committed_entries` (LogStore+SM auf einer Store-Datei; zweites SM-Objekt liest).
+- [x] **Step 2:** RED.
+- [x] **Step 3:** Implementieren (Snapshot-Transfer nutzt Task-4-Staging).
+- [x] **Step 4:** GREEN.
+- [x] **Step 5:** Commit `feat(meta): raft state machine over redb`.
 
 ---
 
@@ -161,11 +161,11 @@
 - Node-Runtime: besitzt `ConfigRole` (Task 5) + `MetaService`; Status meldet `shard_map_version`.
 - Config-Bootstrap im Runtime: nach Gossip-Join wird der eigene Eintrag zusätzlich über `ConfigRole::join` committet; die ersten drei Mitglieder bootstrappen automatisch (Regel aus Task 5).
 
-- [ ] **Step 1:** e2e `dev_three_nodes_register_config_group`: Prozesse via Prozess-Helfer (support/mod.rs erweitern) → nach Join enthält Config-SM alle drei Mitglieder; kill+restart: Eintrag hält (AC5-Grundlage).
-- [ ] **Step 2:** RED.
-- [ ] **Step 3:** Implementieren; Watcher pollt Config-Map alle 2 s (Ruling: kein Push in Plan 2).
-- [ ] **Step 4:** GREEN.
-- [ ] **Step 5:** Commit `feat(node): wire config group and meta service into runtime`.
+- [x] **Step 1:** e2e `dev_three_nodes_register_config_group`: Prozesse via Prozess-Helfer (support/mod.rs erweitern) → nach Join enthält Config-SM alle drei Mitglieder; kill+restart: Eintrag hält (AC5-Grundlage).
+- [x] **Step 2:** RED.
+- [x] **Step 3:** Implementieren; Watcher pollt Config-Map alle 2 s (Ruling: kein Push in Plan 2).
+- [x] **Step 4:** GREEN.
+- [x] **Step 5:** Commit `feat(node): wire config group and meta service into runtime`.
 
 ---
 
@@ -180,11 +180,11 @@
 - `MetaKey::encode(bucket, path) -> Vec<u8>` = `bucket ++ [0] ++ path` (Bucket ohne NUL).
 - Ablauf: Route→GroupId→Raft; kein lokaler Leader → `ensure_linearizable` am lokalen, bei `ForwardToLeader` einmal HTTP-Forward zur Leader-Addresse (max 2 Hops, sonst 503); Ack: `client_write` → `wait().applied_index_at_least(target, ALL replicas)` via expliziten Apply-Report (Route `/raft/meta/{group}/applied?node=` liefert lokale applied-index) → 2 s Timeout → 503 (Review-Focus #1: PUT gleicher Key/Wert ist danach idempotent).
 
-- [ ] **Step 1:** e2e `put_then_get_on_all_three_nodes` (Prozess-Suite): put an node1, get an node2==wert, node3==wert nach applied-Ack.
-- [ ] **Step 2:** RED.
-- [ ] **Step 3:** Implementieren.
-- [ ] **Step 4:** GREEN.
-- [ ] **Step 5:** Commit `feat(meta): linearizable put/get/delete with all-applied ack`.
+- [x] **Step 1:** e2e `put_then_get_on_all_three_nodes` (Prozess-Suite): put an node1, get an node2==wert, node3==wert nach applied-Ack.
+- [x] **Step 2:** RED.
+- [x] **Step 3:** Implementieren.
+- [x] **Step 4:** GREEN.
+- [x] **Step 5:** Commit `feat(meta): linearizable put/get/delete with all-applied ack`.
 
 ---
 
@@ -196,8 +196,8 @@
 **Interfaces:**
 - Produces: SM-Methode `list(prefix, start_after, limit)` liest aus redb `SM_TABLE(group)` range; API `GET /v1/meta/list?prefix=&start_after=&delimiter=&max_keys=` → `ListResponse { entries: Vec<Entry>, truncated: bool, next_start_after: Option<String> }`; Merge über Shards im Node-Handler (K-way-Merge der Shard-Ergebnisse, sortiert; pro Shard Snapshot-Read am Leader via `/raft/meta/{group}/list` Route); delimiter='/' → common prefixes (like S3).
 
-- [ ] **Step 1:** Unit `list_prefix_and_delimiter` (SM-Ebene), e2e `list_spans_shard_boundary_after_split` (Split aus Task 14) — bis dahin ein-Shard-Variante `list_order_and_cursor`.
-- [ ] **Step 2–5:** RED → impl → GREEN → Commit `feat(meta): prefix list with cursor and delimiter`.
+- [x] **Step 1:** Unit `list_prefix_and_delimiter` (SM-Ebene), e2e `list_spans_shard_boundary_after_split` (Split aus Task 14) — bis dahin ein-Shard-Variante `list_order_and_cursor`.
+- [x] **Step 2–5:** RED → impl → GREEN → Commit `feat(meta): prefix list with cursor and delimiter`.
 
 ---
 
@@ -209,8 +209,8 @@
 **Interfaces:**
 - Produces: `Planner::tick(config: &ConfigRole, stats: &[ShardStats])` (auf dem Config-Leader, alle 10 s): keine shards && ≥3 Nodes mit metadata-Weight>0 → `AddShard { 0..FF, beste 3 Nodes }`; `ShardStats { group, size_bytes, writes_1s }`.
 
-- [ ] **Step 1:** e2e: dev-cluster 3 Nodes → `GET /v1/status` zeigt `shards: 1`; danach meta put/get fliegt ohne manuellen Schritt.
-- [ ] **Step 2–5:** RED → impl → GREEN → Commit `feat(config): auto-initial shard creation`.
+- [x] **Step 1:** e2e: dev-cluster 3 Nodes → `GET /v1/status` zeigt `shards: 1`; danach meta put/get fliegt ohne manuellen Schritt.
+- [x] **Step 2–5:** RED → impl → GREEN → Commit `feat(config): auto-initial shard creation`.
 
 ---
 
@@ -219,8 +219,8 @@
 **Files:**
 - Modify: `crates/nodaric-meta/src/service.rs`, config status route
 
-- [ ] **Step 1:** Test `stats_flow_to_config_status`: nach 100 puts meldet Status `writes_1s > 0` und `size_bytes > 0` für die Gruppe.
-- [ ] **Step 2–5:** RED → impl (Counter im SM, config pollt `/v1/meta/stats` je bekanntem Leader, Report als Query-Parameter an planner tick) → GREEN → Commit `feat(meta): shard statistics for planner`.
+- [x] **Step 1:** Test `stats_flow_to_config_status`: nach 100 puts meldet Status `writes_1s > 0` und `size_bytes > 0` für die Gruppe.
+- [x] **Step 2–5:** RED → impl (Counter im SM, config pollt `/v1/meta/stats` je bekanntem Leader, Report als Query-Parameter an planner tick) → GREEN → Commit `feat(meta): shard statistics for planner`.
 
 ---
 
@@ -233,8 +233,8 @@
 - Produces: `SplitDriver::start(old: GroupId, split_key: Vec<u8>, replicas_l: [NodeId;3], replicas_r: [NodeId;3]) -> Result<SplitPlan, SplitError>` (läuft auf Config-Leader): rechte Gruppe als Learner anlegen, Snapshot-Sog (bestehender install-Mechanismus), dann `wait_applied(mother >= watermark)`; Mutter-`quiesce(): PauseApply` (SM-Gate-Flag, Writes hängen ≤ 500 ms, Reads weiter), Timeout → `Abort` (un-quiesce, Learner verwerfen).
 - `SplitPlan { left: ShardWire, right: ShardWire }` (IDs: left=old mit end=split_key, right=neu).
 
-- [ ] **Step 1:** e2e `split_prepare_and_abort`: Split mit simuliertem Feed-Fehler → Mutter schreibt nach Abort weiter, Map unverändert.
-- [ ] **Step 2–5:** RED → impl → GREEN → Commit `feat(meta): split preparation with quiesce`.
+- [x] **Step 1:** e2e `split_prepare_and_abort`: Split mit simuliertem Feed-Fehler → Mutter schreibt nach Abort weiter, Map unverändert.
+- [x] **Step 2–5:** RED → impl → GREEN → Commit `feat(meta): split preparation with quiesce`.
 
 ---
 
@@ -246,8 +246,8 @@
 **Interfaces:**
 - Produces: Nach `SplitShard`-Commit: Mapperneuerung bei allen Nodes (Watcher-Interval); `check_ownership(key, epoch) -> Result<GroupId, Redirect>` in Route-Logik; 570-Body `{ "shard": GroupId, "epoch": u64 }`; Clients refetchen Map und wiederholen den Request genau einmal (dann 570 → Fehler 503).
 
-- [ ] **Step 1:** e2e `split_routes_writes_correctly`: put vor Split; Split erzwingen (CLI-Hook Task 16); put links+rechts nach Split; get am veralteten Client → einmal Retry landet richtig; Werte konsistent.
-- [ ] **Step 2–5:** RED → impl → GREEN → Commit `feat(meta): split commit and fencing`.
+- [x] **Step 1:** e2e `split_routes_writes_correctly`: put vor Split; Split erzwingen (CLI-Hook Task 16); put links+rechts nach Split; get am veralteten Client → einmal Retry landet richtig; Werte konsistent.
+- [x] **Step 2–5:** RED → impl → GREEN → Commit `feat(meta): split commit and fencing`.
 
 ---
 
@@ -256,8 +256,8 @@
 **Files:**
 - Modify: `crates/nodaric-config/src/planner.rs`, `src/group_gc.rs` (neu), `nodaric-node/src/cli.rs`
 
-- [ ] **Step 1:** Tests: `orphan_group_gc_after_ttl` (rechte Gruppe ohne Map-Eintrag > 60 s → Gruppen-Shutdown + Log-Compaction); `cli replace-member` tauscht defektes Replikat (change_membership) und writes bleiben all-applied.
-- [ ] **Step 2–5:** RED → impl → GREEN → Commit `feat(config): orphan gc and member replace cli`.
+- [x] **Step 1:** Tests: `orphan_group_gc_after_ttl` (rechte Gruppe ohne Map-Eintrag > 60 s → Gruppen-Shutdown + Log-Compaction); `cli replace-member` tauscht defektes Replikat (change_membership) und writes bleiben all-applied.
+- [x] **Step 2–5:** RED → impl → GREEN → Commit `feat(config): orphan gc and member replace cli`.
 
 ---
 
@@ -266,8 +266,8 @@
 **Files:**
 - Modify: `crates/nodaric-config/src/planner.rs`, node config (TOML-Felder `meta_split_size_bytes`, `meta_split_writes_per_s`, Default 64 MB / 500)
 
-- [ ] **Step 1:** e2e: Schwelle auf 1 KB, 200 KB schreiben → `shards: 2`, writes laufen, keys korrekt verteilt.
-- [ ] **Step 2–5:** RED → impl (split_key = Median-Query `meta split-key <group>`) → GREEN → Commit `feat(config): automatic split planner`.
+- [x] **Step 1:** e2e: Schwelle auf 1 KB, 200 KB schreiben → `shards: 2`, writes laufen, keys korrekt verteilt.
+- [x] **Step 2–5:** RED → impl (split_key = Median-Query `meta split-key <group>`) → GREEN → Commit `feat(config): automatic split planner`.
 
 ---
 
@@ -276,8 +276,8 @@
 **Files:**
 - Modify: `nodaric-node/src/cli.rs`, `scripts/dev-cluster.sh`
 
-- [ ] **Step 1:** Script-Ausgabe enthält Zeile `Meta-API: http://127.0.0.1:9101/v1/meta/list?prefix=`; CLI `nodaric meta put|get|list --addr --bucket --path [--data-file]` (Put liest Bytes, schreibt Test-Metadaten), Roundtrip im bash-Test `scripts/tests/cli_meta_roundtrip.sh` (3 Nodes, put, list, delete).
-- [ ] **Step 2–5:** RED → impl → GREEN → Commit `feat(cli): meta commands and dev cluster output`.
+- [x] **Step 1:** Script-Ausgabe enthält Zeile `Meta-API: http://127.0.0.1:9101/v1/meta/list?prefix=`; CLI `nodaric meta put|get|list --addr --bucket --path [--data-file]` (Put liest Bytes, schreibt Test-Metadaten), Roundtrip im bash-Test `scripts/tests/cli_meta_roundtrip.sh` (3 Nodes, put, list, delete).
+- [x] **Step 2–5:** RED → impl → GREEN → Commit `feat(cli): meta commands and dev cluster output`.
 
 ---
 
@@ -288,12 +288,12 @@
 
 **Interfaces/Tests (alle auf echten Prozessen):**
 - `kill_9_during_writes_recovers_no_loss`: 500 puts, dabei random node SIGKILL → alle committeten values sichtbar (Manifest der puts), 503-Fenster toleriert.
-- `kill_during_split`: Split anstoßen, Mutter-Node killen → Map unverändert oder vollständig gesplittet, kein Mittelding.
+- `kill_during_split`: Split anstossen, Mutter-Node killen → Map unverändert oder vollständig gesplittet, kein Mittelding.
 - `leader_transfer_stability`: 100 puts über 60 s mit zufälligem `transfer_leader` → keine Doppelversion, linear ordering pro key.
 - **Runbook-Aufgabe (T15-Handoff):** `docs/runbook-dev-cluster.md` muss den Replace-Crash-Punkt (i) nennen — `change_membership` committet, `UpdateShardReplicas` verloren → alle Writes 503; **Recovery = `nodaric replace` erneut ausführen** (idempotent, siehe `nodaric-meta/src/replace.rs` Crash-Fenster (i)).
 
-- [ ] **Step 1:** Tests schreiben, fehlende Robustheit soll failen.
-- [ ] **Step 2–5:** RED → Fixes/Anpassungen → GREEN → Runbook + Commit `test(meta): crash matrix and runbook`.
+- [x] **Step 1:** Tests schreiben, fehlende Robustheit soll failen.
+- [x] **Step 2–5:** RED → Fixes/Anpassungen → GREEN → Runbook + Commit `test(meta): crash matrix and runbook`.
 
 ---
 

@@ -21,7 +21,9 @@
 //!    schliesst den Selbst-Ausschluss ein, kein Privileg.
 //! 4. Write-Ack: 200 erst, wenn ALLE Replikate `applied >= Schreib-Index`
 //!    melden (Route `/raft/{group}/applied` aus raftbase, G1-headertragend);
-//!    2 s Gesamtfrist, danach 503 mit Idempotenz-Hinweis — der Eintrag kann
+//!    Frist pro Phase je 2 s — client_write (Commit-Abwarten) und
+//!    Applied-Poll — zusammen schlechtestenfalls ≈ 4 s; danach 503 mit
+//!    Idempotenz-Hinweis — der Eintrag kann
 //!    bereits committet sein, ein Retry mit gleichem Key/Wert ist sicher.
 //!    Vertrag dazu: `version` ist der Raft-Log-Index und aendert sich bei
 //!    jedem identischen Retry — Objekt-Identitaet prueft der Client ueber
@@ -210,7 +212,7 @@ pub fn leader_router(meta: Arc<MetaService>, config: Arc<ConfigRole>) -> Router 
         )
 }
 
-/// State der kartenmaßgeblichen Verwaltungs-Routes (split-drop, split-reset,
+/// State der kartenmassgeblichen Verwaltungs-Routes (split-drop, split-reset,
 /// owns): neben dem Gruppen-Handle (MetaService) die lokale Config-Rolle. Der
 /// Map-Guard liest die COMMITTETE Config-State-Machine (Apply-Lag
 /// Millisekunden), NICHT die <= 2 s alte Watcher-Kopie des MetaService —
@@ -260,16 +262,6 @@ struct PutReq {
     meta_json: Option<serde_json::Value>,
 }
 
-/// shortcut: GET/DELETE lesen bucket/path noch ueber axums verlustbehaftetes
-/// Query-Decoding (defekte UTF-8-Bytes -> U+FFFD statt 400; PUT ist ueber den
-/// JSON-Body streng) — strenge Roheit wie in `list_h` etabliert, T10-Review-
-/// Auslage; Wandern auf `strict_query_string` in einer spaeteren Runde.
-#[derive(Debug, Deserialize)]
-struct KeyQuery {
-    bucket: String,
-    path: String,
-}
-
 /// Der in der SM abgelegte Datensatz (JSON-Bytes unter dem MetaKey).
 #[derive(Debug, Serialize, Deserialize)]
 struct MetaRecord {
@@ -315,13 +307,12 @@ async fn put_h(State(api): State<MetaApi>, headers: HeaderMap, uri: Uri, body: B
     .await
 }
 
-async fn get_h(
-    State(api): State<MetaApi>,
-    headers: HeaderMap,
-    uri: Uri,
-    Query(q): Query<KeyQuery>,
-) -> Response {
-    let Some(key) = MetaKey::encode(&q.bucket, &q.path) else {
+async fn get_h(State(api): State<MetaApi>, headers: HeaderMap, uri: Uri) -> Response {
+    let (bucket, path) = match strict_key_params(uri.query()) {
+        Ok(v) => v,
+        Err(e) => return err400(e),
+    };
+    let Some(key) = MetaKey::encode(&bucket, &path) else {
         return err400("bucket und path duerfen kein NUL-Byte enthalten");
     };
     // 570-Verbraucherschleife wie beim Write (Modul-Doku 7): genau ein
@@ -351,7 +342,7 @@ async fn get_h(
             Ok(_) => {
                 let read = handle.sm.get(&key);
                 return match read {
-                    Ok(Some(v)) => value_response(&q.bucket, &q.path, v),
+                    Ok(Some(v)) => value_response(&bucket, &path, v),
                     Ok(None) => err404(),
                     Err(e) => (
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -395,13 +386,12 @@ async fn get_h(
     }
 }
 
-async fn delete_h(
-    State(api): State<MetaApi>,
-    headers: HeaderMap,
-    uri: Uri,
-    Query(q): Query<KeyQuery>,
-) -> Response {
-    let Some(key) = MetaKey::encode(&q.bucket, &q.path) else {
+async fn delete_h(State(api): State<MetaApi>, headers: HeaderMap, uri: Uri) -> Response {
+    let (bucket, path) = match strict_key_params(uri.query()) {
+        Ok(v) => v,
+        Err(e) => return err400(e),
+    };
+    let Some(key) = MetaKey::encode(&bucket, &path) else {
         return err400("bucket und path duerfen kein NUL-Byte enthalten");
     };
     let cmd = MetaCmd::Delete { key: key.clone() };
@@ -480,6 +470,24 @@ fn strict_query_string(raw_query: Option<&str>, want: &str) -> Result<Option<Str
         return Ok(Some(decoded.into_owned()));
     }
     Ok(None)
+}
+
+/// GET/DELETE-Pflichtparameter streng (T10-Muster aus `list_h`, Regel 5):
+/// bucket und path aus dem rohen Query-String — defekte Prozent-Bytes
+/// (z. B. bucket=%ff) sind 400 statt U+FFFD, fehlende Pflicht-Parameter
+/// ebenfalls 400. PUT ist ueber den JSON-Body schon immer streng.
+fn strict_key_params(raw_query: Option<&str>) -> Result<(String, String), &'static str> {
+    let bucket = match strict_query_string(raw_query, "bucket") {
+        Ok(Some(s)) => s,
+        Ok(None) => return Err("bucket ist Pflicht-Parameter"),
+        Err(()) => return Err("bucket muss gueltiges UTF-8 sein"),
+    };
+    let path = match strict_query_string(raw_query, "path") {
+        Ok(Some(s)) => s,
+        Ok(None) => return Err("path ist Pflicht-Parameter"),
+        Err(()) => return Err("path muss gueltiges UTF-8 sein"),
+    };
+    Ok((bucket, path))
 }
 
 /// Validierte List-Parameter in kodierter Form (rohe Bytestrings).
@@ -1813,7 +1821,7 @@ impl MetaApi {
     /// Ack-Pfad: alle Replikate der Gruppe müssen applied >= target melden.
     /// Normale Quelle: die committete Map. Fehlender Map-Eintrag (Task 14:
     /// gepinnte Genesis-Gruppe auf einem Knoten mit noch alter Map) -> die
-    /// committete Mitgliedschaft der RAFT-Gruppe selbst ist maßgebend — ihre
+    /// committete Mitgliedschaft der RAFT-Gruppe selbst ist massgebend — ihre
     /// Nodes traegen dieselben Adressen (split.rs Metazeile).
     async fn wait_all_applied(&self, gid: GroupId, raft: &MetaRaft, target: u64) -> bool {
         let addrs: Vec<String> = match self.service.shard(gid) {
@@ -2128,7 +2136,7 @@ mod tests {
         let after = start_after.filter(|a| *a >= prefix);
         set.iter()
             .filter(|k| k.starts_with(prefix))
-            .filter(|k| after.map_or(true, |a| k.as_slice() > a))
+            .filter(|k| after.is_none_or(|a| k.as_slice() > a))
             .take(limit)
             .map(|k| {
                 let idx = set.iter().position(|x| x == k).unwrap() as u64 + 1;
@@ -2138,17 +2146,14 @@ mod tests {
     }
 
     type Calls = std::cell::RefCell<Vec<(usize, Option<Vec<u8>>, usize)>>;
+    // Typ-Komplexitaet (clippy) aus der Signatur herausgeloesst.
+    type PageFetch = futures::future::Ready<Result<Vec<ListEntry>, String>>;
 
     fn merge_over<'a>(
         sets: &'a [Vec<Vec<u8>>],
         prefix: &'a [u8],
         calls: &'a Calls,
-    ) -> impl FnMut(
-        usize,
-        Option<Vec<u8>>,
-        usize,
-    ) -> futures::future::Ready<Result<Vec<ListEntry>, String>>
-           + 'a {
+    ) -> impl FnMut(usize, Option<Vec<u8>>, usize) -> PageFetch + 'a {
         move |i, start, lim| {
             calls.borrow_mut().push((i, start.clone(), lim));
             futures::future::ready(Ok(fake_scan(&sets[i], prefix, start.as_deref(), lim)))
@@ -2449,6 +2454,15 @@ mod tests {
             "prefix=%ff darf keinen Silent-Miss (leere Seite) liefern"
         );
         assert!(strict_query_string(Some("bucket=%ff&prefix=x"), "bucket").is_err());
+        // GET/DELETE-Wrapper: bucket/path als Pflicht — defektes Prozent oder
+        // Fehlen -> Err (Handler: 400), sonst (bucket, path).
+        assert!(strict_key_params(Some("bucket=%ff&path=p")).is_err());
+        assert!(strict_key_params(Some("bucket=b&path=%ff")).is_err());
+        assert!(strict_key_params(Some("bucket=b")).is_err());
+        assert_eq!(
+            strict_key_params(Some("bucket=b&path=p")).unwrap(),
+            ("b".to_string(), "p".to_string())
+        );
         // Fehlender Parameter -> None (Handler: 400 bei bucket-Pflicht);
         // fehlender Query-String -> None.
         assert_eq!(

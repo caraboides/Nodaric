@@ -9,7 +9,7 @@
 Die Metadaten-Ebene macht das Design-Versprechen einlösbar: Objekte
 (Bucket + Pfad + Metadaten) liegen konsens-repliziert in einem **geordneten
 Keyspace mit Range-Shards und Multi-Raft** — von Anfang an shards-fähig, damit
-Prefix-Listen, Schreiblast und Store-Größe über die ganze Clustergröße
+Prefix-Listen, Schreiblast und Store-Grösse über die ganze Clustergrösse
 (3–1000 Nodes) verteilt sind statt an einer Gruppe zu hängen.
 
 ## Akzeptanzkriterien (Plan 2 fertig = alle erfüllt)
@@ -26,7 +26,7 @@ Prefix-Listen, Schreiblast und Store-Größe über die ganze Clustergröße
    antworten 503 bis zum Rejoin — kein Datenverlust, kein Commit im
    unterreplizierten Zustand. Rejoin nach Neustart stellt volle
    Schreibbarkeit wieder her.
-4. Shard-Split: ein Range wird bei Größe/Schreibdruck geteilt; während des
+4. Shard-Split: ein Range wird bei Grösse/Schreibdruck geteilt; während des
    Splits sind Writes auf den Bereich kurz (ms) blockiert, Reads weiter möglich;
    danach liegen beide Shards auf (überlappend erlaubten) Replikaten.
 5. Persistenter Raft-Log + State-Machine: Kill -9 eines Nodes, Neustart, keine
@@ -98,7 +98,7 @@ Die Config-Gruppe verlässt den In-Memory-Zustand aus Plan 1:
   `change_membership`; Log startet leer (Standard-Raft-Lernerverhalten).
 - **Fencing nach Commit:** jede Gruppe trägt eine `epoch` (monoton, mit jedem
   Map-Eintrag in der Config committet). Schreibzugriffe prüfen die eigene
-  Range gegen die lokale ShardMap-Kopie; liegt der Key außerhalb (weil gesplittet
+  Range gegen die lokale ShardMap-Kopie; liegt der Key ausserhalb (weil gesplittet
   und die eigene Range verengt ist) oder stimmt die `epoch` nicht, antwortet die
   Gruppe `570 NotShardOwner` mit Ziel-Shard — Clients refetchen die Map und
   routen neu. Kein „Wackelkontakt": die Mutter lehnt die rechte Range nach
@@ -160,3 +160,6 @@ Die Config-Gruppe verlässt den In-Memory-Zustand aus Plan 1:
 4. **NodeId = 16 Bytes als openraft-NodeId** — keine Kollisions-Bastelpfade.
 
 Zeitbild: grob 1,5–2 Wochen Agent-Zeit bei Plan-1-Tempo (14 → ~16–18 Tasks).
+
+Betrieb: Der Dev-Cluster inkl. seiner Crash-Fenster (Replace, Bootstrap-Falle,
+Quiesce-Gate) ist dokumentiert in [Runbook: Nodaric-Dev-Cluster](runbook-dev-cluster.md).

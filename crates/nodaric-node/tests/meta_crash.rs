@@ -276,12 +276,24 @@ async fn list_paths(client: &reqwest::Client, addr: SocketAddr, bucket: &str) ->
         if let Some(s) = &start {
             params.push(("start_after", s.clone()));
         }
-        let res = client
-            .get(format!("{}/v1/meta/list", http(addr)))
-            .query(&params)
-            .send()
-            .await
-            .expect("list antwortet");
+        // Wie die GET-Retries dieser Suite: 503 im Fuehrungswechsel-Fenster
+        // (leader re-election, spec-billig) wird bounded nachgefragt; andere
+        // Status sind die Aussage des Systems und bleiben Assert.
+        let mut res = None;
+        for attempt in 0..8 {
+            let r = client
+                .get(format!("{}/v1/meta/list", http(addr)))
+                .query(&params)
+                .send()
+                .await
+                .expect("list antwortet");
+            if r.status() != 503 || attempt == 7 {
+                res = Some(r);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let res = res.unwrap();
         assert_eq!(res.status(), 200, "list-seite (start {start:?})");
         let body: Value = res.json().await.unwrap();
         for e in body["entries"].as_array().unwrap() {
@@ -427,7 +439,7 @@ async fn kill_9_during_writes_recovers_no_loss() {
     }
 
     // (5) Restart, und SOWIESO noch ein Kill mitten im Restart-Zyklus
-    // (AC5-Haertung: Crash while booting must not corrupt the store).
+    // (AC5-Haertung: Ein Crash beim Booten darf den Store nicht beschadigen).
     tokio::time::sleep(Duration::from_secs(4)).await;
     c.restart(victim).await.unwrap();
     c.kill(victim);

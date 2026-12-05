@@ -43,9 +43,9 @@
 //! `split-reset` (Log/Zeilen/Metazeilen weg) zurueck, wenn er vor dem
 //! Map-Commit abbricht oder den Witness verliert. Nach einem Prozess-CRASH
 //! mitten im Fenster koennen verwaiste rechte Instanzen samt Zeilen in der
-//! `meta.redb` bleiben (kein Treiber mehr da, der raeumt); die Route der
-//! gestoppten Gruppe bleibt als toter Handle in der Registry (kein unregister
-//! in raftbase — dasselbe Muster, das `sync_from` bereits dokumentiert).
+//! `meta.redb` bleiben (kein Treiber mehr da, der raeumt); die Registry
+//! dagegen traegt keine Leichen: seit T15 unregisteren Stop- und GC-Pfade
+//! ihre Gruppe (`RaftHttpState::unregister`).
 //! Learner-Rueckzug ist best-effort: scheitert er (z. B. Fuehrungswechsel),
 //! bleibt der Learner-Eintrag in der Mutter-Mitgliedschaft — unschaedlich
 //! (reiner Nachzug, blockiert weder Commit noch Reads), GC mit T15.

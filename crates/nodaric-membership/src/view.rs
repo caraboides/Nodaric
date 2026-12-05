@@ -20,7 +20,7 @@ pub struct PeerEntry {
     pub generation: u64,
 }
 
-/// Standardgröße der View (wie in Scalaris: k = 8).
+/// Standardgrösse der View (wie in Scalaris: k = 8).
 pub const DEFAULT_VIEW_SIZE: usize = 8;
 
 #[derive(Debug, Clone)]
@@ -183,7 +183,7 @@ mod tests {
     fn merge_rejects_node_id_not_derived_from_public_key() {
         let mut view = PeerView::new(8);
         let mut forged = peer(3, 1, "k");
-        forged.node_id = NodeId::from_bytes([42; 16]); // paß nicht zum public_key
+        forged.node_id = NodeId::from_bytes([42; 16]); // pass nicht zum public_key
         view.merge(vec![forged]);
         assert_eq!(view.len(), 0);
     }

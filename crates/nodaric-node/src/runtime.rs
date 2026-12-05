@@ -91,6 +91,7 @@ impl NodeHandle {
     /// Lokale Rolle der Config-Gruppe (None ohne `[raft]`). Naht fuer Tests
     /// und spaetere Admin-Pfade: T9-e2e committet damit einen Shard von Hand;
     /// im Normalbetrieb legt der Planner (T11) den Init-Shard automatisch an.
+    #[doc(hidden)]
     pub fn config_role(&self) -> Option<&ConfigRole> {
         self.raft.as_ref().map(|p| p.role.as_ref())
     }
@@ -98,6 +99,7 @@ impl NodeHandle {
     /// MetaService-Referenz dieses Nodes. Test-/Admin-Seam (Task 14): die
     /// Fencing-e2e-Pfade brauchen Zugriff auf `set_map_frozen` (Stale-Map-
     /// Simulation) und die Gruppe-Handles; Normalbetrieb laeuft ueber HTTP.
+    #[doc(hidden)]
     pub fn meta(&self) -> Option<&MetaService> {
         self.raft.as_ref().map(|p| p.meta.as_ref())
     }
@@ -540,7 +542,12 @@ fn spawn_config_self_join(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let wire = config_wire(&self_entry);
-        let client = reqwest::Client::new();
+        // Gebundener Client: ein haengender Leader-POST darf den Join-Loop
+        // nicht blockieren (Frist 1 s, ohnehin bis 60 s Wiederholung).
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("client-Bau mit fester Frist");
         let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
             if plane.role.is_leader().await {

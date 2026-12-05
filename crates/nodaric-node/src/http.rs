@@ -672,7 +672,7 @@ async fn shuffle(
     Json(req): Json<ShuffleRequest>,
 ) -> impl IntoResponse {
     // Review-Fix #2: Shuffle ist nur zwischen bekannten Mitgliedern offen.
-    // Der Erstkontakt läuft ausschließlich über /v1/join mit Token.
+    // Der Erstkontakt läuft ausschliesslich über /v1/join mit Token.
     let known = state
         .view
         .snapshot()

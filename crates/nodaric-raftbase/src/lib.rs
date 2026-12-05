@@ -13,4 +13,4 @@ pub use http::{
 };
 pub use log_store::LogStore;
 pub use network::{authenticated_client, HttpFactory, SnapshotEnvelope};
-pub use types::{group_id_for_range, openraft_node_id, GroupId, NodeId, NodeInfo};
+pub use types::{group_id_for_range, GroupId, NodeId, NodeInfo};

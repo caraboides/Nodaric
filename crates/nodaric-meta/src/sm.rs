@@ -143,7 +143,7 @@ pub struct MetaStateMachine {
 /// Quiesce-Gate einer Gruppe (Task 13): `Some((w, expires))` parkt am Apply-Kopf
 /// jeden Batch, dessen ERSTER Eintrag ueber `w` liegt — Batches, die schon
 /// laufen oder bei `<= w` starten, laufen ganz durch (straddle: der
-/// applied-Zeiger darf ueber den Watermark hinausschießen; die rechte Gruppe
+/// applied-Zeiger darf ueber den Watermark hinausschiessen; die rechte Gruppe
 /// wird spaeter aus dem Snapshot am stabilen applied-Punkt geimpft, nicht aus
 /// der Watermark-Zahl). `None` = offen. Das Parken geschieht OHNE inneres
 /// Mutex und OHNE Writer-Tx, deshalb laufen Reads (`get`/`list`), Stats und
@@ -218,10 +218,12 @@ fn invalid_data(msg: impl Into<String>) -> io::Error {
 }
 
 /// Oeffnet eine Lesetabelle; eine fehlende Tabelle (frische DB) bedeutet leer.
+type ReadOnlyRows = redb::ReadOnlyTable<&'static [u8], &'static [u8]>;
+
 fn read_table(
     rx: &redb::ReadTransaction,
     def: TableDefinition<'_, &[u8], &[u8]>,
-) -> Result<Option<redb::ReadOnlyTable<&'static [u8], &'static [u8]>>, io::Error> {
+) -> Result<Option<ReadOnlyRows>, io::Error> {
     match rx.open_table(def) {
         Ok(t) => Ok(Some(t)),
         Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
@@ -490,7 +492,7 @@ impl MetaStateMachine {
     /// Unter zwei verschiedenen Schluesseln in der Range -> `None`
     /// (degeneriert: ein Kind waere leer — der Planner darf nicht splitten).
     /// Die Range-Grenze haelt Mutter-Residuen jenseits der committeten Range
-    /// (T14-Superset) außen vor: ein Split-Key aus dem Residuum
+    /// (T14-Superset) aussen vor: ein Split-Key aus dem Residuum
     /// waere ausserhalb `[start, end)` und von `compute_plan` verworfen.
     ///
     /// shortcut: O(2n) Schluessel-Iterationen je Split-Entscheidung, der
@@ -617,9 +619,11 @@ fn encode_snapshot(
 
 /// Strenger Parser: jeder Strukturen-Fehler (abgeschnitten, muell, Anhang) wird
 /// `InvalidData`, BEOR das Ziel angefasst wird. Die Trailler-Last-Applied wird
-/// gelesen (Format), der maßgebliche Zeiger kommt aus der Snapshot-Metazeile.
+/// gelesen (Format), der massgebliche Zeiger kommt aus der Snapshot-Metazeile.
 /// Rueckgabe: (Zeilen, Trailler-Last-Applied, writes_total aus dem Trailler).
-fn parse_snapshot(data: &[u8]) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, u64, u64), io::Error> {
+type SnapshotRows = Vec<(Vec<u8>, Vec<u8>)>;
+
+fn parse_snapshot(data: &[u8]) -> Result<(SnapshotRows, u64, u64), io::Error> {
     let mut cur = SnapshotCursor::new(data);
     let count = cur.u64()?;
     let mut rows = Vec::new();
@@ -716,7 +720,7 @@ impl RaftStateMachine<MetaTypeConfig> for MetaStateMachine {
     {
         // Quiesce-Gate VOR Mutex und Writer-Tx (Task 13): der erste Eintrag
         // entscheidet. Batches mit Start <= Watermark laufen ganz durch
-        // (straddle — applied darf ueber den Watermark schießen; geimpft wird
+        // (straddle — applied darf ueber den Watermark schiessen; geimpft wird
         // die rechte Gruppe aus dem Snapshot am stabilen Punkt, nicht aus der
         // Watermark-Zahl). Batches mit Start > Watermark parken hier, bis das
         // Gate sich oeffnet: ohne Mutex, ohne Tx — Reads, Stats und
@@ -1308,7 +1312,7 @@ mod tests {
     /// Release in Order durch (kein Verlust, kein Duplikat: der Worker speist
     /// sequenziell, die geparkten Entries leben im Aufruf selbst). Ein straddle-
     ///nder Batch (Start <= Watermark) läuft ganz durch: der applied-Zeiger darf
-    /// über den Watermark hinausschießen — die rechte Gruppe wird aus dem
+    /// über den Watermark hinausschiessen — die rechte Gruppe wird aus dem
     /// Snapshot am STA BILEN applied-Punkt geimpft, nicht aus der Watermark-Zahl.
     #[tokio::test(flavor = "multi_thread")]
     async fn quiesce_gate_parks_batches_and_drains_in_order() {
@@ -1399,7 +1403,7 @@ mod tests {
 
     /// Task 14 (Haertung 5b): die Gate-TTL entlaesst ein vergessenes Gate.
     /// Ein geparkter Batch laeuft nach Fristablauf automatisch ab (warn),
-    /// ohne dass jemand `resume` ruft — writes fließen wieder. Bewusst kurz
+    /// ohne dass jemand `resume` ruft — writes fliessen wieder. Bewusst kurz
     /// getaktet (ttl_ms-Seam), damit der Test nicht auf der 10-s-Standardfrist
     /// sitzt. Sicherheit begruendet die Gate-Doku: der Commit-Witness-Check
     /// (split.rs) faengt die wiedereroeffnete Differenz beim naechsten Mal ab.
@@ -1424,7 +1428,7 @@ mod tests {
             .expect("kein Panic");
         assert_eq!(sm.get(b"a").unwrap().map(|v| v.version), Some(1));
         assert!(!gate.is_gated(), "Gate ist nach Auto-Release offen");
-        // Nach dem Release: weiterer Write laeuft sofort durch (writes fließen).
+        // Nach dem Release: weiterer Write laeuft sofort durch (writes fliessen).
         apply_batch(&mut sm, 1, &[(2, put(b"b", b"2"))]).await;
         assert_eq!(sm.get(b"b").unwrap().map(|v| v.version), Some(2));
     }

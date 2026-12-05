@@ -395,7 +395,7 @@ async fn conflicting_log_is_truncated_on_catchup() {
 #[tokio::test(flavor = "multi_thread")]
 async fn lagging_follower_receives_snapshot_over_http() {
     // G2(c): Rückstand JENSEITS der Purge-Marke des Leaders — die Lücke kann
-    // der Leader nicht mehr mit Appends schließen; nur install_full_snapshot
+    // der Leader nicht mehr mit Appends schliessen; nur install_full_snapshot
     // über HTTP bringt den Peer auf Stand.
     let mut c = Cluster::start().await;
     let l = c.wait_leader().await;

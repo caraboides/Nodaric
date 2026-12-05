@@ -77,7 +77,7 @@ pub struct PeerWire {
 /// Shard `{start: [], end: []}` darstellbar ist. `id` ist die Gruppe der
 /// Range-START-Grenze (`group_id_for_range`); `epoch` steigt mit jedem Split
 /// dieser Range (Fencing, Spec §5).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShardWire {
     pub id: GroupId,
     pub start: Vec<u8>,
@@ -94,7 +94,7 @@ impl ShardWire {
     }
 
     /// Überlappen sich zwei halboffene Ranges? Leeres `end` zählt als +∞;
-    /// bloßes Grenzberühren ([a,m) und [m,z)) ist kein Überlapp.
+    /// blosses Grenzberühren ([a,m) und [m,z)) ist kein Überlapp.
     fn overlaps(&self, other: &ShardWire) -> bool {
         (other.end.is_empty() || self.start.as_slice() < other.end.as_slice())
             && (self.end.is_empty() || other.start.as_slice() < self.end.as_slice())
@@ -199,13 +199,13 @@ impl ShardMap {
     }
 
     /// Alle Shards, deren Range den Bereich [start, end) echt schneidet
-    /// (leeres `end` = +∞; bloßes Beruehren wie bei `overlaps` Keiner) —
+    /// (leeres `end` = +∞; blosses Beruehren wie bei `overlaps` Keiner) —
     /// Praefix-Listing (Task 10) ueber die Shard-Grenzen hinweg.
     pub fn shards_intersecting(&self, start: &[u8], end: Option<&[u8]>) -> Vec<&ShardWire> {
         self.shards
             .values()
             .filter(|s| {
-                end.map_or(true, |e| s.start.as_slice() < e)
+                end.is_none_or(|e| s.start.as_slice() < e)
                     && (s.end.is_empty() || start < s.end.as_slice())
             })
             .collect()
@@ -1305,7 +1305,7 @@ mod tests {
     fn shards_intersecting_findet_praefix_bereich() {
         // Task 10: ein Praefix-Listing deckt den kodierten Bereich [start, end)
         // ab; gesuchte Shards sind alle Ranges mit echtem Ueberlapp (leeres
-        // Shard-Ende = +∞; bloßes Beruehren wie bei `overlaps` Keiner).
+        // Shard-Ende = +∞; blosses Beruehren wie bei `overlaps` Keiner).
         let mut map = ShardMap::default();
         for s in [
             shard(b"a", b"m", 1),

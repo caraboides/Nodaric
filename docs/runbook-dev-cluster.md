@@ -120,6 +120,29 @@ hoert auf, den Toten zu befragen. Pruefen: `GET /v1/status` (shards-Feld),
 `GET /raft/{group}/owns?key_b64=…` (authoritative_owner = Map-Wahrheit) und
 ein Test-Put, der 200 werden muss.
 
+## Bootstrapper-Knoten down: Gruppe bleibt uninitialized, Writes 503
+
+Symptom: ein Shard schreibt nicht an — jede Schreibung auf diesem Shard
+antwortet 503, Reads laufen weiter, und die Gruppe wird nie gewaehlt.
+Ursache (T11-M1, Ops-Falle): die Bootstrap-Regel aus Spec §4 gilt auf
+Shards uebertragen — nur der Knoten mit der niedrigsten Replica-ID stiftet
+die Gruppe. Ist genau dieser tiefste Replica-Knoten down, bevor die Gruppe
+initialisiert war, bleibt sie uninitialized; die uebrigen Replikaten warten
+bewusst (ein Doppel-Bootstrap zerraette die Gruppe).
+
+**Recovery: Knoten wieder hoch** -> Bootstrap erfolgt mit dem naechsten
+Watcher-Takt. **Ist der Stiftende dauerhaft weg, Ersatz einspielen** (derselbe
+idempotente Treiber wie beim Replace-Fenster oben):
+
+```bash
+nodaric replace --addr <config-leader>:9101 --group <gid> \
+  --old <tiefster-replica> --new <ersatz> --secret "$(cat .dev-cluster/raft.secret)"
+```
+
+Betrifft nur noch-nicht-initialisierte Gruppen: eine einmal initialisierte
+Gruppe uebersteht Leaders-Verlust per Wahl und Mitglieder-Verlust per
+Replace — ohne diesen Fall.
+
 ## Gate / stuck Quiesce
 
 Ein Split quiesciert die Mutter-Gruppe. Das Gate ist RAM-Zustand

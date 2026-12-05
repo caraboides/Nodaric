@@ -419,8 +419,8 @@ async fn delete_raw(h: &NodeHandle, bucket: &str, path: &str, hop: bool) -> reqw
 /// Direkter Blick auf den lokalen Applied-Zeiger der Meta-Gruppe an einem Node
 /// (G1-Route `/raft/{group}/applied`). Beweismittel fuer den all-applied-Ack:
 /// pollte `wait_all_applied` z. B. nur den Leader, bliebe ein Follow-Zeiger
-/// unter der bestaetigten Schreib-Index — die Asserts hier fallen dann,
-/// waehrend der 200/204-Ack selbst noch groen aussaehe.
+/// unter der bestaetigten Schreib-Index — die Asserts hier sind dann nicht
+/// mehr garantiert, waehrend der 200/204-Ack selbst noch gross aussaehe.
 async fn applied_at(h: &NodeHandle, group_key: &str) -> u64 {
     let res = reqwest::Client::new()
         .get(format!("http://{}/raft/{}/applied", h.rpc_addr, group_key))
@@ -481,6 +481,27 @@ async fn put_then_get_on_all_three_nodes() {
     )
     .await;
     assert_eq!(res.status(), 400, "NUL im pfad");
+
+    // Strenge Query-Dekodierung (T10-Muster auf GET/DELETE): defektes
+    // Prozent-Byte -> 400, nicht U+FFFD-Silent-Miss.
+    let res = reqwest::Client::new()
+        .get(format!(
+            "{}?bucket=%ff&path=p",
+            url(&handles[0], "/v1/meta/get")
+        ))
+        .send()
+        .await
+        .expect("node antwortet");
+    assert_eq!(res.status(), 400, "bucket=%ff im get");
+    let res = reqwest::Client::new()
+        .delete(format!(
+            "{}?bucket=%ff&path=p",
+            url(&handles[0], "/v1/meta/delete")
+        ))
+        .send()
+        .await
+        .expect("node antwortet");
+    assert_eq!(res.status(), 400, "bucket=%ff im delete");
 
     // PUT an node1 (beliebiger Einstieg — Leader-Routing ist intern).
     let v = put_ok(&handles[0], "medien", "fotos/2026.jpg", "\"e1\"").await;
@@ -1150,7 +1171,7 @@ async fn split_prepare_and_abort() {
     for h in handles.iter() {
         assert!(
             applied_at(h, &gkey).await >= version,
-            "node {}: writes fließen nach abort wieder bis an alle replikate",
+            "node {}: writes fliessen nach abort wieder bis an alle replikate",
             h.rpc_addr
         );
     }
@@ -1217,10 +1238,10 @@ async fn split_prepare_success_quiesced_writes_hang_then_read_works() {
     // Plan-Formen (T6-Halbzeit): links = Mutter-ID mit end=split_key,
     // rechts = neue ID aus der Grenze, beide epoch+1, rechtes Ende offen.
     assert_eq!(plan["left"]["id"], json!(gid.0));
-    assert_eq!(plan["left"]["end"], json!([b'k' as u8, 0u8, b'm' as u8]));
+    assert_eq!(plan["left"]["end"], json!([b'k', 0u8, b'm']));
     assert_eq!(plan["left"]["epoch"], json!(2));
     assert_eq!(plan["right"]["id"], json!(right_gid.0));
-    assert_eq!(plan["right"]["start"], json!([b'k' as u8, 0u8, b'm' as u8]));
+    assert_eq!(plan["right"]["start"], json!([b'k', 0u8, b'm']));
     assert_eq!(plan["right"]["end"], json!([]));
     assert_eq!(plan["right"]["epoch"], json!(2));
     let stable = plan["stable_applied"].as_u64().expect("stabil-zeugnis");

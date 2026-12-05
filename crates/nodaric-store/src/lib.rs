@@ -19,9 +19,16 @@ pub enum Error {
     /// Datenbankdatei konnte nicht geoeffnet oder angelegt werden.
     #[error("Datenbank konnte nicht geoeffnet werden: {0}")]
     Database(#[from] redb::DatabaseError),
-    /// Transaktion konnte nicht begonnen werden.
+    /// Transaktion konnte nicht begonnen werden (box: der redb-Fehler ist
+    /// gross; clippy `result_large_err` auf jedem Result-Rueckgabewert).
     #[error("Transaktion konnte nicht begonnen werden: {0}")]
-    Transaction(#[from] redb::TransactionError),
+    Transaction(#[source] Box<redb::TransactionError>),
+}
+
+impl From<redb::TransactionError> for Error {
+    fn from(e: redb::TransactionError) -> Self {
+        Self::Transaction(Box::new(e))
+    }
 }
 
 /// Raft-Log-Tabelle: Schluessel = Gruppe (8 B) ++ Index (8 B), Wert = Entry-Bytes.
@@ -29,12 +36,6 @@ pub const LOG_TABLE: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("r
 
 /// Tabelle der angewandten State-Machine-Daten: Schluessel = Gruppe (8 B) ++ innere Bytes.
 pub const SM_TABLE: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("raft_sm");
-
-/// Dynamische Meta-Tabelle pro Namen (z. B. `"meta_buckets"`). Der Rueckgabewert
-/// lebt so lange wie `name`; Tabellen werden bei `open_table` automatisch angelegt.
-pub fn meta_table(name: &str) -> TableDefinition<'_, &[u8], &[u8]> {
-    TableDefinition::new(name)
-}
 
 /// Einzelne `redb`-Datenbankdatei als Speicher eines Knotens.
 pub struct Store {
@@ -110,7 +111,6 @@ pub fn group_bounds(group_id: u64) -> (Vec<u8>, Option<Vec<u8>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use redb::ReadableTable;
 
     #[test]
     fn roundtrip_log_rows() {
