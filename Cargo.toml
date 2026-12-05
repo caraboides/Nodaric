@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/nodaric-core", "crates/nodaric-membership", "crates/nodaric-config", "crates/nodaric-meta", "crates/nodaric-node", "crates/nodaric-store", "crates/nodaric-raftbase"]
+members = ["crates/nodaric-core", "crates/nodaric-membership", "crates/nodaric-config", "crates/nodaric-meta", "crates/nodaric-node", "crates/nodaric-store", "crates/nodaric-raftbase", "crates/nodaric-data"]
 
 [workspace.package]
 edition = "2021"

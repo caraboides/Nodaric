@@ -1182,6 +1182,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nodaric-data"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "futures",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "nodaric-membership"
 version = "0.1.0"
 dependencies = [
