@@ -69,6 +69,52 @@ pub enum Command {
         #[command(subcommand)]
         action: S3UserAction,
     },
+    /// Bucket-Verwaltung (Plan 3, Task 9) ueber die G1-Route
+    /// `/v1/config/buckets` des Config-Leaders.
+    Bucket {
+        #[command(subcommand)]
+        action: BucketAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BucketAction {
+    /// Neuen Bucket anlegen. `--factor` ist der Replikationsfaktor (Default
+    /// 3; Minimum 3, Maximum = Anzahl Mitglieder mit Daten-Gewicht — die
+    /// Validierung laeuft in der Config-SM).
+    Create {
+        #[arg(long)]
+        addr: std::net::SocketAddr,
+        /// Raft-Secret (Hex, 64 Zeichen) — G1-Header der Admin-Route.
+        #[arg(long)]
+        secret: String,
+        /// Name des Buckets.
+        #[arg(long)]
+        name: String,
+        /// Replikationsfaktor (Default 3).
+        #[arg(long, default_value_t = 3)]
+        factor: u16,
+    },
+    /// Bucket loeschen. Die Leere-Regel (409 bei nicht-leerem Bucket)
+    /// erzwingt die S3-Ebene (Task 10) — diese Route ist die Config-Seite.
+    Delete {
+        #[arg(long)]
+        addr: std::net::SocketAddr,
+        /// Raft-Secret (Hex, 64 Zeichen) — G1-Header der Admin-Route.
+        #[arg(long)]
+        secret: String,
+        /// Zu loeschender Bucket-Name.
+        #[arg(long)]
+        name: String,
+    },
+    /// Buckets mit Faktor, Owner und Erstellungszeit listen.
+    List {
+        #[arg(long)]
+        addr: std::net::SocketAddr,
+        /// Raft-Secret (Hex, 64 Zeichen) — G1-Header der Admin-Route.
+        #[arg(long)]
+        secret: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -521,6 +567,63 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                 Ok(())
             }
         },
+        Command::Bucket { action } => match action {
+            BucketAction::Create {
+                addr,
+                secret,
+                name,
+                factor,
+            } => {
+                let res = reqwest::Client::new()
+                    .post(format!("http://{addr}/v1/config/buckets"))
+                    .header("x-nodar-raft", secret)
+                    .json(&serde_json::json!({ "name": name, "factor": factor }))
+                    .send()
+                    .await?;
+                let (status, body) = meta_body(res).await;
+                if !status.is_success() {
+                    return Err(meta_err("bucket create", status, &body).into());
+                }
+                println!("angelegt: {name} · faktor {factor}");
+                Ok(())
+            }
+            BucketAction::Delete { addr, secret, name } => {
+                let res = reqwest::Client::new()
+                    .delete(format!("http://{addr}/v1/config/buckets/{name}"))
+                    .header("x-nodar-raft", secret)
+                    .send()
+                    .await?;
+                let (status, body) = meta_body(res).await;
+                if !status.is_success() {
+                    return Err(meta_err("bucket delete", status, &body).into());
+                }
+                println!("geloescht: {name}");
+                Ok(())
+            }
+            BucketAction::List { addr, secret } => {
+                let res = reqwest::Client::new()
+                    .get(format!("http://{addr}/v1/config/buckets"))
+                    .header("x-nodar-raft", secret)
+                    .send()
+                    .await?;
+                let (status, body) = meta_body(res).await;
+                if !status.is_success() {
+                    return Err(meta_err("bucket list", status, &body).into());
+                }
+                let buckets = body["buckets"].as_array().cloned().unwrap_or_default();
+                println!("{} Buckets", buckets.len());
+                for b in buckets {
+                    println!(
+                        "  {}  faktor {}  owner {}  erstellt {}",
+                        b["name"].as_str().unwrap_or("?"),
+                        b["factor"].as_u64().unwrap_or(0),
+                        b["owner"].as_str().unwrap_or("?"),
+                        b["created_at"].as_u64().unwrap_or(0)
+                    );
+                }
+                Ok(())
+            }
+        },
         Command::Status { addr } => {
             let res = reqwest::get(format!("http://{addr}/v1/status"))
                 .await?
@@ -913,6 +1016,112 @@ mod tests {
             &"07".repeat(32),
         ])
         .is_err());
+    }
+
+    #[test]
+    fn parses_bucket_commands() {
+        // Create: name Pflicht, factor optional (Default 3).
+        let cli = Cli::try_parse_from([
+            "nodaric",
+            "bucket",
+            "create",
+            "--addr",
+            "127.0.0.1:9001",
+            "--secret",
+            &"07".repeat(32),
+            "--name",
+            "medien",
+        ])
+        .unwrap();
+        let Command::Bucket {
+            action: BucketAction::Create { name, factor, .. },
+        } = cli.command
+        else {
+            panic!("falscher subcommand");
+        };
+        assert_eq!(name, "medien");
+        assert_eq!(factor, 3, "Default-Faktor 3 (design.md:164)");
+        // Expliziter Faktor.
+        let cli = Cli::try_parse_from([
+            "nodaric",
+            "bucket",
+            "create",
+            "--addr",
+            "127.0.0.1:9001",
+            "--secret",
+            &"07".repeat(32),
+            "--name",
+            "medien",
+            "--factor",
+            "5",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Bucket {
+                action: BucketAction::Create { factor: 5, .. }
+            }
+        ));
+        // Ohne name laeuft create nicht.
+        assert!(Cli::try_parse_from([
+            "nodaric",
+            "bucket",
+            "create",
+            "--addr",
+            "127.0.0.1:9001",
+            "--secret",
+            &"07".repeat(32),
+        ])
+        .is_err());
+        // Delete: name Pflicht.
+        let cli = Cli::try_parse_from([
+            "nodaric",
+            "bucket",
+            "delete",
+            "--addr",
+            "127.0.0.1:9001",
+            "--secret",
+            &"07".repeat(32),
+            "--name",
+            "medien",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Bucket {
+                action: BucketAction::Delete { .. }
+            }
+        ));
+        assert!(Cli::try_parse_from([
+            "nodaric",
+            "bucket",
+            "delete",
+            "--addr",
+            "127.0.0.1:9001",
+            "--secret",
+            &"07".repeat(32),
+        ])
+        .is_err());
+        // List: addr + secret Pflicht (G1).
+        let cli = Cli::try_parse_from([
+            "nodaric",
+            "bucket",
+            "list",
+            "--addr",
+            "127.0.0.1:9001",
+            "--secret",
+            &"07".repeat(32),
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Bucket {
+                action: BucketAction::List { .. }
+            }
+        ));
+        assert!(
+            Cli::try_parse_from(["nodaric", "bucket", "list", "--addr", "127.0.0.1:9001"]).is_err()
+        );
     }
 
     #[test]

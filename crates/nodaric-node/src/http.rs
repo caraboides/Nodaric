@@ -8,10 +8,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use axum::extract::connect_info::ConnectInfo;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
@@ -133,8 +133,9 @@ pub struct StatusResponse {
     pub version: String,
     pub uptime_s: u64,
     pub writable: bool,
-    /// folgen mit Metadaten-/Chunk-Plan; bewusst null statt 0
-    pub buckets: Option<u64>,
+    /// Plan 3, Task 9: Bucket-Register mit Faktor — das Plan-1-Placeholder-
+    /// Feld (null) ist weg. Watcher-Sicht (<= 2 s alt); ohne `[raft]` leer.
+    pub buckets: Vec<BucketStatus>,
     pub objects: Option<u64>,
     pub members: Vec<MemberInfo>,
     /// Plan 2: Shards laut committeter Config-Map (ohne `[raft]`: 0).
@@ -157,6 +158,16 @@ pub struct MetaStatEntry {
     pub group_id: u64,
     pub size_bytes: u64,
     pub writes_1s: u64,
+}
+
+/// Bucket-Eintrag im Status (Plan 3, Task 9): Name, Replikationsfaktor,
+/// Owner und Erstellungszeit — dieselbe Form wie `GET /v1/config/buckets`.
+#[derive(Debug, Serialize)]
+pub struct BucketStatus {
+    pub name: String,
+    pub factor: u16,
+    pub owner: String,
+    pub created_at: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -222,6 +233,8 @@ pub fn rpc_app(state: Arc<AppState>) -> Router {
                         "/v1/config/s3-users",
                         get(s3_user_list).post(s3_user_write),
                     )
+                    .route("/v1/config/buckets", get(bucket_list).post(bucket_create))
+                    .route("/v1/config/buckets/{name}", delete(bucket_delete))
                     .with_state(state),
             ),
     }
@@ -248,14 +261,24 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
             data_weight: p.weights.data,
         })
         .collect();
-    let (shards, shard_map_version, config_leader) = match &state.raft {
-        None => (0, 0, None),
+    let (shards, shard_map_version, config_leader, buckets) = match &state.raft {
+        None => (0, 0, None, Vec::new()),
         Some(view) => {
             let g = view.state.read().expect("RaftView lock");
             (
                 g.map.shards.len(),
                 (g.map.members.len() + g.map.shards.len() + g.map.buckets.len()) as u64,
                 g.leader.map(|id| id.to_string()),
+                g.map
+                    .buckets
+                    .iter()
+                    .map(|(name, b)| BucketStatus {
+                        name: name.clone(),
+                        factor: b.factor,
+                        owner: b.owner.clone(),
+                        created_at: b.created_at,
+                    })
+                    .collect(),
             )
         }
     };
@@ -279,7 +302,7 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
         version: env!("CARGO_PKG_VERSION").to_string(),
         uptime_s: state.started.elapsed().as_secs(),
         writable: state.view.writable(),
-        buckets: None,
+        buckets,
         objects: None,
         members,
         shards,
@@ -797,6 +820,159 @@ async fn s3_user_list(
     (StatusCode::OK, Json(serde_json::json!({"users": list}))).into_response()
 }
 
+/// Request fuer `POST /v1/config/buckets` (Plan 3, Task 9): Bucket-Name;
+/// Faktor optional (Default 3; validiert in der SM gegen das committete
+/// Mitgliederregister — T14-Lehre: nicht die Watcher-Kopie). Owner defaultet
+/// auf "admin": die Admin-Flaeche hat keinen Benutzer-Kontext, die S3-Ebene
+/// (Task 10) reicht den echten Owner nach.
+#[derive(Debug, Deserialize)]
+pub struct BucketCreateRequest {
+    pub name: String,
+    #[serde(default)]
+    pub factor: Option<u16>,
+    #[serde(default)]
+    pub owner: Option<String>,
+}
+
+/// Ablehnung einer Bucket-Apply auf HTTP mappen: der Code ist der Vertrag,
+/// der Reason-String der Menschentext (Plan 3, Task 9; Ledger T6->T9:
+/// fehlt -> 404, Duplikat -> 409). Interne Details leaken nie.
+fn bucket_rejection(resp: &nodaric_config::ConfigResponse) -> Response {
+    let code = resp
+        .code
+        .as_deref()
+        .unwrap_or(nodaric_config::code::INVALID);
+    let status = match code {
+        nodaric_config::code::ALREADY_EXISTS => StatusCode::CONFLICT,
+        nodaric_config::code::NOT_FOUND => StatusCode::NOT_FOUND,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    (
+        status,
+        Json(serde_json::json!({"code": code, "error": resp.reason})),
+    )
+        .into_response()
+}
+
+/// ConfigError auf 503/500 mappen (wie beim S3-User-Write: kein Leader /
+/// Redirect ist wiederholbar, der Rest ein Server-Problem).
+fn config_err_response(verb: &str, e: &nodaric_config::ConfigError) -> Response {
+    tracing::warn!("{verb} fehlgeschlagen: {e}");
+    let unavailable = matches!(
+        e,
+        nodaric_config::ConfigError::NoLeader | nodaric_config::ConfigError::ForwardToLeader(_)
+    );
+    (
+        if unavailable {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        },
+        Json(serde_json::json!({"error": e.to_string()})),
+    )
+        .into_response()
+}
+
+/// Bucket anlegen (Plan 3, Task 9) hinter G1 + Config-Leaderschaft (gleiches
+/// Gate wie die Split-Seams): 201 = angelegt; 409 `already_exists`; 400
+/// `invalid_factor` / `invalid`. Der Faktor wird in der SM gegen das
+/// committete Mitgliederregister validiert (>= 3, <= Daten-Gewichts-Mit-
+/// glieder).
+async fn bucket_create(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<BucketCreateRequest>,
+) -> impl IntoResponse {
+    let (_meta, role) = match split_guard(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if req.name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "code": nodaric_config::code::INVALID,
+                "error": "name fehlt",
+            })),
+        )
+            .into_response();
+    }
+    let factor = req.factor.unwrap_or(nodaric_config::DEFAULT_BUCKET_FACTOR);
+    let owner = req.owner.unwrap_or_else(|| "admin".to_string());
+    let created_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    match role
+        .execute(nodaric_config::ConfigCmd::AddBucketWithFactor {
+            name: req.name.clone(),
+            owner: owner.clone(),
+            created_at,
+            factor,
+        })
+        .await
+    {
+        Ok(resp) if resp.ok => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({
+                "name": req.name,
+                "factor": factor,
+                "owner": owner,
+                "created_at": created_at,
+            })),
+        )
+            .into_response(),
+        Ok(resp) => bucket_rejection(&resp),
+        Err(e) => config_err_response("bucket create", &e),
+    }
+}
+
+/// Bucket loeschen (Plan 3, Task 9): 204 = geloescht; 404 `not_found`. Die
+/// Leere-Bucket-Regel (409 bei nicht-leerem Bucket) liegt bewusst NICHT hier:
+/// die Config-SM kennt keine Objekte — das Mapping landed Task 10 auf der
+/// S3-Ebene (Ledger-Split, Ruling Task 9).
+async fn bucket_delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    let (_meta, role) = match split_guard(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match role
+        .execute(nodaric_config::ConfigCmd::RemoveBucket { name: name.clone() })
+        .await
+    {
+        Ok(resp) if resp.ok => StatusCode::NO_CONTENT.into_response(),
+        Ok(resp) => bucket_rejection(&resp),
+        Err(e) => config_err_response("bucket delete", &e),
+    }
+}
+
+/// Bucket-Liste (Plan 3, Task 9): Name, Faktor, Owner, created_at — aus der
+/// lokal angewandten Config-Sicht (authoritative, wie beim S3-User-List).
+async fn bucket_list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
+    let (_meta, role) = match split_guard(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let map = role.local_shard_map().await;
+    let list: Vec<serde_json::Value> = map
+        .buckets
+        .iter()
+        .map(|(name, b)| {
+            serde_json::json!({
+                "name": name,
+                "factor": b.factor,
+                "owner": b.owner,
+                "created_at": b.created_at,
+            })
+        })
+        .collect();
+    (StatusCode::OK, Json(serde_json::json!({"buckets": list}))).into_response()
+}
+
 async fn shuffle(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -935,7 +1111,9 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["members"].as_array().unwrap().len(), 1);
         assert_eq!(body["writable"], false);
-        assert_eq!(body["buckets"], serde_json::Value::Null);
+        // Shape-Migration Task 9: `buckets` war der Plan-1-Placeholder (null)
+        // und ist jetzt die echte Liste — ohne [raft] leer.
+        assert_eq!(body["buckets"], serde_json::json!([]));
         // ohne [raft]: null-artige Raft-Felder, Plan-1-Verhalten
         assert_eq!(body["shards"], 0);
         assert_eq!(body["shard_map_version"], 0);

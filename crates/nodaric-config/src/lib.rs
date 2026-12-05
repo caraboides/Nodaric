@@ -102,14 +102,29 @@ impl ShardWire {
     }
 }
 
+/// Default-Replikationsfaktor pro Bucket (design.md:164/173: Default 3,
+/// Minimum 3; r=2 lehnt design.md:282 ab).
+pub const DEFAULT_BUCKET_FACTOR: u16 = 3;
+
+fn default_bucket_factor() -> u16 {
+    DEFAULT_BUCKET_FACTOR
+}
+
 /// Eintrag im Bucket-Register (Spec §7). Die Leere-Regel für Delete (S3: 409
 /// bei nicht leerem Bucket) kann DIESE State-Machine nicht prüfen — die
-/// Emptiness lebt in der META-Gruppe (anderes Keyspace-Gebiet). T9/API fragt
-/// vor `RemoveBucket` die Meta-Ebene ab und nutzt `contains_bucket` für 404.
+/// Emptiness lebt in der META-Gruppe (anderes Keyspace-Gebiet). Ruling
+/// Task 9: die Config-Seite bleibt bewusst lenzend (`RemoveBucket` kennt
+/// keine Objekte); das 409-not_empty-Mapping liegt in Task 10 auf der S3-
+/// Ebene (DeleteBucket fragt das Objektregister der Meta-Shards).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BucketInfo {
     pub owner: String,
     pub created_at: u64,
+    /// Replikationsfaktor pro Bucket (Plan 3, Task 9). `serde(default = 3)`:
+    /// ältere persistierte Zustände, Snapshots und Marker-Zeilen ohne das
+    /// Feld bleiben lesbar.
+    #[serde(default = "default_bucket_factor")]
+    pub factor: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -139,6 +154,23 @@ pub enum ConfigCmd {
         owner: String,
         created_at: u64,
     },
+    /// Bucket mit explizitem Replikationsfaktor (Plan 3, Task 9). Bewusst
+    /// EIGENE Variante statt eines Feldes am alten `AddBucket`: der
+    /// serde_json-LogStore repliziert alte Log-Einträge weiter, die ein
+    /// zusaetzliches Feld am alten Variant nicht kennen — deren
+    /// Deserialisierung würde dann scheitern. Apply von `AddBucket`
+    /// defaultt auf 3.
+    #[error("AddBucketWithFactor({name}, factor={factor})")]
+    AddBucketWithFactor {
+        name: String,
+        owner: String,
+        created_at: u64,
+        factor: u16,
+    },
+    /// Replikationsfaktor eines bestehenden Buckets aendern (Plan 3, Task 9):
+    /// unbekanntes Bucket oder ungueltiger Faktor -> Ablehnung.
+    #[error("SetBucketFactor({name}, factor={factor})")]
+    SetBucketFactor { name: String, factor: u16 },
     #[error("RemoveBucket({name})")]
     RemoveBucket { name: String },
     /// S3-Benutzer (Plan 3, Task 8): `removed=false` legt den Benutzer an
@@ -154,6 +186,109 @@ pub enum ConfigCmd {
     },
 }
 
+/// Stabile Apply-Codes (Plan 3, Task 9) — Maschinen-Vertrag fuer HTTP/CLI:
+/// der Reason-String bleibt fuer Menschen, der Code ist das Mapping.
+/// Festlegung: Aenderungen nur mit Doku hier + Ledger-Notiz.
+pub mod code {
+    /// Angewandt (Anlage/Aenderung).
+    pub const OK: &str = "ok";
+    /// Geloescht (RemoveBucket/DropShard/S3User-Loeschung).
+    pub const REMOVED_OK: &str = "removed_ok";
+    /// Existiert bereits (Duplikat-Bucket/-Shard/-Benutzer). HTTP: 409.
+    pub const ALREADY_EXISTS: &str = "already_exists";
+    /// Eintrag fehlt (Loeschen/Drop/Update eines unbekannten Eintrags).
+    /// HTTP: 404 (Ledger T6->T9: DropShard/fehlt -> 404).
+    pub const NOT_FOUND: &str = "not_found";
+    /// Bucket-Faktor < 3 oder > Anzahl Daten-Gewichts-Mitglieder. HTTP: 400.
+    pub const INVALID_FACTOR: &str = "invalid_factor";
+    /// Shard-Range-Ueberlapp (AddShard). HTTP: 400.
+    pub const OVERLAP: &str = "overlap";
+    /// Split-Kollision auf der rechten ID — Alarm-Pfad (Ledger T6->T9).
+    pub const COLLISION_ALARM: &str = "collision_alarm";
+    /// Replikat ist kein Mitglied (Member-Replace).
+    pub const MISSING_MEMBER: &str = "missing_member";
+    /// Replikat-Set ungueltig (nicht drei verschiedene Knoten).
+    pub const INVALID_REPLICAS: &str = "invalid_replicas";
+    /// split_key liegt nicht streng innerhalb der Mutter-Range.
+    pub const INVALID_SPLIT_KEY: &str = "invalid_split_key";
+    /// Allgemeiner Eingabefehler (z. B. S3User ohne access_key/secret).
+    /// HTTP: 400.
+    pub const INVALID: &str = "invalid";
+}
+
+/// Stabiler Code fuer eine ERFOLGREICHE Apply: Loesch-Kommandos tragen
+/// `removed_ok`, alles andere `ok`.
+pub fn success_code(cmd: &ConfigCmd) -> &'static str {
+    match cmd {
+        ConfigCmd::RemoveBucket { .. } | ConfigCmd::DropShard { .. } => code::REMOVED_OK,
+        ConfigCmd::S3User { removed: true, .. } => code::REMOVED_OK,
+        _ => code::OK,
+    }
+}
+
+/// Mappt eine Apply-Ablehnung auf den stabilen Code. Die Reason-Strings
+/// werden in diesem Crate gebaut (gleiche Datei), das Matching ist damit ein
+/// interner Vertrag — jede Zuordnung ist in `code_field_stable` gepinnt.
+pub fn rejection_code(cmd: &ConfigCmd, reason: &str) -> &'static str {
+    match cmd {
+        ConfigCmd::AddShard { .. } => {
+            if reason.contains("overlap") {
+                code::OVERLAP
+            } else {
+                code::ALREADY_EXISTS
+            }
+        }
+        ConfigCmd::SplitShard { .. } => {
+            if reason.contains("existiert bereits") {
+                // Ledger T6->T9: rechte Split-ID kollidiert -> Alarm.
+                code::COLLISION_ALARM
+            } else if reason.contains("fehlt") {
+                code::NOT_FOUND
+            } else {
+                code::INVALID_SPLIT_KEY
+            }
+        }
+        ConfigCmd::DropShard { .. } => code::NOT_FOUND,
+        ConfigCmd::UpdateShardReplicas { .. } => {
+            if reason.contains("fehlt") {
+                code::NOT_FOUND
+            } else if reason.contains("Mitglied") {
+                code::MISSING_MEMBER
+            } else {
+                code::INVALID_REPLICAS
+            }
+        }
+        ConfigCmd::AddBucket { .. } | ConfigCmd::AddBucketWithFactor { .. } => {
+            if reason.contains("existiert bereits") {
+                code::ALREADY_EXISTS
+            } else if reason.contains("factor") {
+                code::INVALID_FACTOR
+            } else {
+                code::INVALID
+            }
+        }
+        ConfigCmd::SetBucketFactor { .. } => {
+            if reason.contains("fehlt") {
+                code::NOT_FOUND
+            } else {
+                code::INVALID_FACTOR
+            }
+        }
+        ConfigCmd::RemoveBucket { .. } => code::NOT_FOUND,
+        ConfigCmd::S3User { .. } => {
+            if reason.contains("existiert bereits") {
+                code::ALREADY_EXISTS
+            } else if reason.contains("fehlt") {
+                code::NOT_FOUND
+            } else {
+                code::INVALID
+            }
+        }
+        // Join/Remove lehnt nie ab — der Pfad ist defensiv.
+        ConfigCmd::Join(_) | ConfigCmd::Remove { .. } => code::OK,
+    }
+}
+
 /// Antwort auf jeden client_write: `ok=false` bei abgelehnter Apply (z. B.
 /// Range-Overlap, Bucket-Duplikat) mit Grund — der Eintrag wurde NICHT
 /// geändert, aber committet (Raft-Log behält das Kommando; Ablehnung ist ein
@@ -162,20 +297,27 @@ pub enum ConfigCmd {
 pub struct ConfigResponse {
     pub ok: bool,
     pub reason: Option<String>,
+    /// Stabiler Maschinen-Code (Modul [`code`], Plan 3 Task 9).
+    /// `serde(default)`: ältere serialisierte Antworten ohne das Feld bleiben
+    /// lesbar.
+    #[serde(default)]
+    pub code: Option<String>,
 }
 
 impl ConfigResponse {
-    fn applied() -> Self {
+    fn applied(code: &'static str) -> Self {
         Self {
             ok: true,
             reason: None,
+            code: Some(code.to_string()),
         }
     }
 
-    fn rejected(reason: String) -> Self {
+    fn rejected(reason: String, code: &'static str) -> Self {
         Self {
             ok: false,
             reason: Some(reason),
+            code: Some(code.to_string()),
         }
     }
 }
@@ -268,6 +410,31 @@ pub struct StateMachineData {
 }
 
 impl StateMachineData {
+    /// Mitglieder mit Daten-Gewicht > 0 — Obergrenze fuer den Bucket-Faktor
+    /// (design.md:173). Quelle der Wahrheit ist das COMMITTETE
+    /// Mitgliederregister dieser State-Machine (T14-Lehre: nicht die
+    /// <= 2 s alte Watcher-Kopie).
+    fn data_members(&self) -> usize {
+        self.members.values().filter(|p| p.data_weight > 0).count()
+    }
+
+    /// Faktor-Validierung (Spec): >= 3 (r=2 bietet keinen Ausfallschutz)
+    /// und <= Anzahl Mitglieder mit data_weight > 0.
+    fn check_factor(&self, factor: u16) -> Result<(), String> {
+        if factor < DEFAULT_BUCKET_FACTOR {
+            return Err(format!(
+                "factor muss mindestens {DEFAULT_BUCKET_FACTOR} sein"
+            ));
+        }
+        let data_members = self.data_members();
+        if (factor as usize) > data_members {
+            return Err(format!(
+                "factor {factor} groesser als die {data_members} Daten-Mitglieder"
+            ));
+        }
+        Ok(())
+    }
+
     /// Apply eines Normal-Kommandos; `Err(Grund)` = bewusste Abweisung ohne
     /// Zustandsaenderung (Ueberlapp-Schutz, Duplikat-/Unbekannt-Faelle).
     pub fn apply(&mut self, cmd: &ConfigCmd) -> Result<(), String> {
@@ -371,6 +538,8 @@ impl StateMachineData {
                 owner,
                 created_at,
             } => {
+                // Alter Befehl bleibt unveraendert (Log-Replay): Faktor
+                // defaultet auf 3.
                 if self.buckets.contains_key(name) {
                     return Err(format!("bucket {name} existiert bereits"));
                 }
@@ -379,8 +548,37 @@ impl StateMachineData {
                     BucketInfo {
                         owner: owner.clone(),
                         created_at: *created_at,
+                        factor: DEFAULT_BUCKET_FACTOR,
                     },
                 );
+                Ok(())
+            }
+            ConfigCmd::AddBucketWithFactor {
+                name,
+                owner,
+                created_at,
+                factor,
+            } => {
+                if self.buckets.contains_key(name) {
+                    return Err(format!("bucket {name} existiert bereits"));
+                }
+                self.check_factor(*factor)?;
+                self.buckets.insert(
+                    name.clone(),
+                    BucketInfo {
+                        owner: owner.clone(),
+                        created_at: *created_at,
+                        factor: *factor,
+                    },
+                );
+                Ok(())
+            }
+            ConfigCmd::SetBucketFactor { name, factor } => {
+                self.check_factor(*factor)?;
+                let Some(bucket) = self.buckets.get_mut(name) else {
+                    return Err(format!("bucket {name} fehlt"));
+                };
+                bucket.factor = *factor;
                 Ok(())
             }
             ConfigCmd::RemoveBucket { name } => {
@@ -579,17 +777,18 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
                 inner.last_applied = Some(log_id);
                 let resp = match entry.payload {
                     openraft::EntryPayload::Normal(cmd) => match inner.state.apply(&cmd) {
-                        Ok(()) => ConfigResponse::applied(),
+                        Ok(()) => ConfigResponse::applied(success_code(&cmd)),
                         Err(reason) => {
                             tracing::warn!("ConfigCmd {cmd} abgelehnt: {reason}");
-                            ConfigResponse::rejected(reason)
+                            let code = rejection_code(&cmd, &reason);
+                            ConfigResponse::rejected(reason, code)
                         }
                     },
                     openraft::EntryPayload::Membership(mem) => {
                         inner.last_membership = StoredMembership::new(Some(log_id), mem);
-                        ConfigResponse::applied()
+                        ConfigResponse::applied(code::OK)
                     }
-                    openraft::EntryPayload::Blank => ConfigResponse::applied(),
+                    openraft::EntryPayload::Blank => ConfigResponse::applied(code::OK),
                 };
                 responders.push((responder, resp));
             }
@@ -1492,6 +1691,465 @@ mod tests {
             config_store_path(Path::new("/data")),
             std::path::PathBuf::from("/data/config.redb")
         );
+    }
+
+    #[test]
+    fn add_bucket_with_factor_persists() {
+        // Plan 3, Task 9: neue Variante statt Feld am alten AddBucket —
+        // der serde_json-LogStore behält alte Einträge replay-fähig.
+        let mut sm = StateMachineData::default();
+        // Fünf Daten-Mitglieder, damit Faktor 5 die Validierung besteht.
+        for n in 1..=5u8 {
+            sm.apply(&ConfigCmd::Join(PeerWire {
+                node_id: NodeId([n; 16]).to_string(),
+                public_key: "k".into(),
+                addr: format!("127.0.0.1:900{n}"),
+                metadata_weight: 5000,
+                data_weight: 5000,
+                generation: 1,
+            }))
+            .unwrap();
+        }
+        sm.apply(&ConfigCmd::AddBucketWithFactor {
+            name: "medien".into(),
+            owner: "alice".into(),
+            created_at: 7,
+            factor: 5,
+        })
+        .expect("AddBucketWithFactor");
+        assert_eq!(sm.shard_map().buckets["medien"].factor, 5);
+        // Snapshot-/Persistenz-Form: StateMachineData wird direkt
+        // serialisiert — der Faktor übersteht den Roundtrip.
+        let json = serde_json::to_string(&sm).unwrap();
+        let back: StateMachineData = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.buckets["medien"].factor, 5);
+        // Alte Bucket-Zeile OHNE Faktor (aeltere Snapshots/Marker-Zeilen):
+        // lesbar mit Default 3.
+        let alt: StateMachineData = serde_json::from_str(
+            r#"{"members":{},"buckets":{"alt":{"owner":"o","created_at":1}}}"#,
+        )
+        .unwrap();
+        assert_eq!(alt.buckets["alt"].factor, DEFAULT_BUCKET_FACTOR);
+        // Kommando roundtrippt stabil über den Raft-Draht.
+        let cmd = ConfigCmd::AddBucketWithFactor {
+            name: "b".into(),
+            owner: "o".into(),
+            created_at: 1,
+            factor: 4,
+        };
+        let json = serde_json::to_string(&cmd).unwrap();
+        assert_eq!(serde_json::from_str::<ConfigCmd>(&json).unwrap(), cmd);
+    }
+
+    #[test]
+    fn old_addbucket_defaults_factor3() {
+        // Der alte AddBucket bleibt unverändert (Log-Replay): Apply füllt
+        // den Default-Faktor 3 (design.md:164).
+        let mut sm = StateMachineData::default();
+        sm.apply(&ConfigCmd::AddBucket {
+            name: "medien".into(),
+            owner: "alice".into(),
+            created_at: 7,
+        })
+        .unwrap();
+        assert_eq!(sm.shard_map().buckets["medien"].factor, 3);
+    }
+
+    #[test]
+    fn factor_validation() {
+        // Quelle der Wahrheit ist das committete SM-Mitgliederregister
+        // (T14-Lehre: NICHT die <= 2 s alte Watcher-Kopie); zaehlen
+        // Mitglieder mit data_weight > 0 (design.md:173).
+        let mut sm = StateMachineData::default();
+        // Noch keine Mitglieder: schon Faktor 3 ueberschreitet die Zahl.
+        let err = sm
+            .apply(&ConfigCmd::AddBucketWithFactor {
+                name: "frueh".into(),
+                owner: "o".into(),
+                created_at: 1,
+                factor: 3,
+            })
+            .expect_err("keine Daten-Mitglieder -> ablehnen");
+        assert!(err.contains("factor"), "Grund: {err}");
+        // Drei Daten-Mitglieder + ein reines Meta-Mitglied (zaehlt nicht).
+        for (n, dw) in [(1u8, 5000u16), (2, 5000), (3, 5000), (4, 0)] {
+            sm.apply(&ConfigCmd::Join(PeerWire {
+                node_id: NodeId([n; 16]).to_string(),
+                public_key: "k".into(),
+                addr: format!("127.0.0.1:900{n}"),
+                metadata_weight: 5000,
+                data_weight: dw,
+                generation: 1,
+            }))
+            .unwrap();
+        }
+        let add = |sm: &mut StateMachineData, name: &str, factor: u16| {
+            sm.apply(&ConfigCmd::AddBucketWithFactor {
+                name: name.into(),
+                owner: "o".into(),
+                created_at: 1,
+                factor,
+            })
+        };
+        // < 3 -> abgelehnt (r=2 bietet keinen Ausfallschutz, design.md:282).
+        assert!(add(&mut sm, "klein", 2).is_err());
+        // > Daten-Mitglieder (3; das Meta-Mitglied zaehlt nicht) ->
+        // abgelehnt.
+        let err = add(&mut sm, "gross", 4).expect_err("Faktor 4 > 3 Daten-Mitglieder");
+        assert!(err.contains("Daten-Mitglieder"), "Grund: {err}");
+        // Grenzwert: Faktor == Daten-Mitglieder ist erlaubt.
+        add(&mut sm, "rand", 3).expect("Faktor 3 == Daten-Mitglieder");
+    }
+
+    #[test]
+    fn set_bucket_factor() {
+        let mut sm = StateMachineData::default();
+        for n in 1..=4u8 {
+            sm.apply(&ConfigCmd::Join(PeerWire {
+                node_id: NodeId([n; 16]).to_string(),
+                public_key: "k".into(),
+                addr: format!("127.0.0.1:900{n}"),
+                metadata_weight: 5000,
+                data_weight: 5000,
+                generation: 1,
+            }))
+            .unwrap();
+        }
+        sm.apply(&ConfigCmd::AddBucket {
+            name: "medien".into(),
+            owner: "alice".into(),
+            created_at: 7,
+        })
+        .unwrap();
+        // Vorhanden -> Faktor gesetzt; owner/created_at bleiben.
+        sm.apply(&ConfigCmd::SetBucketFactor {
+            name: "medien".into(),
+            factor: 4,
+        })
+        .expect("SetBucketFactor");
+        let b = &sm.shard_map().buckets["medien"];
+        assert_eq!((b.factor, b.owner.as_str(), b.created_at), (4, "alice", 7));
+        // Unbekanntes Bucket -> abgelehnt, Zustand unveraendert.
+        assert!(sm
+            .apply(&ConfigCmd::SetBucketFactor {
+                name: "fehlt".into(),
+                factor: 3,
+            })
+            .is_err());
+        // Ungueltiger Faktor (< 3) -> abgelehnt.
+        let err = sm
+            .apply(&ConfigCmd::SetBucketFactor {
+                name: "medien".into(),
+                factor: 2,
+            })
+            .expect_err("Faktor 2 muss ablehnen");
+        assert!(err.contains("factor"), "Grund: {err}");
+        assert_eq!(sm.shard_map().buckets["medien"].factor, 4, "unverandert");
+        // JSON-Roundtrip (Snapshot-Form).
+        let json = serde_json::to_string(&sm).unwrap();
+        let back: StateMachineData = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.buckets["medien"].factor, 4);
+    }
+
+    #[test]
+    fn code_field_stable() {
+        // Maschinen-Vertrag (Plan 3, Task 9): jede Ablehnung mündet in einen
+        // stabilen Code; der Reason-String bleibt fuer Menschen. Der Apply-
+        // Loop fuellt beides — hier ist die Zuordnung gepinnt, den Loop
+        // beweisen die HTTP-e2e-Tests (Code im Antwort-Body).
+        let mut sm = StateMachineData::default();
+        for n in 1..=3u8 {
+            sm.apply(&ConfigCmd::Join(PeerWire {
+                node_id: NodeId([n; 16]).to_string(),
+                public_key: "k".into(),
+                addr: format!("127.0.0.1:900{n}"),
+                metadata_weight: 5000,
+                data_weight: 5000,
+                generation: 1,
+            }))
+            .unwrap();
+        }
+        let reject = |sm: &mut StateMachineData, cmd: &ConfigCmd| -> String {
+            match sm.apply(cmd) {
+                Ok(()) => panic!("{} muss ablehnen", cmd),
+                Err(reason) => rejection_code(cmd, &reason).to_string(),
+            }
+        };
+
+        // Bucket-/Benutzer-Faelle.
+        sm.apply(&ConfigCmd::AddBucket {
+            name: "medien".into(),
+            owner: "alice".into(),
+            created_at: 7,
+        })
+        .unwrap();
+        assert_eq!(
+            reject(
+                &mut sm,
+                &ConfigCmd::AddBucket {
+                    name: "medien".into(),
+                    owner: "bob".into(),
+                    created_at: 9,
+                }
+            ),
+            "already_exists"
+        );
+        assert_eq!(
+            reject(
+                &mut sm,
+                &ConfigCmd::AddBucketWithFactor {
+                    name: "klein".into(),
+                    owner: "o".into(),
+                    created_at: 1,
+                    factor: 2,
+                }
+            ),
+            "invalid_factor"
+        );
+        assert_eq!(
+            reject(
+                &mut sm,
+                &ConfigCmd::AddBucketWithFactor {
+                    name: "gross".into(),
+                    owner: "o".into(),
+                    created_at: 1,
+                    factor: 4,
+                }
+            ),
+            "invalid_factor"
+        );
+        assert_eq!(
+            reject(
+                &mut sm,
+                &ConfigCmd::SetBucketFactor {
+                    name: "fehlt".into(),
+                    factor: 3,
+                }
+            ),
+            "not_found"
+        );
+        assert_eq!(
+            reject(
+                &mut sm,
+                &ConfigCmd::SetBucketFactor {
+                    name: "medien".into(),
+                    factor: 2,
+                }
+            ),
+            "invalid_factor"
+        );
+        assert_eq!(
+            reject(
+                &mut sm,
+                &ConfigCmd::RemoveBucket {
+                    name: "fehlt".into()
+                }
+            ),
+            "not_found"
+        );
+        let user = nodaric_s3::generate_user();
+        sm.apply(&ConfigCmd::S3User {
+            access_key: user.access_key.clone(),
+            secret: user.secret.clone(),
+            removed: false,
+        })
+        .unwrap();
+        assert_eq!(
+            reject(
+                &mut sm,
+                &ConfigCmd::S3User {
+                    access_key: user.access_key.clone(),
+                    secret: user.secret.clone(),
+                    removed: false,
+                }
+            ),
+            "already_exists"
+        );
+        assert_eq!(
+            reject(
+                &mut sm,
+                &ConfigCmd::S3User {
+                    access_key: String::new(),
+                    secret: String::new(),
+                    removed: false,
+                }
+            ),
+            "invalid"
+        );
+        assert_eq!(
+            reject(
+                &mut sm,
+                &ConfigCmd::S3User {
+                    access_key: "fehlt".into(),
+                    secret: String::new(),
+                    removed: true,
+                }
+            ),
+            "not_found"
+        );
+
+        // Shard-Faelle (Ledger T6->T9: Kollision auf der rechten Split-ID =
+        // collision_alarm).
+        let mother = shard(b"", b"", 1);
+        sm.apply(&ConfigCmd::AddShard {
+            shard: mother.clone(),
+        })
+        .unwrap();
+        assert_eq!(
+            reject(
+                &mut sm,
+                &ConfigCmd::AddShard {
+                    shard: ShardWire {
+                        id: group_id_for_range(b"a"),
+                        start: b"b".to_vec(),
+                        end: b"z".to_vec(),
+                        replicas: rep(1),
+                        epoch: 1,
+                    },
+                }
+            ),
+            "overlap"
+        );
+        assert_eq!(
+            reject(
+                &mut sm,
+                &ConfigCmd::AddShard {
+                    shard: ShardWire {
+                        id: mother.id,
+                        start: b"z".to_vec(),
+                        end: b"zz".to_vec(),
+                        replicas: rep(1),
+                        epoch: 1,
+                    },
+                }
+            ),
+            "already_exists"
+        );
+        // Gesaete Kollision auf der rechten ID (direkt ins Feld, wie im
+        // split_collision-Test).
+        sm.shards
+            .insert(group_id_for_range(b"m"), shard(b"m", b"n", 1));
+        assert_eq!(
+            reject(
+                &mut sm,
+                &ConfigCmd::SplitShard {
+                    old: mother.id,
+                    split_key: b"m".to_vec(),
+                    right_replicas: rep(7),
+                }
+            ),
+            "collision_alarm"
+        );
+        assert_eq!(
+            reject(
+                &mut sm,
+                &ConfigCmd::SplitShard {
+                    old: GroupId(999),
+                    split_key: b"x".to_vec(),
+                    right_replicas: rep(7),
+                }
+            ),
+            "not_found"
+        );
+        // split_key ausserhalb der Mutter-Range: bounded Mutter noetig.
+        let bounded = shard(b"a", b"m", 1);
+        sm.shards.insert(bounded.id, bounded.clone());
+        assert_eq!(
+            reject(
+                &mut sm,
+                &ConfigCmd::SplitShard {
+                    old: bounded.id,
+                    split_key: b"z".to_vec(),
+                    right_replicas: rep(7),
+                }
+            ),
+            "invalid_split_key"
+        );
+        assert_eq!(
+            reject(&mut sm, &ConfigCmd::DropShard { id: GroupId(999) }),
+            "not_found"
+        );
+        assert_eq!(
+            reject(
+                &mut sm,
+                &ConfigCmd::UpdateShardReplicas {
+                    group: GroupId(999),
+                    replicas: rep(1),
+                }
+            ),
+            "not_found"
+        );
+        assert_eq!(
+            reject(
+                &mut sm,
+                &ConfigCmd::UpdateShardReplicas {
+                    group: bounded.id,
+                    replicas: [NodeId([1; 16]), NodeId([2; 16]), NodeId([9; 16])],
+                }
+            ),
+            "missing_member"
+        );
+        assert_eq!(
+            reject(
+                &mut sm,
+                &ConfigCmd::UpdateShardReplicas {
+                    group: bounded.id,
+                    replicas: [NodeId([1; 16]), NodeId([1; 16]), NodeId([2; 16])],
+                }
+            ),
+            "invalid_replicas"
+        );
+
+        // Erfolgs-Codes: Loesch-Kommandos tragen removed_ok, der Rest ok.
+        sm.apply(&ConfigCmd::RemoveBucket {
+            name: "medien".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            success_code(&ConfigCmd::RemoveBucket { name: "x".into() }),
+            "removed_ok"
+        );
+        assert_eq!(
+            success_code(&ConfigCmd::DropShard { id: GroupId(1) }),
+            "removed_ok"
+        );
+        assert_eq!(
+            success_code(&ConfigCmd::S3User {
+                access_key: "k".into(),
+                secret: String::new(),
+                removed: true,
+            }),
+            "removed_ok"
+        );
+        assert_eq!(
+            success_code(&ConfigCmd::AddBucket {
+                name: "x".into(),
+                owner: "o".into(),
+                created_at: 1,
+            }),
+            "ok"
+        );
+        assert_eq!(
+            success_code(&ConfigCmd::AddBucketWithFactor {
+                name: "x".into(),
+                owner: "o".into(),
+                created_at: 1,
+                factor: 3,
+            }),
+            "ok"
+        );
+
+        // ConfigResponse: code ist serde-default — aeltere serialisierte
+        // Antworten ohne das Feld bleiben lesbar.
+        let old: ConfigResponse = serde_json::from_str(r#"{"ok":false,"reason":"x"}"#).unwrap();
+        assert_eq!(old.code, None);
+        let resp = ConfigResponse {
+            ok: false,
+            reason: Some("x".into()),
+            code: Some("not_found".into()),
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        assert_eq!(serde_json::from_str::<ConfigResponse>(&json).unwrap(), resp);
     }
 
     #[test]
