@@ -60,8 +60,9 @@ pub struct RaftView {
     pub(crate) meta_stats: std::sync::RwLock<Vec<nodaric_config::planner::ShardStats>>,
     /// Chunk-Store der internen Daten-Routen (Plan 3, Task 2): gemountet nur
     /// im `[raft]`-Zweig — Ledger-Entscheidung: eine Vertrauensdominanz, das
-    /// Daten-Secret ist bewusst nicht eigen.
-    pub chunks: Arc<ChunkStore>,
+    /// Daten-Secret ist bewusst nicht eigen. pub(crate) seit Task 5 (T2-Minor
+    /// M1): Tests greifen ueber den NodeHandle-Seam `chunks()` zu.
+    pub(crate) chunks: Arc<ChunkStore>,
     /// Kanonisches Secret-Hex (G1-Header-Wert) für den Daten-Router; der
     /// Router hält eigene Kopie zum Vergleichen, der Raft-State seine.
     pub(crate) secret_hex: String,

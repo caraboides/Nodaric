@@ -104,6 +104,22 @@ impl NodeHandle {
     pub fn meta(&self) -> Option<&MetaService> {
         self.raft.as_ref().map(|p| p.meta.as_ref())
     }
+
+    /// Arc auf den MetaService dieses Nodes (Test-Seam, Task 5: die
+    /// Objekt-Pipeline-e2e bauen `WriteDeps{meta, data, ring}`; Normalbetrieb
+    /// laeuft ueber HTTP).
+    #[doc(hidden)]
+    pub fn meta_arc(&self) -> Option<Arc<MetaService>> {
+        self.raft.as_ref().map(|p| p.meta.clone())
+    }
+
+    /// Arc auf den Chunk-Store dieses Nodes (Test-Seam, Task 5: `WriteDeps`
+    /// der Pipeline-e2e; im Normalbetrieb bedienen die Daten-Routen den
+    /// Store).
+    #[doc(hidden)]
+    pub fn chunks(&self) -> Option<Arc<ChunkStore>> {
+        self.raft.as_ref().map(|p| p.view.chunks.clone())
+    }
 }
 
 pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {

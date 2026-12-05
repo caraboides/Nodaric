@@ -6,6 +6,9 @@
 //!
 //! Das Crate hängt absichtlich an nichts: kein `nodaric-store`, kein redb,
 //! kein Raft — die Datenbene wächst unabhängig von der Metadata-Ebene.
+//! Ausnahme (Task 5): `write` integriert die Objekt-Pipeline mit der
+//! Meta-SM (`nodaric-meta`) — die Content-Schicht (`ChunkStore`, http,
+//! placement) bleibt dep-frei.
 //!
 //! Haltbarkeitsdisziplin wie im ganzen Plan, nur auf Datei-Ebene:
 //! atomisches Schreiben über tmp-Datei (0600, Muster aus
@@ -24,6 +27,7 @@
 
 pub mod http;
 pub mod placement;
+pub mod write;
 
 use std::fs;
 use std::io::{self, Write};
