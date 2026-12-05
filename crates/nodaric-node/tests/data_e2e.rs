@@ -18,6 +18,15 @@
 //!   blindes Chunk-DELETE koennte fremde lebende Objekte schaedigen.
 //! - delete eines fehlenden Objekts -> Ok(false), keine Nebenwirkung.
 //!
+//! Plan 3, Task 7: der Waisen-Sweep (Koordinator am Config-Leader):
+//!
+//! - ein direkt per Route abgelegter Chunk (KEIN Register) wird mit
+//!   Grace=0 eingesammelt;
+//! - die Chunks eines echten Objekts ueberleben den Sweep (Register +
+//!   Manifest referenzieren sie);
+//! - die Chunks eines freed Objekts (T6-Delegation) werden zurueckgefordert;
+//! - ein zweiter Sweep ist idempotent.
+//!
 //! Muster: T9/T10-e2e (boot + manueller Shard-Seed via Config-Leader).
 
 mod support;
@@ -31,6 +40,7 @@ use nodaric_data::write::{
     delete_object, get_object, put_object, DeleteError, ReadError, RingInfo, RingMember,
     WriteDeps, WriteError, DEFAULT_REPLICATION, FRAGMENT_SIZE,
 };
+use nodaric_meta::gc_chunks::{orphan_sweep, SweepDeps};
 use nodaric_meta::{manifest_bytes, meta_group_key, parse_register};
 use nodaric_node::runtime::{start, NodeHandle};
 use nodaric_raftbase::{group_id_for_range, NodeId as RaftNodeId};
@@ -218,6 +228,24 @@ async fn chunk_get(h: &NodeHandle, hex: &str) -> Vec<u8> {
         .expect("node antwortet");
     assert_eq!(res.status(), 200, "chunk {hex} an {}", h.rpc_addr);
     res.bytes().await.unwrap().to_vec()
+}
+
+/// Direkter Chunk-POST an einem Node (G1-Header) — legt einen Chunk OHNE
+/// Register ab (Waisen-Simulator fuer Task 7: ein direkt per Route
+/// abgelegter Chunk hat kein Register, das ihn referenziert).
+async fn chunk_post(h: &NodeHandle, hex: &str, content: &[u8]) {
+    let res = reqwest::Client::new()
+        .post(format!(
+            "http://{}/v1/data/chunk/{hex}?size={}",
+            h.rpc_addr,
+            content.len()
+        ))
+        .header("x-nodar-raft", support::SECRET)
+        .body(content.to_vec())
+        .send()
+        .await
+        .expect("node antwortet");
+    assert_eq!(res.status(), 200, "chunk {hex} an {}", h.rpc_addr);
 }
 
 /// BLAKE3-Hex eines Inhalts (Storage-Key der Fragmente).
@@ -507,12 +535,14 @@ async fn inventory_of(h: &NodeHandle) -> Vec<String> {
 /// get 404. Die Regel ist REGISTER-ONLY: der Store ist content-addressed,
 /// Fragment- und Manifest-Chunks werden hier NICHT blind geloescht (ein
 /// Schwest-Objekt kann denselben Inhalt referenzieren); die Waisen-GC
-/// (Task 7) holt sie per Referenz-Scan + Grace ab. Deshalb: Register-Zeile
-/// weg (raw Leader-Scan), get_object -> NotFound, und Fragment- +
-/// Manifest-Chunk liegen auf den Ownern bis zur GC weiter (r=3 auf drei
-/// Knoten: jeder Chunk liegt auf jedem Knoten).
+/// (Task 7) holt sie per Referenz-Scan + Grace ab — daher der Testname:
+/// das Register geht weg, die Chunks BLEIBEN fuer den GC. Deshalb:
+/// Register-Zeile weg (raw Leader-Scan), get_object -> NotFound, und
+/// Fragment- + Manifest-Chunk liegen auf den Ownern bis zur GC weiter
+/// (r=3 auf drei Knoten: jeder Chunk liegt auf jedem Knoten). Die
+/// Rueckgewinnung selbst pinnt `orphan_chunk_gc_collects_unreferenced`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn delete_object_removes_register_then_chunks() {
+async fn delete_object_removes_register_keeps_chunks_for_gc() {
     let (_dir, handles) = cluster_with_shard().await;
     let ring = ring_of(&handles).await;
     let li = meta_leader_idx(&handles).await;
@@ -620,6 +650,139 @@ async fn delete_missing_returns_false() {
     // NUL an der API-Kante (T9-Regel): abgelehnt, bevor irgendetwas laeuft.
     let err = delete_object(&deps, "med\0ien", "x").await.unwrap_err();
     assert!(matches!(err, DeleteError::InvalidKey), "{err:?}");
+
+    for h in handles {
+        h.shutdown().await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Task 7: Waisen-GC (Koordinator am Config-Leader).
+// ---------------------------------------------------------------------------
+
+/// Brief Step 2: ein direkt per Route abgelegter Chunk (KEIN Register) wird
+/// mit Grace=0 (Test-Seam) eingesammelt; die Chunks eines echten Objekts
+/// ueberleben den Sweep (Register + Manifest referenzieren sie); die Chunks
+/// eines freed Objekts (T6-Delegation: Register weg) werden zurueckgefordert;
+/// das echte Objekt ist danach weiterhin vollstaendig lesbar; ein zweiter
+/// Sweep ist idempotent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn orphan_chunk_gc_collects_unreferenced() {
+    let (_dir, handles) = cluster_with_shard().await;
+    let ring = ring_of(&handles).await;
+    let li = meta_leader_idx(&handles).await;
+    let deps = deps_of(&handles[li], ring);
+
+    // (1) Waise: direkt per Route auf ALLEN Knoten ablegen — kein Register.
+    let orphan = b"waisen-chunk-ohne-register".to_vec();
+    let orphan_hex = blake3_hex(&orphan);
+    for h in &handles {
+        chunk_post(h, &orphan_hex, &orphan).await;
+    }
+
+    // (2) Echtes Objekt: bleibt heil (Register + Manifest referenzieren).
+    let real: Vec<u8> = (0..100 * 1024).map(|i| (i % 251) as u8).collect();
+    put_object(&deps, "medien", "lebt.txt", real.as_slice(), None)
+        .await
+        .expect("put");
+    let real_obj = get_object(&deps, "medien", "lebt.txt")
+        .await
+        .expect("read des echten objekts");
+    let real_frag_hex = blake3_hex(&real);
+    let real_manifest_hex = blake3_hex(&manifest_bytes(&real_obj.manifest));
+
+    // (3) Freed Objekt: put + delete -> seine Chunks werden Waisen (T6).
+    let freed = b"freied-object-eigener-inhalt".to_vec();
+    put_object(&deps, "medien", "freed.txt", freed.as_slice(), None)
+        .await
+        .expect("put freed");
+    let freed_obj = get_object(&deps, "medien", "freed.txt")
+        .await
+        .expect("read freed vor delete");
+    let freed_frag_hex = blake3_hex(&freed);
+    let freed_manifest_hex = blake3_hex(&manifest_bytes(&freed_obj.manifest));
+    assert!(
+        delete_object(&deps, "medien", "freed.txt")
+            .await
+            .expect("delete freed"),
+        "freed existierte"
+    );
+
+    // Vor dem Sweep: alles liegt an (r=3 auf drei Knoten: jeder Chunk
+    // ueberall — auch der Waise, der direkt auf jeden Knoten gelegt wurde).
+    for h in &handles {
+        let inv = inventory_of(h).await;
+        for hex in [
+            &orphan_hex,
+            &real_frag_hex,
+            &real_manifest_hex,
+            &freed_frag_hex,
+            &freed_manifest_hex,
+        ] {
+            assert!(
+                inv.contains(hex),
+                "vor dem Sweep liegt {hex} auf {}",
+                h.rpc_addr
+            );
+        }
+    }
+
+    // (4) Sweep mit Grace=0 (Test-Seam) — auf dem Knoten mit der Fuehrung
+    // der Objekt-Gruppe (der lokale Scan-Pfad des Sweeps).
+    let sweep = || async {
+        orphan_sweep(&SweepDeps {
+            role: handles[li].config_role().expect("config-Rolle"),
+            meta: &handles[li].meta_arc().expect("meta-service"),
+            grace: Duration::ZERO,
+        })
+        .await
+    };
+    let rep = sweep().await;
+
+    // Buchhaltung: 3 Knoten x (waise + freed-Fragment + freed-Manifest)
+    // getilgt; 2 referierte Chunks je Knoten bleiben; ein Register gescannt.
+    assert_eq!(rep.deleted, 9, "3 Knoten x 3 Waisen-Chunks");
+    assert!(rep.bytes_freed > 0, "bytes_freed aus den Stats");
+    assert_eq!(rep.kept_referenced, 6, "2 referierte Chunks x 3 Knoten");
+    assert_eq!(rep.kept_fresh, 0, "Grace 0: nichts bleibt frisch");
+    assert_eq!(rep.registers_scanned, 1, "nur das echte Objekt hat ein Register");
+    assert_eq!(rep.session_rows, 0, "keine Upload-Sessions (Task 12 steht aus)");
+    assert_eq!(rep.unparsed_rows, 0, "keine fremden Zeilen-Formen");
+
+    // Datei-Wahrheit: Waise + freed-Chunks ueberall weg; das echte Objekt
+    // bleibt auf jedem Knoten.
+    for h in &handles {
+        let inv = inventory_of(h).await;
+        assert!(!inv.contains(&orphan_hex), "waise weg von {}", h.rpc_addr);
+        assert!(!inv.contains(&freed_frag_hex), "freed-Fragment weg von {}", h.rpc_addr);
+        assert!(
+            !inv.contains(&freed_manifest_hex),
+            "freed-Manifest weg von {}",
+            h.rpc_addr
+        );
+        assert!(
+            inv.contains(&real_frag_hex),
+            "echtes Fragment bleibt auf {}",
+            h.rpc_addr
+        );
+        assert!(
+            inv.contains(&real_manifest_hex),
+            "echtes Manifest bleibt auf {}",
+            h.rpc_addr
+        );
+    }
+
+    // (5) Das echte Objekt ist weiterhin vollstaendig lesbar.
+    let after = get_object(&deps, "medien", "lebt.txt")
+        .await
+        .expect("read nach dem Sweep");
+    assert_eq!(after.bytes, real, "identische Bytes nach dem Sweep");
+
+    // (6) Zweiter Sweep: idempotent — nichts Uebriges ist Waise.
+    let rep2 = sweep().await;
+    assert_eq!(rep2.deleted, 0, "idempotent: nichts Uebriges zu holen");
+    assert_eq!(rep2.kept_referenced, 6);
+    assert_eq!(rep2.registers_scanned, 1);
 
     for h in handles {
         h.shutdown().await;

@@ -20,15 +20,24 @@
 //! - `GET /v1/data/chunk/{hash}`: 200 + rohe Bytes + Header
 //!   `X-Nodar-Chunk-Size`; fehlt der Chunk -> 404.
 //! - `DELETE /v1/data/chunk/{hash}`: idempotent — IMMER 200 (nie 404),
-//!   JSON `{"existed": <war der Chunk da>}`.
+//!   JSON `{"existed": <war der Chunk da>, "deleted": <ist er jetzt weg>}`.
+//!   Optional `?max_age_ms=<u64>` (Task 7 GC): die Grace wird AM ORT der
+//!   Loeschung geprueft — ein Chunk, der juenger als `max_age_ms` ist,
+//!   bleibt stehen (`deleted: false`), statt einen zwischenzeitlich
+//!   neu geschriebenen Chunk (In-Flight-Put) zerstoeren zu loeschen.
 //! - `GET /v1/data/inventory`: 200 + JSON-Array der 64-stelligen
 //!   Kleinbuchstaben-Hex-Hashes, aufsteigend sortiert.
+//! - `GET /v1/data/inventory/stats` (Task 7): wie `inventory`, aber als
+//!   Objekt-Array `[{hash, size, mtime_ms}]` — die Per-Chunk-Stats, die
+//!   die Waisen-GC fuer Grace (Datei-Alter) und Buchhaltung (Groesse)
+//!   braucht.
 //!
 //! Vorwaertskompatibilitaet Inventory (Ledger-Hinweis Task 1): das Store-
 //! Inventory liefert HASHES OHNE Mtime/Size; die Route antwortet mit einem
-//! reinen Hash-Array. spaetere Per-Chunk-Stats (Task 15) reiten als
-//! Schwester-Route oder versionierte Form daneben — ein Top-Level-Array kann
-//! keine zusaetzlichen Felder tragen, ohne Konsumenten zu brechen.
+//! reinen Hash-Array. spaetere Per-Chunk-Stats reiten daher als
+//! Schwester-Route (`inventory/stats`, Task 7) daneben — ein Top-Level-
+//! Array kann keine zusaetzlichen Felder tragen, ohne Konsumenten zu
+//! brechen.
 //!
 //! Body-Limit: Chunks sind Fragmente bis 16 MiB; der Router hebt axum's
 //! Default (2 MiB) auf 32 MiB (Margin), sonst waere ein gueltiger Chunk-POST
@@ -76,6 +85,15 @@ pub struct ChunkQuery {
     size: Option<u64>,
 }
 
+/// Query-Form von `DELETE /v1/data/chunk/{hash}` (Task 7): die optionale
+/// Grace in Millisekunden — der Store loescht nur, wenn der Chunk mindestens
+/// so alt ist. Ohne Parameter gilt der bedingungslose T2-Vertrag.
+#[derive(Debug, Deserialize)]
+pub struct DeleteQuery {
+    #[serde(default)]
+    max_age_ms: Option<u64>,
+}
+
 /// Mountet die internen Daten-Routen. `secret` ist das kanonische
 /// Kleinbuchstaben-Hex des Cluster-Secrets (wie `raft_secret_hex`); alle
 /// Routen pruefen den `x-nodar-raft`-Header in konstanter Zeit VOR jedem
@@ -88,6 +106,7 @@ pub fn data_router(store: Arc<ChunkStore>, secret: String) -> Router {
             post(put_chunk).get(get_chunk).delete(delete_chunk),
         )
         .route("/v1/data/inventory", get(inventory))
+        .route("/v1/data/inventory/stats", get(inventory_stats))
         .with_state(state)
         .layer(DefaultBodyLimit::max(MAX_BODY))
 }
@@ -156,11 +175,16 @@ async fn get_chunk(
 }
 
 /// DELETE /v1/data/chunk/{hash}: idempotent — immer 200, ein fehlender Chunk
-/// ist kein Fehler (war_da steht im JSON-Body).
+/// ist kein Fehler (`existed`/`deleted` stehen im JSON-Body). Optional
+/// `?max_age_ms=` (Task 7): die Grace wird hier AM ORT der Loeschung
+/// geprueft — ein juengerer Chunk bleibt stehen (`deleted: false`), damit
+/// ein zwischen Inventory-Scan und DELETE neu geschriebener Chunk (In-
+/// Flight-Put) nie zerstoert wird.
 async fn delete_chunk(
     State(state): State<DataState>,
     Path(hash): Path<String>,
     headers: HeaderMap,
+    Query(q): Query<DeleteQuery>,
 ) -> Response {
     if g1_denied(&state, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -169,10 +193,10 @@ async fn delete_chunk(
         Ok(h) => h,
         Err(e) => return bad_request(e),
     };
-    match state.store.delete(&hash) {
-        Ok(existed) => (
+    match state.store.remove_chunk(&hash, q.max_age_ms) {
+        Ok((existed, deleted)) => (
             StatusCode::OK,
-            Json(serde_json::json!({ "existed": existed })),
+            Json(serde_json::json!({ "existed": existed, "deleted": deleted })),
         )
             .into_response(),
         Err(e) => internal(e),
@@ -188,6 +212,31 @@ async fn inventory(State(state): State<DataState>, headers: HeaderMap) -> Respon
         Ok(hashes) => {
             let hexes: Vec<String> = hashes.iter().map(hash_hex).collect();
             (StatusCode::OK, Json(serde_json::json!(hexes))).into_response()
+        }
+        Err(e) => internal(e),
+    }
+}
+
+/// GET /v1/data/inventory/stats (Task 7): Per-Chunk-Stats als Objekt-Array
+/// `[{hash, size, mtime_ms}]`, aufsteigend nach Hash — die Grace-Quelle der
+/// Waisen-GC (Datei-Alter) plus Groessen-Buchhaltung.
+async fn inventory_stats(State(state): State<DataState>, headers: HeaderMap) -> Response {
+    if g1_denied(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match state.store.inventory_stats() {
+        Ok(stats) => {
+            let out: Vec<serde_json::Value> = stats
+                .iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "hash": hash_hex(&s.hash),
+                        "size": s.size,
+                        "mtime_ms": s.mtime_ms,
+                    })
+                })
+                .collect();
+            (StatusCode::OK, Json(out)).into_response()
         }
         Err(e) => internal(e),
     }
@@ -287,12 +336,24 @@ mod tests {
         for url in [
             format!("{base}/v1/data/chunk/{}", "ab".repeat(32)),
             format!("{base}/v1/data/inventory"),
+            format!("{base}/v1/data/inventory/stats"),
         ] {
             let res = client.get(&url).send().await.unwrap();
             assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{url}");
         }
         let res = client
             .delete(format!("{base}/v1/data/chunk/{}", "ab".repeat(32)))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // T2-M3 (Ledger): UNGUELTIGES Hash-Segment + OHNE Secret -> 401 —
+        // der G1-Vergleich laeuft VOR der Hash-Dekodierung (Status-Reihenfolge
+        // beweist: mit korrektem Secret waere dasselbe Segment ein 400).
+        let res = client
+            .post(format!("{base}/v1/data/chunk/nicht-ein-hash"))
+            .body("muell")
             .send()
             .await
             .unwrap();
@@ -491,5 +552,136 @@ mod tests {
         assert_eq!(got, serde_json::json!(hashes));
         assert_eq!(got.as_array().unwrap().len(), 3);
         assert_eq!(store.inventory().unwrap().len(), 3);
+    }
+
+    /// Task 7: `inventory/stats` — leeres Inventory -> []; nachputs liefern
+    /// `[{hash, size, mtime_ms}]` aufsteigend nach Hash; die Hashes
+    /// deckungsgleich mit der reinen Hash-Route.
+    #[tokio::test]
+    async fn inventory_stats_route() {
+        let (_dir, _store, base) = serve("chunks").await;
+        let client = reqwest::Client::new();
+
+        let res = authed(&client, format!("{base}/v1/data/inventory/stats"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.json::<serde_json::Value>().await.unwrap(), serde_json::json!([]));
+
+        // Absichtlich unsortiert ablegen.
+        let mut expected = Vec::new();
+        for content in [b"zulu".to_vec(), b"alpha".to_vec(), b"miete".to_vec()] {
+            let hash = hash_of(&content);
+            let res = client
+                .post(format!(
+                    "{}/v1/data/chunk/{}?size={}",
+                    base,
+                    hex(&hash),
+                    content.len()
+                ))
+                .header(AUTH_HEADER, TEST_SECRET)
+                .body(content.clone())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            expected.push((hex(&hash), content.len() as u64));
+        }
+        expected.sort();
+
+        let res = authed(&client, format!("{base}/v1/data/inventory/stats"))
+            .send()
+            .await
+            .unwrap();
+        let got = res.json::<serde_json::Value>().await.unwrap();
+        let entries = got.as_array().expect("array");
+        assert_eq!(entries.len(), 3);
+        // Aufsteigend nach Hash + Deckungsgleichheit mit der Hash-Route.
+        let got_hashes: Vec<String> = entries
+            .iter()
+            .map(|e| e["hash"].as_str().expect("hash").to_string())
+            .collect();
+        assert_eq!(got_hashes, expected.iter().map(|(h, _)| h.clone()).collect::<Vec<_>>());
+        for (want_hash, want_size) in &expected {
+            let e = entries
+                .iter()
+                .find(|e| e["hash"].as_str() == Some(want_hash.as_str()))
+                .expect("eintrag zum hash");
+            assert_eq!(e["size"].as_u64().expect("size"), *want_size, "groesse je hash");
+            assert!(
+                e["mtime_ms"].as_u64().expect("mtime_ms") > 1_700_000_000_000,
+                "mtime_ms = Millisekunden seit der Epoch"
+            );
+        }
+    }
+
+    /// Task 7: DELETE mit `?max_age_ms=` — die Grace am Ort der Loeschung.
+    /// Ein frischer Chunk bleibt stehen (`deleted: false`), Grace 0 loescht
+    /// bedingungslos; ohne Parameter gilt der unveraenderte T2-Vertrag.
+    #[tokio::test]
+    async fn delete_chunk_max_age_grace() {
+        let (_dir, _store, base) = serve("chunks").await;
+        let client = reqwest::Client::new();
+
+        let content = b"grace-am-ort".to_vec();
+        let hash = hex(&hash_of(&content));
+
+        // Chunk ablegen (er ist damit brandneu — genau der Grace-Fall).
+        let res = client
+            .post(format!("{base}/v1/data/chunk/{hash}?size={}", content.len()))
+            .header(AUTH_HEADER, TEST_SECRET)
+            .body(content.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // Riesige Grace: Chunk ist zu frisch -> bleibt stehen.
+        let res = client
+            .delete(format!("{base}/v1/data/chunk/{hash}?max_age_ms=3600000"))
+            .header(AUTH_HEADER, TEST_SECRET)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = res.json().await.unwrap();
+        assert_eq!(body["existed"], true);
+        assert_eq!(body["deleted"], false, "frischer Chunk: Grace-Schutz");
+        let res = authed(&client, format!("{base}/v1/data/chunk/{hash}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "Chunk ist noch da");
+
+        // Grace 0: bedingungslos weg.
+        let res = client
+            .delete(format!("{base}/v1/data/chunk/{hash}?max_age_ms=0"))
+            .header(AUTH_HEADER, TEST_SECRET)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = res.json().await.unwrap();
+        assert_eq!(body["existed"], true);
+        assert_eq!(body["deleted"], true);
+        let res = authed(&client, format!("{base}/v1/data/chunk/{hash}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+        // Ohne Parameter: unveraendelter Vertrag — fehlender Chunk ->
+        // 200, existed=false, deleted=false (idempotent).
+        let res = client
+            .delete(format!("{base}/v1/data/chunk/{hash}"))
+            .header(AUTH_HEADER, TEST_SECRET)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = res.json().await.unwrap();
+        assert_eq!(body["existed"], false);
+        assert_eq!(body["deleted"], false);
     }
 }

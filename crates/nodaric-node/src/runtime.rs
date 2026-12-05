@@ -21,6 +21,7 @@ use nodaric_core::config::{NodeConfig, RaftSection};
 use nodaric_core::identity::NodeIdentity;
 use nodaric_data::ChunkStore;
 use nodaric_membership::view::{PeerEntry, ShuffleRequest, ShuffleResponse};
+use nodaric_meta::gc_chunks::{orphan_sweep, SweepDeps, ORPHAN_GRACE};
 use nodaric_meta::{find_leader, meta_group_key, MetaService, SplitDriver, SplitPlan};
 use nodaric_raftbase::{
     authenticated_client, GroupId, HttpFactory, LogStore, NodeId as RaftId, NodeInfo,
@@ -47,6 +48,12 @@ pub const PLANNER_INTERVAL: Duration = Duration::from_secs(10);
 /// nicht taktdaehlend) — ein grober 10-s-Takt reicht, um Residuen zeitnah, aber
 /// ohne heissen Loop zu tilgen.
 pub const GC_INTERVAL: Duration = Duration::from_secs(10);
+/// Chunk-GC-Takt (Task 7): Planner-Takt — der Waisen-Sweep ist auf v1-Skala
+/// billig (Register-Scan + Manifest-Holung + Inventory je Daten-Knoten), und
+/// die 3600-s-Grace dominiert die Wiedererkennungs-Latenz beliebig. Laeuft
+/// NUR auf dem Config-Leader (Leader-Guard im Takt, wie der Planner): ein
+/// Referenz-Scan pro Takt, nicht einer pro Knoten.
+pub const CHUNK_GC_INTERVAL: Duration = PLANNER_INTERVAL;
 /// Einzel-Request-Frist des Stats-Polls (Task 12): deutlich unter dem 10-s-
 /// Takt — ein toter Shard-Leader blockiert hoechstens seine Replika-Sweep-
 /// Runde, nie den Planner selbst.
@@ -248,6 +255,7 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
         tasks.push(spawn_shard_watcher(p.clone()));
         tasks.push(spawn_planner(p.clone()));
         tasks.push(spawn_group_gc(p.clone()));
+        tasks.push(spawn_chunk_gc(p.clone()));
     }
 
     Ok(NodeHandle {
@@ -962,6 +970,42 @@ fn spawn_group_gc(plane: Arc<RaftPlane>) -> JoinHandle<()> {
                     rep.orphans.len(),
                     rep.residue_rows,
                     rep.learners.len()
+                );
+            }
+        }
+    })
+}
+
+/// Chunk-GC (Task 7): der Waisen-Sweep der Datenbene — NUR auf dem Config-
+/// Leader (Leader-Guard wie der Planner/Auto-Split: ein Referenz-Scan pro
+/// Takt). Der Sweep liest die Register ueber alle Shard-Gruppen, laedt die
+/// Manifeste der lebenden Register und tilgt pro Daten-Knoten die
+/// unreferenzierten, reifen Chunks (Grace am Ort via `?max_age_ms=`).
+/// Fehler (Fuehrungswechsel, unerreichbare Knoten) werden im Sweep selbst
+/// fail-closed abgefangen (Null-Loeschungen + Warnung); der naechste Takt
+/// versucht erneut. Shutdown: wie beim Watcher — `NodeHandle::shutdown`
+/// bricht den Task ab.
+fn spawn_chunk_gc(plane: Arc<RaftPlane>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(CHUNK_GC_INTERVAL);
+        loop {
+            tick.tick().await;
+            if !plane.role.is_leader().await {
+                continue;
+            }
+            let rep = orphan_sweep(&SweepDeps {
+                role: &plane.role,
+                meta: &plane.meta,
+                grace: ORPHAN_GRACE,
+            })
+            .await;
+            if rep.deleted > 0 || rep.bytes_freed > 0 {
+                tracing::info!(
+                    "chunk-gc: {} waisen-chunks getilgt, {} bytes frei (referiert {} behalten, frisch {})",
+                    rep.deleted,
+                    rep.bytes_freed,
+                    rep.kept_referenced,
+                    rep.kept_fresh
                 );
             }
         }

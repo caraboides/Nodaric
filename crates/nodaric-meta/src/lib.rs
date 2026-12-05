@@ -9,9 +9,12 @@
 //! (`MetaService`). Task 4 (Plan 3) liefert die Objekt-Schemata
 //! (`ObjectRegister`, `Manifest`, JSON-Codecs, `object_key`) und das
 //! reservierte Upload-Praefix (`UPLOADS_PREFIX` — die oeffentliche API
-//! sperrt `!`).
+//! sperrt `!`). Task 7 (Plan 3) liefert `gc_chunks`: den koordinators-
+//! gesteuerten Waisen-Sweep der Datenbene (Referenz-Scan ueber alle
+//! Register-Gruppen + Grace — Details am Modul).
 
 pub mod api;
+pub mod gc_chunks;
 pub mod group_gc;
 pub mod object;
 pub mod replace;
@@ -19,6 +22,7 @@ pub mod service;
 pub mod sm;
 pub mod split;
 
+pub use gc_chunks::SweepReport;
 pub use group_gc::GcReport;
 pub use nodaric_raftbase::{GroupId, NodeId, NodeInfo};
 pub use object::{
