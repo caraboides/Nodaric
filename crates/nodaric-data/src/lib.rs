@@ -23,6 +23,7 @@
 //! Dateien sind klein (Fragments bis 16 MiB) und liegen im Page-Cache.
 
 pub mod http;
+pub mod placement;
 
 use std::fs;
 use std::io::{self, Write};
