@@ -8,6 +8,7 @@ license.workspace = true
 axum.workspace = true
 futures = "0.3"
 nodaric-raftbase = { path = "../nodaric-raftbase" }
+nodaric-s3 = { path = "../nodaric-s3" }
 nodaric-store = { path = "../nodaric-store" }
 openraft = { workspace = true }
 redb.workspace = true

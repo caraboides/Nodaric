@@ -63,6 +63,48 @@ pub enum Command {
         #[command(subcommand)]
         action: MetaAction,
     },
+    /// S3-Benutzerverwaltung (Plan 3, Task 8) ueber die G1-Route
+    /// `/v1/config/s3-users` des Config-Leaders.
+    S3User {
+        #[command(subcommand)]
+        action: S3UserAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum S3UserAction {
+    /// Neuen S3-Benutzer anlegen; Access Key und Secret werden GENAU EINMAL
+    /// auf stdout gedruckt (das Secret gibt es nirgends sonst — Liste zeigt
+    /// nur Masken). `--access-key` leer = Server erzeugt einen (20 Zeichen).
+    Create {
+        #[arg(long)]
+        addr: std::net::SocketAddr,
+        /// Raft-Secret (Hex, 64 Zeichen) — G1-Header der Admin-Route.
+        #[arg(long)]
+        secret: String,
+        /// Gewuenschter Access Key; leer lassen fuer Auto-Generierung.
+        #[arg(long, default_value = "")]
+        access_key: String,
+    },
+    /// Access Keys mit maskierten Secrets listen (nie die vollen Secrets).
+    List {
+        #[arg(long)]
+        addr: std::net::SocketAddr,
+        /// Raft-Secret (Hex, 64 Zeichen) — G1-Header der Admin-Route.
+        #[arg(long)]
+        secret: String,
+    },
+    /// S3-Benutzer loeschen.
+    Delete {
+        #[arg(long)]
+        addr: std::net::SocketAddr,
+        /// Raft-Secret (Hex, 64 Zeichen) — G1-Header der Admin-Route.
+        #[arg(long)]
+        secret: String,
+        /// Zu loeschender Access Key.
+        #[arg(long)]
+        access_key: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -413,6 +455,72 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         },
+        Command::S3User { action } => match action {
+            S3UserAction::Create {
+                addr,
+                secret,
+                access_key,
+            } => {
+                let res = reqwest::Client::new()
+                    .post(format!("http://{addr}/v1/config/s3-users"))
+                    .header("x-nodar-raft", secret)
+                    .json(&serde_json::json!({
+                        "access_key": access_key, "removed": false
+                    }))
+                    .send()
+                    .await?;
+                let (status, body) = meta_body(res).await;
+                if !status.is_success() {
+                    return Err(meta_err("s3-user create", status, &body).into());
+                }
+                // Einzige Ausgabe des Secrets — danach nur noch die Maske.
+                println!("access_key: {}", body["access_key"].as_str().unwrap_or("?"));
+                println!("secret: {}", body["secret"].as_str().unwrap_or("?"));
+                println!("(das Secret erscheint nur bei der Erzeugung)");
+                Ok(())
+            }
+            S3UserAction::List { addr, secret } => {
+                let res = reqwest::Client::new()
+                    .get(format!("http://{addr}/v1/config/s3-users"))
+                    .header("x-nodar-raft", secret)
+                    .send()
+                    .await?;
+                let (status, body) = meta_body(res).await;
+                if !status.is_success() {
+                    return Err(meta_err("s3-user list", status, &body).into());
+                }
+                let users = body["users"].as_array().cloned().unwrap_or_default();
+                println!("{} S3-Benutzer", users.len());
+                for u in users {
+                    println!(
+                        "  {}  {}",
+                        u["access_key"].as_str().unwrap_or("?"),
+                        u["secret_masked"].as_str().unwrap_or("?")
+                    );
+                }
+                Ok(())
+            }
+            S3UserAction::Delete {
+                addr,
+                secret,
+                access_key,
+            } => {
+                let res = reqwest::Client::new()
+                    .post(format!("http://{addr}/v1/config/s3-users"))
+                    .header("x-nodar-raft", secret)
+                    .json(&serde_json::json!({
+                        "access_key": access_key, "removed": true
+                    }))
+                    .send()
+                    .await?;
+                let (status, body) = meta_body(res).await;
+                if !status.is_success() {
+                    return Err(meta_err("s3-user delete", status, &body).into());
+                }
+                println!("geloescht: {access_key}");
+                Ok(())
+            }
+        },
         Command::Status { addr } => {
             let res = reqwest::get(format!("http://{addr}/v1/status"))
                 .await?
@@ -722,6 +830,89 @@ mod tests {
                 action: ClusterAction::NodeId { .. }
             }
         ));
+    }
+
+    #[test]
+    fn parses_s3_user_commands() {
+        let cli = Cli::try_parse_from([
+            "nodaric",
+            "s3-user",
+            "create",
+            "--addr",
+            "127.0.0.1:9001",
+            "--secret",
+            &"07".repeat(32),
+        ])
+        .unwrap();
+        let Command::S3User {
+            action: S3UserAction::Create { access_key, .. },
+        } = cli.command
+        else {
+            panic!("falscher subcommand");
+        };
+        assert_eq!(access_key, "", "Default: Server erzeugt den Access Key");
+        // Expliziter Access Key.
+        let cli = Cli::try_parse_from([
+            "nodaric",
+            "s3-user",
+            "create",
+            "--addr",
+            "127.0.0.1:9001",
+            "--secret",
+            &"07".repeat(32),
+            "--access-key",
+            "AKIEXAMPLEEXAMPLE1",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::S3User {
+                action: S3UserAction::Create { .. }
+            }
+        ));
+        // List: addr + secret Pflicht.
+        let cli = Cli::try_parse_from([
+            "nodaric",
+            "s3-user",
+            "list",
+            "--addr",
+            "127.0.0.1:9001",
+            "--secret",
+            &"07".repeat(32),
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Command::S3User { action: S3UserAction::List { .. } }));
+        assert!(Cli::try_parse_from(["nodaric", "s3-user", "list", "--addr", "127.0.0.1:9001"])
+            .is_err());
+        // Delete: access_key Pflicht.
+        let cli = Cli::try_parse_from([
+            "nodaric",
+            "s3-user",
+            "delete",
+            "--addr",
+            "127.0.0.1:9001",
+            "--secret",
+            &"07".repeat(32),
+            "--access-key",
+            "AKIEXAMPLEEXAMPLE1",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::S3User {
+                action: S3UserAction::Delete { .. }
+            }
+        ));
+        assert!(Cli::try_parse_from([
+            "nodaric",
+            "s3-user",
+            "delete",
+            "--addr",
+            "127.0.0.1:9001",
+            "--secret",
+            &"07".repeat(32),
+        ])
+        .is_err());
     }
 
     #[test]

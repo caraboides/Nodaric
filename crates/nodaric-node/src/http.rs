@@ -218,6 +218,10 @@ pub fn rpc_app(state: Arc<AppState>) -> Router {
                     .route("/v1/config/split", post(split_one_shot))
                     .route("/v1/config/replace-member", post(replace_member))
                     .route("/v1/config/gc", post(gc_once))
+                    .route(
+                        "/v1/config/s3-users",
+                        get(s3_user_list).post(s3_user_write),
+                    )
                     .with_state(state),
             ),
     }
@@ -682,6 +686,115 @@ async fn gc_once(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl
         })),
     )
         .into_response()
+}
+
+/// Body von `/v1/config/s3-users` (Plan 3, Task 8): Anlage (`removed=false`,
+/// `access_key` leer = Server erzeugt einen) oder Loeschung (`removed=true`,
+/// `access_key` Pflicht).
+#[derive(Debug, Deserialize)]
+pub struct S3UserRequest {
+    #[serde(default)]
+    pub access_key: String,
+    #[serde(default)]
+    pub removed: bool,
+}
+
+/// S3-Benutzer-Verwaltung hinter G1 + Config-Leaderschaft (gleiches Gate wie
+/// die Split-Seams — dokumentierte Zwischenloesung: intern, wird auf
+/// S3/Admin-Ebene nach oben gereicht). POST legt an oder loescht; das Secret
+/// wird IMMER serverseitig erzeugt und genau einmal in der Antwort geliefert
+/// (nie vom Client angenommen, nie geloggt). GET listet Access Keys mit
+/// Maskierung (Ledger-Regel: kein Secret in Status).
+async fn s3_user_write(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<S3UserRequest>,
+) -> impl IntoResponse {
+    let (_meta, role) = match split_guard(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let (cmd, success) = if req.removed {
+        if req.access_key.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "access_key fehlt"})),
+            )
+                .into_response();
+        }
+        (
+            nodaric_config::ConfigCmd::S3User {
+                access_key: req.access_key.clone(),
+                secret: String::new(),
+                removed: true,
+            },
+            serde_json::json!({"access_key": req.access_key, "removed": true}),
+        )
+    } else {
+        let user = nodaric_s3::generate_user();
+        let access_key = if req.access_key.is_empty() {
+            user.access_key
+        } else {
+            req.access_key
+        };
+        (
+            nodaric_config::ConfigCmd::S3User {
+                access_key: access_key.clone(),
+                secret: user.secret.clone(),
+                removed: false,
+            },
+            serde_json::json!({"access_key": access_key, "secret": user.secret}),
+        )
+    };
+    match role.execute(cmd).await {
+        Ok(resp) if resp.ok => (StatusCode::OK, Json(success)).into_response(),
+        // Apply-Ablehnung (Duplikat/fehlt) ist kein Konsensfehler: 400 mit Grund.
+        Ok(resp) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": resp.reason.unwrap_or_else(|| "abgelehnt".into())
+            })),
+        )
+            .into_response(),
+        Err(e) => {
+            tracing::warn!("s3-user write fehlgeschlagen: {e}");
+            let unavailable = matches!(
+                e,
+                nodaric_config::ConfigError::NoLeader | nodaric_config::ConfigError::ForwardToLeader(_)
+            );
+            (
+                if unavailable {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                },
+                Json(serde_json::json!({"error": e.to_string()})),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// Liste der S3-Benutzer: Access Key + konstant maskiertes Secret.
+async fn s3_user_list(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let (_meta, role) = match split_guard(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let users = role.local_s3_users().await;
+    let list: Vec<serde_json::Value> = users
+        .keys()
+        .map(|k| {
+            serde_json::json!({
+                "access_key": k,
+                "secret_masked": nodaric_s3::masked_secret(),
+            })
+        })
+        .collect();
+    (StatusCode::OK, Json(serde_json::json!({"users": list}))).into_response()
 }
 
 async fn shuffle(

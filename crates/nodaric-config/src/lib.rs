@@ -22,6 +22,7 @@ use nodaric_raftbase::{
     authenticated_client, group_id_for_range, raft_router, HttpFactory, LogStore, RaftHttpState,
     RaftInstance, SnapshotBytes,
 };
+use nodaric_s3::S3User;
 use nodaric_store::{group_key, Store, SM_TABLE};
 use openraft::async_runtime::WatchReceiver;
 use openraft::entry::RaftEntry;
@@ -140,6 +141,17 @@ pub enum ConfigCmd {
     },
     #[error("RemoveBucket({name})")]
     RemoveBucket { name: String },
+    /// S3-Benutzer (Plan 3, Task 8): `removed=false` legt den Benutzer an
+    /// (Duplikat -> Ablehnung), `removed=true` loescht ihn (fehlt ->
+    /// Ablehnung). Das Secret ist ein Klartext-Feld der Config-SM
+    /// (Vertrauensdomaene wie raft-secret); Display/Logs zeigen NIE das
+    /// Secret (Ledger-Regel).
+    #[error("S3User({access_key}, removed={removed})")]
+    S3User {
+        access_key: String,
+        secret: String,
+        removed: bool,
+    },
 }
 
 /// Antwort auf jeden client_write: `ok=false` bei abgelehnter Apply (z. B.
@@ -249,6 +261,10 @@ pub struct StateMachineData {
     pub shards: BTreeMap<GroupId, ShardWire>,
     #[serde(default)]
     pub buckets: BTreeMap<String, BucketInfo>,
+    /// S3-Benutzer nach Access Key (Plan 3, Task 8). `serde(default)`:
+    /// aeltere persistierte/Snapshot-Zustaende ohne das Feld bleiben lesbar.
+    #[serde(default)]
+    pub s3_users: BTreeMap<String, S3User>,
 }
 
 impl StateMachineData {
@@ -373,6 +389,34 @@ impl StateMachineData {
                 }
                 Ok(())
             }
+            ConfigCmd::S3User {
+                access_key,
+                secret,
+                removed,
+            } => {
+                if *removed {
+                    // Konsistent mit RemoveBucket/DropShard: fehlt -> Ablehnung.
+                    if self.s3_users.remove(access_key).is_none() {
+                        return Err(format!("s3-user {access_key} fehlt"));
+                    }
+                    Ok(())
+                } else {
+                    if access_key.is_empty() || secret.is_empty() {
+                        return Err("s3-user braucht access_key und secret".into());
+                    }
+                    if self.s3_users.contains_key(access_key) {
+                        return Err(format!("s3-user {access_key} existiert bereits"));
+                    }
+                    self.s3_users.insert(
+                        access_key.clone(),
+                        S3User {
+                            access_key: access_key.clone(),
+                            secret: secret.clone(),
+                        },
+                    );
+                    Ok(())
+                }
+            }
         }
     }
 
@@ -453,6 +497,12 @@ impl StateMachineStore {
 
     pub async fn shard_map(&self) -> ShardMap {
         self.inner.lock().await.state.shard_map()
+    }
+
+    /// Angewandte S3-Benutzer-Sicht (Lesepfad der SigV4-Verifizierung,
+    /// Task 10): Access Key -> Benutzer.
+    pub async fn s3_users(&self) -> BTreeMap<String, S3User> {
+        self.inner.lock().await.state.s3_users.clone()
     }
 }
 
@@ -791,6 +841,13 @@ impl ConfigRole {
     /// Monitoring und Read-Fallbacks des Nodes).
     pub async fn local_shard_map(&self) -> ShardMap {
         self.sm.shard_map().await
+    }
+
+    /// Lokal angewandte S3-Benutzer-Sicht dieser Rolle (wie
+    /// `local_shard_map`; der G1-Admin-Endpunkt `/v1/config/s3-users` laeuft
+    /// bereits auf dem Config-Leader).
+    pub async fn local_s3_users(&self) -> BTreeMap<String, S3User> {
+        self.sm.s3_users().await
     }
 
     pub fn id(&self) -> NodeId {
@@ -1276,6 +1333,68 @@ mod tests {
         })
         .unwrap();
         assert!(!sm.shard_map().contains_bucket("medien"));
+    }
+
+    #[test]
+    fn s3_user_roundtrip() {
+        // Anlegen (erzeugte Form 20/40), Duplikat und leer werden abgelehnt.
+        let mut sm = StateMachineData::default();
+        let user = nodaric_s3::generate_user();
+        sm.apply(&ConfigCmd::S3User {
+            access_key: user.access_key.clone(),
+            secret: user.secret.clone(),
+            removed: false,
+        })
+        .expect("Anlage");
+        let err = sm
+            .apply(&ConfigCmd::S3User {
+                access_key: user.access_key.clone(),
+                secret: user.secret.clone(),
+                removed: false,
+            })
+            .expect_err("Duplikat abgelehnt");
+        assert!(err.contains("existiert bereits"), "Grund: {err}");
+        assert!(sm
+            .apply(&ConfigCmd::S3User {
+                access_key: String::new(),
+                secret: String::new(),
+                removed: false,
+            })
+            .is_err());
+        // Persistenz-/Snapshot-Form: StateMachineData traegt s3_users direkt.
+        let json = serde_json::to_string(&sm).unwrap();
+        let back: StateMachineData = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.s3_users[&user.access_key], user);
+        // Aeltere Zustaende ohne das Feld bleiben lesbar.
+        let old: StateMachineData = serde_json::from_str(r#"{"members":{}}"#).unwrap();
+        assert!(old.s3_users.is_empty());
+        // Kommando roundtrippt stabil ueber den Raft-Draht (serde/JSON).
+        let cmd = ConfigCmd::S3User {
+            access_key: user.access_key.clone(),
+            secret: user.secret.clone(),
+            removed: false,
+        };
+        let json = serde_json::to_string(&cmd).unwrap();
+        assert_eq!(serde_json::from_str::<ConfigCmd>(&json).unwrap(), cmd);
+        // Display (landet in Logs/tracing) nennt NIE das Secret.
+        let shown = cmd.to_string();
+        assert!(shown.contains(&user.access_key), "Display: {shown}");
+        assert!(!shown.contains(&user.secret), "Secret im Display: {shown}");
+        // Loeschen: vorhanden -> weg; fehlt -> Ablehnung (wie RemoveBucket).
+        sm.apply(&ConfigCmd::S3User {
+            access_key: user.access_key.clone(),
+            secret: String::new(),
+            removed: true,
+        })
+        .expect("Loeschung");
+        assert!(sm.s3_users.is_empty());
+        assert!(sm
+            .apply(&ConfigCmd::S3User {
+                access_key: user.access_key.clone(),
+                secret: String::new(),
+                removed: true,
+            })
+            .is_err());
     }
 
     #[test]

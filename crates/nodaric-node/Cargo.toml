@@ -10,6 +10,7 @@ nodaric-membership = { path = "../nodaric-membership" }
 nodaric-config = { path = "../nodaric-config" }
 nodaric-meta = { path = "../nodaric-meta" }
 nodaric-raftbase = { path = "../nodaric-raftbase" }
+nodaric-s3 = { path = "../nodaric-s3" }
 nodaric-store = { path = "../nodaric-store" }
 nodaric-data = { path = "../nodaric-data" }
 axum.workspace = true

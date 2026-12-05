@@ -1165,6 +1165,7 @@ dependencies = [
  "axum",
  "futures",
  "nodaric-raftbase",
+ "nodaric-s3",
  "nodaric-store",
  "openraft",
  "redb",
@@ -1260,6 +1261,7 @@ dependencies = [
  "nodaric-membership",
  "nodaric-meta",
  "nodaric-raftbase",
+ "nodaric-s3",
  "nodaric-store",
  "rand",
  "reqwest",
@@ -1293,6 +1295,16 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "nodaric-s3"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "serde",
+ "sha2 0.11.3",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
