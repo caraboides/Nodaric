@@ -312,6 +312,11 @@ async fn get_h(State(api): State<MetaApi>, headers: HeaderMap, uri: Uri) -> Resp
         Ok(v) => v,
         Err(e) => return err400(e),
     };
+    // Task 4 (Plan 3): reserviertes `!`-Praefix (Upload-Sessions) ist fuer die
+    // oeffentliche API gesperrt — 400 an der Grenze, vor Kodierung/Routing.
+    if is_reserved_prefix(&path) {
+        return err400("Gesperrtes Präfix: path darf nicht mit ! beginnen");
+    }
     let Some(key) = MetaKey::encode(&bucket, &path) else {
         return err400("bucket und path duerfen kein NUL-Byte enthalten");
     };
@@ -488,6 +493,17 @@ fn strict_key_params(raw_query: Option<&str>) -> Result<(String, String), &'stat
         Err(()) => return Err("path muss gueltiges UTF-8 sein"),
     };
     Ok((bucket, path))
+}
+
+/// Reserviertes Präfix sperren (Plan 3 Task 4; Session-Registry Task 12):
+/// interne Meta-SM-Zeilen unter `!uploads/` darf die oeffentliche API weder
+/// listen noch adressieren — ein fuehrendes `!` in prefix (list) bzw. path
+/// (get) -> 400 an der Grenze, ehe ein Key kodiert, geroutet oder ein Scan
+/// gestartet wird. bucket bleibt frei: kodierte Register-Keys tragen ein NUL
+/// direkt hinter dem bucket und koennen so nie eine `!uploads/`-Zeile
+/// erreichen (NUL-Separation, T9-Regel).
+fn is_reserved_prefix(s: &str) -> bool {
+    s.starts_with('!')
 }
 
 /// Validierte List-Parameter in kodierter Form (rohe Bytestrings).
@@ -766,6 +782,11 @@ async fn list_h(State(api): State<MetaApi>, uri: Uri, Query(q): Query<ListQuery>
         Ok(s) => s.unwrap_or_default(),
         Err(()) => return err400("prefix muss gueltiges UTF-8 sein"),
     };
+    // Task 4 (Plan 3): reserviertes `!`-Praefix (Upload-Sessions) ist fuer die
+    // oeffentliche API gesperrt — 400 an der Grenze, vor Scan/Routing.
+    if is_reserved_prefix(&prefix) {
+        return err400("Gesperrtes Präfix: prefix darf nicht mit ! beginnen");
+    }
     let start_after = match strict_query_string(raw, "start_after") {
         Ok(s) => s,
         Err(()) => return err400("start_after muss gueltiges UTF-8 sein"),
@@ -2902,5 +2923,87 @@ mod tests {
             .unwrap();
         assert_eq!(got, b"d", "gerader Median = Index n/2");
         meta.shutdown().await;
+    }
+
+    /// Task 4 (Plan 3): die oeffentliche Meta-API sperrt das reservierte
+    /// `!`-Praefix (Upload-Session-Zeilen unter `!uploads/`, Task 12) mit 400
+    /// — list UND get, ehe ein Key kodiert, geroutet oder ein Scan gestartet
+    /// wird. Control ohne `!` durchlaeuft die Sperre (leere Map -> 503).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reserved_prefix_blocked() {
+        use crate::object::UPLOADS_PREFIX;
+
+        // Die Regel (pur): nur ein fuehrendes '!' sperrt.
+        assert!(is_reserved_prefix("!uploads/"));
+        assert!(is_reserved_prefix("!"));
+        assert!(!is_reserved_prefix("uploads/"));
+        assert!(!is_reserved_prefix(""));
+        assert!(
+            !is_reserved_prefix("dir/!x"),
+            "nur das Praefix zaehlt, nicht das Whole-Key"
+        );
+        assert!(
+            UPLOADS_PREFIX.starts_with(b"!"),
+            "reserviertes Praefix beginnt mit !"
+        );
+
+        // Am echten Router (leere Map, keine Gruppen): '!' -> 400 mit dem
+        // Brief-Text; die Control-Anfrage ohne '!' erreicht die Sperre nicht.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(nodaric_store::Store::open(&dir.path().join("meta.redb")).unwrap());
+        let meta = Arc::new(MetaService::new(
+            nodaric_raftbase::NodeId([1u8; 16]),
+            "127.0.0.1:0".parse().unwrap(),
+            store,
+            [9u8; 32],
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            // Der Node haengt die Meta-API unter /v1/meta ein (http.rs) —
+            // derselbe Mount im Test.
+            axum::serve(listener, Router::new().nest("/v1/meta", router(meta)))
+                .await
+                .ok();
+        });
+        let client = reqwest::Client::new();
+        let url = |path: &str, query: &str| format!("http://{srv}{path}?{query}");
+
+        // GET: path mit '!' (roh UND percent-kodiert) -> 400.
+        for p in ["!uploads/x", "%21uploads%2Fx"] {
+            let res = client
+                .get(url("/v1/meta/get", &format!("bucket=b&path={p}")))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 400, "get path={p}");
+            let body = res.text().await.unwrap();
+            assert!(body.contains("Gesperrtes Präfix"), "Body: {body}");
+        }
+        // LIST: prefix mit '!' -> 400.
+        for p in ["!uploads/", "%21uploads%2F"] {
+            let res = client
+                .get(url("/v1/meta/list", &format!("bucket=b&prefix={p}")))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 400, "list prefix={p}");
+            let body = res.text().await.unwrap();
+            assert!(body.contains("Gesperrtes Präfix"), "Body: {body}");
+        }
+        // Control: ohne '!' wird die Sperre durchlaufen (leere Map -> 503,
+        // nie 400) — die Sperre trifft nur das reservierte Praefix.
+        let res = client
+            .get(url("/v1/meta/get", "bucket=b&path=uploads/x"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 503, "Control GET ohne !: keine Sperre");
+        let res = client
+            .get(url("/v1/meta/list", "bucket=b&prefix=uploads/"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 503, "Control LIST ohne !: keine Sperre");
     }
 }
