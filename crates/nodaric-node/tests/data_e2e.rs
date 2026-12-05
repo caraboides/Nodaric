@@ -10,6 +10,14 @@
 //!   Register-Commit (Objekt fehlt danach); das akzeptierte Fragment
 //!   BLEIBT liegen (Abandon — Waisen-GC Task 7).
 //!
+//! Plan 3, Task 6: die Loesch-Pipeline (Register-only, Ledger H1):
+//!
+//! - put -> delete -> get 404; Register-Zeile weg (raw Leader-Scan);
+//!   Fragment- + Manifest-Chunks BLEIBEN bis zur Waisen-GC (Task 7) liegen
+//!   — der content-addressed Store teilt Inhalte ohne Refcount, ein
+//!   blindes Chunk-DELETE koennte fremde lebende Objekte schaedigen.
+//! - delete eines fehlenden Objekts -> Ok(false), keine Nebenwirkung.
+//!
 //! Muster: T9/T10-e2e (boot + manueller Shard-Seed via Config-Leader).
 
 mod support;
@@ -20,8 +28,8 @@ use md5::{Digest, Md5};
 use nodaric_config::{ConfigCmd, ShardWire};
 use nodaric_core::identity::ClusterKey;
 use nodaric_data::write::{
-    get_object, put_object, ReadError, RingInfo, RingMember, WriteDeps, WriteError,
-    DEFAULT_REPLICATION, FRAGMENT_SIZE,
+    delete_object, get_object, put_object, DeleteError, ReadError, RingInfo, RingMember,
+    WriteDeps, WriteError, DEFAULT_REPLICATION, FRAGMENT_SIZE,
 };
 use nodaric_meta::{manifest_bytes, meta_group_key, parse_register};
 use nodaric_node::runtime::{start, NodeHandle};
@@ -447,6 +455,171 @@ async fn put_object_503_when_replica_down() {
             h.rpc_addr
         );
     }
+
+    for h in handles {
+        h.shutdown().await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Task 6: Loesch-Pipeline (Register-only; Chunks delegiert an Task 7 GC).
+// ---------------------------------------------------------------------------
+
+/// Roh-Scan der Objekt-Gruppe am Leader (T9/T10-Muster wie im put-Test):
+/// alle Zeilen unter `prefix` im G1-Header-Request.
+async fn scan_rows(h: &NodeHandle, prefix: &str) -> Vec<Value> {
+    let gkey = meta_group_key(group_id_for_range(b""));
+    let res = reqwest::Client::new()
+        .get(format!("http://{}/raft/{gkey}/list", h.rpc_addr))
+        .header("x-nodar-raft", support::SECRET)
+        .query(&[
+            ("prefix", prefix.to_string()),
+            ("limit", "10".to_string()),
+        ])
+        .send()
+        .await
+        .expect("leader-list antwortet");
+    assert_eq!(res.status(), 200, "Leader-Scan am Leader {}", h.rpc_addr);
+    let body: Value = res.json().await.unwrap();
+    body["entries"].as_array().cloned().unwrap_or_default()
+}
+
+/// Inventory eines Nodes (Task-2-Route, G1-Header): sortierte Hex-Hashes.
+async fn inventory_of(h: &NodeHandle) -> Vec<String> {
+    let res = reqwest::Client::new()
+        .get(format!("http://{}/v1/data/inventory", h.rpc_addr))
+        .header("x-nodar-raft", support::SECRET)
+        .send()
+        .await
+        .expect("node antwortet");
+    assert_eq!(res.status(), 200, "inventory an {}", h.rpc_addr);
+    res.json::<Value>()
+        .await
+        .unwrap()
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|v| v.as_str().expect("hex string").to_string())
+        .collect()
+}
+
+/// Brief Step 1, angepasst an die Loesch-Regel (Ledger H1): put -> delete ->
+/// get 404. Die Regel ist REGISTER-ONLY: der Store ist content-addressed,
+/// Fragment- und Manifest-Chunks werden hier NICHT blind geloescht (ein
+/// Schwest-Objekt kann denselben Inhalt referenzieren); die Waisen-GC
+/// (Task 7) holt sie per Referenz-Scan + Grace ab. Deshalb: Register-Zeile
+/// weg (raw Leader-Scan), get_object -> NotFound, und Fragment- +
+/// Manifest-Chunk liegen auf den Ownern bis zur GC weiter (r=3 auf drei
+/// Knoten: jeder Chunk liegt auf jedem Knoten).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_object_removes_register_then_chunks() {
+    let (_dir, handles) = cluster_with_shard().await;
+    let ring = ring_of(&handles).await;
+    let li = meta_leader_idx(&handles).await;
+    let deps = deps_of(&handles[li], ring);
+
+    let content: Vec<u8> = (0..100 * 1024).map(|i| (i % 251) as u8).collect();
+    put_object(
+        &deps,
+        "medien",
+        "dir/loesche-mich.txt",
+        content.as_slice(),
+        None,
+    )
+    .await
+    .expect("put auf dem Leader");
+
+    // Stand vor dem Delete: fuer die Delegations-Asserts (Manifest-Hash).
+    let before = get_object(&deps, "medien", "dir/loesche-mich.txt")
+        .await
+        .expect("read vor dem delete");
+    assert_eq!(before.bytes, content);
+
+    // Delete: das Objekt existierte -> true.
+    assert!(
+        delete_object(&deps, "medien", "dir/loesche-mich.txt")
+            .await
+            .expect("delete auf dem Leader"),
+        "existierte = true"
+    );
+
+    // Read-after-delete: Register weg = Wahrheit (get -> NotFound).
+    let err = get_object(&deps, "medien", "dir/loesche-mich.txt")
+        .await
+        .expect_err("objekt nach delete weg");
+    assert!(matches!(err, ReadError::NotFound(_)), "{err:?}");
+
+    // Register-Zeile liegt WAHR in der Meta-SM nicht mehr (raw Leader-Scan).
+    let rows = scan_rows(&handles[li], "medien\u{0}").await;
+    assert!(rows.is_empty(), "register-zeile weg: {rows:?}");
+
+    // Delegations-Regel (H1): Fragment- + Manifest-Chunk bleiben bis zur
+    // Task-7-GC liegen — delete hat keine Chunk-Route angeruehrt.
+    let frag_hex = blake3_hex(&content);
+    let manifest_hex = blake3_hex(&manifest_bytes(&before.manifest));
+    assert_eq!(
+        manifest_hex,
+        before
+            .register
+            .manifest_hash
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        "manifest_hash = BLAKE3 der kanonischen Bytes"
+    );
+    for h in &handles {
+        let inv = inventory_of(h).await;
+        assert!(
+            inv.contains(&frag_hex),
+            "fragment liegt auf {} bis zur GC",
+            h.rpc_addr
+        );
+        assert!(
+            inv.contains(&manifest_hex),
+            "manifest liegt auf {} bis zur GC",
+            h.rpc_addr
+        );
+    }
+
+    for h in handles {
+        h.shutdown().await;
+    }
+}
+
+/// Brief Step 2: delete eines fehlenden Objekts -> Ok(false), keine
+/// Nebenwirkung: keine Register-Zeile, get -> NotFound; der delete ist
+/// idempotent. NUL an der Kante (T9-Regel) wird vor dem Routing abgelehnt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_missing_returns_false() {
+    let (_dir, handles) = cluster_with_shard().await;
+    let ring = ring_of(&handles).await;
+    let li = meta_leader_idx(&handles).await;
+    let deps = deps_of(&handles[li], ring);
+
+    // Fehlendes Objekt: false, kein Fehler.
+    assert!(
+        !delete_object(&deps, "medien", "gibt-es-nicht.txt")
+            .await
+            .expect("delete fehlender objekte ist kein fehler"),
+        "existierte = false"
+    );
+
+    // Keine Nebenwirkung: keine Zeile in der SM, get -> NotFound.
+    assert!(scan_rows(&handles[li], "medien\u{0}").await.is_empty());
+    let err = get_object(&deps, "medien", "gibt-es-nicht.txt")
+        .await
+        .expect_err("objekt fehlt weiter");
+    assert!(matches!(err, ReadError::NotFound(_)), "{err:?}");
+
+    // Idempotent: zweiter delete ebenfalls false, kein Commit dazwischen.
+    assert!(!delete_object(&deps, "medien", "gibt-es-nicht.txt")
+        .await
+        .expect("zweiter delete"));
+    assert!(scan_rows(&handles[li], "medien\u{0}").await.is_empty());
+
+    // NUL an der API-Kante (T9-Regel): abgelehnt, bevor irgendetwas laeuft.
+    let err = delete_object(&deps, "med\0ien", "x").await.unwrap_err();
+    assert!(matches!(err, DeleteError::InvalidKey), "{err:?}");
 
     for h in handles {
         h.shutdown().await;

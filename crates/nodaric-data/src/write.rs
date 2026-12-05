@@ -52,6 +52,12 @@
 //! Verifikation); Task 11 formalisiert die S3-Oberflaeche (Range, Streaming,
 //! Header). Bewusst in `write.rs` (ein Objekt-Modul bis T11) — kein eigenes
 //! `read.rs`.
+//!
+//! Loeschen (Task 6): `delete_object` loescht NUR die Register-Zeile (ein
+//! linearisierbarer `MetaCmd::Delete` + all-applied-Ack) — die Chunk-/
+//! Manifest-Loeschung delegiert an die Waisen-GC (Task 7), weil der Store
+//! content-addressed ist und ein blindes Chunk-DELETE fremde lebende Objekte
+//! schaedigen koennte (Ledger H1; Details an `delete_object`).
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -555,6 +561,162 @@ pub async fn get_object(
         manifest,
         bytes,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Loesch-Pipeline (Plan 3, Task 6).
+// ---------------------------------------------------------------------------
+
+/// Fehler der Loesch-Pipeline.
+#[derive(Debug, thiserror::Error)]
+pub enum DeleteError {
+    /// NUL in bucket oder key (T9-Regel: `object_key` ist nur ohne NUL-Bytes
+    /// injektiv — die oeffentliche API lehnt solche Eingaben mit 400 ab).
+    #[error("bucket und key duerfen kein NUL-Byte enthalten")]
+    InvalidKey,
+
+    /// Meta-Ebene: kein Shard, keine lokale Gruppe, Follow (Forwarding fehlt
+    /// noch — Ledger H3; der Fehler nennt den Leader), Raft-Fehler oder
+    /// Ack-Abbruch. Ein fehlgeschlagener Loeschversuch KANN committet sein
+    /// (Retry-Hinweis in der Meldung; ein Retry ist idempotent: das Objekt
+    /// bleibt weg).
+    #[error("meta: {0}")]
+    Meta(String),
+}
+
+/// Retry-Hinweis nach ack-Abbruch im Loeschen: der Delete KANN committet
+/// sein — ein Retry meldet dann `false` (das Objekt ist weg), hebt nichts
+/// wieder her (Analogon zu `RETRY_NOTE` fuer den Schreibpfad).
+const DELETE_RETRY_NOTE: &str = "delete may be committed - retry is idempotent";
+
+/// Loescht ein Objekt: die Register-Zeile ist die Wahrheit (design.md:73) —
+/// EIN linearisierbarer `MetaCmd::Delete`-Commit + all-applied-Ack (T5/T9-
+/// Muster). Liefert `true`, wenn das Objekt existierte (Register-Zeile war
+/// vorhanden und der Delete committet), `false` wenn es fehlte (keine
+/// Nebenwirkung, kein Commit).
+///
+/// **Loesch-Regel (Ledger H1): Register-only.** Der Store ist content-
+/// addressed (Storage-Key = Content-Hash): identische Fragmente
+/// unterschiedlicher Objekte teilen dieselbe Datei. Ein Chunk-DELETE hier
+/// koennte Daten zerstoeren, die ein ANDERES lebendes Register referenziert
+/// — design.md:157 ("loescht genau seine Chunks") ist ohne Refcount unwahr.
+/// Die einzig korrekte fruehe Regel ("nur Chunks loeschen, die kein
+/// anderes lebendes Register referenziert") ist ein Referenz-Scan ueber alle
+/// Shard-Gruppen — genau die Orphan-GC von Task 7 (Referenz-Scan + Grace als
+/// Schutz vor In-Flight-Writes). Fragment- und Manifest-Chunks werden deshalb
+/// HIER NICHT geloescht; die GC holt sie als Waisen nach der Frist ein. Der
+/// Register-Weg ist die Wahrheit: nach dem Delete sind Get/List 404.
+///
+/// Follow-Grenze: wie `put_object` laeuft der Commit ueber den lokalen
+/// Gruppen-Handle — ein Follow antwortet mit ForwardToLeader ->
+/// `DeleteError::Meta` mit Leader-Hinweis (Forwarding ist ein Folge-Task,
+/// Ledger H3).
+pub async fn delete_object(
+    deps: &WriteDeps,
+    bucket: &str,
+    key: &str,
+) -> Result<bool, DeleteError> {
+    // NUL-Regel an der API-Grenze (T9), wie bei put/get.
+    if bucket.contains('\0') || key.contains('\0') {
+        return Err(DeleteError::InvalidKey);
+    }
+    let key_bytes = object_key(bucket, key);
+    let gid = deps
+        .meta
+        .route(&key_bytes)
+        .ok_or_else(|| DeleteError::Meta("kein shard fuer den objektschluessel (map leer?)".into()))?;
+
+    // (1) Linearisierbar Existenz-Lesen (T9-GET-Muster: ReadIndex bestaetigt
+    // die Fuehrung per Quorum-Rundflug am Leader). Der Wert selbst wird nicht
+    // gebraucht — ob die Zeile da ist, entscheidet ueber `true`/`false`.
+    let handle = deps
+        .meta
+        .pinned_handle(gid)
+        .await
+        .ok_or_else(|| DeleteError::Meta(format!("meta-gruppe {gid:?} wird nicht lokal repliziert")))?;
+    handle
+        .raft
+        .ensure_linearizable(LinearizerOption::from(ReadPolicy::ReadIndex))
+        .await
+        .map_err(|e| {
+            DeleteError::Meta(format!(
+                "linearisierbare lesung: {e} (follower? Leader-Routing ist ein Folge-Task)"
+            ))
+        })?;
+    let present = handle
+        .sm
+        .get(&key_bytes)
+        .map_err(|e| DeleteError::Meta(format!("state-machine: {e}")))?
+        .is_some();
+    if !present {
+        // Fehlt: keine Nebenwirkung, kein Commit.
+        return Ok(false);
+    }
+
+    // (2) Register-Zeile: EIN linearisierbarer Delete-Commit (T5-Schreib-
+    // Muster: client_write auf der Gruppe + all-applied-Ack).
+    let cmd = MetaCmd::Delete { key: key_bytes };
+    let resp = match tokio::time::timeout(META_WRITE_TIMEOUT, handle.raft.client_write(cmd)).await {
+        Err(_) => {
+            return Err(DeleteError::Meta(format!("write ack timeout: {DELETE_RETRY_NOTE}")))
+        }
+        Ok(Ok(resp)) => resp,
+        Ok(Err(e)) => {
+            // Follow: Forwarding der Register-Zeile ist ein Folge-Task
+            // (Ledger H3) — der Fehler nennt den Leader als Hinweis.
+            match e.forward_to_leader().and_then(|f| f.leader_id) {
+                Some(l) => {
+                    return Err(DeleteError::Meta(format!(
+                        "meta-gruppe {gid:?}: follower, leader {l}; {DELETE_RETRY_NOTE}"
+                    )))
+                }
+                None => {
+                    return Err(DeleteError::Meta(format!(
+                        "meta-gruppe {gid:?}: {e}; {DELETE_RETRY_NOTE}"
+                    )))
+                }
+            }
+        }
+    };
+
+    // (3) All-applied-Ack (T9): alle Replikate muessen applied >=
+    // Schreib-Index melden. Adressen wie im T5-Schreibpfad: committete Map,
+    // sonst die committete Mitgliedschaft der Gruppe selbst.
+    let target = resp.log_id.index();
+    let addrs: Vec<String> = match deps.meta.shard(gid) {
+        Some(shard) => shard
+            .replicas
+            .iter()
+            .map(|r| deps.meta.member_addr(*r).unwrap_or_default())
+            .collect(),
+        None => handle
+            .raft
+            .metrics()
+            .borrow_watched()
+            .committed_membership_config
+            .nodes()
+            .map(|(_id, node)| node.addr.clone())
+            .collect(),
+    };
+    if !nodaric_meta::api::wait_all_applied(
+        deps.meta.raft_client(),
+        &meta_group_key(gid),
+        &addrs,
+        target,
+        META_ACK_TIMEOUT,
+    )
+    .await
+    {
+        return Err(DeleteError::Meta(format!(
+            "all-applied ack timeout: {DELETE_RETRY_NOTE}"
+        )));
+    }
+
+    // (4) Fragment- + Manifest-Chunks: KEIN Loeschen hier — Delegation an
+    // die Waisen-GC (Task 7), s. Funktionsdoku (Ledger H1: content-
+    // addressed Store ohne Refcount; das Register ist die Wahrheit, die
+    // Chunks sind Waisen bis zur GC).
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------
