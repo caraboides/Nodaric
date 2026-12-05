@@ -66,9 +66,9 @@ pub fn parse_authorization(
     let mut signature = None;
     for part in rest.split(',') {
         let part = part.trim();
-        let (key, val) = part.split_once('=').ok_or_else(|| {
-            SigV4Error::Malformed(format!("Authorization-Teil ohne '=': {part}"))
-        })?;
+        let (key, val) = part
+            .split_once('=')
+            .ok_or_else(|| SigV4Error::Malformed(format!("Authorization-Teil ohne '=': {part}")))?;
         match key.trim() {
             "Credential" => credential = Some(val.trim()),
             "SignedHeaders" => signed_headers = Some(val.trim()),
@@ -157,14 +157,23 @@ pub fn verify_sigv4(req: &RequestParts<'_>, user: &S3User) -> Result<(), SigV4Er
         .map(str::trim)
         .unwrap_or(&empty_hash);
     let canonical = canonical_request(req, &signed, payload_hash)?;
-    let scope = format!("{}/{}/{}/{}", cred.date, cred.region, cred.service, cred.term);
+    let scope = format!(
+        "{}/{}/{}/{}",
+        cred.date, cred.region, cred.service, cred.term
+    );
     let to_sign = format!(
         "AWS4-HMAC-SHA256\n{}\n{}\n{}",
         amz_date.trim(),
         scope,
         sha256_hex(canonical.as_bytes())
     );
-    let key = signing_key(&user.secret, cred.date, cred.region, cred.service, cred.term);
+    let key = signing_key(
+        &user.secret,
+        cred.date,
+        cred.region,
+        cred.service,
+        cred.term,
+    );
     let expected = hmac_hex(&key, to_sign.as_bytes());
     // Constant-Time-Vergleich (Haus-Muster wie `nodaric-raftbase::http`).
     if constant_time_eq(expected.as_bytes(), given_sig.as_bytes()) {
@@ -218,16 +227,17 @@ fn normalize_header_value(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Kanonische Query: je Teil RFC-3986-kodieren (leerer Wert ohne '=' bleibt
-/// leer -> `name=`), nach Name und Wert sortieren, mit '&' joinen.
+/// Kanonische Query wie bei botocore/aws-cli (empirisch verifiziert): die
+/// rohen `name=value`-Paare des Wire-Requests werden sortiert und mit '&'
+/// geovert — decode und re-encode bleiben weg. Echte Clients signieren die
+/// bereits kodierte Query; ein erneutes Kodieren wuerde % zu %25 machen und
+/// z.B. Continuation-Tokens (base64 mit +//== als %2B/%2F/%3D) brechen.
+/// Paar ohne '=' folgt botocore: Schluessel mit leerem Wert.
 fn canonical_query(query: &str) -> String {
-    let mut pairs: Vec<(String, String)> = query
+    let mut pairs: Vec<(&str, &str)> = query
         .split('&')
         .filter(|p| !p.is_empty())
-        .map(|p| {
-            let (k, v) = p.split_once('=').unwrap_or((p, ""));
-            (rfc3986(k), rfc3986(v))
-        })
+        .map(|p| p.split_once('=').unwrap_or((p, "")))
         .collect();
     pairs.sort();
     pairs
@@ -235,27 +245,6 @@ fn canonical_query(query: &str) -> String {
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
         .join("&")
-}
-
-const HEX: &[u8; 16] = b"0123456789ABCDEF";
-
-/// RFC-3986: unreserved (Zahlbuchstabe + `-_.~`) bleibt, alles andere %XX
-/// (Grossbuchstaben-Hex wie AWS).
-fn rfc3986(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => {
-                out.push('%');
-                out.push(HEX[(b >> 4) as usize] as char);
-                out.push(HEX[(b & 15) as usize] as char);
-            }
-        }
-    }
-    out
 }
 
 /// HMAC-SHA256 ohne zusaetzliche Abhaengigkeit (sha2 0.11 hat kein HMAC):
@@ -328,12 +317,10 @@ mod tests {
     const S3_DATE: &str = "20130524";
     const S3_AMZ_DATE: &str = "20130524T000000Z";
     const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-    const S3_SIGNATURE: &str =
-        "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41";
+    const S3_SIGNATURE: &str = "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41";
     const S3_CANONICAL: &str = "GET\n/test.txt\n\nhost:examplebucket.s3.amazonaws.com\nrange:bytes=0-9\nx-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nx-amz-date:20130524T000000Z\n\nhost;range;x-amz-content-sha256;x-amz-date\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     /// Signing-Key der Kette fuer denselben Vektor (Doku-Rechnung).
-    const S3_SIGNING_KEY: &str =
-        "dbb893acc010964918f1fd433add87c70e8b0db6be30c1fbeafefa5ec6ba8378";
+    const S3_SIGNING_KEY: &str = "dbb893acc010964918f1fd433add87c70e8b0db6be30c1fbeafefa5ec6ba8378";
 
     /// AWS-Test-Suite "get-vanilla" (Service `service`): validiert den
     /// Test-Signer selbst, bevor er weitere Faelle erzeugt.
@@ -369,42 +356,6 @@ mod tests {
         outer.extend(k.iter().map(|b| b ^ 0x5c));
         outer.extend_from_slice(&inner_hash);
         Sha256::digest(&outer).into()
-    }
-
-    /// RFC-3986-Kodierung fuer Query-Teile (unreserved bleibt, Rest %XX).
-    fn t_encode(s: &str) -> String {
-        const HEX: &[u8; 16] = b"0123456789ABCDEF";
-        let mut out = String::with_capacity(s.len());
-        for b in s.bytes() {
-            match b {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                    out.push(b as char)
-                }
-                _ => {
-                    out.push('%');
-                    out.push(HEX[(b >> 4) as usize] as char);
-                    out.push(HEX[(b & 15) as usize] as char);
-                }
-            }
-        }
-        out
-    }
-
-    fn t_canonical_query(query: &str) -> String {
-        let mut pairs: Vec<(String, String)> = query
-            .split('&')
-            .filter(|p| !p.is_empty())
-            .map(|p| {
-                let (k, v) = p.split_once('=').unwrap_or((p, ""));
-                (t_encode(k), t_encode(v))
-            })
-            .collect();
-        pairs.sort();
-        pairs
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join("&")
     }
 
     /// Signiert und liefert nur die Hex-Signatur. `query_canonical` ist der
@@ -719,8 +670,23 @@ mod tests {
             verify_sigv4(&req, &t_user(S3_AK, S3_SECRET)),
             Err(SigV4Error::SignatureMismatch)
         ));
-        // RFC-3986-Kodierung: Leerzeichen wird zu %20.
-        assert_eq!(t_canonical_query("a=b c"), "a=b%20c");
+    }
+
+    /// Review-Befund Task 8: echte Clients (botocore/aws-cli) signieren die
+    /// bereits kodierte Wire-Query 1:1 — kein Re-Encode (% duerfte nicht zu
+    /// %25 werden), Sonst SignatureMismatch auf legitimen Requests (z.B.
+    /// ListObjectsV2-Continuation-Tokens mit base64-Zeichen +//==).
+    #[test]
+    fn canonical_query_roh_wie_am_draht() {
+        // Already-encoded Query bleibt unveraendert.
+        assert_eq!(canonical_query("prefix=my%20dir"), "prefix=my%20dir");
+        // Zwei Paare: sortiert, kodierte Zeichen bleiben wie am Draht.
+        assert_eq!(
+            canonical_query("prefix=a%2Fb%3Dc%2Bd&list-type=2"),
+            "list-type=2&prefix=a%2Fb%3Dc%2Bd"
+        );
+        // Paar ohne '=' folgt botocore: Schluessel mit leerem Wert.
+        assert_eq!(canonical_query("uploads"), "uploads=");
     }
 
     #[test]
