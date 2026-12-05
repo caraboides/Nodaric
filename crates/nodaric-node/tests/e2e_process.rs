@@ -11,7 +11,10 @@ use support::wait_until;
 #[tokio::test]
 async fn three_processes_form_cluster_and_survive_restart() {
     let mut cluster = ProcessCluster::start(3).await.unwrap();
-    wait_until(Duration::from_secs(45), || async { cluster.count(0).await == 3 }).await;
+    wait_until(Duration::from_secs(45), || async {
+        cluster.count(0).await == 3
+    })
+    .await;
     assert_eq!(cluster.status(0).await["writable"], true);
 
     cluster.stop_node(2);
@@ -20,7 +23,10 @@ async fn three_processes_form_cluster_and_survive_restart() {
     })
     .await;
     // Lesen geht weiter, Schreiben ist gesperrt
-    assert_eq!(cluster.status(0).await["members"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        cluster.status(0).await["members"].as_array().unwrap().len(),
+        2
+    );
 
     cluster.restart_node(2).await.unwrap();
     wait_until(Duration::from_secs(60), || async {

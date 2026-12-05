@@ -9,16 +9,21 @@ use std::time::Instant;
 
 use axum::extract::connect_info::ConnectInfo;
 use axum::extract::State;
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
+use base64::prelude::BASE64_STANDARD;
+use base64::Engine as _;
+use nodaric_config::{PeerWire, ShardMap};
 use nodaric_core::config::NodeConfig;
 use nodaric_core::join::JoinToken;
 use nodaric_membership::failure::PeerState;
 use nodaric_membership::view::{PeerEntry, ShuffleRequest, ShuffleResponse};
+use nodaric_meta::{SplitDriver, SplitPlan};
+use nodaric_raftbase::{raft_router, GroupId, NodeId as RaftNodeId, RaftHttpState};
 
 use crate::composition::{SharedView, ViewStore};
 
@@ -27,6 +32,76 @@ pub struct AppState {
     pub self_entry: PeerEntry,
     pub view: Arc<SharedView>,
     pub started: Instant,
+    /// Only set with `[raft]`: route registry for the `/raft/*` mount and the
+    /// config map snapshot of the watcher (2 s).
+    pub raft: Option<Arc<RaftView>>,
+}
+
+/// Read-only view of the raft plane on the HTTP side: the shared
+/// (group->handle)-registry mounted by `raft_router`, the last committet
+/// config view and the join-channel to the config group's leader. The watcher
+/// updates the snapshot every 2 s.
+pub struct RaftView {
+    pub http: RaftHttpState,
+    /// Der Gruppen-Lebenszyklus-Dienst hinter der `/v1/meta`-API (Task 9).
+    pub(crate) meta: Arc<nodaric_meta::MetaService>,
+    /// Die Config-Rolle dieses Nodes (Arc, damit die Split-Seams des
+    /// Config-Leaders `ConfigCmd::SplitShard` committen koennen, Task 14).
+    pub(crate) role: Arc<nodaric_config::ConfigRole>,
+    pub(crate) state: std::sync::RwLock<ConfigView>,
+    /// Der Endpoint sendet den verifizierten Eintrag an den Runtime-Konsumenten,
+    /// der ihn an der eigenen Rolle committet (Leader hier -> OK, sonst 503).
+    pub(crate) join_tx: tokio::sync::mpsc::UnboundedSender<ConfigJoin>,
+    pub(crate) join_rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<ConfigJoin>>,
+    /// Letzter Stats-Poll des Planner-Loops (Task 12): nur auf dem
+    /// Config-Leader gefüllt, dort die Quelle des `meta_stats`-Statusfelds —
+    /// der Endpunkt fanning-out nie selbst.
+    pub(crate) meta_stats: std::sync::RwLock<Vec<nodaric_config::planner::ShardStats>>,
+}
+
+/// Ein verifizierter Config-Join aus dem HTTP-Endpunkt.
+pub(crate) struct ConfigJoin {
+    pub wire: PeerWire,
+    pub respond: tokio::sync::oneshot::Sender<bool>,
+}
+
+#[derive(Default)]
+pub(crate) struct ConfigView {
+    map: ShardMap,
+    leader: Option<nodaric_core::identity::NodeId>,
+}
+
+impl RaftView {
+    pub fn new(
+        http: RaftHttpState,
+        meta: Arc<nodaric_meta::MetaService>,
+        role: Arc<nodaric_config::ConfigRole>,
+    ) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        Self {
+            http,
+            meta,
+            role,
+            state: std::sync::RwLock::new(ConfigView::default()),
+            join_tx: tx,
+            join_rx: tokio::sync::Mutex::new(rx),
+            meta_stats: std::sync::RwLock::new(Vec::new()),
+        }
+    }
+
+    /// carried out by the watcher of the runtime.
+    pub(crate) fn set(&self, map: &ShardMap, leader: Option<nodaric_core::identity::NodeId>) {
+        *self.state.write().expect("RaftView lock") = ConfigView {
+            map: map.clone(),
+            leader,
+        };
+    }
+
+    /// Letzten Stats-Poll des Planner-Loops ablegen (Task 12); der
+    /// Status-Endpunkt liest nur diesen Cache, ohne eigenen HTTP-Fan-out.
+    pub(crate) fn set_stats(&self, stats: &[nodaric_config::planner::ShardStats]) {
+        *self.meta_stats.write().expect("RaftView stats lock") = stats.to_vec();
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -49,6 +124,26 @@ pub struct StatusResponse {
     pub buckets: Option<u64>,
     pub objects: Option<u64>,
     pub members: Vec<MemberInfo>,
+    /// Plan 2: Shards laut committeter Config-Map (ohne `[raft]`: 0).
+    pub shards: usize,
+    /// Gesamtzahl committeter Config-Einträge (Mitglieder + Shards + Bucket) —
+    /// Wachter-Sicht, <= 2 s alt (Ruling T8: Version = Map-Eintragszahl).
+    pub shard_map_version: u64,
+    /// Leader der Config-Gruppe (Hex-NodeId); null ohne `[raft]` oder Leader.
+    pub config_leader: Option<String>,
+    /// Task 12: letzte Stats-Polls (Groessen/Schreibrate je Shard) — nur auf dem
+    /// Config-Leader gefuellt, weil nur dort der Planner-Loop pollt; sonst null.
+    /// billiger Cache-Les, kein Fan-out im Endpunkt.
+    pub meta_stats: Option<Vec<MetaStatEntry>>,
+}
+
+/// Ein Status-Eintrag aus dem letzten Stats-Poll (Gruppe als Zahl, wie die
+/// ShardMap-IDs sonst auch nach aussen zeigen).
+#[derive(Debug, Serialize)]
+pub struct MetaStatEntry {
+    pub group_id: u64,
+    pub size_bytes: u64,
+    pub writes_1s: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -80,6 +175,36 @@ pub fn router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
+/// RPC-Listener-App (ein Port fuer alles): Gossip-Routen plus — nur mit
+/// konfigurierter `[raft]`-Ebene — die Raft-Routes beider Gruppentypen hinter
+/// G1 (inklusive der Meta-Leader-Les-Route `/raft/{group}/list`, Task 10) und
+/// die client-seitige Meta-API unter `/v1/meta` (ohne G1: internes
+/// Netzwerk laut Spec; Details in `nodaric_meta::api`). UI-Port bleibt bei
+/// `router`.
+pub fn rpc_app(state: Arc<AppState>) -> Router {
+    let raft = state.raft.clone();
+    match &raft {
+        None => router(state),
+        Some(view) => router(state.clone())
+            .merge(raft_router(view.http.clone()))
+            .merge(nodaric_meta::api::leader_router(
+                view.meta.clone(),
+                view.role.clone(),
+            ))
+            .nest("/v1/meta", nodaric_meta::api::router(view.meta.clone()))
+            .merge(
+                Router::new()
+                    .route("/v1/config/join", post(config_join))
+                    .route("/v1/config/split-prepare", post(split_prepare))
+                    .route("/v1/config/split-commit", post(split_commit))
+                    .route("/v1/config/split", post(split_one_shot))
+                    .route("/v1/config/replace-member", post(replace_member))
+                    .route("/v1/config/gc", post(gc_once))
+                    .with_state(state),
+            ),
+    }
+}
+
 fn state_name(store: &SharedView, id: &nodaric_core::identity::NodeId) -> &'static str {
     match store.state_of(id) {
         PeerState::Alive => "alive",
@@ -101,6 +226,31 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
             data_weight: p.weights.data,
         })
         .collect();
+    let (shards, shard_map_version, config_leader) = match &state.raft {
+        None => (0, 0, None),
+        Some(view) => {
+            let g = view.state.read().expect("RaftView lock");
+            (
+                g.map.shards.len(),
+                (g.map.members.len() + g.map.shards.len() + g.map.buckets.len()) as u64,
+                g.leader.map(|id| id.to_string()),
+            )
+        }
+    };
+    let meta_stats = state.raft.as_ref().and_then(|view| {
+        let s = view.meta_stats.read().expect("RaftView stats lock");
+        // null statt leerer Liste, bevor der erste Poll lief — konsistent mit
+        // den null-artigen Raft-Feldern ohne [raft].
+        (!s.is_empty()).then(|| {
+            s.iter()
+                .map(|x| MetaStatEntry {
+                    group_id: x.group.0,
+                    size_bytes: x.size_bytes,
+                    writes_1s: x.writes_1s,
+                })
+                .collect()
+        })
+    });
     Json(StatusResponse {
         node_id: state.self_entry.node_id.to_string(),
         cluster_id: state.config.cluster.id.clone(),
@@ -110,6 +260,10 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
         buckets: None,
         objects: None,
         members,
+        shards,
+        shard_map_version,
+        config_leader,
+        meta_stats,
     })
 }
 
@@ -120,11 +274,23 @@ async fn join(
 ) -> impl IntoResponse {
     let key = match decode_cluster_key(&state.config.cluster.public_key) {
         Ok(k) => k,
-        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "cluster_key"}))).into_response(),
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "cluster_key"})),
+            )
+                .into_response()
+        }
     };
     let claims = match JoinToken::verify(&req.token, &key, &state.config.cluster.id) {
         Ok(c) => c,
-        Err(_) => return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "invalid_token"}))).into_response(),
+        Err(_) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({"error": "invalid_token"})),
+            )
+                .into_response()
+        }
     };
     // Review-Fix #1: IP aus der Verbindung, Port aus dem Body — der flüchtige
     // Absender-Port des Join-Clients wäre eine tote Adresse.
@@ -138,7 +304,364 @@ async fn join(
     state.view.merge(vec![entry]);
     (
         StatusCode::OK,
-        Json(serde_json::to_value(JoinResponse { members: state.view.snapshot() }).unwrap()),
+        Json(
+            serde_json::to_value(JoinResponse {
+                members: state.view.snapshot(),
+            })
+            .unwrap(),
+        ),
+    )
+        .into_response()
+}
+
+/// Request für `/v1/config/join`: Token wie beim Gossip-Join; die Adresse des
+/// Raft-RPC-Clients wird aus der Verbindung genommen, nur der Port aus dem
+/// Body (Review-Fix #1 gilt hier ebenso).
+#[derive(Debug, Deserialize)]
+pub struct ConfigJoinRequest {
+    pub token: String,
+    pub advertise_addr: SocketAddr,
+    #[serde(default = "one")]
+    pub generation: u64,
+}
+
+/// Spec §4 (erst Config-Commit, dann View-Merge): ein beitretender `[raft]`-Node
+/// committet seinen Eintrag am Leader der Config-Gruppe. Der Endpunkt prüft das
+/// Join-Token, übergibt den erzeugten PeerWire an den Runtime-Konsumenten und
+/// antwortet 200 erst nach Commit+Apply — kein Leader hier -> 503 (der Klient
+/// wiederholt gegen die dann bekannte Leader-Adresse).
+async fn config_join(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<ConfigJoinRequest>,
+) -> impl IntoResponse {
+    let Some(view) = &state.raft else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let key = match decode_cluster_key(&state.config.cluster.public_key) {
+        Ok(k) => k,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let claims = match JoinToken::verify(&req.token, &key, &state.config.cluster.id) {
+        Ok(c) => c,
+        Err(_) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({"error": "invalid_token"})),
+            )
+                .into_response()
+        }
+    };
+    let wire = PeerWire {
+        node_id: claims.node_id.to_string(),
+        public_key: claims.public_key,
+        addr: SocketAddr::new(addr.ip(), req.advertise_addr.port()).to_string(),
+        metadata_weight: claims.weights.metadata,
+        data_weight: claims.weights.data,
+        generation: req.generation,
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if view.join_tx.send(ConfigJoin { wire, respond: tx }).is_err() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    match rx.await {
+        Ok(true) => StatusCode::OK.into_response(),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+/// Request für `/v1/config/split-prepare` (Task 13): GroupId der Mutter,
+/// split_key base64, optionale rechte Replikate (Hex-NodeIds; leer = wie
+/// Mutter).
+#[derive(Debug, Deserialize)]
+pub struct SplitPrepareRequest {
+    pub group: u64,
+    pub split_key_b64: String,
+    #[serde(default)]
+    pub replicas_r: Vec<String>,
+}
+
+/// Gemeinsame Einlass-Pflicht der Split-Seams (Task 13/14): G1 (Raft-Secret
+/// wie die /raft-Routes — Zugangsform bewusst G1 statt Admin-Token: der Seam
+/// ist intern (Cluster-Mitglied nur) und wird auf S3/Admin-Ebene (Plan 3)
+/// nach oben gereicht — dokumentierte Zwischenloesung) und Config-Leaderschaft
+/// (Watcher-Sicht <= 2 s; Leader-Wechsel -> 503 wie beim Join-Pfad). Rueckgabe:
+/// MetaService + ConfigRole dieses Knotens.
+/// Die beiden Handles, die alle Split-Seams brauchen (MetaService + Rolle).
+type SplitGuards = (
+    Arc<nodaric_meta::MetaService>,
+    Arc<nodaric_config::ConfigRole>,
+);
+
+fn split_guard(state: &AppState, headers: &HeaderMap) -> Result<SplitGuards, Response> {
+    let Some(view) = &state.raft else {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    };
+    let given = headers
+        .get(nodaric_raftbase::http::RAFT_AUTH_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !view.http.verify_secret(given) {
+        return Err(StatusCode::UNAUTHORIZED.into_response());
+    }
+    let is_leader = {
+        let g = view.state.read().expect("RaftView lock");
+        g.leader == Some(state.self_entry.node_id)
+    };
+    if !is_leader {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": "not config leader"})),
+        )
+            .into_response());
+    }
+    Ok((view.meta.clone(), view.role.clone()))
+}
+
+/// Parsen des Seam-Bodys (split-prepare und split one-shot): Mutter-Gruppe,
+/// split_key (base64), optionale rechte Replikate (Hex-NodeIds; leer = wie
+/// Mutter). Fehler sind 400 mit Grund — die Seam-Form ist Admin-Interface
+/// (Task-16-CLI ruft sie).
+/// (Mutter-Gruppe, split_key, linke Replikate, rechte Replikate) aus dem Seam-Body.
+type SplitTarget = (GroupId, Vec<u8>, [RaftNodeId; 3], [RaftNodeId; 3]);
+
+fn parse_split_request(
+    meta: &nodaric_meta::MetaService,
+    req: &SplitPrepareRequest,
+) -> Result<SplitTarget, Response> {
+    let split_key = match BASE64_STANDARD.decode(&req.split_key_b64) {
+        Ok(k) => k,
+        Err(e) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": format!("split_key_b64: {e}")})),
+            )
+                .into_response())
+        }
+    };
+    let old = GroupId(req.group);
+    let Some(shard) = meta.shard(old) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": format!("shard {} fehlt in der map", old.0)})),
+        )
+            .into_response());
+    };
+    let replicas_r: Option<[RaftNodeId; 3]> = if req.replicas_r.len() == 3 {
+        match req
+            .replicas_r
+            .iter()
+            .map(|s| s.parse::<RaftNodeId>())
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(v) => Some([v[0], v[1], v[2]]),
+            Err(e) => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": format!("replicas_r: {e}")})),
+                )
+                    .into_response())
+            }
+        }
+    } else if req.replicas_r.is_empty() {
+        None
+    } else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "replicas_r braucht genau 3 Node-Ids (hex)"})),
+        )
+            .into_response());
+    };
+    let replicas_r = replicas_r.unwrap_or(shard.replicas);
+    Ok((old, split_key, shard.replicas, replicas_r))
+}
+
+/// Test-/Admin-Seam für Split TEIL A (Task 13): fährt den `SplitDriver`
+/// gegen die laufenden Gruppen und liefert den fertigen Plan als JSON —
+/// OHNE ihn zu committen (Commit + Unquiesce ist `split-commit`). Jeder
+/// Fehlschlag (Timeout, unerreichbares Replika) läuft im Driver in den Abort
+/// und kommt als 500 mit Grund zurück; die Mutter bedient danach wieder
+/// Schreibungen.
+async fn split_prepare(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SplitPrepareRequest>,
+) -> impl IntoResponse {
+    let (meta, _role) = match split_guard(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let (old, split_key, replicas_l, replicas_r) = match parse_split_request(&meta, &req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let plan: SplitPlan =
+        match SplitDriver::start(&meta, old, split_key, replicas_l, replicas_r).await {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("split-prepare abgebrochen: {e}");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"error": e.to_string()})),
+                )
+                    .into_response();
+            }
+        };
+    (StatusCode::OK, Json(serde_json::json!(plan))).into_response()
+}
+
+/// Body von `/v1/config/split-commit`: der (aus `split-prepare` mitgebrachte)
+/// Plan. Witness-Parameter und Re-Prepare leitet der Driver daraus ab.
+#[derive(Debug, Deserialize)]
+pub struct SplitCommitRequest {
+    pub plan: SplitPlan,
+}
+
+/// Seam für Split TEIL B (Task 14): committet einen vorbereiteten Plan —
+/// Witness-Check gegen `stable_applied`, bounded Re-Prepare (max.
+/// COMMIT_ATTEMPTS), Config-Commit, Fresh-Map-Wait, Unquiesce, Learner-
+/// Räumen. 200 = der schliesslich wirksame Plan (nach Re-Prepare mit frischem
+/// `stable_applied`); 500 = abgebrochen, Mutter geoeffnet (bei Divergence ist
+/// die Map gespalten — Grund im Fehlerfeld).
+async fn split_commit(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SplitCommitRequest>,
+) -> impl IntoResponse {
+    let (meta, role) = match split_guard(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match SplitDriver::commit(&meta, &role, &req.plan).await {
+        Ok(plan) => (StatusCode::OK, Json(serde_json::json!(plan))).into_response(),
+        Err(e) => {
+            tracing::warn!("split-commit fehlgeschlagen: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": e.to_string()})),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// One-Shot-Seam (Task 14): prepare + commit in einem Aufruf — der Ablauf,
+/// den Planner-Loop und das Debug-CLI (Task 16) nutzen. Body wie bei
+/// `split-prepare`; 200 traegt den wirksamen Plan.
+async fn split_one_shot(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SplitPrepareRequest>,
+) -> impl IntoResponse {
+    let (meta, role) = match split_guard(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let (old, split_key, replicas_l, replicas_r) = match parse_split_request(&meta, &req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match SplitDriver::run(&meta, &role, old, split_key, replicas_l, replicas_r).await {
+        Ok(plan) => (StatusCode::OK, Json(serde_json::json!(plan))).into_response(),
+        Err(e) => {
+            tracing::warn!("split one-shot fehlgeschlagen: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": e.to_string()})),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// Body von `/v1/config/replace-member`: Shard-Gruppe, alter und neuer
+/// Node-Id (Hex). Der neue Node muss bereits Config-Mitglied sein (seine
+/// Adresse steht im Register), sonst meldet der Treiber `Precondition`.
+#[derive(Debug, Deserialize)]
+pub struct ReplaceMemberRequest {
+    pub group: u64,
+    pub old: RaftNodeId,
+    pub new: RaftNodeId,
+}
+
+/// Seam fuer Member-Replace (Task 15): tauscht ein (defektes) Replikat eines
+/// Shards gegen einen neuen Knoten — Learner → Catch-up → change_membership →
+/// erst DANN `UpdateShardReplicas` in der Map. G1 + Config-Leaderschaft wie die
+/// Split-Seams. 200 = das wirksame neue Replikate-Set; 503 = Catch-up nicht
+/// durchgekommen (altes Replikat bleibt stehen, nichts geaendert); 500 =
+/// Vorbedingung/Konfig-Fehler.
+async fn replace_member(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ReplaceMemberRequest>,
+) -> impl IntoResponse {
+    let (meta, role) = match split_guard(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match nodaric_meta::replace::ReplaceDriver::run(
+        &meta,
+        &role,
+        GroupId(req.group),
+        req.old,
+        req.new,
+    )
+    .await
+    {
+        Ok(replicas) => {
+            let ids: Vec<String> = replicas.iter().map(|n| n.to_string()).collect();
+            (StatusCode::OK, Json(serde_json::json!({ "replicas": ids }))).into_response()
+        }
+        Err(e) => {
+            // Catch-up Timeout → 503 (wiederholbar, nichts geaendert); Rest 500.
+            let busy = matches!(e, nodaric_meta::replace::ReplaceError::Busy(_));
+            tracing::warn!("replace-member fehlgeschlagen: {e}");
+            (
+                if busy {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                },
+                Json(serde_json::json!({"error": e.to_string()})),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// Seam fuer einen GC-Pass JETZT (Task 15): faehrt auf DIESEM Knoten einen
+/// Gruppen-GC gegen die AUTHORITATIVE committete Map (`ConfigRole::local_shard_map`,
+/// Apply-Lag ms — nie die Watcher-Kopie): Waisen (lokal vorhanden, map-fremd,
+/// nach Karenz), Mutter-Residuen und feststeckende Split-Learner. G1 wie die
+/// /raft-Flaeche, aber KEINE Config-Leaderschaft noetig — die Waisen-Sicht ist
+/// pro Node lokal. Rueckgabe der Report zaehlt die getilgten Spuren.
+async fn gc_once(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
+    let Some(view) = &state.raft else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let given = headers
+        .get(nodaric_raftbase::http::RAFT_AUTH_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !view.http.verify_secret(given) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    // gc_tick liest die AUTHORITATIVE Map selbst und huelt sie als Re-Read vor
+    // jeder Tilgung (Minor 8) — hier reicht die Rollen-Referenz.
+    let rep = view.meta.gc_tick(&view.role).await;
+    let orphans: Vec<u64> = rep.orphans.iter().map(|g| g.0).collect();
+    let learners: Vec<String> = rep
+        .learners
+        .iter()
+        .map(|(g, n)| format!("{}:{n}", g.0))
+        .collect();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "orphans": orphans,
+            "residue_rows": rep.residue_rows,
+            "learners": learners,
+        })),
     )
         .into_response()
 }
@@ -149,21 +672,30 @@ async fn shuffle(
     Json(req): Json<ShuffleRequest>,
 ) -> impl IntoResponse {
     // Review-Fix #2: Shuffle ist nur zwischen bekannten Mitgliedern offen.
-    // Der Erstkontakt läuft ausschließlich über /v1/join mit Token.
+    // Der Erstkontakt läuft ausschliesslich über /v1/join mit Token.
     let known = state
         .view
         .snapshot()
         .iter()
         .any(|p| p.node_id == req.sender.node_id && p.public_key == req.sender.public_key);
     if !known {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "not_a_member"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "not_a_member"})),
+        )
+            .into_response();
     }
     let mut sender = req.sender;
     sender.addr = SocketAddr::new(addr.ip(), sender.addr.port());
     state.view.shuffle_in(sender, req.sample);
     (
         StatusCode::OK,
-        Json(serde_json::to_value(ShuffleResponse { sample: state.view.snapshot() }).unwrap()),
+        Json(
+            serde_json::to_value(ShuffleResponse {
+                sample: state.view.snapshot(),
+            })
+            .unwrap(),
+        ),
     )
         .into_response()
 }
@@ -188,7 +720,9 @@ pub fn ui_app(state: Arc<AppState>) -> Router {
 
 fn decode_cluster_key(b64: &str) -> Result<ed25519_dalek::VerifyingKey, ()> {
     use base64::Engine;
-    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|_| ())?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|_| ())?;
     let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| ())?;
     ed25519_dalek::VerifyingKey::from_bytes(&arr).map_err(|_| ())
 }
@@ -224,7 +758,11 @@ mod tests {
                 seed: vec![],
                 join_token: None,
             },
-            weights: Weights { metadata: 5000, data: 5000 },
+            weights: Weights {
+                metadata: 5000,
+                data: 5000,
+            },
+            raft: None,
         };
         let self_entry = entry_of(&identity, config.weights);
         let view = SharedView::new(8, self_entry.clone());
@@ -233,6 +771,7 @@ mod tests {
             self_entry,
             view: Arc::new(view),
             started: Instant::now(),
+            raft: None,
         })
     }
 
@@ -248,9 +787,7 @@ mod tests {
     }
 
     fn app(state: Arc<AppState>) -> Router {
-        router(state).layer(MockConnectInfo(SocketAddr::from(
-            ([127, 0, 0, 1], 5555),
-        )))
+        router(state).layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 5555))))
     }
 
     #[tokio::test]
@@ -261,11 +798,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["members"].as_array().unwrap().len(), 1);
         assert_eq!(body["writable"], false);
         assert_eq!(body["buckets"], serde_json::Value::Null);
+        // ohne [raft]: null-artige Raft-Felder, Plan-1-Verhalten
+        assert_eq!(body["shards"], 0);
+        assert_eq!(body["shard_map_version"], 0);
+        assert!(body["config_leader"].is_null());
+    }
+
+    #[tokio::test]
+    async fn rpc_app_without_raft_mounts_no_raft_routes() {
+        // G1 am Mount: ohne [raft] existieren die Raft-Routen gar nicht erst.
+        let state = test_state();
+        let res = rpc_app(state)
+            .oneshot(
+                Request::post("/raft/config/vote")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        let res = rpc_app(test_state())
+            .oneshot(Request::get("/v1/meta/get").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -275,7 +839,9 @@ mod tests {
             .oneshot(
                 Request::post("/v1/join")
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{"token":"garbage","advertise_addr":"127.0.0.1:9100"}"#))
+                    .body(Body::from(
+                        r#"{"token":"garbage","advertise_addr":"127.0.0.1:9100"}"#,
+                    ))
                     .unwrap(),
             )
             .await
@@ -296,7 +862,10 @@ mod tests {
             node_id: joiner.node_id(),
             public_key: base64::engine::general_purpose::STANDARD
                 .encode(joiner.public_key().as_bytes()),
-            weights: Weights { metadata: 3000, data: 7000 },
+            weights: Weights {
+                metadata: 3000,
+                data: 7000,
+            },
             exp: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -311,6 +880,7 @@ mod tests {
             self_entry,
             view,
             started: Instant::now(),
+            raft: None,
         });
         let res = app(state.clone())
             .oneshot(
@@ -326,7 +896,10 @@ mod tests {
         assert_eq!(snap.len(), 2);
         // Review-Fix #1: Port kommt aus advertise_addr (9100), nicht aus dem
         // Verbindungs-Ephemeral-Port (5555); Generation aus dem Request.
-        let joined = snap.iter().find(|p| p.node_id != state.self_entry.node_id).unwrap();
+        let joined = snap
+            .iter()
+            .find(|p| p.node_id != state.self_entry.node_id)
+            .unwrap();
         assert_eq!(joined.addr.port(), 9100);
         assert_eq!(joined.generation, 777);
     }
@@ -354,7 +927,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
         assert!(std::str::from_utf8(&bytes).unwrap().contains("spa"));
     }
 
@@ -367,7 +942,10 @@ mod tests {
         state.view.merge(vec![other.clone()]);
         let third_identity = NodeIdentity::generate();
         let third = entry_of(&third_identity, state.config.weights);
-        let req = ShuffleRequest { sender: other.clone(), sample: vec![third.clone()] };
+        let req = ShuffleRequest {
+            sender: other.clone(),
+            sample: vec![third.clone()],
+        };
         let res = app(state.clone())
             .oneshot(
                 Request::post("/v1/gossip/shuffle")
@@ -387,7 +965,10 @@ mod tests {
         let state = test_state();
         let stranger_identity = NodeIdentity::generate();
         let stranger = entry_of(&stranger_identity, state.config.weights);
-        let req = ShuffleRequest { sender: stranger.clone(), sample: vec![stranger] };
+        let req = ShuffleRequest {
+            sender: stranger.clone(),
+            sample: vec![stranger],
+        };
         let res = app(state.clone())
             .oneshot(
                 Request::post("/v1/gossip/shuffle")

@@ -45,14 +45,19 @@ pub struct JoinToken;
 
 impl JoinToken {
     pub fn issue(key: &ClusterKey, claims: &JoinClaims) -> Result<String, JoinError> {
-        claims.weights.validate().map_err(|_| JoinError::Malformed)?;
+        claims
+            .weights
+            .validate()
+            .map_err(|_| JoinError::Malformed)?;
         let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"EdDSA","typ":"JWT"}"#);
-        let payload = URL_SAFE_NO_PAD.encode(
-            serde_json::to_vec(claims).map_err(|_| JoinError::Malformed)?,
-        );
+        let payload =
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).map_err(|_| JoinError::Malformed)?);
         let signing_input = format!("{header}.{payload}");
         let sig = key.sign(signing_input.as_bytes());
-        Ok(format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes())))
+        Ok(format!(
+            "{signing_input}.{}",
+            URL_SAFE_NO_PAD.encode(sig.to_bytes())
+        ))
     }
 
     /// Prüft Struktur, Signatur, Ablauf, Cluster-Zugehörigkeit und ID-Konsistenz.
@@ -72,14 +77,19 @@ impl JoinToken {
             return Err(JoinError::Malformed);
         }
         // Nur der deklarierte Algorithmus wird akzeptiert (kein Algorithmus-Downgrade).
-        let sig_bytes = URL_SAFE_NO_PAD.decode(parts[2]).map_err(|_| JoinError::Malformed)?;
-        let sig: ed25519_dalek::Signature = ed25519_dalek::Signature::try_from(sig_bytes.as_slice())
+        let sig_bytes = URL_SAFE_NO_PAD
+            .decode(parts[2])
             .map_err(|_| JoinError::Malformed)?;
+        let sig: ed25519_dalek::Signature =
+            ed25519_dalek::Signature::try_from(sig_bytes.as_slice())
+                .map_err(|_| JoinError::Malformed)?;
         let signing_input = format!("{}.{}", parts[0], parts[1]);
         key.verify_strict(signing_input.as_bytes(), &sig)
             .map_err(|_| JoinError::InvalidSignature)?;
 
-        let payload = URL_SAFE_NO_PAD.decode(parts[1]).map_err(|_| JoinError::Malformed)?;
+        let payload = URL_SAFE_NO_PAD
+            .decode(parts[1])
+            .map_err(|_| JoinError::Malformed)?;
         let claims: JoinClaims =
             serde_json::from_slice(&payload).map_err(|_| JoinError::Malformed)?;
 
@@ -93,7 +103,10 @@ impl JoinToken {
         if claims.cluster_id != cluster_id {
             return Err(JoinError::WrongCluster);
         }
-        claims.weights.validate().map_err(|_| JoinError::Malformed)?;
+        claims
+            .weights
+            .validate()
+            .map_err(|_| JoinError::Malformed)?;
         let pk = base64::engine::general_purpose::STANDARD
             .decode(&claims.public_key)
             .map_err(|_| JoinError::Malformed)?;
@@ -117,7 +130,10 @@ mod tests {
     }
 
     fn now_secs() -> u64 {
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
     }
 
     fn claims_for(identity: &NodeIdentity, exp: u64) -> JoinClaims {
@@ -126,7 +142,10 @@ mod tests {
             node_id: identity.node_id(),
             public_key: base64::engine::general_purpose::STANDARD
                 .encode(identity.public_key().as_bytes()),
-            weights: Weights { metadata: 3000, data: 7000 },
+            weights: Weights {
+                metadata: 3000,
+                data: 7000,
+            },
             exp,
         }
     }

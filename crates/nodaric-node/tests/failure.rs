@@ -47,19 +47,27 @@ async fn two_nodes_are_read_only_and_rejoin_restores_writes() {
     .await;
     assert_eq!(status(&a).await["writable"], true);
 
-    // c hart beenden: Tasks abbrechen, Ports schließen.
+    // c hart beenden: Tasks abbrechen, Ports schliessen.
     let c_addr = c.rpc_addr;
-    c.shutdown();
+    c.shutdown().await;
 
-    wait_until(Duration::from_secs(25), || async { member_count(&a).await == 2 }).await;
+    wait_until(Duration::from_secs(25), || async {
+        member_count(&a).await == 2
+    })
+    .await;
     let body = status(&a).await;
-    assert_eq!(body["writable"], false, "zwei Mitglieder sperren Schreibpfade");
+    assert_eq!(
+        body["writable"], false,
+        "zwei Mitglieder sperren Schreibpfade"
+    );
     wait_until(Duration::from_secs(25), || async {
         status(&b).await["writable"] == false && status(&a).await["writable"] == false
     })
     .await;
     // c ist nicht mehr erreichbar, a und b schon (Lesezugriff bleibt)
-    assert!(reqwest::get(format!("http://{c_addr}/v1/status")).await.is_err());
+    assert!(reqwest::get(format!("http://{c_addr}/v1/status"))
+        .await
+        .is_err());
 
     // Rejoin: gleicher Datenordner => gleiche Identität, frisches Token.
     let mut cfg_c2 = base_config("c", dir.path(), &cluster);
@@ -72,7 +80,7 @@ async fn two_nodes_are_read_only_and_rejoin_restores_writes() {
     })
     .await;
 
-    a.shutdown();
-    b.shutdown();
-    c2.shutdown();
+    a.shutdown().await;
+    b.shutdown().await;
+    c2.shutdown().await;
 }

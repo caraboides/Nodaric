@@ -25,9 +25,15 @@ async fn two_nodes_exchange_views() {
     cfg_b.cluster.join_token = Some(valid_token(&cluster, &identity_b));
     let b = start(cfg_b).await.unwrap();
 
-    wait_until(Duration::from_secs(15), || async { member_count(&b).await == 2 }).await;
-    wait_until(Duration::from_secs(15), || async { member_count(&a).await == 2 }).await;
+    wait_until(Duration::from_secs(15), || async {
+        member_count(&b).await == 2
+    })
+    .await;
+    wait_until(Duration::from_secs(15), || async {
+        member_count(&a).await == 2
+    })
+    .await;
 
-    a.shutdown();
-    b.shutdown();
+    a.shutdown().await;
+    b.shutdown().await;
 }

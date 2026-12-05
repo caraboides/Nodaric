@@ -1,24 +1,55 @@
-//! Node-Runtime: Listener, Beitritt, Gossip-Schleifen.
+//! Node-Runtime: Listener, Beitritt, Gossip-Schleifen, Raft-Ebene.
 //!
 //! Intervalle aus dem XtreemOS-Bericht (D3.2.7): Cyclon-Shuffle 4,9 s,
-//! T-Man 10 s (hier: Dead-Check), Failure-Timeout 3 s.
+//! T-Man 10 s (hier: Dead-Check), Failure-Timeout 3 s. Mit konfigurierter
+//! `[raft]`-Sektion kommt die Konsens-Ebene dazu: eine Config-Gruppe
+//! (`ConfigRole`) und pro Meta-Shard eine Raft-Gruppe (`MetaService`) auf einer
+//! gemeinsamen `meta.redb`, alles über denselben RPC-Listener (G1 hinter
+//! Secret-Header).
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nodaric_core::config::NodeConfig;
+use nodaric_config::planner::{Planner, ShardStats, SplitThresholds};
+use nodaric_config::{
+    config_group, raft_config, ConfigRaft, ConfigRole, PeerWire, SnapshotData as CfgSnapshot,
+    StateMachineStore, TypeConfig as CfgType, HTTP_GROUP,
+};
+use nodaric_core::config::{NodeConfig, RaftSection};
 use nodaric_core::identity::NodeIdentity;
 use nodaric_membership::view::{PeerEntry, ShuffleRequest, ShuffleResponse};
+use nodaric_meta::{find_leader, meta_group_key, MetaService, SplitDriver, SplitPlan};
+use nodaric_raftbase::{
+    authenticated_client, GroupId, HttpFactory, LogStore, NodeId as RaftId, NodeInfo,
+};
+use nodaric_store::Store;
 use rand::RngExt;
 use tokio::task::JoinHandle;
 
 use crate::composition::{SharedView, ViewStore};
-use crate::http::{ui_app, AppState, JoinResponse, router};
+use crate::http::{rpc_app, ui_app, AppState, JoinResponse, RaftView};
 
 pub const CYCLON_INTERVAL: Duration = Duration::from_millis(4900);
 pub const DEAD_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 pub const PING_INTERVAL: Duration = Duration::from_secs(1);
+/// Watcher-Takt: Config-Map -> MetaService (Plan-2-Ruling: Poll statt Push).
+pub const SHARD_SYNC_INTERVAL: Duration = Duration::from_secs(2);
+/// Planner-Takt (Spec §6): Init-Shard-Prüfung auf dem Config-Leader. Kein
+/// Test-Override nötig — die e2e-Budgets (wait_until) sind auf 10 s Takt
+/// plus 2 s Watcher ausgelegt.
+pub const PLANNER_INTERVAL: Duration = Duration::from_secs(10);
+/// Gruppen-GC-Takt (Task 15): Waisen-Karenz + Mutter-Residuen + Learner-Nachlass.
+/// Der Pass selbst ist billig (Map-Vergleich + gebundene Loeschungen); der Takt
+/// muss die 60-s-Karenz im GC-Pass NICHT unterschreiten (Karenz ist zeitbasiert,
+/// nicht taktdaehlend) — ein grober 10-s-Takt reicht, um Residuen zeitnah, aber
+/// ohne heissen Loop zu tilgen.
+pub const GC_INTERVAL: Duration = Duration::from_secs(10);
+/// Einzel-Request-Frist des Stats-Polls (Task 12): deutlich unter dem 10-s-
+/// Takt — ein toter Shard-Leader blockiert hoechstens seine Replika-Sweep-
+/// Runde, nie den Planner selbst.
+const STAT_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, thiserror::Error)]
 pub enum NodeError {
@@ -28,6 +59,10 @@ pub enum NodeError {
     MissingJoinToken,
     #[error("Beitritt fehlgeschlagen: {0}")]
     Join(String),
+    #[error("Raft-Konfiguration unvollständig: {0}")]
+    RaftConfig(String),
+    #[error("Raft-Ebene: {0}")]
+    Raft(String),
 }
 
 pub struct NodeHandle {
@@ -35,13 +70,38 @@ pub struct NodeHandle {
     pub rpc_addr: SocketAddr,
     pub ui_addr: SocketAddr,
     tasks: Vec<JoinHandle<()>>,
+    /// Nur mit `[raft]`: Config-Rolle + MetaService auf geteiltem Store.
+    raft: Option<Arc<RaftPlane>>,
 }
 
 impl NodeHandle {
-    pub fn shutdown(self) {
+    /// Beendet alles sauber: Gossip-/Server-Tasks abbrechen, dann Config-Gruppe
+    /// und alle Meta-Gruppen stoppen und die Store-Datei freigeben.
+    pub async fn shutdown(self) {
         for t in self.tasks {
             t.abort();
         }
+        if let Some(plane) = self.raft {
+            if let Err(e) = RaftPlane::shutdown(plane).await {
+                tracing::warn!("Raft-Ebene Shutdown: {e}");
+            }
+        }
+    }
+
+    /// Lokale Rolle der Config-Gruppe (None ohne `[raft]`). Naht fuer Tests
+    /// und spaetere Admin-Pfade: T9-e2e committet damit einen Shard von Hand;
+    /// im Normalbetrieb legt der Planner (T11) den Init-Shard automatisch an.
+    #[doc(hidden)]
+    pub fn config_role(&self) -> Option<&ConfigRole> {
+        self.raft.as_ref().map(|p| p.role.as_ref())
+    }
+
+    /// MetaService-Referenz dieses Nodes. Test-/Admin-Seam (Task 14): die
+    /// Fencing-e2e-Pfade brauchen Zugriff auf `set_map_frozen` (Stale-Map-
+    /// Simulation) und die Gruppe-Handles; Normalbetrieb laeuft ueber HTTP.
+    #[doc(hidden)]
+    pub fn meta(&self) -> Option<&MetaService> {
+        self.raft.as_ref().map(|p| p.meta.as_ref())
     }
 }
 
@@ -79,11 +139,26 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
     };
 
     let view = Arc::new(SharedView::new(8, self_entry.clone()));
+    // [raft] gesetzt -> Konsens-Ebene hochfahren (fail-fast bei inkonsistenter
+    // Konfiguration, bevor Verkehr angenommen wird).
+    let plane = match config.raft.as_ref() {
+        Some(section) => Some(Arc::new(
+            RaftPlane::start(
+                RaftId::from(identity.node_id()),
+                advertise,
+                &config,
+                section,
+            )
+            .await?,
+        )),
+        None => None,
+    };
     let state = Arc::new(AppState {
         config: config.clone(),
         self_entry: self_entry.clone(),
         view: view.clone(),
         started: Instant::now(),
+        raft: plane.as_ref().map(|p| p.view.clone()),
     });
 
     let client = reqwest::Client::builder()
@@ -116,7 +191,9 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
                         last_err.clear();
                         break;
                     }
-                    Ok(res) => return Err(NodeError::Join(format!("seed {seed}: {}", res.status()))),
+                    Ok(res) => {
+                        return Err(NodeError::Join(format!("seed {seed}: {}", res.status())))
+                    }
                     Err(e) => {
                         last_err = e.to_string();
                         tokio::time::sleep(Duration::from_millis(400)).await;
@@ -131,10 +208,8 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
         return Err(NodeError::MissingJoinToken);
     }
 
-    let rpc_app = router(state.clone())
-        .into_make_service_with_connect_info::<SocketAddr>();
-    let ui_app = ui_app(state.clone())
-        .into_make_service_with_connect_info::<SocketAddr>();
+    let rpc_app = rpc_app(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
+    let ui_app = ui_app(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
 
     let mut tasks = Vec::new();
     tasks.push(tokio::spawn(async move {
@@ -146,8 +221,25 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
     tasks.push(spawn_shuffle(client.clone(), state.clone()));
     tasks.push(spawn_ping(client.clone(), state.clone()));
     tasks.push(spawn_dead_check(client, state));
+    if let Some(p) = &plane {
+        tasks.push(spawn_config_self_join(
+            p.clone(),
+            self_entry.clone(),
+            config.cluster.join_token.clone(),
+        ));
+        tasks.push(spawn_config_join_server(p.clone()));
+        tasks.push(spawn_shard_watcher(p.clone()));
+        tasks.push(spawn_planner(p.clone()));
+        tasks.push(spawn_group_gc(p.clone()));
+    }
 
-    Ok(NodeHandle { node_id: identity.node_id(), rpc_addr, ui_addr, tasks })
+    Ok(NodeHandle {
+        node_id: identity.node_id(),
+        rpc_addr,
+        ui_addr,
+        tasks,
+        raft: plane,
+    })
 }
 
 fn spawn_shuffle(client: reqwest::Client, state: Arc<AppState>) -> JoinHandle<()> {
@@ -173,7 +265,10 @@ fn spawn_shuffle(client: reqwest::Client, state: Arc<AppState>) -> JoinHandle<()
                 8,
             );
             sample.retain(|p| p.node_id != target.node_id);
-            let req = ShuffleRequest { sender: state.self_entry.clone(), sample };
+            let req = ShuffleRequest {
+                sender: state.self_entry.clone(),
+                sample,
+            };
             match client
                 .post(format!("http://{}/v1/gossip/shuffle", target.addr))
                 .json(&req)
@@ -265,4 +360,603 @@ fn spawn_dead_check(client: reqwest::Client, state: Arc<AppState>) -> JoinHandle
             }
         }
     })
+}
+
+// ---------------------------------------------------------------------------
+// Raft-Ebene ([raft]-Sektion)
+// ---------------------------------------------------------------------------
+
+/// Die Konsens-Ebene eines Nodes: Config-Rolle + MetaService auf EINER
+/// `meta.redb` (Gruppen-Präfixe halten die Tabellen getrennt, in T7 bewiesen),
+/// dazu die geteilte Route-Registry und die HTTP-Leseansicht.
+struct RaftPlane {
+    role: Arc<ConfigRole>,
+    meta: Arc<MetaService>,
+    view: Arc<RaftView>,
+    store: Arc<Store>,
+    /// Task 16: Auto-Split-Schwellen aus `[raft]` (Defaults 64 MiB / 500/s).
+    split_th: SplitThresholds,
+    /// Task 16: Handle des laufenden Split-Flugs — SINGLE-FLIGHT (Ledger T14
+    /// Regel B): waehrend ein Flug laeuft, ueberspringt der Planner-Takt alle
+    /// Split-Entscheidungen; der erledigte Flug wird beim naechsten Takt
+    /// abgeerntet (ok -> info, Fehler -> warn, naechster Takt retryt mit dem
+    /// natuerlichen Backoff von einem Intervall; die Abort-Pfade des Drivers
+    /// haben den Cluster schon zurueck in den Bedienzustand gebracht, keine
+    /// Planner-Seitige Nachraeumarbeit). Kein zweiter Treiberpfad: der Flug
+    /// ruft ausschliesslich `SplitDriver::run` — dieselbe prepare+commit-
+    /// Pipeline wie POST /v1/config/split.
+    split_task: tokio::sync::Mutex<Option<JoinHandle<Result<SplitPlan, String>>>>,
+}
+
+impl RaftPlane {
+    async fn start(
+        self_node: RaftId,
+        self_addr: SocketAddr,
+        config: &NodeConfig,
+        section: &RaftSection,
+    ) -> Result<Self, NodeError> {
+        // Fail-fast ohne Seiteneffekte: Secret und Mitglieder vor jedem Öffnen.
+        let secret = section
+            .secret_bytes()
+            .map_err(|e| NodeError::RaftConfig(e.to_string()))?;
+        let mut members: BTreeMap<RaftId, NodeInfo> = BTreeMap::new();
+        for (id, addr) in section
+            .parsed_members()
+            .map_err(|e| NodeError::RaftConfig(e.to_string()))?
+        {
+            let id: RaftId = id
+                .parse()
+                .map_err(|e| NodeError::RaftConfig(format!("[raft] NodeId \"{id}\": {e}")))?;
+            members.insert(
+                id,
+                NodeInfo {
+                    addr: addr.to_string(),
+                },
+            );
+        }
+        if members.len() < 3 {
+            return Err(NodeError::RaftConfig(format!(
+                "[raft] braucht mindestens 3 Mitglieder (Konsens-Mehrheit), gesetzt: {}",
+                members.len()
+            )));
+        }
+        if !members.contains_key(&self_node) {
+            return Err(NodeError::RaftConfig(
+                "[raft] eigener Node ist nicht in den Mitgliedern".into(),
+            ));
+        }
+
+        let store_dir = section
+            .store_dir
+            .clone()
+            .unwrap_or_else(|| config.node.data_dir.clone());
+        std::fs::create_dir_all(&store_dir)?;
+        let store = Arc::new(
+            Store::open(&store_dir.join("meta.redb"))
+                .map_err(|e| NodeError::Raft(e.to_string()))?,
+        );
+        // MetaService zuerst: sein RaftHttpState ist die gemeinsame Registry,
+        // in die sich auch die Config-Gruppe einträgt (ein Router, ein Port).
+        // Arc, damit die `/v1/meta`-API denselben Dienst teilen (Task 9).
+        let meta = Arc::new(MetaService::new(
+            self_node,
+            self_addr,
+            store.clone(),
+            secret,
+        ));
+        let http = meta.http_state();
+        let sm = StateMachineStore::open(store.clone(), config_group())
+            .map_err(|e| NodeError::Raft(e.to_string()))?;
+        let log_store = LogStore::<CfgType>::new(store.clone(), config_group());
+        let factory =
+            HttpFactory::<CfgType, CfgSnapshot>::new(HTTP_GROUP, authenticated_client(secret));
+        let raft = Arc::new(
+            ConfigRaft::new(self_node, raft_config(), factory, log_store, sm.clone())
+                .await
+                .map_err(|e| NodeError::Raft(e.to_string()))?,
+        );
+        ConfigRole::register_http(&raft, &http);
+        let role = ConfigRole::from_parts(
+            self_node,
+            raft,
+            sm,
+            store.clone(),
+            members,
+            self_addr,
+            secret,
+        );
+        // Bring-up-Regel Spec §4: nur die niedrigste ID stiftet, genau einmal.
+        role.maybe_bootstrap(true)
+            .await
+            .map_err(|e| NodeError::Raft(format!("bootstrap: {e}")))?;
+        let role = Arc::new(role);
+        let view = Arc::new(RaftView::new(http, meta.clone(), role.clone()));
+        Ok(Self {
+            role,
+            meta,
+            view,
+            store,
+            split_th: SplitThresholds {
+                size_bytes: section.split_size_bytes(),
+                writes_per_s: section.split_writes_per_s(),
+            },
+            split_task: tokio::sync::Mutex::new(None),
+        })
+    }
+
+    /// Reihenfolge: Kerne stoppen, dann alle Referenzen fallen lassen (auch die
+    /// Registry-Handles), zuletzt auf die frei gegebene Store-Datei warten —
+    /// wie in `ConfigRole::shutdown`, aber über die geteilte Registry hinweg
+    /// (deren Arc<Raft>-Handles sonst bis zum letzten Drop leben).
+    async fn shutdown(plane: Arc<Self>) -> Result<(), NodeError> {
+        let weak = Arc::downgrade(&plane.store);
+        // Task 16: einen laufenden Split-Flug abbrechen, ehe die Gruppen
+        // sterben — der Treiber wuerde sonst gegen Shutdown-Handles laufen.
+        // Ein mitten im Prepare gekillter Flug hinterlaesst geoeffnete Gates
+        // ueber die Gate-TTL (T14-Backstop) und rechte Genesis-Reste ueber
+        // den Orphan-GC (T15); beides eingepasste Raeumwege, kein Planner-
+        // Nachlauf noetig.
+        if let Some(h) = plane.split_task.lock().await.take() {
+            h.abort();
+        }
+        if let Err(e) = plane.role.raft().shutdown().await {
+            tracing::debug!("config-raft shutdown: {e}");
+        }
+        plane.meta.shutdown().await;
+        drop(plane);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while weak.strong_count() > 0 {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(NodeError::Raft(
+                    "Store-Referenzen nach Shutdown nicht frei".into(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
+    }
+}
+
+/// eigener Eintrag als PeerWire — dieselben Felder wie der Gossip-Eintrag.
+fn config_wire(entry: &PeerEntry) -> PeerWire {
+    PeerWire {
+        node_id: entry.node_id.to_string(),
+        public_key: entry.public_key.clone(),
+        addr: entry.addr.to_string(),
+        metadata_weight: entry.weights.metadata,
+        data_weight: entry.weights.data,
+        generation: entry.generation,
+    }
+}
+
+/// Reihenfolge Spec §4: erst der Gossip-Join (in `start`), dann commitet der
+/// Node seinen eigenen Eintrag in der Config-Gruppe — am Leader. Leader ist
+/// dieser Node selbst -> direkter `ConfigRole::join`; sonst POST auf
+/// `/v1/config/join` des bekannten Leaders (Adresse aus der committeten
+/// Membership). Kein Leader (noch) keine Mehrheit -> Wiederholen bis Frist.
+/// Ein Doppel-Join ist als Idempotent-Insert harmlos.
+fn spawn_config_self_join(
+    plane: Arc<RaftPlane>,
+    self_entry: PeerEntry,
+    token: Option<String>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let wire = config_wire(&self_entry);
+        // Gebundener Client: ein haengender Leader-POST darf den Join-Loop
+        // nicht blockieren (Frist 1 s, ohnehin bis 60 s Wiederholung).
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("client-Bau mit fester Frist");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline {
+            if plane.role.is_leader().await {
+                if plane.role.join(wire.clone()).await.is_ok() {
+                    tracing::info!(node = %wire.node_id, "config-join committet");
+                    return;
+                }
+            } else if let (Some(leader), Some(token)) = (plane.role.leader_id().await, &token) {
+                if let Some(info) = plane.role.nodes().await.get(&leader) {
+                    let res = client
+                        .post(format!("http://{}/v1/config/join", info.addr))
+                        .json(&serde_json::json!({
+                            "token": token,
+                            "advertise_addr": wire.addr,
+                            "generation": wire.generation,
+                        }))
+                        .send()
+                        .await;
+                    if matches!(&res, Ok(r) if r.status().is_success()) {
+                        tracing::info!(node = %wire.node_id, leader = %leader, "config-join am Leader committet");
+                        return;
+                    }
+                    tracing::debug!("config-join via Leader {leader}: {res:?}");
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+        }
+        tracing::warn!("config-join nach 60 s nicht committet (keine Mehrheit?)");
+    })
+}
+
+/// Konsument des `/v1/config/join`-Endpunkts: committet den geprüften Eintrag
+/// an der lokalen Rolle (nur als Leader erfolgreich; sonst Antwort 503 — der
+/// Klient wiederholt gegen die Leader-Adresse). Timeout, weil `client_write`
+/// ohne Mehrheit blocken würde.
+fn spawn_config_join_server(plane: Arc<RaftPlane>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut rx = plane.view.join_rx.lock().await;
+        while let Some(req) = rx.recv().await {
+            let ok = tokio::time::timeout(Duration::from_secs(5), plane.role.join(req.wire)).await;
+            let _ = req.respond.send(matches!(ok, Ok(Ok(()))));
+        }
+    })
+}
+
+/// Planner (Task 11, Spec §6) plus Stats-Poll (Task 12) plus Auto-Split
+/// (Task 16): alle 10 s ein Takt gegen die Config-Rolle — nur der Leader
+/// pollt und plant, alle anderen sind No-op (und leeren den Stats-Cache,
+/// damit nach Fuehrungsuebergabe keine veralteten Zahlen im Status stehen).
+/// Fehler (Fuehrungswechsel, keine Mehrheit) werden nur protokolliert; der
+/// naechste Takt versucht erneut. Shutdown: wie beim Watcher —
+/// `NodeHandle::shutdown` bricht den Task ab (und raeumt den Split-Flug,
+/// siehe `RaftPlane::shutdown`).
+fn spawn_planner(plane: Arc<RaftPlane>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(PLANNER_INTERVAL);
+        // Nach einem langen Takt (Split-Pipeline bis ~15 s) nicht sofort
+        // nachholen: Delay = garantierter Ein-Intervall-Backoff fuer den
+        // naechsten Beschluss (auch nach einem Split-Flug mit Fehler).
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let client = reqwest::Client::builder()
+            .timeout(STAT_POLL_TIMEOUT)
+            .build()
+            .expect("reqwest-Client baut");
+        let mut samples: BTreeMap<nodaric_raftbase::GroupId, PollSample> = BTreeMap::new();
+        loop {
+            tick.tick().await;
+            if !plane.role.is_leader().await {
+                samples.clear();
+                plane.view.set_stats(&[]);
+                continue;
+            }
+            let stats = poll_shard_stats(&plane, &client, &mut samples).await;
+            plane.view.set_stats(&stats);
+            if let Err(e) = Planner::tick(&plane.role, &stats).await {
+                tracing::warn!("planner: {e}");
+            }
+            auto_split_tick(&plane, &stats).await;
+        }
+    })
+}
+
+/// Auto-Split-Taktphase (Task 16): erledigten Flug aberten, dann bei
+/// ueberschrittener Schwelle den Flug starten. SINGLE-FLIGHT (Ledger T14
+/// Regel B): ein laufender Flug ueberspringt ALLE Split-Entscheidungen
+/// (`plan_split` mit `inflight`); der Init-Beschluss ist unberuehrt — er
+/// laeuft in `Planner::tick` vor dieser Phase und no-oppt bei nicht-leerer
+/// Map. Ein Split pro Takt hoechstens (plan_split); Kinder ueber Schwelle
+/// splitten spaeter erneut — log2, gewollt (Split-Sturm-Schutz: die Map muss
+/// sich erst ueber den Watcher <= 2 s und einen frischen Stats-Takt
+/// bestaetigen).
+async fn auto_split_tick(plane: &RaftPlane, stats: &[ShardStats]) {
+    let mut flight = plane.split_task.lock().await;
+    if flight.as_ref().is_some_and(|h| h.is_finished()) {
+        if let Some(h) = flight.take() {
+            match h.await {
+                Ok(Ok(plan)) => tracing::info!(
+                    "planner: auto-split committet: {} + {} — split-key {:?} (median), stable applied {}",
+                    plan.left.id.0,
+                    plan.right.id.0,
+                    String::from_utf8_lossy(&plan.left.end),
+                    plan.stable_applied
+                ),
+                Ok(Err(e)) => {
+                    tracing::warn!("planner: auto-split fehlgeschlagen — naechster takt retryt (backoff = ein intervall): {e}")
+                }
+                Err(e) => {
+                    tracing::warn!("planner: auto-split-task abgebrochen (shutdown/fuhrungswechsel?): {e}")
+                }
+            }
+        }
+    }
+    let inflight = flight.is_some();
+    let map = plane.role.local_shard_map().await;
+    if let Some(gid) = Planner::plan_split(&map, stats, &plane.split_th, inflight) {
+        let meta = plane.meta.clone();
+        let role = plane.role.clone();
+        *flight = Some(tokio::spawn(run_auto_split(meta, role, gid)));
+    }
+}
+
+/// Ausfuehrung eines Auto-Split-Flugs (Task 16) auf dem Config-Leader:
+/// Loesung des Mutter-Leaders per Stats-Sweep (wiederverwendet T13s
+/// `find_leader` ueber dieselbe `MetaService`; Replika-Adressen aus dem
+/// Mitglieder-Register — keine zweite Erkundungslogik), dann Median-Split-Key
+/// per G1-Route `GET /raft/{group}/split-key` AM LEADER mit kurzer Frist
+/// (2 s) — ein unerreichbarer Leader beendet den Flug, der Cluster bleibt
+/// unveraendert bedienbar.
+///
+/// Ausfuehrung durch `SplitDriver::run` — dieselbe One-Shot-Pipeline
+/// (prepare+commit) wie POST /v1/config/split, in-process auf der eigenen
+/// Rolle (der Driver uebernimmt cross-node HTTP selbst; keine
+/// Parallelimplementierung). Rechte Replikate = Mutter-Replikate (Spec §2:
+/// kein Rebalancing in Plan 2). Fehlerpfade: der Driver raeumt selbst ab
+/// (Gate-TTL-Backstop, T14); der Planner wiederholt beim naechsten Takt,
+/// solange die Schwelle ueberschritten bleibt — kontinuierliches
+/// Nachsplitten ist intendiert.
+async fn run_auto_split(
+    meta: Arc<MetaService>,
+    role: Arc<ConfigRole>,
+    gid: GroupId,
+) -> Result<SplitPlan, String> {
+    let map = role.local_shard_map().await;
+    let shard = map
+        .shards
+        .get(&gid)
+        .cloned()
+        .ok_or_else(|| format!("shard {gid:?} fehlt in der committeten map"))?;
+    let addrs: Vec<String> = shard
+        .replicas
+        .iter()
+        .filter_map(|r| meta.member_addr(*r))
+        .filter(|a| !a.is_empty())
+        .collect();
+    let leader = find_leader(&meta, gid, &addrs)
+        .await
+        .map_err(|e| e.to_string())?;
+    let res = meta
+        .raft_client()
+        .get(format!(
+            "http://{leader}/raft/{}/split-key",
+            meta_group_key(gid)
+        ))
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .map_err(|e| format!("split-key-abfrage an {leader}: {e}"))?;
+    let code = res.status();
+    if code == reqwest::StatusCode::CONFLICT {
+        // Degeneriert: unter zwei verschiedenen Schluesseln in der Range
+        // (z. B. ein einzelnes Riesenobjekt) — ein Split gewaehre ein leeres
+        // Kind und brächte nichts. Als Fehler gemeldet: der naechste Takt
+        // entscheidet neu, warn macht die Lage sichtbar.
+        return Err(format!(
+            "kein split-key fuer {gid:?}: unter zwei schluesseln in der range (409)"
+        ));
+    }
+    if !code.is_success() {
+        return Err(format!("split-key-route an {leader}: HTTP {code}"));
+    }
+    let body: serde_json::Value = res
+        .json()
+        .await
+        .map_err(|e| format!("split-key-antwort unlesbar: {e}"))?;
+    use base64::Engine as _;
+    let Some(b64) = body["split_key_b64"].as_str() else {
+        return Err("split-key-antwort ohne split_key_b64".into());
+    };
+    let split_key = base64::prelude::BASE64_STANDARD
+        .decode(b64)
+        .map_err(|e| format!("split_key_b64: {e}"))?;
+    SplitDriver::run(&meta, &role, gid, split_key, shard.replicas, shard.replicas)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Letzter erfolgreicher Poll-Tastbefund je Gruppe: Zeitstempel und
+/// kumulative Zaehler fuer die Rate, dazu die zuletzt gemeldeten Werte fuer
+/// die ein-Takt-Ueberbrueckung (siehe `poll_shard_stats`).
+#[derive(Clone)]
+struct PollSample {
+    at: Instant,
+    misses: u32,
+    writes_total: u64,
+    size_bytes: u64,
+    writes_1s: u64,
+}
+
+/// Rate aus Delta und verstrichener Zeit (e2e-unabhaengig testbar):
+/// Zaehler-Ruecklauf (Neustart/Install mit Snapshot eines aelteren Stands,
+/// Gruppe neu angelegt) => 0, keine negative Zeitstrahl-Rate; keine verstrichene
+/// Zeit => 0; nach oben saettigend statt Panic.
+fn writes_per_sec(prev_total: u64, cur_total: u64, elapsed: Duration) -> u64 {
+    if elapsed.is_zero() {
+        return 0;
+    }
+    let delta = cur_total.saturating_sub(prev_total);
+    u64::try_from(u128::from(delta) * 1_000_000 / elapsed.as_micros()).unwrap_or(u64::MAX)
+}
+
+/// Pollt die Stats aller Shards der (leader-gelesenen) Config-Map und macht aus
+/// den kumulativen Zaehlern Schreibraten pro Sekunde. Ausfall-Politik (Report):
+/// kein erreichbarer Leader -> ueberspringen mit Warnung; der letzte bekannte
+/// Wert ueberbrueckt GENAU EINEN Takt, danach faellt die Probe und die Rate
+/// startet aus zwei frischen Tastbefunden neu.
+async fn poll_shard_stats(
+    plane: &RaftPlane,
+    client: &reqwest::Client,
+    samples: &mut BTreeMap<nodaric_raftbase::GroupId, PollSample>,
+) -> Vec<ShardStats> {
+    let map = plane.role.local_shard_map().await;
+    // Shards, die die Map verlassen haben (Drop/Split), nehmen ihre Proben mit.
+    samples.retain(|g, _| map.shards.contains_key(g));
+    let mut out = Vec::with_capacity(map.shards.len());
+    for shard in map.shards.values() {
+        let gid = shard.id;
+        match fetch_leader_stats(client, plane, shard).await {
+            Some(gs) => {
+                let now = Instant::now();
+                let rate = samples
+                    .get(&gid)
+                    .map(|p| {
+                        writes_per_sec(p.writes_total, gs.writes_total, now.duration_since(p.at))
+                    })
+                    .unwrap_or(0);
+                out.push(ShardStats {
+                    group: gid,
+                    size_bytes: gs.size_bytes,
+                    writes_1s: rate,
+                });
+                samples.insert(
+                    gid,
+                    PollSample {
+                        at: now,
+                        misses: 0,
+                        writes_total: gs.writes_total,
+                        size_bytes: gs.size_bytes,
+                        writes_1s: rate,
+                    },
+                );
+            }
+            None => {
+                tracing::warn!("stats-poll: shard {gid:?} ohne erreichbaren Leader");
+                match samples.get_mut(&gid) {
+                    Some(p) if p.misses == 0 => {
+                        // shortcut: Die ein-Takt-Ueberbrueckung kann nach einem
+                        // frischen Split den ALTEN (uebergrossen) Wert der Mutter
+                        // fuer die Links-Kind-Gruppe (alte ID bleibt) zeigen ->
+                        // ein zusaetzlicher Split des linken Kindes moeglich;
+                        // selbstlimitierend (Kinder werden kleiner), keine
+                        // Plan-2-Korrektur.
+                        p.misses = 1;
+                        out.push(ShardStats {
+                            group: gid,
+                            size_bytes: p.size_bytes,
+                            writes_1s: p.writes_1s,
+                        });
+                    }
+                    _ => {
+                        samples.remove(&gid);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Fuehrende Stats einer Shard-Gruppe: erst ueber den lokalen Handle-Befund
+/// (current_leader + committete Membership-Adresse — dasselbe Muster wie die
+/// T9-Forwards), unbekannte Fuehrung oder kein lokaler Handle -> Sweep der
+/// Replika-Adressen, bis eine `is_leader` meldet. Die Zaehler sind auf allen
+/// Replikaten gleich (identische Entries), gefragt wird trotzdem der Leader:
+/// neuester Stand und ein klares Fuehrungs-Zeugnis fuer den Planner.
+async fn fetch_leader_stats(
+    client: &reqwest::Client,
+    plane: &RaftPlane,
+    shard: &nodaric_config::ShardWire,
+) -> Option<nodaric_meta::GroupStats> {
+    let mut addrs: Vec<String> = Vec::new();
+    if let Some(raft) = plane.meta.group(shard.id).await {
+        if let Some(l) = raft.current_leader().await {
+            if let Some(a) = plane.meta.member_addr(l) {
+                if !a.is_empty() {
+                    addrs.push(a);
+                }
+            }
+        }
+    }
+    for r in shard.replicas {
+        if let Some(a) = plane.meta.member_addr(r) {
+            if !a.is_empty() && !addrs.contains(&a) {
+                addrs.push(a);
+            }
+        }
+    }
+    for addr in addrs {
+        let Ok(res) = client
+            .get(format!("http://{addr}/v1/meta/stats"))
+            .query(&[("group", shard.id.0.to_string())])
+            .send()
+            .await
+            .map(|r| r.status().is_success().then_some(r))
+        else {
+            continue;
+        };
+        let Some(res) = res else { continue };
+        match res.json::<nodaric_meta::StatsResp>().await {
+            Ok(body) => {
+                if let Some(gs) = body
+                    .stats
+                    .into_iter()
+                    .find(|g| g.is_leader && g.group == shard.id)
+                {
+                    return Some(gs);
+                }
+            }
+            Err(e) => tracing::debug!("stats-antwort von {addr}: {e}"),
+        }
+    }
+    None
+}
+
+/// Watcher (Ruling: kein Push in Plan 2): lokal angewandte Config-Map alle 2 s
+/// holen, dem MetaService zum Sync geben und die Status-Sicht aktualisieren.
+fn spawn_shard_watcher(plane: Arc<RaftPlane>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(SHARD_SYNC_INTERVAL);
+        loop {
+            tick.tick().await;
+            let map = plane.role.local_shard_map().await;
+            let leader = plane
+                .role
+                .leader_id()
+                .await
+                .map(nodaric_core::identity::NodeId::from);
+            plane.view.set(&map, leader);
+            if let Err(e) = plane.meta.sync_from(&map).await {
+                tracing::warn!("meta-sync: {e}");
+            }
+        }
+    })
+}
+
+/// Gruppen-GC (Task 15, Spec §5 Residuen): jeder Node raumt lokal auf — Waisen
+/// (lokal vorhanden, aber nicht in der AUTHORITATIVEN committeten Map) nach der
+/// Karenz, Mutter-Residuen-Zeilen und feststeckende Split-Learner. Laeuft auf
+/// JEDER Rolle (nicht nur dem Leader): die Waisen-Sicht ist pro Node lokal. Die
+/// Karenz im GC-Pass schuetzt einen laufenden Treiber (Ein-Flug-Annahme); der
+/// Config-Leader selbst wird nicht gebraucht, nur die committete Map — die hat
+/// jeder Node mit Apply-Lag Millisekunden.
+fn spawn_group_gc(plane: Arc<RaftPlane>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(GC_INTERVAL);
+        loop {
+            tick.tick().await;
+            let rep = plane.meta.gc_tick(&plane.role).await;
+            if !rep.orphans.is_empty() || rep.residue_rows > 0 || !rep.learners.is_empty() {
+                tracing::info!(
+                    "group-gc: {} waisen, {} residuen-zeilen, {} learner",
+                    rep.orphans.len(),
+                    rep.residue_rows,
+                    rep.learners.len()
+                );
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::writes_per_sec;
+    use std::time::Duration;
+
+    /// Task 12: Rate aus Delta/verstrichener Zeit — Inklusive Gegenprobe auf
+    /// Zaehler-Ruecklauf (Neustart/Install mit jüngerem Snapshot) und
+    /// Sättigung statt Panic.
+    #[test]
+    fn writes_per_sec_delta_reset_und_saettigung() {
+        assert_eq!(writes_per_sec(100, 150, Duration::from_secs(10)), 5);
+        assert_eq!(writes_per_sec(50, 50, Duration::from_secs(10)), 0);
+        assert_eq!(writes_per_sec(0, 5, Duration::from_millis(500)), 10);
+        // Counter-Reset (restart/reinstall) -> 0, nie negativ.
+        assert_eq!(writes_per_sec(150, 100, Duration::from_secs(10)), 0);
+        // No elapsed time, no rate (division guard).
+        assert_eq!(writes_per_sec(0, 5, Duration::ZERO), 0);
+        assert_eq!(
+            writes_per_sec(0, u64::MAX, Duration::from_micros(1)),
+            u64::MAX
+        );
+    }
 }

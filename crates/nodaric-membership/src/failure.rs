@@ -33,11 +33,17 @@ pub struct FailureDetector {
 
 impl FailureDetector {
     pub fn new(timeout: Duration) -> Self {
-        Self { timeout, tracked: HashMap::new() }
+        Self {
+            timeout,
+            tracked: HashMap::new(),
+        }
     }
 
     pub fn state(&self, id: &NodeId) -> PeerState {
-        self.tracked.get(id).map(|t| t.state).unwrap_or(PeerState::Alive)
+        self.tracked
+            .get(id)
+            .map(|t| t.state)
+            .unwrap_or(PeerState::Alive)
     }
 
     /// Kontakt erfolgreich: zurück auf Alive.
@@ -49,7 +55,13 @@ impl FailureDetector {
     pub fn record_failure(&mut self, id: &NodeId, now: Instant) -> bool {
         match self.tracked.get_mut(id) {
             None => {
-                self.tracked.insert(*id, Track { state: PeerState::Suspect, since: now });
+                self.tracked.insert(
+                    *id,
+                    Track {
+                        state: PeerState::Suspect,
+                        since: now,
+                    },
+                );
                 false
             }
             Some(t) if t.state == PeerState::Dead => false,
@@ -75,7 +87,11 @@ pub struct DeadNodeCache {
 
 impl DeadNodeCache {
     pub fn new(capacity: usize) -> Self {
-        Self { capacity, order: VecDeque::new(), seen: HashMap::new() }
+        Self {
+            capacity,
+            order: VecDeque::new(),
+            seen: HashMap::new(),
+        }
     }
 
     /// Merkt einen toten Node (erneuter Eintrag hält die Einfügereihenfolge).
@@ -163,7 +179,10 @@ mod tests {
             node_id: id(byte),
             public_key: "k".into(),
             addr: format!("127.0.0.1:{}", 9000 + byte as u16).parse().unwrap(),
-            weights: nodaric_core::config::Weights { metadata: 5000, data: 5000 },
+            weights: nodaric_core::config::Weights {
+                metadata: 5000,
+                data: 5000,
+            },
             generation: 1,
         }
     }

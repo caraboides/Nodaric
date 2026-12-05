@@ -2,40 +2,63 @@
 //! Shard-Grenzen. Eine eigene OpenRaft-Gruppe (3 Replikate), damit Join und
 //! Shard-Zuschnitt erst nach Commit sichtbar sind — nicht über Gossip.
 //!
-//! Plan 1 betreibt die Gruppe in einem Prozess (Tests); HTTP-Transport und
-//! Persistenz kommen mit dem Metadaten-Plan.
+//! Plan 2 stellt die Gruppe auf den echten Stapel um: 16-Byte-`NodeId` und
+//! `NodeInfo` aus `nodaric-raftbase`, persistenter `LogStore` (redb-Datei
+//! `<store_dir>/config.redb`), HTTP-Transport (`HttpFactory`, Gruppen-Key
+//! `"config"`) und die Bring-up-Regel aus Spec §4: die ersten drei Nodes sind
+//! Mitglieder, der Bootstrapper (niedrigste Node-ID) ruft `initialize()`
+//! genau einmal, wenn die Gruppe uninitialisiert ist.
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::{self, Cursor};
-use std::ops::RangeBounds;
-use std::sync::{Arc, LazyLock, RwLock};
+use std::io;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use futures::stream::TryStreamExt;
+use nodaric_raftbase::{
+    authenticated_client, group_id_for_range, raft_router, HttpFactory, LogStore, RaftHttpState,
+    RaftInstance, SnapshotBytes,
+};
+use nodaric_store::{group_key, Store, SM_TABLE};
 use openraft::async_runtime::WatchReceiver;
 use openraft::entry::RaftEntry;
-use openraft::network::RaftNetworkFactory;
-use openraft::network::RPCOption;
-use openraft::raft::{
-    AppendEntriesRequest, AppendResult, SnapshotResponse, TransferLeaderRequest,
-    TransferLeaderResponse, VoteRequest, VoteResponse,
-};
-use openraft::storage::{EntryResponder, IOFlushed, RaftLogReader, RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine};
-use openraft::{BasicNode, Config, LogState, RaftTypeConfig, Snapshot, StoredMembership};
-use openraft::type_config::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf};
-use openraft::errors::{RPCError, ReplicationClosed, StreamingError, Unreachable};
-use openraft::network::Backoff;
-use openraft::{OptionalSend, RaftNetworkV2};
+use openraft::errors::ClientWriteError;
+use openraft::storage::{EntryResponder, RaftSnapshotBuilder, RaftStateMachine};
+use openraft::type_config::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf};
+use openraft::{Config, OptionalSend, Raft, ServerState, StoredMembership};
 use serde::{Deserialize, Serialize};
 
-pub type NodeId = u64;
+// Identitäten kommen jetzt aus raftbase (16 Byte, nicht mehr u64).
+pub use nodaric_raftbase::{GroupId, NodeId, NodeInfo};
+
+pub mod planner;
 
 openraft::declare_raft_types!(
     pub TypeConfig:
+        NodeId = NodeId,
+        Node = NodeInfo,
         D = ConfigCmd,
         R = ConfigResponse,
-        Node = BasicNode,
 );
+
+/// Stable Gruppen-ID der Config-Gruppe in den geteilten redb-Tabellen: gleiches
+/// BLAKE3-Schema wie die Shard-Gruppen, Eingang hier ist der Gruppenname (die
+/// Config-Gruppe ist kein Range-Shard).
+pub fn config_group() -> GroupId {
+    static GROUP: LazyLock<GroupId> = LazyLock::new(|| group_id_for_range(b"config"));
+    *GROUP
+}
+
+/// Pfad der Config-Redb innerhalb des Store-Verzeichnisses.
+pub fn config_store_path(store_dir: &Path) -> std::path::PathBuf {
+    store_dir.join("config.redb")
+}
+
+/// Gruppen-Key der Config-Gruppe auf dem HTTP-Transport.
+pub const HTTP_GROUP: &str = "config";
 
 /// Ein beitretender Node, über die Gruppe committet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,162 +72,318 @@ pub struct PeerWire {
     pub generation: u64,
 }
 
+/// Range-Eintrag der Shard-Map (Spec §5): halboffen `[start, end)`; ein leeres
+/// `end` bedeutet unbounded (Keyspace-Ende), damit der initiale Ganz-Keypace-
+/// Shard `{start: [], end: []}` darstellbar ist. `id` ist die Gruppe der
+/// Range-START-Grenze (`group_id_for_range`); `epoch` steigt mit jedem Split
+/// dieser Range (Fencing, Spec §5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardWire {
+    pub id: GroupId,
+    pub start: Vec<u8>,
+    /// Exklusive obere Grenze; leer = unbounded.
+    pub end: Vec<u8>,
+    pub replicas: [NodeId; 3],
+    pub epoch: u64,
+}
+
+impl ShardWire {
+    /// Liegt `key` in dieser Range ([start, end), leeres end = unbounded)?
+    pub fn contains(&self, key: &[u8]) -> bool {
+        self.start.as_slice() <= key && (self.end.is_empty() || key < self.end.as_slice())
+    }
+
+    /// Überlappen sich zwei halboffene Ranges? Leeres `end` zählt als +∞;
+    /// blosses Grenzberühren ([a,m) und [m,z)) ist kein Überlapp.
+    fn overlaps(&self, other: &ShardWire) -> bool {
+        (other.end.is_empty() || self.start.as_slice() < other.end.as_slice())
+            && (self.end.is_empty() || other.start.as_slice() < self.end.as_slice())
+    }
+}
+
+/// Eintrag im Bucket-Register (Spec §7). Die Leere-Regel für Delete (S3: 409
+/// bei nicht leerem Bucket) kann DIESE State-Machine nicht prüfen — die
+/// Emptiness lebt in der META-Gruppe (anderes Keyspace-Gebiet). T9/API fragt
+/// vor `RemoveBucket` die Meta-Ebene ab und nutzt `contains_bucket` für 404.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BucketInfo {
+    pub owner: String,
+    pub created_at: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub enum ConfigCmd {
     #[error("Join({node_id})", node_id = .0.node_id)]
     Join(PeerWire),
     #[error("Remove({node_id})")]
     Remove { node_id: String },
+    #[error("AddShard({})", shard.id.0)]
+    AddShard { shard: ShardWire },
+    #[error("SplitShard({})", old.0)]
+    SplitShard {
+        old: GroupId,
+        split_key: Vec<u8>,
+        right_replicas: [NodeId; 3],
+    },
+    #[error("DropShard({})", id.0)]
+    DropShard { id: GroupId },
+    #[error("UpdateShardReplicas({})", group.0)]
+    UpdateShardReplicas {
+        group: GroupId,
+        replicas: [NodeId; 3],
+    },
+    #[error("AddBucket({name})")]
+    AddBucket {
+        name: String,
+        owner: String,
+        created_at: u64,
+    },
+    #[error("RemoveBucket({name})")]
+    RemoveBucket { name: String },
 }
 
+/// Antwort auf jeden client_write: `ok=false` bei abgelehnter Apply (z. B.
+/// Range-Overlap, Bucket-Duplikat) mit Grund — der Eintrag wurde NICHT
+/// geändert, aber committet (Raft-Log behält das Kommando; Ablehnung ist ein
+/// legitimer, wiederholbarer Zustand, kein Fehler des Konsenses).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConfigResponse;
+pub struct ConfigResponse {
+    pub ok: bool,
+    pub reason: Option<String>,
+}
 
-impl fmt::Display for ConfigResponse {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ok")
+impl ConfigResponse {
+    fn applied() -> Self {
+        Self {
+            ok: true,
+            reason: None,
+        }
+    }
+
+    fn rejected(reason: String) -> Self {
+        Self {
+            ok: false,
+            reason: Some(reason),
+        }
     }
 }
 
-/// Verbindliche Mitglieder- und Shard-Sicht. In Plan 1 die Mitgliederliste;
-/// Range-Einträge kommen mit dem Metadaten-Plan.
+impl fmt::Display for ConfigResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.ok {
+            write!(f, "ok")
+        } else {
+            write!(f, "abgelehnt: {}", self.reason.as_deref().unwrap_or("?"))
+        }
+    }
+}
+
+/// Verbindliche Mitglieder-, Shard- und Bucket-Sicht (read-only Projektion
+/// des SM-Zustands).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShardMap {
     pub members: BTreeMap<String, PeerWire>,
+    /// Shard-ID -> Range-Eintrag. Nach GroupId (Hash) sortiert, NICHT nach
+    /// Keyspace — Range-Lookups linearen Uberlauf nutzen (Map-Groesse ist
+    /// klein: Splits, keine Per-Key-Eintraege).
+    #[serde(default)]
+    pub shards: BTreeMap<GroupId, ShardWire>,
+    #[serde(default)]
+    pub buckets: BTreeMap<String, BucketInfo>,
+}
+
+impl ShardMap {
+    /// Owner-Shard eines Keys: halboffen [start, end), leeres end = unbounded.
+    pub fn shard_for(&self, key: &[u8]) -> Option<&ShardWire> {
+        self.shards.values().find(|s| s.contains(key))
+    }
+
+    /// Alle Shards, deren Range den Bereich [start, end) echt schneidet
+    /// (leeres `end` = +∞; blosses Beruehren wie bei `overlaps` Keiner) —
+    /// Praefix-Listing (Task 10) ueber die Shard-Grenzen hinweg.
+    pub fn shards_intersecting(&self, start: &[u8], end: Option<&[u8]>) -> Vec<&ShardWire> {
+        self.shards
+            .values()
+            .filter(|s| {
+                end.is_none_or(|e| s.start.as_slice() < e)
+                    && (s.end.is_empty() || start < s.end.as_slice())
+            })
+            .collect()
+    }
+
+    pub fn contains_bucket(&self, name: &str) -> bool {
+        self.buckets.contains_key(name)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("kein Leader erreichbar")]
     NoLeader,
+    #[error("Schreibvorgang/Lesung nur am Leader — weiterleiten an {0:?}")]
+    ForwardToLeader(Option<NodeId>),
     #[error("Schreibvorgang fehlgeschlagen: {0}")]
     Write(String),
+    #[error("Speicherfehler: {0}")]
+    Storage(String),
+}
+
+impl From<io::Error> for ConfigError {
+    fn from(e: io::Error) -> Self {
+        ConfigError::Storage(e.to_string())
+    }
+}
+
+fn storage_err<E: fmt::Display>(e: E) -> ConfigError {
+    ConfigError::Storage(e.to_string())
 }
 
 // ---------------------------------------------------------------------------
-// In-Memory-Log-Store (volatile; Persistenz folgt im Metadaten-Plan)
+// State Machine (persistiert den angewandten Zustand in der redb-Datei)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug)]
-struct LogInner<C: RaftTypeConfig> {
-    last_purged: Option<LogIdOf<C>>,
-    log: BTreeMap<u64, C::Entry>,
-    committed: Option<LogIdOf<C>>,
-    vote: Option<VoteOf<C>>,
-}
-
-impl<C: RaftTypeConfig> Default for LogInner<C> {
-    fn default() -> Self {
-        Self {
-            last_purged: None,
-            log: BTreeMap::new(),
-            committed: None,
-            vote: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct LogStore<C: RaftTypeConfig> {
-    inner: Arc<tokio::sync::Mutex<LogInner<C>>>,
-}
-
-impl<C: RaftTypeConfig> RaftLogReader<C> for LogStore<C>
-where
-    C::Entry: Clone,
-{
-    async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + fmt::Debug + Send>(
-        &mut self,
-        range: RB,
-    ) -> Result<Vec<C::Entry>, io::Error> {
-        let inner = self.inner.lock().await;
-        Ok(inner.log.range(range).map(|(_, v)| v.clone()).collect())
-    }
-
-    async fn read_vote(&mut self) -> Result<Option<VoteOf<C>>, io::Error> {
-        Ok(self.inner.lock().await.vote.clone())
-    }
-}
-
-impl<C: RaftTypeConfig> RaftLogStorage<C> for LogStore<C>
-where
-    C::Entry: Clone,
-{
-    type LogReader = Self;
-
-    async fn get_log_state(&mut self) -> Result<LogState<C>, io::Error> {
-        let inner = self.inner.lock().await;
-        let last = inner.log.iter().next_back().map(|(_, e)| e.log_id());
-        let last = last.or_else(|| inner.last_purged.clone());
-        Ok(LogState {
-            last_purged_log_id: inner.last_purged.clone(),
-            last_log_id: last,
-        })
-    }
-
-    async fn save_committed(&mut self, committed: Option<LogIdOf<C>>) -> Result<(), io::Error> {
-        self.inner.lock().await.committed = committed;
-        Ok(())
-    }
-
-    async fn read_committed(&mut self) -> Result<Option<LogIdOf<C>>, io::Error> {
-        Ok(self.inner.lock().await.committed.clone())
-    }
-
-    async fn save_vote(&mut self, vote: &VoteOf<C>) -> Result<(), io::Error> {
-        self.inner.lock().await.vote = Some(vote.clone());
-        Ok(())
-    }
-
-    async fn append<I>(&mut self, entries: I, callback: IOFlushed<C>) -> Result<(), io::Error>
-    where
-        I: IntoIterator<Item = C::Entry>,
-    {
-        {
-            let mut inner = self.inner.lock().await;
-            for entry in entries {
-                inner.log.insert(entry.index(), entry);
-            }
-        }
-        callback.io_completed(Ok(()));
-        Ok(())
-    }
-
-    async fn truncate_after(&mut self, last_log_id: Option<LogIdOf<C>>) -> Result<(), io::Error> {
-        let start = last_log_id.map(|id| id.index() + 1).unwrap_or(0);
-        let keys: Vec<u64> = {
-            let inner = self.inner.lock().await;
-            inner.log.range(start..).map(|(k, _)| *k).collect()
-        };
-        let mut inner = self.inner.lock().await;
-        for k in keys {
-            inner.log.remove(&k);
-        }
-        Ok(())
-    }
-
-    async fn purge(&mut self, log_id: LogIdOf<C>) -> Result<(), io::Error> {
-        let mut inner = self.inner.lock().await;
-        inner.last_purged = Some(log_id.clone());
-        let keys: Vec<u64> = inner.log.range(..=log_id.index()).map(|(k, _)| *k).collect();
-        for k in keys {
-            inner.log.remove(&k);
-        }
-        Ok(())
-    }
-
-    async fn get_log_reader(&mut self) -> Self::LogReader {
-        self.clone()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// State Machine
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateMachineData {
     pub members: BTreeMap<String, PeerWire>,
+    #[serde(default)]
+    pub shards: BTreeMap<GroupId, ShardWire>,
+    #[serde(default)]
+    pub buckets: BTreeMap<String, BucketInfo>,
+}
+
+impl StateMachineData {
+    /// Apply eines Normal-Kommandos; `Err(Grund)` = bewusste Abweisung ohne
+    /// Zustandsaenderung (Ueberlapp-Schutz, Duplikat-/Unbekannt-Faelle).
+    pub fn apply(&mut self, cmd: &ConfigCmd) -> Result<(), String> {
+        match cmd {
+            ConfigCmd::Join(peer) => {
+                self.members.insert(peer.node_id.clone(), peer.clone());
+                Ok(())
+            }
+            ConfigCmd::Remove { node_id } => {
+                self.members.remove(node_id);
+                Ok(())
+            }
+            ConfigCmd::AddShard { shard } => {
+                if self.shards.contains_key(&shard.id) {
+                    return Err(format!("shard {} existiert bereits", shard.id.0));
+                }
+                if let Some(hit) = self.shards.values().find(|s| s.overlaps(shard)) {
+                    return Err(format!("range overlap with shard {}", hit.id.0));
+                }
+                self.shards.insert(shard.id, shard.clone());
+                Ok(())
+            }
+            ConfigCmd::SplitShard {
+                old,
+                split_key,
+                right_replicas,
+            } => {
+                let Some(prev) = self.shards.get(old) else {
+                    return Err(format!("shard {} fehlt", old.0));
+                };
+                // split_key muss streng innerhalb [start, end) liegen, sonst
+                // entsteht eine leere/verkehrte Links-Range.
+                if prev.start.as_slice() >= split_key.as_slice()
+                    || (!prev.end.is_empty() && split_key.as_slice() >= prev.end.as_slice())
+                {
+                    return Err(format!(
+                        "split_key ausserhalb von shard {} ({:?})",
+                        old.0, split_key
+                    ));
+                }
+                let (end, epoch) = (prev.end.clone(), prev.epoch + 1);
+                // Rechtes Kind: neue ID aus der Split-Grenze (kann mit dem
+                // Ueberlapp-Schutz gueltiger Sequenzen nicht kollidieren;
+                // der Check ist nur die Verteidigung) — VOR der Mutter-
+                // Aenderung, damit ein abgelehnter Split nichts veraendert.
+                let right_id = group_id_for_range(split_key);
+                if self.shards.contains_key(&right_id) {
+                    return Err(format!("shard {} existiert bereits", right_id.0));
+                }
+                // Linkes Kind = Mutter: ID bleibt, Range verengt, epoch +1.
+                let left = self.shards.get_mut(old).expect("just looked up");
+                left.end = split_key.clone();
+                left.epoch = epoch;
+                let right = ShardWire {
+                    id: right_id,
+                    start: split_key.clone(),
+                    end,
+                    replicas: *right_replicas,
+                    epoch,
+                };
+                self.shards.insert(right.id, right);
+                Ok(())
+            }
+            ConfigCmd::DropShard { id } => {
+                // Konsistent mit RemoveBucket: fehlender Eintrag -> ok=false.
+                if self.shards.remove(id).is_none() {
+                    return Err(format!("shard {} fehlt", id.0));
+                }
+                Ok(())
+            }
+            ConfigCmd::UpdateShardReplicas { group, replicas } => {
+                // Member-Replace (Task 15): tauscht die Replikate eines
+                // bestehenden Shards, OHNE seine Range zu veraendern — die
+                // Ueberlapp-Regel bleibt unangetastet, die ID und das Ende sind
+                // gleich. Epoch bleibt as-is: Replace ist kein Split (kein
+                // Range-Wechsel, der ein Fencing-zeugnis braeuchte); die neue
+                // Mitgliedschaft ist bereits per change_membership committet,
+                // ehe dieser Eintrag committet wird (Reihenfolge: split.rs /
+                // replace-driver). Validierung: Gruppe muss existieren, die
+                // drei Replikate paarweise verschieden und im Mitglieder-
+                // Register bekannt (min-3-Regel Spec §2, r=3 fix).
+                let Some(shard) = self.shards.get_mut(group) else {
+                    return Err(format!("shard {} fehlt", group.0));
+                };
+                if replicas[0] == replicas[1]
+                    || replicas[0] == replicas[2]
+                    || replicas[1] == replicas[2]
+                {
+                    return Err("replicas brauchen drei verschiedene Knoten".into());
+                }
+                for r in replicas {
+                    if !self.members.contains_key(&r.to_string()) {
+                        return Err(format!("replica {r} ist kein Mitglied"));
+                    }
+                }
+                shard.replicas = *replicas;
+                Ok(())
+            }
+            ConfigCmd::AddBucket {
+                name,
+                owner,
+                created_at,
+            } => {
+                if self.buckets.contains_key(name) {
+                    return Err(format!("bucket {name} existiert bereits"));
+                }
+                self.buckets.insert(
+                    name.clone(),
+                    BucketInfo {
+                        owner: owner.clone(),
+                        created_at: *created_at,
+                    },
+                );
+                Ok(())
+            }
+            ConfigCmd::RemoveBucket { name } => {
+                if self.buckets.remove(name).is_none() {
+                    return Err(format!("bucket {name} fehlt"));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Read-only-Projektion des angewandten Zustands.
+    pub fn shard_map(&self) -> ShardMap {
+        ShardMap {
+            members: self.members.clone(),
+            shards: self.shards.clone(),
+            buckets: self.buckets.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -215,30 +394,113 @@ struct SmInner {
     snapshot: Option<(SnapshotMetaOf<TypeConfig>, Vec<u8>)>,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct StateMachineStore(Arc<tokio::sync::Mutex<SmInner>>);
+/// Persistierte Zeile des angewandten Zustands: eine Zeile in `SM_TABLE`
+/// (Gruppen-Präfix ++ `"applied"`). Die Raft-Log-Einträge liegen getrennt im
+/// `LogStore` (STATE/LOG-Tabelle) — hier lebt nur die Anwendungs-Sicht.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(bound = "")]
+struct SmPersist {
+    last_applied: Option<LogIdOf<TypeConfig>>,
+    last_membership: StoredMembershipOf<TypeConfig>,
+    state: StateMachineData,
+    snapshot: Option<(SnapshotMetaOf<TypeConfig>, Vec<u8>)>,
+}
 
-pub type SnapshotData = Cursor<Vec<u8>>;
+#[derive(Clone)]
+pub struct StateMachineStore {
+    inner: Arc<tokio::sync::Mutex<SmInner>>,
+    store: Arc<Store>,
+    group: GroupId,
+}
+
+pub type SnapshotData = SnapshotBytes;
 
 impl StateMachineStore {
-    pub async fn shard_map(&self) -> ShardMap {
-        ShardMap { members: self.0.lock().await.state.members.clone() }
+    /// Oeffnet die SM über die geteilte Datenbank und liest den persistierten
+    /// angewandten Zustand (fehlende Zeile = frische Gruppe).
+    pub fn open(store: Arc<Store>, group: GroupId) -> Result<Self, io::Error> {
+        let inner = load_persisted(&store, group)?;
+        Ok(Self {
+            inner: Arc::new(tokio::sync::Mutex::new(inner)),
+            store,
+            group,
+        })
     }
+
+    fn row_key(&self) -> Vec<u8> {
+        group_key(self.group.0, b"applied")
+    }
+
+    /// Schreibt den SM-Zustand in EINER Transaktion und committet (fsync vor
+    /// Rückkehr) — aufrufbar nur mit gehaltenem `inner`-Lock.
+    fn persist_locked(&self, inner: &SmInner) -> Result<(), io::Error> {
+        let json = serde_json::to_vec(&SmPersist {
+            last_applied: inner.last_applied,
+            last_membership: inner.last_membership.clone(),
+            state: inner.state.clone(),
+            snapshot: inner.snapshot.clone(),
+        })
+        .map_err(io_err)?;
+        let tx = self.store.writer().map_err(io_err)?;
+        {
+            let mut table = tx.open_table(SM_TABLE).map_err(io_err)?;
+            table
+                .insert(&self.row_key()[..], json.as_slice())
+                .map_err(io_err)?;
+        }
+        tx.commit().map_err(io_err)
+    }
+
+    pub async fn shard_map(&self) -> ShardMap {
+        self.inner.lock().await.state.shard_map()
+    }
+}
+
+fn io_err<E: fmt::Display>(e: E) -> io::Error {
+    io::Error::other(e.to_string())
+}
+
+fn load_persisted(store: &Store, group: GroupId) -> Result<SmInner, io::Error> {
+    let rx = store.reader().map_err(io_err)?;
+    let table = match rx.open_table(SM_TABLE) {
+        Ok(t) => t,
+        // Frische Datei: noch keine SM-Zeile.
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(SmInner::default()),
+        Err(e) => return Err(io_err(e)),
+    };
+    let Some(bytes) = table
+        .get(&group_key(group.0, b"applied")[..])
+        .map_err(io_err)?
+    else {
+        return Ok(SmInner::default());
+    };
+    let persist: SmPersist = serde_json::from_slice(bytes.value()).map_err(io_err)?;
+    Ok(SmInner {
+        last_applied: persist.last_applied,
+        last_membership: persist.last_membership,
+        state: persist.state,
+        snapshot: persist.snapshot,
+    })
 }
 
 impl RaftSnapshotBuilder<TypeConfig> for StateMachineStore {
     type SnapshotData = SnapshotData;
 
     async fn build_snapshot(&mut self) -> Result<SnapshotOf<TypeConfig, SnapshotData>, io::Error> {
-        let mut inner = self.0.lock().await;
-        let data = serde_json::to_vec(&inner.state)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let mut inner = self.inner.lock().await;
+        let data = serde_json::to_vec(&inner.state).map_err(io_err)?;
         let meta = SnapshotMetaOf::<TypeConfig> {
-            last_log_id: inner.last_applied.clone(),
+            last_log_id: inner.last_applied,
             last_membership: inner.last_membership.clone(),
         };
         inner.snapshot = Some((meta.clone(), data.clone()));
-        Ok(Snapshot { meta, snapshot: Cursor::new(data) })
+        // Snapshot-Marker mit fsync — purge-Ablauf und Rejoin dürfen nicht auf
+        // einem Zustand ohne Snapshot-Zeile aufsetzen.
+        self.persist_locked(&inner)?;
+        Ok(SnapshotOf::<TypeConfig, SnapshotData> {
+            meta,
+            snapshot: SnapshotBytes::new(data),
+        })
     }
 }
 
@@ -249,8 +511,8 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
     async fn applied_state(
         &mut self,
     ) -> Result<(Option<LogIdOf<TypeConfig>>, StoredMembershipOf<TypeConfig>), io::Error> {
-        let inner = self.0.lock().await;
-        Ok((inner.last_applied.clone(), inner.last_membership.clone()))
+        let inner = self.inner.lock().await;
+        Ok((inner.last_applied, inner.last_membership.clone()))
     }
 
     async fn apply<Strm>(&mut self, mut entries: Strm) -> Result<(), io::Error>
@@ -259,25 +521,35 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
             + Unpin
             + OptionalSend,
     {
-        let mut inner = self.0.lock().await;
-        while let Some((entry, responder)) = entries.try_next().await? {
-            let log_id = entry.log_id().clone();
-            let payload = entry.payload;
-            inner.last_applied = Some(log_id.clone());
-            match payload {
-                openraft::EntryPayload::Normal(ConfigCmd::Join(peer)) => {
-                    inner.state.members.insert(peer.node_id.clone(), peer);
-                }
-                openraft::EntryPayload::Normal(ConfigCmd::Remove { node_id }) => {
-                    inner.state.members.remove(&node_id);
-                }
-                openraft::EntryPayload::Membership(mem) => {
-                    inner.last_membership = StoredMembership::new(Some(log_id), mem);
-                }
-                openraft::EntryPayload::Blank => {}
+        let mut responders = Vec::new();
+        {
+            let mut inner = self.inner.lock().await;
+            while let Some((entry, responder)) = entries.try_next().await? {
+                let log_id = entry.log_id();
+                inner.last_applied = Some(log_id);
+                let resp = match entry.payload {
+                    openraft::EntryPayload::Normal(cmd) => match inner.state.apply(&cmd) {
+                        Ok(()) => ConfigResponse::applied(),
+                        Err(reason) => {
+                            tracing::warn!("ConfigCmd {cmd} abgelehnt: {reason}");
+                            ConfigResponse::rejected(reason)
+                        }
+                    },
+                    openraft::EntryPayload::Membership(mem) => {
+                        inner.last_membership = StoredMembership::new(Some(log_id), mem);
+                        ConfigResponse::applied()
+                    }
+                    openraft::EntryPayload::Blank => ConfigResponse::applied(),
+                };
+                responders.push((responder, resp));
             }
+            // fsync-before-reply: ein OK an den Client steht erst auf Disk,
+            // wenn der angewandte Zustand committet ist.
+            self.persist_locked(&inner)?;
+        }
+        for (responder, resp) in responders {
             if let Some(responder) = responder {
-                responder.send(ConfigResponse);
+                responder.send(resp);
             }
         }
         Ok(())
@@ -291,22 +563,25 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         let data = snapshot.into_inner();
         let state: StateMachineData = serde_json::from_slice(&data)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let mut inner = self.0.lock().await;
-        inner.last_applied = meta.last_log_id.clone();
+        let mut inner = self.inner.lock().await;
+        inner.last_applied = meta.last_log_id;
         inner.last_membership = meta.last_membership.clone();
         inner.state = state;
         inner.snapshot = Some((meta.clone(), data));
-        Ok(())
+        self.persist_locked(&inner)
     }
 
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<SnapshotOf<TypeConfig, SnapshotData>>, io::Error> {
-        let inner = self.0.lock().await;
-        Ok(inner.snapshot.as_ref().map(|(meta, data)| Snapshot {
-            meta: meta.clone(),
-            snapshot: Cursor::new(data.clone()),
-        }))
+        let inner = self.inner.lock().await;
+        Ok(inner
+            .snapshot
+            .as_ref()
+            .map(|(meta, data)| SnapshotOf::<TypeConfig, SnapshotData> {
+                meta: meta.clone(),
+                snapshot: SnapshotBytes::new(data.clone()),
+            }))
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
@@ -315,208 +590,338 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
 }
 
 // ---------------------------------------------------------------------------
-// In-Process-Netz (taggt nach Testlauf, damit parallele Tests sich nicht stören)
+// ConfigRole
 // ---------------------------------------------------------------------------
 
-static REGISTRY: LazyLock<RwLock<BTreeMap<(u64, NodeId), Arc<Raft>>>> =
-    LazyLock::new(|| RwLock::new(BTreeMap::new()));
-static NEXT_TAG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+pub type ConfigRaft = Raft<TypeConfig, StateMachineStore>;
 
-pub type Raft = openraft::Raft<TypeConfig, StateMachineStore>;
-
-fn lookup(tag: u64, target: NodeId) -> Option<Arc<Raft>> {
-    REGISTRY.read().unwrap().get(&(tag, target)).cloned()
-}
-
-#[derive(Clone)]
-struct Network {
-    #[allow(dead_code)] // nur im Test zur Register-Cleanup
-    tag: u64,
-    target: NodeId,
-}
-
-impl RaftNetworkV2<TypeConfig> for Network {
-    type SnapshotData = SnapshotData;
-
-    async fn append_entries(
-        &mut self,
-        rpc: AppendEntriesRequest<TypeConfig>,
-        _option: RPCOption,
-    ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
-        let raft = lookup(self.tag, self.target).ok_or_else(|| {
-            RPCError::Unreachable(Unreachable::new(&io::Error::other("node nicht registriert")))
-        })?;
-        raft.append_entries(rpc).await.map_err(|e| {
-            RPCError::Unreachable(Unreachable::new(&io::Error::other(e.to_string())))
-        })
-    }
-
-    async fn vote(
-        &mut self,
-        rpc: VoteRequest<TypeConfig>,
-        _option: RPCOption,
-    ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
-        let raft = lookup(self.tag, self.target).ok_or_else(|| {
-            RPCError::Unreachable(Unreachable::new(&io::Error::other("node nicht registriert")))
-        })?;
-        raft.vote(rpc).await.map_err(|e| {
-            RPCError::Unreachable(Unreachable::new(&io::Error::other(e.to_string())))
-        })
-    }
-
-    async fn pre_vote(
-        &mut self,
-        rpc: VoteRequest<TypeConfig>,
-        _option: RPCOption,
-    ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
-        let raft = lookup(self.tag, self.target).ok_or_else(|| {
-            RPCError::Unreachable(Unreachable::new(&io::Error::other("node nicht registriert")))
-        })?;
-        raft.pre_vote(rpc).await.map_err(|e| {
-            RPCError::Unreachable(Unreachable::new(&io::Error::other(e.to_string())))
-        })
-    }
-
-    async fn full_snapshot(
-        &mut self,
-        vote: VoteOf<TypeConfig>,
-        snapshot: SnapshotOf<TypeConfig, SnapshotData>,
-        _cancel: impl std::future::Future<Output = ReplicationClosed> + OptionalSend + 'static,
-        _option: RPCOption,
-    ) -> Result<SnapshotResponse<TypeConfig>, StreamingError<TypeConfig>> {
-        let raft = lookup(self.tag, self.target).ok_or_else(|| {
-            StreamingError::Unreachable(Unreachable::new(&io::Error::other("node nicht registriert")))
-        })?;
-        raft.install_full_snapshot(vote, snapshot).await.map_err(|e| {
-            StreamingError::Unreachable(Unreachable::new(&io::Error::other(e.to_string())))
-        })
-    }
-
-    async fn transfer_leader(
-        &mut self,
-        req: TransferLeaderRequest<TypeConfig>,
-        _option: RPCOption,
-    ) -> Result<TransferLeaderResponse<TypeConfig>, RPCError<TypeConfig>> {
-        let raft = lookup(self.tag, self.target).ok_or_else(|| {
-            RPCError::Unreachable(Unreachable::new(&io::Error::other("node nicht registriert")))
-        })?;
-        raft.handle_transfer_leader(req).await.map_err(|e| {
-            RPCError::Unreachable(Unreachable::new(&io::Error::other(e.to_string())))
-        })
-    }
-
-    fn backoff(&self) -> Option<Backoff> {
-        Some(Backoff::new(std::iter::repeat(std::time::Duration::from_millis(50))))
-    }
-}
-
-#[derive(Clone)]
-struct Factory {
-    #[allow(dead_code)] // nur im Test zur Register-Cleanup
-    tag: u64,
-}
-
-impl RaftNetworkFactory<TypeConfig> for Factory {
-    type Network = Network;
-
-    async fn new_client(&mut self, target: NodeId, _node: &BasicNode) -> Self::Network {
-        Network { tag: self.tag, target }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// ConfigGroup
-// ---------------------------------------------------------------------------
-
-/// Die Konfigurations-Raft-Gruppe. `shard_map()` liest die Leadersicht;
-/// Änderungen sind erst nach `join()`-Rückkehr (Commit) sichtbar.
-pub struct ConfigGroup {
-    #[allow(dead_code)] // nur im Test zur Register-Cleanup
-    tag: u64,
-    leader: Arc<Raft>,
-    sm: StateMachineStore,
-    _rafts: Vec<Arc<Raft>>,
-}
-
-impl ConfigGroup {
-    /// Startet drei Mitglieder in diesem Prozess und initiiert die Gruppe.
-    pub async fn bootstrap(members: [NodeId; 3]) -> Result<Self, ConfigError> {
-        let tag = NEXT_TAG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let config = Arc::new(
-            Config {
-                heartbeat_interval: 100,
-                election_timeout_min: 300,
-                election_timeout_max: 600,
-                max_in_snapshot_log_to_keep: 0,
-                ..Default::default()
-            }
-            .validate()
-            .expect("config gültig"),
-        );
-
-        let nodes: BTreeMap<NodeId, BasicNode> = members
-            .iter()
-            .map(|id| (*id, BasicNode { addr: id.to_string() }))
-            .collect();
-
-        let mut rafts = Vec::new();
-        let mut leader: Option<Arc<Raft>> = None;
-        let mut leader_sm: Option<StateMachineStore> = None;
-        for id in members {
-            let sm = StateMachineStore::default();
-            let raft = Arc::new(
-                openraft::Raft::new(id, config.clone(), Factory { tag }, LogStore::default(), sm.clone())
-                    .await
-                    .map_err(|e| ConfigError::Write(e.to_string()))?,
-            );
-            REGISTRY.write().unwrap().insert((tag, id), raft.clone());
-            if id == members[0] {
-                raft.initialize(nodes.clone()).await.ok();
-                leader = Some(raft.clone());
-                leader_sm = Some(sm);
-            }
-            rafts.push(raft);
+/// Offene Heartbeat-/Wahl-Taktung aller Nodaric-Gruppen (config + meta-shards):
+/// schnell genug fuer Tests, gleichmaessig statt je Crate dupliziert.
+pub fn raft_config() -> Arc<Config> {
+    Arc::new(
+        Config {
+            heartbeat_interval: 100,
+            election_timeout_min: 300,
+            election_timeout_max: 600,
+            max_in_snapshot_log_to_keep: 0,
+            ..Default::default()
         }
+        .validate()
+        .expect("openraft-Konfiguration gültig"),
+    )
+}
 
-        let leader = leader.expect("members[0]");
-        // Auf etablierte Leaderschaft warten (max. 10 s).
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+/// Eine Rolle der Config-Gruppe: eigener Raft-Core + HTTP-Router auf einem
+/// echten Listener, persistenter Log und SM in einer redb-Datei.
+pub struct ConfigRole {
+    id: NodeId,
+    raft: Arc<ConfigRaft>,
+    sm: StateMachineStore,
+    store: Arc<Store>,
+    members: BTreeMap<NodeId, NodeInfo>,
+    addr: SocketAddr,
+    secret: [u8; 32],
+    server: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ConfigRole {
+    /// Startet die Rolle und bindet den HTTP-Router an `bind`.
+    pub async fn start(
+        node: NodeId,
+        bind: SocketAddr,
+        members: BTreeMap<NodeId, NodeInfo>,
+        store_dir: &Path,
+        raft_secret: [u8; 32],
+    ) -> Result<Self, ConfigError> {
+        let listener = tokio::net::TcpListener::bind(bind)
+            .await
+            .map_err(storage_err)?;
+        Self::start_with_listener(node, listener, members, store_dir, raft_secret).await
+    }
+
+    /// Wie [`start`](Self::start), aber mit vorab gebundenem Listener — so
+    /// kennen Tests die Adresse, bevor die Membership-Karte gebaut wird, und
+    /// der Port verfällt nicht zwischen Bind und Use.
+    pub async fn start_with_listener(
+        node: NodeId,
+        listener: tokio::net::TcpListener,
+        members: BTreeMap<NodeId, NodeInfo>,
+        store_dir: &Path,
+        raft_secret: [u8; 32],
+    ) -> Result<Self, ConfigError> {
+        std::fs::create_dir_all(store_dir).map_err(storage_err)?;
+        let store = Arc::new(Store::open(&config_store_path(store_dir)).map_err(storage_err)?);
+        let log_store = LogStore::<TypeConfig>::new(store.clone(), config_group());
+        let sm = StateMachineStore::open(store.clone(), config_group()).map_err(storage_err)?;
+        let factory = HttpFactory::<TypeConfig, SnapshotData>::new(
+            HTTP_GROUP,
+            authenticated_client(raft_secret),
+        );
+        let raft = Arc::new(
+            ConfigRaft::new(node, raft_config(), factory, log_store, sm.clone())
+                .await
+                .map_err(|e| ConfigError::Write(e.to_string()))?,
+        );
+        let addr = listener.local_addr().map_err(storage_err)?;
+        let server = Self::serve(listener, &raft, raft_secret);
+        Ok(Self {
+            id: node,
+            raft,
+            sm,
+            store,
+            members,
+            addr,
+            secret: raft_secret,
+            server: Some(server),
+        })
+    }
+
+    /// Rolle aus fertig gebauten Teilen (Task 8: der Node bringt Listener und
+    /// `RaftHttpState` selbst mit und verbindet die Gruppe über
+    /// [`register_http`](Self::register_http)).
+    pub fn from_parts(
+        node: NodeId,
+        raft: Arc<ConfigRaft>,
+        sm: StateMachineStore,
+        store: Arc<Store>,
+        members: BTreeMap<NodeId, NodeInfo>,
+        addr: SocketAddr,
+        raft_secret: [u8; 32],
+    ) -> Self {
+        Self {
+            id: node,
+            raft,
+            sm,
+            store,
+            members,
+            addr,
+            secret: raft_secret,
+            server: None,
+        }
+    }
+
+    /// Registriert die Config-Gruppe unter [`HTTP_GROUP`] in einem (gemeinsamen)
+    /// `RaftHttpState`, z. B. dem RPC-Listener des Nodes.
+    pub fn register_http(raft: &Arc<ConfigRaft>, state: &RaftHttpState) {
+        state.register(HTTP_GROUP, Arc::new(RaftInstance::new(raft.clone())));
+    }
+
+    fn serve(
+        listener: tokio::net::TcpListener,
+        raft: &Arc<ConfigRaft>,
+        secret: [u8; 32],
+    ) -> tokio::task::JoinHandle<()> {
+        let state = RaftHttpState::new(secret);
+        Self::register_http(raft, &state);
+        tokio::spawn(async move {
+            axum::serve(listener, raft_router(state)).await.ok();
+        })
+    }
+
+    /// Bring-up-Regel aus Spec §4: nur die ersten drei Nodes sind Mitglieder
+    /// (`leader_candidate`), und von ihnen initiiert NUR die niedrigste Node-ID
+    /// — und das genau einmal, nämlich wenn `is_initialized()` false ist.
+    /// Alle anderen laufen einfach mit. Rückgabe: hat dieser Aufruf die
+    /// Gruppe gestiftet?
+    pub async fn maybe_bootstrap(&self, leader_candidate: bool) -> Result<bool, ConfigError> {
+        if !leader_candidate {
+            return Ok(false);
+        }
+        if self.members.keys().next() != Some(&self.id) {
+            return Ok(false);
+        }
+        if self
+            .raft
+            .is_initialized()
+            .await
+            .map_err(|e| ConfigError::Write(e.to_string()))?
+        {
+            return Ok(false);
+        }
+        self.raft
+            .initialize(self.members.clone())
+            .await
+            .map_err(|e| ConfigError::Write(e.to_string()))?;
+        Ok(true)
+    }
+
+    /// Fügt ein Mitglied hinzu; kehrt erst nach Commit + Apply (mit fsync)
+    /// zurück. Kein Leader hier -> `ConfigError::ForwardToLeader`.
+    pub async fn join(&self, entry: PeerWire) -> Result<(), ConfigError> {
+        self.raft
+            .client_write(ConfigCmd::Join(entry))
+            .await
+            .map_err(map_write_err)?;
+        Ok(())
+    }
+
+    /// Committet ein beliebiges Konfig-Kommando und liefert das Apply-Votum
+    /// (`ok`/`reason`) zurueck — der Schreibpfad der Meta-API (T9): eine
+    /// Abweisung (Ueberlapp, Duplikat, fehlt) ist `Ok(resp)` mit `ok=false`,
+    /// kein Konsensfehler. Konsens-/Redirect-Fehler bleiben `ConfigError`.
+    pub async fn execute(&self, cmd: ConfigCmd) -> Result<ConfigResponse, ConfigError> {
+        let resp = self.raft.client_write(cmd).await.map_err(map_write_err)?;
+        Ok(resp.data)
+    }
+
+    /// Bequemer Einstieg fuer den Member-Replace (Task 15): persistiert das
+    /// neue Replikate-Set eines Shards in der committeten Map. Wird VON dem
+    /// Treiber erst NACH catch-up + change_membership gerufen — die Map darf
+    /// nie ein Replikat nennen, das noch nicht nachgezogen hat.
+    pub async fn update_shard_replicas(
+        &self,
+        group: GroupId,
+        replicas: [NodeId; 3],
+    ) -> Result<ConfigResponse, ConfigError> {
+        self.execute(ConfigCmd::UpdateShardReplicas { group, replicas })
+            .await
+    }
+
+    /// Committete Sicht — nur am Leader (read-your-writes). Auf Followers:
+    /// `ForwardToLeader(leader_id)` für das Redirect des Aufrufers.
+    pub async fn shard_map(&self) -> Result<ShardMap, ConfigError> {
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        if !matches!(metrics.state, ServerState::Leader) {
+            return Err(ConfigError::ForwardToLeader(metrics.current_leader));
+        }
+        Ok(self.sm.shard_map().await)
+    }
+
+    /// Lokal angewandte Sicht dieser Rolle (lineare Lesehilfe für Tests,
+    /// Monitoring und Read-Fallbacks des Nodes).
+    pub async fn local_shard_map(&self) -> ShardMap {
+        self.sm.shard_map().await
+    }
+
+    pub fn id(&self) -> NodeId {
+        self.id
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Aktuelle Knoten-Adressen aus der committeten Membership (nach Restart
+    /// automatisch korrekt); Fallback: die Start-Karte.
+    pub async fn nodes(&self) -> BTreeMap<NodeId, NodeInfo> {
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        let nodes: BTreeMap<NodeId, NodeInfo> = metrics
+            .committed_membership_config
+            .membership()
+            .nodes()
+            .map(|(id, node)| (*id, node.clone()))
+            .collect();
+        if nodes.is_empty() {
+            self.members.clone()
+        } else {
+            nodes
+        }
+    }
+
+    /// Leader laut lokaler Metrik (für Redirects des Node-Runtimes).
+    pub async fn leader_id(&self) -> Option<NodeId> {
+        self.raft.metrics().borrow_watched().current_leader
+    }
+
+    pub async fn is_leader(&self) -> bool {
+        matches!(
+            self.raft.metrics().borrow_watched().state,
+            ServerState::Leader
+        )
+    }
+
+    /// Wartet (max. `timeout`) auf einen erkennbaren Leader.
+    pub async fn wait_leader(&self, timeout: Duration) -> Result<NodeId, ConfigError> {
+        let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let is_leader = {
-                let rx = leader.metrics();
-                let metrics = rx.borrow_watched();
-                metrics.current_leader == Some(members[0])
-                    && matches!(metrics.state, openraft::ServerState::Leader)
-            };
-            if is_leader {
-                break;
+            if let Some(id) = self.leader_id().await {
+                return Ok(id);
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err(ConfigError::NoLeader);
             }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-
-        Ok(Self {
-            tag,
-            leader,
-            sm: leader_sm.unwrap(),
-            _rafts: rafts,
-        })
     }
 
-    /// Derzeitige committete Sicht (read-your-writes über den Leader).
-    pub async fn shard_map(&self) -> ShardMap {
-        self.sm.shard_map().await
+    /// Index des letzten Log-Eintrags dieser Rolle.
+    pub async fn last_log_index(&self) -> Option<u64> {
+        self.raft.metrics().borrow_watched().last_log_index
     }
 
-    /// Fügt ein Mitglied hinzu; kehrt erst nach Commit zurück.
-    pub async fn join(&mut self, entry: PeerWire) -> Result<(), ConfigError> {
-        self.leader
-            .client_write(ConfigCmd::Join(entry))
+    /// Index bis wohin das Log dieser Rolle getilgt (purged) ist.
+    pub async fn purged_log_index(&self) -> Option<u64> {
+        self.raft
+            .metrics()
+            .borrow_watched()
+            .purged
+            .as_ref()
+            .map(|id| id.index())
+    }
+
+    pub fn raft(&self) -> &Arc<ConfigRaft> {
+        &self.raft
+    }
+
+    pub fn state_machine(&self) -> &StateMachineStore {
+        &self.sm
+    }
+
+    /// Router offline nehmen (Partition testen): Raft-Core läuft weiter, aber
+    /// keine eingehenden RPCs mehr.
+    pub fn kill_router(&mut self) {
+        if let Some(handle) = self.server.take() {
+            handle.abort();
+        }
+    }
+
+    /// Router auf derselben Adresse wieder anbinden (Membership-Adressen
+    /// bleiben gültig).
+    pub async fn restart_router(&mut self) -> Result<(), ConfigError> {
+        let listener = tokio::net::TcpListener::bind(self.addr)
+            .await
+            .map_err(storage_err)?;
+        self.server = Some(Self::serve(listener, &self.raft, self.secret));
+        Ok(())
+    }
+
+    /// Rolle beenden: Router weg, Raft-Core gestoppt, Store freigegeben.
+    pub async fn shutdown(self) -> Result<(), ConfigError> {
+        if let Some(handle) = &self.server {
+            handle.abort();
+        }
+        self.raft
+            .shutdown()
             .await
             .map_err(|e| ConfigError::Write(e.to_string()))?;
+        // Die redb-Datei ist gesperrt, solange irgendwo ein Arc<Store> lebt —
+        // auch Nachzügler-Tasks des Cores halten nach shutdown() kurz Referenzen.
+        // Ohne dieses Warten schlägt ein sofortiger Re-Start mit
+        // "Database already open" fehl.
+        let weak = Arc::downgrade(&self.store);
+        drop(self);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while weak.strong_count() > 0 {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ConfigError::Storage(
+                    "Store-Referenzen nach Shutdown nicht frei".into(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         Ok(())
+    }
+}
+
+fn map_write_err(
+    e: openraft::errors::RaftError<TypeConfig, ClientWriteError<TypeConfig>>,
+) -> ConfigError {
+    match e {
+        openraft::errors::RaftError::APIError(ClientWriteError::ForwardToLeader(fwd)) => {
+            ConfigError::ForwardToLeader(fwd.leader_id)
+        }
+        openraft::errors::RaftError::APIError(other) => ConfigError::Write(other.to_string()),
+        fatal => ConfigError::Write(fatal.to_string()),
     }
 }
 
@@ -524,9 +929,9 @@ impl ConfigGroup {
 mod tests {
     use super::*;
 
-    fn peer(id: &str) -> PeerWire {
+    fn peer() -> PeerWire {
         PeerWire {
-            node_id: id.into(),
+            node_id: "dddd".into(),
             public_key: "k".into(),
             addr: "127.0.0.1:9001".into(),
             metadata_weight: 5000,
@@ -535,14 +940,448 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn join_is_only_visible_after_commit() {
-        let mut group = ConfigGroup::bootstrap([1, 2, 3]).await.unwrap();
-        let new_node = peer("dddd");
-        assert!(!group.shard_map().await.members.contains_key(&new_node.node_id));
-        group.join(new_node.clone()).await.unwrap();
-        assert!(group.shard_map().await.members.contains_key("dddd"));
-        // Aufräumen: Register-Einträge des Laufs entfernen.
-        REGISTRY.write().unwrap().retain(|(t, _), _| *t != group.tag);
+    fn rep(n: u8) -> [NodeId; 3] {
+        [NodeId([n; 16]), NodeId([n + 1; 16]), NodeId([n + 2; 16])]
+    }
+
+    fn shard(start: &[u8], end: &[u8], epoch: u64) -> ShardWire {
+        ShardWire {
+            id: group_id_for_range(start),
+            start: start.to_vec(),
+            end: end.to_vec(),
+            replicas: rep(1),
+            epoch,
+        }
+    }
+
+    #[test]
+    fn peer_wire_und_kommandos_stabil_serialisiert() {
+        let p = peer();
+        let json = serde_json::to_string(&ConfigCmd::Join(p.clone())).unwrap();
+        let back: ConfigCmd = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, ConfigCmd::Join(p));
+        assert_eq!(
+            ConfigCmd::Remove {
+                node_id: "x".into()
+            }
+            .to_string(),
+            "Remove(x)"
+        );
+        // Neue Kommandos muessen ueber den Raft-Draht (serde) stabil roundtrippen.
+        let cmds = [
+            ConfigCmd::AddShard {
+                shard: shard(b"a", b"m", 1),
+            },
+            ConfigCmd::SplitShard {
+                old: GroupId(5),
+                split_key: b"m".to_vec(),
+                right_replicas: rep(4),
+            },
+            ConfigCmd::DropShard { id: GroupId(5) },
+            ConfigCmd::UpdateShardReplicas {
+                group: GroupId(5),
+                replicas: rep(4),
+            },
+            ConfigCmd::AddBucket {
+                name: "medien".into(),
+                owner: "alice".into(),
+                created_at: 7,
+            },
+            ConfigCmd::RemoveBucket {
+                name: "medien".into(),
+            },
+        ];
+        for cmd in cmds {
+            let json = serde_json::to_string(&cmd).unwrap();
+            assert_eq!(serde_json::from_str::<ConfigCmd>(&json).unwrap(), cmd);
+        }
+    }
+
+    #[test]
+    fn add_shard_visible_after_commit() {
+        let mut sm = StateMachineData::default();
+        sm.apply(&ConfigCmd::AddShard {
+            shard: shard(b"a", b"m", 1),
+        })
+        .expect("AddShard links");
+        sm.apply(&ConfigCmd::AddShard {
+            shard: shard(b"m", b"", 1),
+        })
+        .expect("AddShard rechts (offenes Ende)");
+        let map = sm.shard_map();
+        assert_eq!(map.shards.len(), 2);
+        assert_eq!(map.shard_for(b"abc").unwrap().start, b"a");
+        assert_eq!(map.shard_for(b"z").unwrap().start, b"m");
+        // Mitglieder bleiben von Shard-Kommandos unberuehrt.
+        assert_eq!(map.members, sm.members);
+        // DropShard entfernt den Eintrag wieder.
+        sm.apply(&ConfigCmd::DropShard {
+            id: group_id_for_range(b"a"),
+        })
+        .expect("DropShard");
+        let map = sm.shard_map();
+        assert_eq!(map.shards.len(), 1);
+        assert_eq!(map.shard_for(b"abc"), None);
+        // Unbekannter DropShard -> abgelehnt (konsistent mit RemoveBucket).
+        assert!(sm
+            .apply(&ConfigCmd::DropShard { id: GroupId(999) })
+            .is_err());
+        assert_eq!(sm.shard_map().shards.len(), 1);
+    }
+
+    #[test]
+    fn overlap_guard_add_shard_rejected() {
+        let mut sm = StateMachineData::default();
+        sm.apply(&ConfigCmd::AddShard {
+            shard: shard(b"a", b"m", 1),
+        })
+        .unwrap();
+        // Ueberlappende Range -> No-op mit Grund (kein stiller Ersatz).
+        let err = sm
+            .apply(&ConfigCmd::AddShard {
+                shard: shard(b"b", b"z", 1),
+            })
+            .expect_err("Overlap muss abgelehnt werden");
+        assert!(err.contains("overlap"), "Grund: {err}");
+        assert_eq!(sm.shards.len(), 1);
+        // Grenzberuehrung ist KEIN Ueberlapp (halboffen): [a,m) und [m,z).
+        sm.apply(&ConfigCmd::AddShard {
+            shard: shard(b"m", b"z", 1),
+        })
+        .expect("Grenze beruehrt nur");
+        // Gleiches Ende wie der Nachbar mit offenem Ende: [m,z) vs. [z,∅) okay.
+        sm.apply(&ConfigCmd::AddShard {
+            shard: shard(b"z", b"", 1),
+        })
+        .expect("offenes Ende schliesst an");
+    }
+
+    #[test]
+    fn add_shard_duplicate_id_rejected_without_overlap() {
+        // Der ID-Check zindet auch ohne Range-Ueberlapp (BLAKE3-Praefix-
+        // Kollision nachgestellt: gleiche GroupId, disjunkte Range).
+        let mut sm = StateMachineData::default();
+        sm.apply(&ConfigCmd::AddShard {
+            shard: shard(b"a", b"m", 1),
+        })
+        .unwrap();
+        let err = sm
+            .apply(&ConfigCmd::AddShard {
+                shard: ShardWire {
+                    id: group_id_for_range(b"a"),
+                    start: b"z".to_vec(),
+                    end: b"zz".to_vec(),
+                    replicas: rep(1),
+                    epoch: 1,
+                },
+            })
+            .expect_err("doppelte Shard-ID muss ablehnen");
+        assert!(err.contains("existiert bereits"), "Grund: {err}");
+        assert_eq!(sm.shards.len(), 1);
+    }
+
+    #[test]
+    fn split_collision_rejects_without_touching_mother() {
+        // Apply-Vertrag: Err = keine Zustandsaenderung. Gesaete Kollision auf
+        // der Rechten-ID (id == group_id_for_range(split_key)) darf die
+        // Mutter nicht verengt/gebumpt hinterlassen.
+        let mut sm = StateMachineData::default();
+        let mother = shard(b"", b"", 1);
+        sm.apply(&ConfigCmd::AddShard {
+            shard: mother.clone(),
+        })
+        .unwrap();
+        // Seed direkt ins Feld: Range-ueberlappende Waise mit der Rechten-ID.
+        sm.shards
+            .insert(group_id_for_range(b"m"), shard(b"m", b"n", 1));
+        let err = sm
+            .apply(&ConfigCmd::SplitShard {
+                old: mother.id,
+                split_key: b"m".to_vec(),
+                right_replicas: rep(7),
+            })
+            .expect_err("Rechten-ID-Kollision muss ablehnen");
+        assert!(err.contains("existiert bereits"), "Grund: {err}");
+        let left = &sm.shards[&mother.id];
+        assert_eq!(
+            (left.start.as_slice(), left.end.as_slice()),
+            (&b""[..], &b""[..]),
+            "Mutter-Range unveraendert"
+        );
+        assert_eq!(left.epoch, 1, "epoch nicht angehoben");
+        assert_eq!(sm.shards.len(), 2, "kein rechtes Kind eingefuegt");
+    }
+
+    #[test]
+    fn split_replaces_entry_and_bumps_epoch() {
+        let mut sm = StateMachineData::default();
+        let mother = shard(b"", b"", 3); // ganzer Keyspace
+        sm.apply(&ConfigCmd::AddShard {
+            shard: mother.clone(),
+        })
+        .unwrap();
+        sm.apply(&ConfigCmd::SplitShard {
+            old: mother.id,
+            split_key: b"m".to_vec(),
+            right_replicas: rep(7),
+        })
+        .expect("Split");
+        assert_eq!(sm.shards.len(), 2);
+        // Linkes Kind = Mutter: behaelt ID, verengt die Range, epoch +1.
+        let left = &sm.shards[&mother.id];
+        assert_eq!(
+            (left.start.as_slice(), left.end.as_slice()),
+            (&b""[..], &b"m"[..])
+        );
+        assert_eq!(left.epoch, 4);
+        // Rechtes Kind: neue ID aus der Split-Grenze, erbt das alte Ende,
+        // gleiche hochgezogene Epoch, neue Replikate.
+        let right_id = group_id_for_range(b"m");
+        let right = &sm.shards[&right_id];
+        assert_eq!(
+            (right.start.as_slice(), right.end.as_slice()),
+            (&b"m"[..], &b""[..])
+        );
+        assert_eq!(right.epoch, 4);
+        assert_eq!(right.replicas, rep(7));
+        // Nach dem Commit routingt die Map auf beide Kinder.
+        assert_eq!(sm.shard_map().shard_for(b"mz").unwrap().id, right_id);
+        assert_eq!(sm.shard_map().shard_for(b"az").unwrap().id, mother.id);
+        // Unbekanntes Alter / Schluessel ausserhalb der Range -> abgelehnt,
+        // Map unveraendert.
+        assert!(sm
+            .apply(&ConfigCmd::SplitShard {
+                old: GroupId(999),
+                split_key: b"x".to_vec(),
+                right_replicas: rep(7),
+            })
+            .is_err());
+        assert!(sm
+            .apply(&ConfigCmd::SplitShard {
+                old: right_id,
+                split_key: b"a".to_vec(), // unterhalb von [m,∞)
+                right_replicas: rep(7),
+            })
+            .is_err());
+        assert!(sm
+            .apply(&ConfigCmd::SplitShard {
+                old: mother.id,
+                split_key: b"m".to_vec(), // == Ende, nicht streng innerhalb
+                right_replicas: rep(7),
+            })
+            .is_err());
+        assert_eq!(sm.shards.len(), 2);
+    }
+
+    #[test]
+    fn update_shard_replicas_validierung_und_persistenz() {
+        // Gruppe mit drei Replikaten + Mitglieder-Register.
+        let mut sm = StateMachineData::default();
+        for n in 1..=4u8 {
+            sm.apply(&ConfigCmd::Join(PeerWire {
+                node_id: NodeId([n; 16]).to_string(),
+                public_key: "k".into(),
+                addr: format!("127.0.0.1:900{n}"),
+                metadata_weight: 5,
+                data_weight: 5,
+                generation: 1,
+            }))
+            .unwrap();
+        }
+        let shard = shard(b"", b"", 7);
+        sm.apply(&ConfigCmd::AddShard {
+            shard: shard.clone(),
+        })
+        .unwrap();
+
+        // Unbekannte Gruppe -> abgelehnt, Zustand unveraendert.
+        assert!(sm
+            .apply(&ConfigCmd::UpdateShardReplicas {
+                group: GroupId(999),
+                replicas: [NodeId([1; 16]), NodeId([2; 16]), NodeId([3; 16])],
+            })
+            .is_err());
+
+        // Unbekanntes Mitglied -> abgelehnt.
+        let err = sm
+            .apply(&ConfigCmd::UpdateShardReplicas {
+                group: shard.id,
+                replicas: [NodeId([1; 16]), NodeId([2; 16]), NodeId([9; 16])],
+            })
+            .expect_err("kein Mitglied muss ablehnen");
+        assert!(err.contains("Mitglied"), "Grund: {err}");
+
+        // Duplikat-Replikat -> abgelehnt.
+        let err = sm
+            .apply(&ConfigCmd::UpdateShardReplicas {
+                group: shard.id,
+                replicas: [NodeId([1; 16]), NodeId([1; 16]), NodeId([2; 16])],
+            })
+            .expect_err("dup muss ablehnen");
+        assert!(err.contains("verschiedene"), "Grund: {err}");
+
+        // Gueltiger Tausch (3 -> 4): setzt die Replikate, laesst Range + Epoch.
+        let neu = [NodeId([2; 16]), NodeId([3; 16]), NodeId([4; 16])];
+        sm.apply(&ConfigCmd::UpdateShardReplicas {
+            group: shard.id,
+            replicas: neu,
+        })
+        .expect("valides Update");
+        let got = &sm.shards[&shard.id];
+        assert_eq!(got.replicas, neu);
+        assert_eq!(got.epoch, 7, "epoch bleibt as-is (kein Split)");
+        assert_eq!(
+            (got.start.as_slice(), got.end.as_slice()),
+            (&b""[..], &b""[..])
+        );
+        assert_eq!(sm.shards.len(), 1, "keine neue Range angelegt");
+
+        // JSON-Roundtrip (Persistenz/Snapshot-Form): StateMachineData traegt
+        // shards direkt — Update ist damit automatisch snapshot-faehig.
+        let json = serde_json::to_string(&sm).unwrap();
+        let back: StateMachineData = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.shards[&shard.id].replicas, neu);
+    }
+
+    #[test]
+    fn bucket_add_remove() {
+        let mut sm = StateMachineData::default();
+        sm.apply(&ConfigCmd::AddBucket {
+            name: "medien".into(),
+            owner: "alice".into(),
+            created_at: 7,
+        })
+        .unwrap();
+        // Duplikat -> abgelehnt mit Flag (idempotenter No-op).
+        let err = sm
+            .apply(&ConfigCmd::AddBucket {
+                name: "medien".into(),
+                owner: "bob".into(),
+                created_at: 9,
+            })
+            .expect_err("Duplikat abgelehnt");
+        assert!(err.contains("medien"), "Grund: {err}");
+        let map = sm.shard_map();
+        assert!(map.contains_bucket("medien"));
+        assert_eq!(map.buckets["medien"].owner, "alice");
+        assert_eq!(map.buckets["medien"].created_at, 7);
+        // Unbekanntes Remove -> abgelehnt (T9 mappt das auf 404).
+        assert!(sm
+            .apply(&ConfigCmd::RemoveBucket {
+                name: "fehlt".into()
+            })
+            .is_err());
+        sm.apply(&ConfigCmd::RemoveBucket {
+            name: "medien".into(),
+        })
+        .unwrap();
+        assert!(!sm.shard_map().contains_bucket("medien"));
+    }
+
+    #[test]
+    fn shard_for_picks_correct_range() {
+        let mut sm = StateMachineData::default();
+        sm.apply(&ConfigCmd::AddShard {
+            shard: shard(b"a", b"m", 1),
+        })
+        .unwrap();
+        sm.apply(&ConfigCmd::AddShard {
+            shard: shard(b"t", b"", 1),
+        })
+        .unwrap();
+        let map = sm.shard_map();
+        // start inklusiv, Ende exklusiv.
+        assert_eq!(map.shard_for(b"a").unwrap().start, b"a");
+        assert_eq!(map.shard_for(b"m"), None); // Ende exklusiv -> Luecke
+        assert_eq!(map.shard_for(b"s"), None); // Luecke zwischen den Shards
+        assert_eq!(map.shard_for(b"t").unwrap().start, b"t");
+        // Offenes Ende (leeres `end`) faengt alles bis Keyspace-Ende.
+        assert_eq!(map.shard_for(&[0xff, 0xfe]).unwrap().start, b"t");
+        // Unterhalb aller Shards -> None.
+        assert_eq!(map.shard_for(b""), None);
+    }
+
+    #[test]
+    fn shards_intersecting_findet_praefix_bereich() {
+        // Task 10: ein Praefix-Listing deckt den kodierten Bereich [start, end)
+        // ab; gesuchte Shards sind alle Ranges mit echtem Ueberlapp (leeres
+        // Shard-Ende = +∞; blosses Beruehren wie bei `overlaps` Keiner).
+        let mut map = ShardMap::default();
+        for s in [
+            shard(b"a", b"m", 1),
+            shard(b"m", b"t", 1),
+            shard(b"t", b"", 1),
+        ] {
+            map.shards.insert(s.id, s);
+        }
+        // Verglichen wird sortiert nach Range-Start — die Map haelt nach
+        // GroupId (Hash), nicht nach Keyspace.
+        let ids = |v: Vec<&ShardWire>| -> Vec<Vec<u8>> {
+            let mut starts: Vec<Vec<u8>> = v.into_iter().map(|s| s.start.clone()).collect();
+            starts.sort();
+            starts
+        };
+        // Query [m, t): genau der mittlere Shard; die Nachbarn beruehren nur.
+        assert_eq!(
+            ids(map.shards_intersecting(b"m", Some(b"t"))),
+            vec![b"m".to_vec()]
+        );
+        // Query [a, z): alle drei — auch der offene [t,∞).
+        assert_eq!(ids(map.shards_intersecting(b"a", Some(b"z"))).len(), 3);
+        // Query [a, m): nur der erste (Beruehren bei m schliesst den zweiten aus).
+        assert_eq!(
+            ids(map.shards_intersecting(b"a", Some(b"m"))),
+            vec![b"a".to_vec()]
+        );
+        // Ende None = +∞: trifft jeden Shard ab m.
+        assert_eq!(
+            ids(map.shards_intersecting(b"m", None)),
+            vec![b"m".to_vec(), b"t".to_vec()]
+        );
+        // Query unterhalb aller Shards -> keiner.
+        assert!(map.shards_intersecting(b"0", Some(b"a")).is_empty());
+    }
+
+    #[test]
+    fn state_machine_data_json_roundtrip() {
+        // Persistenzpfad (SmPersist/SmInner) und Snapshot serialisieren genau
+        // dieses Struct — Round-trip haelt auch ueber einen Restart.
+        let mut sm = StateMachineData::default();
+        sm.apply(&ConfigCmd::Join(peer())).unwrap();
+        sm.apply(&ConfigCmd::AddShard {
+            shard: shard(b"a", b"m", 2),
+        })
+        .unwrap();
+        sm.apply(&ConfigCmd::AddBucket {
+            name: "b".into(),
+            owner: "o".into(),
+            created_at: 1,
+        })
+        .unwrap();
+        let json = serde_json::to_string(&sm).unwrap();
+        let back: StateMachineData = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, sm);
+        // Aeltere persistierten Zustaende ohne die neuen Felder bleiben lesbar.
+        let old: StateMachineData = serde_json::from_str(r#"{"members":{}}"#).unwrap();
+        assert!(old.shards.is_empty() && old.buckets.is_empty());
+    }
+
+    #[test]
+    fn config_gruppen_id_und_pfad_stabil() {
+        assert_eq!(config_group(), group_id_for_range(b"config"));
+        assert_eq!(
+            config_store_path(Path::new("/data")),
+            std::path::PathBuf::from("/data/config.redb")
+        );
+    }
+
+    #[test]
+    fn type_config_nutzt_16_byte_ids() {
+        // Migration P1: C::NodeId ist der raftbase-NodeId (16 Bytes, hex-Serde).
+        let id = NodeId([0xab; 16]);
+        let json = serde_json::to_string(&id).unwrap();
+        assert_eq!(json, format!("\"{}\"", "ab".repeat(16)));
+        let back: NodeId = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, id);
     }
 }

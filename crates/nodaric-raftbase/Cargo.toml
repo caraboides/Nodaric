@@ -1,0 +1,22 @@
+[package]
+name = "nodaric-raftbase"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+base64.workspace = true
+blake3.workspace = true
+nodaric-core = { path = "../nodaric-core" }
+nodaric-store = { path = "../nodaric-store" }
+openraft = { workspace = true }
+redb.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+futures = "0.3"
+tempfile.workspace = true
+tokio.workspace = true

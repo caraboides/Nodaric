@@ -32,18 +32,26 @@ async fn three_nodes_form_one_cluster() {
     }
 
     // Alle sehen alle: eigener Join-Effekt sofort, Rest über Shuffle.
-    wait_until(Duration::from_secs(20), || async { member_count(&a).await == 3 }).await;
+    wait_until(Duration::from_secs(20), || async {
+        member_count(&a).await == 3
+    })
+    .await;
     for h in &handles {
-        wait_until(Duration::from_secs(20), || async { member_count(h).await == 3 }).await;
+        wait_until(Duration::from_secs(20), || async {
+            member_count(h).await == 3
+        })
+        .await;
     }
 
-    let res = reqwest::get(format!("http://{}/v1/status", a.rpc_addr)).await.unwrap();
+    let res = reqwest::get(format!("http://{}/v1/status", a.rpc_addr))
+        .await
+        .unwrap();
     let body: serde_json::Value = res.json().await.unwrap();
     assert_eq!(body["writable"], true);
 
-    a.shutdown();
+    a.shutdown().await;
     for h in handles {
-        h.shutdown();
+        h.shutdown().await;
     }
 }
 
@@ -63,7 +71,7 @@ async fn join_without_token_fails() {
     // join_token: None
     let err = start(cfg_b).await.err();
     assert!(matches!(err, Some(NodeError::MissingJoinToken)));
-    a.shutdown();
+    a.shutdown().await;
 }
 
 #[tokio::test]
@@ -86,5 +94,5 @@ async fn join_with_foreign_cluster_token_is_refused() {
     // 403 statt Verbindung: Join bricht mit Join-Fehler ab.
     assert!(matches!(err, Some(NodeError::Join(_))));
     assert_eq!(member_count(&a).await, 1);
-    a.shutdown();
+    a.shutdown().await;
 }
