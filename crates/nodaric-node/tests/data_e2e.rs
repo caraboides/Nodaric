@@ -7,7 +7,8 @@
 //! - Multi-Chunk (40 MiB -> 3 Fragmente, r=3): Owner-Sets je Fragment
 //!   disjunkt, GET ueber jeden Owner, Manifest sortiert nach offset.
 //! - 503-Pfad: ein Daten-Knoten gestoppt -> ReplicaUnavailable, KEIN
-//!   Register-Commit (Objekt fehlt danach).
+//!   Register-Commit (Objekt fehlt danach); das akzeptierte Fragment
+//!   BLEIBT liegen (Abandon — Waisen-GC Task 7).
 //!
 //! Muster: T9/T10-e2e (boot + manueller Shard-Seed via Config-Leader).
 
@@ -430,6 +431,22 @@ async fn put_object_503_when_replica_down() {
         matches!(err, ReadError::NotFound(_)),
         "Register-Zeile fehlt: {err:?}"
     );
+
+    // Abandon-Semantik (Controller-Ruling Task 5): der fehlgeschlagene Put
+    // hat keine Chunks geloescht. Die uebrigen beiden Owner haben das
+    // Fragment akzeptiert und halten es weiter — die Waisen-GC (Task 7)
+    // fordert es erst nach der Frist an (kein DELETE im Fehlerpfad, weil der
+    // Store content-addressed ist und ein Schwest-Objekt denselben Chunk
+    // referenzieren koennte).
+    let hex = blake3_hex(&content);
+    for h in &handles {
+        assert_eq!(
+            chunk_get(h, &hex).await,
+            content,
+            "abgelagertes Fragment bleibt auf {}",
+            h.rpc_addr
+        );
+    }
 
     for h in handles {
         h.shutdown().await;

@@ -10,8 +10,9 @@
 //!    (T2-Routen, G1-Header) — **alle r** muessen mit 200 antworten (der
 //!    Store fsynct vor der Antwort: fsync-Ack). Jeder Fehler/Timeout ->
 //!    `WriteError::ReplicaUnavailable` (503-Semantik, kein Teil-Erfolg);
-//!    bereits abgelagerte Fragmente werden best-effort per DELETE-route
-//!    geraeumt.
+//!    abgelagerte Fragmente bleiben liegen (Abandon, Controller-Ruling):
+//!    die Waisen-GC (Task 7) holt nicht referierte Chunks nach der Frist
+//!    ein — kein DELETE im Fehlerpfad, weil der Store content-addressed ist.
 //! 4. Manifest bauen (Entries in Offset-Reihenfolge, Owner-Sets aus der
 //!    Platzierung) und den Manifest-Chunk selbst r-fach replizieren.
 //! 5. EIN `client_write` (`MetaCmd::Put`) auf der Meta-Gruppe des Objekts:
@@ -74,7 +75,7 @@ pub const FRAGMENT_SIZE: usize = 16 * 1024 * 1024;
 /// T9/T10 — siehe Modul-Doku).
 pub const DEFAULT_REPLICATION: usize = 3;
 
-/// Einzel-Request-Frist gegen die Daten-Nodes (POST/GET/DELETE): ein haengender
+/// Einzel-Request-Frist gegen die Daten-Nodes (POST/GET): ein haengender
 /// Knoten darf die Pipeline nicht aufhalten; Connection-Refused (toter Knoten)
 /// kommt sofort durch.
 const REPLICA_TIMEOUT: Duration = Duration::from_secs(10);
@@ -191,8 +192,8 @@ pub enum WriteError {
     Placement(#[source] placement::PlacementError),
 
     /// Ein der r Replikate ist fehlgeschlagen/timeout (503-Semantik: kein
-    /// Teil-Erfolg; abgelagerte Fragmente/Manifest sind best-effort geraeumt,
-    /// der Register-Commit wurde NICHT ausgefuehrt).
+    /// Teil-Erfolg; abgelagerte Fragmente/Manifest bleiben liegen — Abandon,
+    /// Waisen-GC Task 7 — der Register-Commit wurde NICHT ausgefuehrt).
     #[error("replikat nicht erreichbar: {0}")]
     ReplicaUnavailable(String),
 
@@ -254,8 +255,6 @@ pub async fn put_object(
     let mut entries: Vec<ManifestEntry> = Vec::new();
     let mut size = 0u64;
     let mut buf = vec![0u8; FRAGMENT_SIZE];
-    // fuer den best-effort-Raeum-Pfad: (Hash, akzeptierende Owner).
-    let mut placed: Vec<([u8; 32], Vec<NodeId>)> = Vec::new();
     let mut index = 0u64;
     loop {
         let mut fill = 0usize;
@@ -286,11 +285,13 @@ pub async fn put_object(
             .collect();
 
         // (3) Parallel an die r Daten-Nodes — alle muessen fsyncen.
-        let (outcome, acked) =
-            replicate_to_owners(client, &deps.ring, &hash, frag, &owners).await;
-        placed.push((hash, acked));
-        if let Err(e) = outcome {
-            cleanup_failed(client, &deps.ring, &placed).await;
+        if let Err(e) = replicate_to_owners(client, &deps.ring, &hash, frag, &owners).await {
+            // Controller-Ruling (Task 5): fehlgeschlagene Puts lassen ihre
+            // Fragmente liegen (Abandon); die Waisen-GC (Task 7) holt nicht
+            // referierte Chunks nach der Frist ein. Kein DELETE hier: der
+            // Store ist content-addressed und ein Schwest-Objekt kann
+            // denselben Chunk referenzieren (identische Fragmente von
+            // restic/rsync sind normal).
             return Err(WriteError::ReplicaUnavailable(format!(
                 "fragment {index}: {e}"
             )));
@@ -320,11 +321,12 @@ pub async fn put_object(
         .into_iter()
         .map(|o| NodeId(o.0))
         .collect();
-    let (outcome, macked) =
-        replicate_to_owners(client, &deps.ring, &manifest_hash, &manifest_content, &mowners).await;
-    if let Err(e) = outcome {
-        placed.push((manifest_hash, macked));
-        cleanup_failed(client, &deps.ring, &placed).await;
+    if let Err(e) =
+        replicate_to_owners(client, &deps.ring, &manifest_hash, &manifest_content, &mowners).await
+    {
+        // Wie beim Fragment-Pfad: Abandon statt DELETE — die Waisen-GC
+        // (Task 7) holt auch den Manifest-Chunk auf, wenn kein Register ihn
+        // referenziert.
         return Err(WriteError::ReplicaUnavailable(format!(
             "manifest-chunk: {e}"
         )));
@@ -561,15 +563,14 @@ pub async fn get_object(
 
 /// POSTet `bytes` unter `hash` parallel an alle Owner; `Ok` nur wenn ALLE r
 /// mit 200 antworten (der Store fsynct vor der Antwort — fsync-Ack,
-/// design.md:49). Gibt die akzeptierenden Owner auch im Fehlerfall zurueck
-/// (Raeum-Pfad braucht sie).
+/// design.md:49).
 async fn replicate_to_owners(
     client: &reqwest::Client,
     ring: &RingInfo,
     hash: &[u8; 32],
     bytes: &[u8],
     owners: &[NodeId],
-) -> (Result<(), String>, Vec<NodeId>) {
+) -> Result<(), String> {
     let hex = crate::hash_hex(hash);
     let suffix = format!("/v1/data/chunk/{hex}?size={}", bytes.len());
     let results = join_all(owners.iter().map(|owner| {
@@ -605,20 +606,15 @@ async fn replicate_to_owners(
         }
     }))
     .await;
-    let acked: Vec<NodeId> = results
-        .iter()
-        .filter(|(_, r)| r.is_ok())
-        .map(|(o, _)| *o)
-        .collect();
     let failed: Vec<String> = results
         .iter()
         .filter(|(_, r)| r.is_err())
         .map(|(o, r)| format!("{o}: {}", r.as_ref().unwrap_err()))
         .collect();
     if failed.is_empty() {
-        (Ok(()), acked)
+        Ok(())
     } else {
-        (Err(failed.join("; ")), acked)
+        Err(failed.join("; "))
     }
 }
 
@@ -663,34 +659,6 @@ async fn fetch_chunk(
         "chunk {hex} bei keinem Owner erreichbar: {}",
         errors.join("; ")
     ))
-}
-
-/// Best-effort-Raeum-Pfad eines fehlgeschlagenen Puts: DELETE aller Chunks,
-/// die mindestens ein Owner akzeptiert hat (Route ist idempotent; Fehler werden
-/// ignoriert — der Register-Commit ist nie erfolgt, die Chunks sind bis zum
-/// T7/T15-GC unerreichbarer Muell).
-///
-/// shortcut: Content-Addressed-Store teilt identische Inhalte — ein DELETE
-/// kann einen gleichlautenden Chunk eines ANDEREN Objekts loeschen (Refcount
-///-Frage, design.md:157 vertagt); Upgrade, wenn Dedup/GC (T15) konkret wird.
-async fn cleanup_failed(
-    client: &reqwest::Client,
-    ring: &RingInfo,
-    placed: &[([u8; 32], Vec<NodeId>)],
-) {
-    for (hash, acked) in placed {
-        let hex = crate::hash_hex(hash);
-        join_all(acked.iter().map(|owner| async {
-            if let Some(addr) = ring.addr_of(*owner) {
-                let _ = client
-                    .delete(format!("http://{addr}/v1/data/chunk/{hex}"))
-                    .timeout(REPLICA_TIMEOUT)
-                    .send()
-                    .await;
-            }
-        }))
-        .await;
-    }
 }
 
 /// Hex des gestreamten MD5 (ETag — Kleinbuchstaben-Hex, S3-Form).
