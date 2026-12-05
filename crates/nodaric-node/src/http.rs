@@ -20,6 +20,7 @@ use base64::Engine as _;
 use nodaric_config::{PeerWire, ShardMap};
 use nodaric_core::config::NodeConfig;
 use nodaric_core::join::JoinToken;
+use nodaric_data::ChunkStore;
 use nodaric_membership::failure::PeerState;
 use nodaric_membership::view::{PeerEntry, ShuffleRequest, ShuffleResponse};
 use nodaric_meta::{SplitDriver, SplitPlan};
@@ -57,6 +58,13 @@ pub struct RaftView {
     /// Config-Leader gefüllt, dort die Quelle des `meta_stats`-Statusfelds —
     /// der Endpunkt fanning-out nie selbst.
     pub(crate) meta_stats: std::sync::RwLock<Vec<nodaric_config::planner::ShardStats>>,
+    /// Chunk-Store der internen Daten-Routen (Plan 3, Task 2): gemountet nur
+    /// im `[raft]`-Zweig — Ledger-Entscheidung: eine Vertrauensdominanz, das
+    /// Daten-Secret ist bewusst nicht eigen.
+    pub chunks: Arc<ChunkStore>,
+    /// Kanonisches Secret-Hex (G1-Header-Wert) für den Daten-Router; der
+    /// Router hält eigene Kopie zum Vergleichen, der Raft-State seine.
+    pub(crate) secret_hex: String,
 }
 
 /// Ein verifizierter Config-Join aus dem HTTP-Endpunkt.
@@ -76,6 +84,8 @@ impl RaftView {
         http: RaftHttpState,
         meta: Arc<nodaric_meta::MetaService>,
         role: Arc<nodaric_config::ConfigRole>,
+        chunks: Arc<ChunkStore>,
+        secret_hex: String,
     ) -> Self {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
@@ -86,6 +96,8 @@ impl RaftView {
             join_tx: tx,
             join_rx: tokio::sync::Mutex::new(rx),
             meta_stats: std::sync::RwLock::new(Vec::new()),
+            chunks,
+            secret_hex,
         }
     }
 
@@ -177,16 +189,21 @@ pub fn router(state: Arc<AppState>) -> Router {
 
 /// RPC-Listener-App (ein Port fuer alles): Gossip-Routen plus — nur mit
 /// konfigurierter `[raft]`-Ebene — die Raft-Routes beider Gruppentypen hinter
-/// G1 (inklusive der Meta-Leader-Les-Route `/raft/{group}/list`, Task 10) und
+/// G1 (inklusive der Meta-Leader-Les-Route `/raft/{group}/list`, Task 10),
 /// die client-seitige Meta-API unter `/v1/meta` (ohne G1: internes
-/// Netzwerk laut Spec; Details in `nodaric_meta::api`). UI-Port bleibt bei
-/// `router`.
+/// Netzwerk laut Spec; Details in `nodaric_meta::api`) und die internen
+/// Chunk-Routen der Datenbene (Plan 3, Task 2 — G1 wie die Raft-Routes,
+/// gleiche Vertrauensdominanz). UI-Port bleibt bei `router`.
 pub fn rpc_app(state: Arc<AppState>) -> Router {
     let raft = state.raft.clone();
     match &raft {
         None => router(state),
         Some(view) => router(state.clone())
             .merge(raft_router(view.http.clone()))
+            .merge(nodaric_data::http::data_router(
+                view.chunks.clone(),
+                view.secret_hex.clone(),
+            ))
             .merge(nodaric_meta::api::leader_router(
                 view.meta.clone(),
                 view.role.clone(),
@@ -827,6 +844,13 @@ mod tests {
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
         let res = rpc_app(test_state())
             .oneshot(Request::get("/v1/meta/get").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        // Daten-Routen (Plan 3, Task 2) folgen derselben Mount-Disziplin:
+        // ohne [raft] existieren sie gar nicht erst.
+        let res = rpc_app(test_state())
+            .oneshot(Request::get("/v1/data/inventory").body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);

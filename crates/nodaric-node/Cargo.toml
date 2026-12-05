@@ -11,6 +11,7 @@ nodaric-config = { path = "../nodaric-config" }
 nodaric-meta = { path = "../nodaric-meta" }
 nodaric-raftbase = { path = "../nodaric-raftbase" }
 nodaric-store = { path = "../nodaric-store" }
+nodaric-data = { path = "../nodaric-data" }
 axum.workspace = true
 base64.workspace = true
 blake3.workspace = true

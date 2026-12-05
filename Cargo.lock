@@ -1185,8 +1185,12 @@ dependencies = [
 name = "nodaric-data"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "blake3",
  "futures",
+ "reqwest",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
 ]
@@ -1236,6 +1240,7 @@ dependencies = [
  "hyper",
  "nodaric-config",
  "nodaric-core",
+ "nodaric-data",
  "nodaric-membership",
  "nodaric-meta",
  "nodaric-raftbase",

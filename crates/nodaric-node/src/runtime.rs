@@ -19,6 +19,7 @@ use nodaric_config::{
 };
 use nodaric_core::config::{NodeConfig, RaftSection};
 use nodaric_core::identity::NodeIdentity;
+use nodaric_data::ChunkStore;
 use nodaric_membership::view::{PeerEntry, ShuffleRequest, ShuffleResponse};
 use nodaric_meta::{find_leader, meta_group_key, MetaService, SplitDriver, SplitPlan};
 use nodaric_raftbase::{
@@ -470,7 +471,21 @@ impl RaftPlane {
             .await
             .map_err(|e| NodeError::Raft(format!("bootstrap: {e}")))?;
         let role = Arc::new(role);
-        let view = Arc::new(RaftView::new(http, meta.clone(), role.clone()));
+        // Chunk-Store der Datenbene (Plan 3, Task 2): Ablage unter
+        // `data_dir/chunks/` (Vertrag aus nodaric-data). Der Daten-Router
+        // wird nur im [raft]-Zweig gemountet und teilt das Raft-Secret —
+        // eine Vertrauensdominanz (Ledger-Entscheidung Task 2).
+        let chunks = Arc::new(
+            ChunkStore::open(&config.node.data_dir.join("chunks"))
+                .map_err(|e| NodeError::Raft(format!("chunk store: {e}")))?,
+        );
+        let view = Arc::new(RaftView::new(
+            http,
+            meta.clone(),
+            role.clone(),
+            chunks,
+            nodaric_raftbase::http::raft_secret_hex(&secret),
+        ));
         Ok(Self {
             role,
             meta,

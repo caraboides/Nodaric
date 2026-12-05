@@ -22,6 +22,8 @@
 //! `get`/`delete`/`inventory`/`size_on_disk` arbeiten synchron — die
 //! Dateien sind klein (Fragments bis 16 MiB) und liegen im Page-Cache.
 
+pub mod http;
+
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -205,14 +207,14 @@ where
 }
 
 /// Kleinbuchstaben-Hex (wie `raft_secret_hex` in nodaric-raftbase).
-fn hash_hex(hash: &[u8; 32]) -> String {
+pub(crate) fn hash_hex(hash: &[u8; 32]) -> String {
     hash.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Dekodiert 64-stelliges Hex (beide Schreibweisen) zu einem Hash; `None`
 /// bei allem anderen. Manuelle Nibble-Dekodierung statt `from_str_radix`,
 /// damit keine Vorzeichen-Formen wie `+1` durchgehen.
-fn hash_from_hex(stem: &str) -> Option<[u8; 32]> {
+pub(crate) fn hash_from_hex(stem: &str) -> Option<[u8; 32]> {
     let bytes = stem.as_bytes();
     if bytes.len() != 64 {
         return None;
