@@ -1731,6 +1731,7 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                     etag: out.etag,
                     size: out.size,
                     mtime_ms: out.mtime_ms,
+                    version: out.version,
                 }),
                 // Follower: die Daten-Fragmente sind bereits repliziert
                 // (content-addressed); nur das Register-Commit forwardet
@@ -2368,6 +2369,9 @@ async fn forward_register_put(
         etag: body["etag"].as_str().unwrap_or_default().to_string(),
         size: body["size"].as_u64().unwrap_or(0),
         mtime_ms: body["mtime_ms"].as_u64().unwrap_or(0),
+        // Die G1-Register-Route liefert den Commit-Log-Index als
+        // `version` mit (T9-Konvention).
+        version: body["version"].as_u64().unwrap_or(0),
     })
 }
 
