@@ -3,6 +3,11 @@
 Stand: 2026-12-06. Diese Datei hält, was aus Plan 3 geledgert und vom Betreiber nachträglich gefordert wurde,
 bis das Plan-4-Brainstorming einen Spec daraus macht.
 
+**Update 2026-12-06:** Die UI-Schreib-Fläche ist als Plan 4 geplant und abgenommen
+(`docs/design-plan4-admin-ui.md` + `docs/plans/2026-12-06-admin-ui.md`, Branch feat/admin-ui).
+Der verbleibende Backlog (restic + 8 Wartepunkte) wird **Plan 5**; Betreiber-Vorgabe zur restic-Grösse:
+**Backup und Restore** beiderscope. Diese Datei bleibt die Sammelstelle, bis Plan 5 einen Spec hat.
+
 ## Aus Plan 4-Backlog (deferred minors + Explicit Verschiebungen)
 
 1. **restic-Kompatibilität** — explizit verschoben aus Plan 3 (Betreiber-Entscheid); Anti-Ziel-Milderung: rclone deckt Bulk-Deletes/Listing-Kanten.
