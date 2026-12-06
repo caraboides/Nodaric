@@ -38,6 +38,12 @@ pub struct NodeSection {
     pub name: String,
     pub listen: SocketAddr,
     pub ui_listen: SocketAddr,
+    /// Dedizierter S3-Listener (Plan 3, Task 10): `None` = kein S3-Port, die
+    /// S3-Oberfläche existiert dann gar nicht. Auth ist SigV4 (Public-Fläche,
+    /// kein G1-Secret — Ledger-Regel G1: nur `/v1/s3/**` nutzt SigV4). Alte
+    /// node.toml ohne das Feld bleiben lesbar (`serde(default)`).
+    #[serde(default)]
+    pub s3_listen: Option<SocketAddr>,
     /// Adresse, unter der andere Nodes diesen Node erreichen. Der effektive
     /// Peer-Port wird nach dem Binden gesetzt (Port 0 erlaubt).
     pub advertise_addr: SocketAddr,
@@ -323,5 +329,22 @@ members = [
             NodeConfig::from_toml_str(&bad),
             Err(ConfigError::Parse(_))
         ));
+    }
+
+    /// Plan 3, Task 10: `s3_listen` ist optional — alte node.toml ohne das
+    /// Feld bleiben lesbar (None = kein S3-Port), setzes Feld wird gelesen.
+    #[test]
+    fn s3_listen_ist_optional() {
+        // Ohne Feld: None (Ruewaertskompatilitaet — alle obigen TOML-Strings
+        // haben kein s3_listen und parsen damit ohnehin schon).
+        let cfg = NodeConfig::from_toml_str(WITH_RAFT).expect("ohne s3_listen");
+        assert_eq!(cfg.node.s3_listen, None);
+        // Mit Feld:Some(Adresse).
+        let mit = WITH_RAFT.replace(
+            "ui_listen = \"127.0.0.1:8090\"",
+            "ui_listen = \"127.0.0.1:8090\"\ns3_listen = \"127.0.0.1:9001\"",
+        );
+        let cfg = NodeConfig::from_toml_str(&mit).expect("mit s3_listen");
+        assert_eq!(cfg.node.s3_listen, Some("127.0.0.1:9001".parse().unwrap()));
     }
 }

@@ -1267,6 +1267,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "shaku",
  "tempfile",
  "thiserror 1.0.69",
@@ -1301,6 +1302,7 @@ dependencies = [
 name = "nodaric-s3"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "getrandom 0.4.3",
  "serde",
  "sha2 0.11.3",

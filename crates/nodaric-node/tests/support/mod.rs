@@ -18,6 +18,9 @@ pub fn base_config(name: &str, dir: &std::path::Path, cluster: &ClusterKey) -> N
             name: name.into(),
             listen: "127.0.0.1:0".parse().unwrap(),
             ui_listen: "127.0.0.1:0".parse().unwrap(),
+            // Plan 3, Task 10: S3-Port nur, wo der Test ihn setzt (s3_listen
+            // wird von den s3-e2e direkt am Config-Struct ueberschrieben).
+            s3_listen: None,
             advertise_addr: "127.0.0.1:0".parse().unwrap(),
             data_dir: dir.join(name),
             ui_dir: "ui/dist".into(),

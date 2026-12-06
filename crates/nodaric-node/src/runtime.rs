@@ -77,6 +77,10 @@ pub struct NodeHandle {
     pub node_id: nodaric_core::identity::NodeId,
     pub rpc_addr: SocketAddr,
     pub ui_addr: SocketAddr,
+    /// Dedizierter S3-Port (Plan 3, Task 10): `None` wenn kein `s3_listen`
+    /// konfiguriert ist. Die S3-Flaeche lebt AUF diesem Port (SigV4-Auth,
+    /// kein G1-Secret).
+    pub s3_addr: Option<SocketAddr>,
     tasks: Vec<JoinHandle<()>>,
     /// Nur mit `[raft]`: Config-Rolle + MetaService auf geteiltem Store.
     raft: Option<Arc<RaftPlane>>,
@@ -133,9 +137,16 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
     let identity = NodeIdentity::load_or_create(&config.node.identity_path)?;
     let rpc_listener = tokio::net::TcpListener::bind(config.node.listen).await?;
     let ui_listener = tokio::net::TcpListener::bind(config.node.ui_listen).await?;
+    // Dedizierter S3-Listener (Plan 3, Task 10): fehlendes s3_listen = keine
+    // S3-Flaeche. Fail-fast beim Binden wie die anderen Listener.
+    let s3_listener = match config.node.s3_listen {
+        Some(addr) => Some(tokio::net::TcpListener::bind(addr).await?),
+        None => None,
+    };
 
     let rpc_addr = rpc_listener.local_addr()?;
     let ui_addr = ui_listener.local_addr()?;
+    let s3_addr = s3_listener.as_ref().map(|l| l.local_addr()).transpose()?;
     // Advertise: Ports übernehmen, die tatsächlich gebunden wurden.
     let advertise = {
         let mut a = config.node.advertise_addr;
@@ -242,6 +253,22 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
     tasks.push(tokio::spawn(async move {
         axum::serve(ui_listener, ui_app).await.ok();
     }));
+    if let Some(listener) = s3_listener {
+        // S3-Oberflaeche (Plan 3, Task 10): das Backend braucht die
+        // [raft]-Ebene (Benutzer-/Bucket-Register + Objektregister). Ohne
+        // [raft] antwortet der Router 503 auf alle Routen (dokumentiert).
+        let backend: Option<Arc<dyn nodaric_s3::S3Backend>> = plane.as_ref().map(|p| {
+            let role = p.role.clone();
+            let meta = p.meta.clone();
+            let secret_hex = p.view.secret_hex.clone();
+            Arc::new(crate::http::S3NodeBackend::new(role, meta, secret_hex))
+                as Arc<dyn nodaric_s3::S3Backend>
+        });
+        let app = nodaric_s3::s3_router(backend);
+        tasks.push(tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        }));
+    }
     tasks.push(spawn_shuffle(client.clone(), state.clone()));
     tasks.push(spawn_ping(client.clone(), state.clone()));
     tasks.push(spawn_dead_check(client, state));
@@ -262,6 +289,7 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
         node_id: identity.node_id(),
         rpc_addr,
         ui_addr,
+        s3_addr,
         tasks,
         raft: plane,
     })

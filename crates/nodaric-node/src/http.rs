@@ -3,6 +3,7 @@
 //! Die Absender-Adresse kommt aus `ConnectInfo`, nie aus dem Body — sonst kann
 //! fremden Views jede beliebige Adresse untergeschoben werden.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
@@ -25,6 +26,7 @@ use nodaric_membership::failure::PeerState;
 use nodaric_membership::view::{PeerEntry, ShuffleRequest, ShuffleResponse};
 use nodaric_meta::{SplitDriver, SplitPlan};
 use nodaric_raftbase::{raft_router, GroupId, NodeId as RaftNodeId, RaftHttpState};
+use nodaric_s3::{buckets::BoxFuture, BucketEntry, S3Error, S3User};
 
 use crate::composition::{SharedView, ViewStore};
 
@@ -973,6 +975,248 @@ async fn bucket_list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
     (StatusCode::OK, Json(serde_json::json!({"buckets": list}))).into_response()
 }
 
+// ---------------------------------------------------------------------------
+// S3-Oberflaeche (Plan 3, Task 10): knotenseitiges Backend
+// ---------------------------------------------------------------------------
+
+/// Backend der S3-Handler: Config-Rolle (client_write fuer die Bucket-
+/// Kommandos — derselbe Pfad wie die G1-Admin-Route) + MetaService (Leere-
+/// Check von DeleteBucket, Ledger H-a). Die Schicht-Regel zwingt hierher:
+/// nodaric-s3 kennt Config/Meta nicht (Zyklus ueber `S3User`), der Knoten
+/// ist der Adapter (Muster wie das `RaftInstance`-Trait in raftbase).
+///
+/// Schreibt der Knoten auf einem FOLLOWER, geht der Write genau einmal per
+/// HTTP an die G1-Admin-Route des Leaders (Haus-Muster fuer client-facing
+/// Writes — die Meta-API leitet ebenfalls genau einmal weiter; die G1-Route
+/// selbst leitet nicht weiter, daher keine Hop-Schleife). Der S3-Client
+/// braucht den Leader nicht zu kennen: "S3-Gateway auf jedem Node".
+pub(crate) struct S3NodeBackend {
+    role: Arc<nodaric_config::ConfigRole>,
+    meta: Arc<nodaric_meta::MetaService>,
+    /// Kanonisches Secret-Hex (G1-Header) fuer den Weiterleitungs-Client.
+    secret_hex: String,
+}
+
+impl S3NodeBackend {
+    pub(crate) fn new(
+        role: Arc<nodaric_config::ConfigRole>,
+        meta: Arc<nodaric_meta::MetaService>,
+        secret_hex: String,
+    ) -> Self {
+        Self {
+            role,
+            meta,
+            secret_hex,
+        }
+    }
+}
+
+/// Leader-Adresse aus der committeten Membership (gleiche Quelle wie die
+/// Redirects der Node-Runtime); unbekannt/leer -> None.
+async fn leader_addr(
+    role: &Arc<nodaric_config::ConfigRole>,
+    id: nodaric_raftbase::NodeId,
+) -> Option<String> {
+    role.nodes()
+        .await
+        .get(&id)
+        .map(|n| n.addr.clone())
+        .filter(|a| !a.is_empty())
+}
+
+/// Einmaliger Weiterleitungs-Versuch eines Bucket-Writes an die G1-Admin-
+/// Route des Leaders. Die Antwort-Codes der Admin-Route (201/204, 409, 404,
+/// 400, 503) werden auf S3-Codes gemappt — dieselbe Ordnung wie
+/// `config_rejection_to_s3`. Ein Versuch, kein Retry-Loop: ein toter Leader
+/// ist ein wiederholbarer 503-Fall fuer den S3-Client.
+async fn forward_bucket_write(
+    secret_hex: &str,
+    addr: &str,
+    method: reqwest::Method,
+    path: String,
+    body: Option<serde_json::Value>,
+) -> Result<(), S3Error> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .map_err(|_| S3Error::InternalError)?;
+    let mut req = client
+        .request(method, format!("http://{addr}{path}"))
+        .header(nodaric_raftbase::http::RAFT_AUTH_HEADER, secret_hex);
+    if let Some(body) = body {
+        req = req.json(&body);
+    }
+    let res = req.send().await.map_err(|_| S3Error::ServiceUnavailable)?;
+    let status = res.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    match status.as_u16() {
+        409 => Err(S3Error::BucketAlreadyExists),
+        404 => Err(S3Error::NoSuchBucket),
+        400 => Err(S3Error::InvalidRequest),
+        503 => Err(S3Error::ServiceUnavailable),
+        _ => Err(S3Error::InternalError),
+    }
+}
+
+/// Sekunden seit der Epoch (wie beim G1-Bucket-Create).
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Config-Apply-Ablehnung -> S3-Code (Ledger H-c; Tabelle im
+/// task-10-report): Duplikat -> BucketAlreadyExists, fehlt -> NoSuchBucket,
+/// der Rest (invalid_factor/invalid) -> InvalidRequest.
+fn config_rejection_to_s3(resp: &nodaric_config::ConfigResponse) -> S3Error {
+    match resp.code.as_deref() {
+        Some(nodaric_config::code::ALREADY_EXISTS) => S3Error::BucketAlreadyExists,
+        Some(nodaric_config::code::NOT_FOUND) => S3Error::NoSuchBucket,
+        _ => S3Error::InvalidRequest,
+    }
+}
+
+/// Konsensfehler -> S3-Code: kein Leader / Redirect ist wiederholbar (503),
+/// der Rest ein Server-Problem (500) — gleiche Ordnung wie
+/// `config_err_response` an der G1-Flaeche.
+fn config_error_to_s3(e: &nodaric_config::ConfigError) -> S3Error {
+    match e {
+        nodaric_config::ConfigError::NoLeader | nodaric_config::ConfigError::ForwardToLeader(_) => {
+            S3Error::ServiceUnavailable
+        }
+        _ => S3Error::InternalError,
+    }
+}
+
+impl nodaric_s3::S3Backend for S3NodeBackend {
+    fn s3_users(&self) -> BoxFuture<'static, BTreeMap<String, S3User>> {
+        let role = self.role.clone();
+        Box::pin(async move { role.local_s3_users().await })
+    }
+
+    fn create_bucket(
+        &self,
+        name: String,
+        owner: String,
+    ) -> BoxFuture<'static, Result<(), S3Error>> {
+        let role = self.role.clone();
+        let secret_hex = self.secret_hex.clone();
+        Box::pin(async move {
+            // S3 sendet keinen Faktor: Default 3 (die Admin-Route setzt den
+            // echten Faktor). Owner = Access-Key des Benutzers (Ledger H-b).
+            let cmd = nodaric_config::ConfigCmd::AddBucketWithFactor {
+                name: name.clone(),
+                owner: owner.clone(),
+                created_at: now_epoch_secs(),
+                factor: nodaric_config::DEFAULT_BUCKET_FACTOR,
+            };
+            match role.execute(cmd).await {
+                Ok(resp) if resp.ok => Ok(()),
+                Ok(resp) => Err(config_rejection_to_s3(&resp)),
+                // Follower: genau ein Forward an die G1-Admin-Route des
+                // Leaders (owner/factor wie lokal gebaut — gleiche Semantik).
+                Err(nodaric_config::ConfigError::ForwardToLeader(Some(id))) => {
+                    match leader_addr(&role, id).await {
+                        Some(addr) => {
+                            forward_bucket_write(
+                                &secret_hex,
+                                &addr,
+                                reqwest::Method::POST,
+                                "/v1/config/buckets".to_string(),
+                                Some(serde_json::json!({
+                                    "name": name,
+                                    "owner": owner,
+                                    "factor": nodaric_config::DEFAULT_BUCKET_FACTOR,
+                                })),
+                            )
+                            .await
+                        }
+                        None => Err(S3Error::ServiceUnavailable),
+                    }
+                }
+                Err(e) => Err(config_error_to_s3(&e)),
+            }
+        })
+    }
+
+    fn delete_bucket(&self, name: String) -> BoxFuture<'static, Result<(), S3Error>> {
+        let role = self.role.clone();
+        let meta = self.meta.clone();
+        let secret_hex = self.secret_hex.clone();
+        Box::pin(async move {
+            // Ledger H-a: Leere-Check VOR RemoveBucket. Objektregister-Key-
+            // Praefix `bucket\0` (Kodierung wie object_key/MetaKey); der
+            // Shard kommt aus der committeten Map. Leere Karte (kein Shard
+            // anywhere) => koennt nirgends ein Objekt liegen => leer. Shard
+            // vorhanden aber nicht lokal repliziert: 503 — Leerheit laesst
+            // sich nicht belegen (fail-closed, nichts geloescht).
+            let prefix = nodaric_meta::object_key(&name, "");
+            if let Some(shard) = meta.shard_for(&prefix) {
+                let Some(handle) = meta.pinned_handle(shard.id).await else {
+                    return Err(S3Error::ServiceUnavailable);
+                };
+                // Begrenzte Liste (limit=1) genuegt fuer die Leerheits-
+                // Frage (Brief Task 10).
+                match handle.sm.list(&prefix, None, 1) {
+                    Ok(rows) if !rows.is_empty() => return Err(S3Error::BucketNotEmpty),
+                    Ok(_) => {}
+                    Err(_) => return Err(S3Error::InternalError),
+                }
+            }
+            match role
+                .execute(nodaric_config::ConfigCmd::RemoveBucket { name: name.clone() })
+                .await
+            {
+                Ok(resp) if resp.ok => Ok(()),
+                Ok(resp) => Err(config_rejection_to_s3(&resp)),
+                // Follower: Leer-Check lief bereits HIER (Objektregister ist
+                // repliziert); die Admin-Route ist bewusst lenzend (Remove-
+                // Bucket kennt keine Objekte) — genau ein Forward.
+                Err(nodaric_config::ConfigError::ForwardToLeader(Some(id))) => {
+                    match leader_addr(&role, id).await {
+                        Some(addr) => {
+                            forward_bucket_write(
+                                &secret_hex,
+                                &addr,
+                                reqwest::Method::DELETE,
+                                format!("/v1/config/buckets/{name}"),
+                                None,
+                            )
+                            .await
+                        }
+                        None => Err(S3Error::ServiceUnavailable),
+                    }
+                }
+                Err(e) => Err(config_error_to_s3(&e)),
+            }
+        })
+    }
+
+    fn bucket_exists(&self, name: String) -> BoxFuture<'static, bool> {
+        let role = self.role.clone();
+        Box::pin(async move { role.local_shard_map().await.contains_bucket(&name) })
+    }
+
+    fn list_buckets(&self) -> BoxFuture<'static, Vec<BucketEntry>> {
+        let role = self.role.clone();
+        Box::pin(async move {
+            role.local_shard_map()
+                .await
+                .buckets
+                .iter()
+                .map(|(name, b)| BucketEntry {
+                    name: name.clone(),
+                    created_at: b.created_at,
+                    owner: b.owner.clone(),
+                })
+                .collect()
+        })
+    }
+}
+
 async fn shuffle(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -1053,6 +1297,7 @@ mod tests {
                 name: "a".into(),
                 listen: "127.0.0.1:0".parse().unwrap(),
                 ui_listen: "127.0.0.1:0".parse().unwrap(),
+                s3_listen: None,
                 advertise_addr: "127.0.0.1:9001".parse().unwrap(),
                 data_dir: "/tmp/nodaric-test".into(),
                 ui_dir: "ui/dist".into(),
@@ -1095,6 +1340,60 @@ mod tests {
 
     fn app(state: Arc<AppState>) -> Router {
         router(state).layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 5555))))
+    }
+
+    /// Task 10: Config-Code -> S3-Code (Ledger H-c) und Konsensfehler ->
+    /// S3-Code: die Mapping-Tabelle des task-10-report, unit-gepinnt.
+    #[test]
+    fn s3_code_mapping() {
+        let rejection = |code: &str| nodaric_config::ConfigResponse {
+            ok: false,
+            reason: Some("x".into()),
+            code: Some(code.into()),
+        };
+        assert!(matches!(
+            config_rejection_to_s3(&rejection(nodaric_config::code::ALREADY_EXISTS)),
+            S3Error::BucketAlreadyExists
+        ));
+        assert!(matches!(
+            config_rejection_to_s3(&rejection(nodaric_config::code::NOT_FOUND)),
+            S3Error::NoSuchBucket
+        ));
+        // invalid_factor/invalid/unbekannt -> InvalidRequest (400).
+        for code in [
+            nodaric_config::code::INVALID_FACTOR,
+            nodaric_config::code::INVALID,
+            "irgendein_alter_code",
+        ] {
+            assert!(matches!(
+                config_rejection_to_s3(&rejection(code)),
+                S3Error::InvalidRequest
+            ));
+        }
+        // Kein Code-Feld (Altdaten): InvalidRequest.
+        let ohne = nodaric_config::ConfigResponse {
+            ok: false,
+            reason: None,
+            code: None,
+        };
+        assert!(matches!(
+            config_rejection_to_s3(&ohne),
+            S3Error::InvalidRequest
+        ));
+
+        // Konsensfehler: Leader-Wechsel ist wiederholbar (503), Rest 500.
+        assert!(matches!(
+            config_error_to_s3(&nodaric_config::ConfigError::NoLeader),
+            S3Error::ServiceUnavailable
+        ));
+        assert!(matches!(
+            config_error_to_s3(&nodaric_config::ConfigError::ForwardToLeader(None)),
+            S3Error::ServiceUnavailable
+        ));
+        assert!(matches!(
+            config_error_to_s3(&nodaric_config::ConfigError::Write("x".into())),
+            S3Error::InternalError
+        ));
     }
 
     #[tokio::test]
