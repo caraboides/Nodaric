@@ -1020,7 +1020,20 @@ async fn telemetry_visible_during_rebuild() {
                 history_done = true;
                 assert_eq!(h["state"], json!("done"), "End-State in der Historie");
                 assert_eq!(h["bytes_done"], json!(content.len() as u64));
-                assert!(h["duration_s"].as_u64().is_some(), "Dauer getragen");
+                // Ledger T16-M2: `is_some` allein ist bei einem u64-Feld
+                // leerlaufend. Gebucht wird in ganzen Sekunden
+                // (elapsed_ms / 1000) — dieser 16-MiB-Job fertig in unter
+                // einer Sekunde (gemessen: duration_s = 0), ein `> 0`-Check
+                // waere also ein Flake. Die exakte Rechnung pinnt der Unit-
+                // Test auf `build_report` (3_000_000 - 2_999_000 ms -> 1);
+                // hier pinnt der e2e die EINHEIT: die Dauer in Sekunden kann
+                // die Abschlusszeit in Sekunden nie uebersteigen.
+                let duration_s = h["duration_s"].as_u64().expect("duration_s numerisch");
+                let finished_s = h["finished_ms"].as_u64().expect("finished_ms numerisch") / 1000;
+                assert!(
+                    duration_s <= finished_s,
+                    "Dauer (s) <= Abschlusszeit (s): {duration_s} > {finished_s}"
+                );
                 assert!(h["finished_ms"].as_u64().unwrap_or(0) > 0);
                 assert!(
                     h["mb_per_s"].as_u64().unwrap_or(0) > 0,

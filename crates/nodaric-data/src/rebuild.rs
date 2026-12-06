@@ -187,20 +187,23 @@ use serde::{Deserialize, Serialize};
 const QUEUE_VERSION: u32 = 1;
 
 // ---------------------------------------------------------------------------
-// Task 15: Worker-Konstanten (Ledger-Ruling 2: Consts + Test-Seams; die
-// TOML-[data]-Sektion zieht sie in Task 18).
+// Task 15: Worker-Konstanten (Ledger-Ruling 2: Consts + Test-Seams). Task 18
+// hat sie in die TOML-[data]-Sektion gezogen: Reihenfolge Config > Konstante
+// > Test-Seam (die Node-Runtime uebersetzt `[data]`, fehlt ein Feld, gilt
+// hier die Konstante; Tests fuellen die Deps-Strukturen direkt).
 // ---------------------------------------------------------------------------
 
 /// Maximal gleichzeitige Rebuild-Jobs (Scheduling-Kappe). Prioritaetsregel
 /// Writes > Reads > Rebuild: der Scheduler issued nie mehr als diese Zahl —
 /// erzwingen ueber die Parallel-Grenze (in-flight = claimed + resumed ist
 /// durch [`plan_claims`] gedeckelt); die Vordergrund-Pipelines laufen ueber
-/// eigene Pfade und werden nie gebremst.
+/// eigene Pfade und werden nie gebremst. `[data]`-Feld: `rebuild_max_parallel`.
 pub const REBUILD_MAX_PARALLEL: usize = 2;
 
 /// Rebuild-Bandbreiten-Budget in MiB/s: der Kopie-Strom wird auf diese Rate
 /// gedeckelt (Pacing ueber den GET-Stream). `0` = kein Pacing (Test-Seam
-/// fuer schnelle Kopien).
+/// fuer schnelle Kopien — die `[data]`-Validierung lehnt 0 ab).
+/// `[data]`-Feld: `rebuild_max_mib_per_s`.
 pub const REBUILD_MAX_MIB_PER_S: u64 = 200;
 
 /// Maximale Versuche pro Job. Danach bleibt der Job `failed` + warn
@@ -362,6 +365,12 @@ pub struct RebuildQueue {
     path: PathBuf,
     jobs: Vec<RebuildJob>,
     next_id: u64,
+    /// Save-when-dirty (Ledger T14-M1): ein Save ist fehlgeschlagen oder es
+    /// gibt ungespeicherte Mutationen — der naechste Pass persistiert noch
+    /// einmal, auch wenn das Dedupe keine neuen Jobs liefert (sonst bliebe
+    /// eine fehlgeschlagene Save bis zum Neustart unbemerkt, obwohl der Warn
+    /// "naechster Takt retryt" verspricht). Laufzeit-Flag, nicht persistiert.
+    dirty: std::cell::Cell<bool>,
 }
 
 impl RebuildQueue {
@@ -375,6 +384,7 @@ impl RebuildQueue {
             path: path.clone(),
             jobs: Vec::new(),
             next_id: 1,
+            dirty: std::cell::Cell::new(false),
         };
         let Ok(bytes) = std::fs::read(&path) else {
             return empty();
@@ -409,6 +419,7 @@ impl RebuildQueue {
             path,
             jobs: file.jobs,
             next_id,
+            dirty: std::cell::Cell::new(false),
         }
     }
 
@@ -443,6 +454,7 @@ impl RebuildQueue {
         job.id = self.next_id;
         self.next_id += 1;
         self.jobs.push(job);
+        self.dirty.set(true);
     }
 
     /// Lebenszyklus-Uebergang (Naht fuer Task 15): State aendern + sofort
@@ -455,6 +467,7 @@ impl RebuildQueue {
             return Ok(false);
         };
         job.state = state;
+        self.dirty.set(true);
         self.save()?;
         Ok(true)
     }
@@ -464,12 +477,15 @@ impl RebuildQueue {
     /// (Batch-Persistenz: ein Save je Phase, nicht je Feld). Rueckgabe:
     /// `None` = unbekannte ID.
     pub fn job_mut(&mut self, id: u64) -> Option<&mut RebuildJob> {
+        self.dirty.set(true);
         self.jobs.iter_mut().find(|j| j.id == id)
     }
 
     /// Atomares Schreiben (tmp + fsync + rename + Verzeichnis-fsync —
     /// Haus-Muster `ChunkStore`/identity): die Queue-Datei ist nie halb
-    /// beschaedigt, auch nicht bei SIGKILL mitten im Save.
+    /// beschaedigt, auch nicht bei SIGKILL mitten im Save. Ein erfolgreicher
+    /// Save loescht das dirty-Flag (Save-when-dirty, Ledger T14-M1); bei
+    /// Fehler bleibt es gesetzt — der naechste Pass persistiert erneut.
     pub fn save(&self) -> io::Result<()> {
         let file = QueueFile {
             version: QUEUE_VERSION,
@@ -490,7 +506,15 @@ impl RebuildQueue {
         if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::File::open(parent)?.sync_all()?;
         }
+        self.dirty.set(false);
         Ok(())
+    }
+
+    /// True, wenn ungespeicherte Mutationen existieren oder der letzte Save
+    /// fehlschlug (Save-when-dirty, Ledger T14-M1): der Erkennungs-Pass
+    /// persistiert in diesem Fall erneut, auch ohne neue Jobs.
+    pub fn is_dirty(&self) -> bool {
+        self.dirty.get()
     }
 
     /// Ziele bestehender Jobs fuer einen Chunk — Belegung fuer die
@@ -623,7 +647,10 @@ pub async fn detect_and_enqueue(deps: &mut RebuildDeps<'_>) -> usize {
         });
         enqueued += 1;
     }
-    if enqueued > 0 {
+    // Save-when-dirty (Ledger T14-M1): auch ohne neue Jobs persistieren —
+    // ein fehlgeschlagener Save des letzten Passes wird hier retryt, auch
+    // wenn das Dedupe inzwischen enqueued = 0 meldet.
+    if enqueued > 0 || deps.queue.is_dirty() {
         if let Err(e) = deps.queue.save() {
             tracing::warn!(
                 "rebuild-queue: Save fehlgeschlagen: {e} — Jobs bleiben in-memory (naechster Takt retryt)"
@@ -2143,6 +2170,34 @@ mod tests {
         std::fs::write(&path, b"{kept kaputt").unwrap();
         let q3 = RebuildQueue::load(&path);
         assert!(q3.jobs().is_empty(), "beschaedigte Datei = leere Queue");
+    }
+
+    /// Ledger T14-M1 (Save-when-dirty): ein fehlgeschlagener Save laesst das
+    /// dirty-Flag stehen — der naechste Pass persistiert erneut, auch ohne
+    /// neue Jobs (Dedupe). Erst ein erfolgreicher Save loescht das Flag.
+    #[test]
+    fn dirty_flag_merkt_fehlgeschlagene_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rebuild-queue.json");
+        // Save-Blocker: der tmp-Pfad ist ein Verzeichnis -> open scheitert.
+        let blocker = path.with_extension("json.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+
+        let mut q = RebuildQueue::load(&path);
+        assert!(!q.is_dirty(), "frisch geladene Queue ist sauber");
+        q.push(job(1, JobState::Queued));
+        assert!(q.is_dirty(), "push macht die Queue dirty");
+        assert!(q.save().is_err(), "Save hinter dem Blocker scheitert");
+        assert!(q.is_dirty(), "fehlgeschlagener Save bleibt dirty");
+
+        // Blocker weg: der naechste Versuch (wie im Erkennungs-Pass bei
+        // dirty) gelingt und loescht das Flag.
+        std::fs::remove_dir(&blocker).unwrap();
+        q.save().unwrap();
+        assert!(!q.is_dirty(), "erfolgreicher Save laedt ab");
+        // Mutationen markieren ebenfalls dirty (bis zum naechsten Save).
+        let _ = q.job_mut(1);
+        assert!(q.is_dirty(), "job_mut markiert dirty");
     }
 
     // --- Task 15: Worker-Politik (pure) -------------------------------------

@@ -2636,6 +2636,7 @@ mod tests {
                 data: 5000,
             },
             raft: None,
+            data: Default::default(),
         };
         let self_entry = entry_of(&identity, config.weights);
         let view = SharedView::new(8, self_entry.clone());

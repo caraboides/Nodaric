@@ -1,8 +1,9 @@
 # Runbook: Nodaric-Dev-Cluster
 
 Betriebsanleitung für den lokalen 3-Node-Cluster aus `scripts/dev-cluster.sh`
-(Metadaten-Ebene, Plan 2). Verfahren vor Prosa; alle Wege sind mit den
-Crash-Matrix-Tests (`crates/nodaric-node/tests/meta_crash.rs`) grün gemessen.
+(Metadaten-Ebene aus Plan 2, Objekt-/S3-/Rebuild-Schicht aus Plan 3).
+Verfahren vor Prosa; alle Wege sind mit den Crash-Matrix-Tests
+(`crates/nodaric-node/tests/meta_crash.rs`) grün gemessen.
 
 ## Schnellstart
 
@@ -11,7 +12,9 @@ Crash-Matrix-Tests (`crates/nodaric-node/tests/meta_crash.rs`) grün gemessen.
 ./scripts/dev-cluster.sh --reset  # State loeschen und neu starten
 ```
 
-Das Skript uebernimmt den Ablauf selbst:
+Das Skript uebernimmt den Ablauf selbst. Hinweis zu den Befehlen in diesem
+Runbook: `nodaric ...` steht fuer das Build-Artefakt
+`target/debug/nodaric-node ...` (gebaut mit `cargo build -p nodaric-node`).
 
 1. **Cluster-Key:** `nodaric cluster keygen --out .dev-cluster/cluster.key`
    (idempotent — ein vorhandener Seed wird nicht ueberschrieben).
@@ -29,9 +32,9 @@ Das Skript uebernimmt den Ablauf selbst:
    `http://127.0.0.1:8091..8093`. Readiness: Config-Leader gewaehlt und
    Init-Shard committet (`writable == true`, `shards >= 1` auf node-1,
    Frist 90 s; bei Timeout dumpen die letzten Log-Zeilen aller Nodes).
-5. **Ausgabe:** Meta-API-Zeile `http://127.0.0.1:9101/v1/meta/list?prefix=`
-   und der Hinweis, dass die S3-API erst in Plan 3 kommt (Ports 9001..9003
-   vorbehalten).
+5. **Ausgabe:** Meta-API-Zeile `http://127.0.0.1:9101/v1/meta/list?prefix=`,
+   S3-API-Zeile `http://127.0.0.1:9001/` (SigV4; Ports 9001..9003) und
+   Web-UI-Zeile.
 
 ### Die `[raft]`-Sektion in `node.toml`
 
@@ -46,6 +49,36 @@ meta_split_writes_per_s = 500           # Auto-Split-Schreibrate (Default)
 Die beiden `meta_split_*`-Felder (Task 16) liest nur der Knoten, der gerade
 Config-Leader ist — sie müssen auf allen drei Nodes IDENTISCH stehen, sonst
 wechselt die Planner-Konfiguration mit der Fuehrung.
+
+### Die `[data]`-Sektion in `node.toml` (Plan 3, Task 18)
+
+Feinjustierung der Datenbene. Alle Felder sind optional — fehlt die Sektion
+oder ein Feld, gilt die Runtime-Konstante. Reihenfolge: **Config-Wert >
+Konstante > Test-Seam** (Tests fuellen die Deps-Strukturen direkt und umgehen
+beides). Werte auf allen drei Nodes IDENTISCH setzen: Chunk-GC und Rebuild-
+Koordinator lesen ihre lokale Konfiguration.
+
+```toml
+[data]
+orphan_grace_s = 3600        # Karenz fuer verwaiste Chunks (Sekunden)
+upload_sweep_age_s = 86400   # Frist bis zur Session-Expiry (Sekunden)
+rebuild_max_mib_per_s = 200  # Bandbreiten-Deckel des Rebuilds (MiB/s je Job)
+rebuild_max_parallel = 2     # parallele Rebuild-Jobs
+rebuild_interval_s = 10      # Rebuild-Erkennungs-/Worker-Takt (Sekunden)
+```
+
+| Feld | Default | Wirkung |
+| --- | --- | --- |
+| `orphan_grace_s` | 3600 | Chunks juenger als die Karenz werden nie eingesammelt (Schutz vor In-Flight-Writes). Der Chunk-GC laeuft alle 10 s auf dem Config-Leader. |
+| `upload_sweep_age_s` | 86400 | Verlassene Multipart-Sessions laufen nach dieser Frist in die Expiry; ihre Part-Chunks sammelt der Chunk-GC ein. |
+| `rebuild_max_mib_per_s` | 200 | Pacing-Deckel des Rebuild-Lesestroms (je Job). Die Vordergrund-Pipelines (put/get) werden nie gebremst — Prioritaet Writes > Reads > Rebuild. |
+| `rebuild_max_parallel` | 2 | Der Scheduler issued nie mehr Jobs als diese Zahl. |
+| `rebuild_interval_s` | 10 | Takt von Erkennung + Worker-Pass auf dem Config-Leader (Default = Planner-Takt). |
+
+Alle Schwellen muessen strikt > 0 sein — ein `0`-Wert lehnt der Node beim
+Start ab (Parse-Fehler, wie bei den `[raft]`-Split-Schwellen). NICHT
+konfigurierbar (Konstanten in `nodaric-data::rebuild`): Retry-Backoff
+(10 s × 2^Versuch, gesaettigt) und maximale Versuche (3).
 
 ### Meta-API direkt bedienen (AC6)
 
@@ -215,6 +248,46 @@ Snapshot-Install-Mid-Crash auf der rechten Gruppe ist ueber die Ship-Variante
 abgedeckt, ein Kill zwischen `split-start` und letztem Verify-Schritt ist
 statistisch, nicht deterministisch getroffen.
 
+## S3-Benutzer verwalten (`s3-user`)
+
+Die S3-Authentifizierung ist SigV4 mit lokalen Benutzern (kein IAM —
+dokumentiertes Non-Goal). Benutzer liegen in der Config-SM (repliziert).
+Alle drei Subcommands laufen gegen die G1-Config-Route, die Follower mit 503
+ablehnt («not config leader») — alle drei RPC-Adressen probieren, bis eine
+davon funktioniert (exakt so macht es `scripts/tests/s3_clients.sh`):
+
+```bash
+SECRET="$(cat .dev-cluster/raft.secret)"
+
+# Anlegen (ohne --access-key erzeugt der Server den Access Key):
+for addr in 9101 9102 9103; do
+  nodaric s3-user create --addr "127.0.0.1:$addr" --secret "$SECRET" && break
+done
+# Ausgabe: access_key: ... / secret: ... — das Secret erscheint NUR hier.
+
+# Listen (Secrets maskiert):
+for addr in 9101 9102 9103; do
+  nodaric s3-user list --addr "127.0.0.1:$addr" --secret "$SECRET" && break
+done
+
+# Loeschen:
+for addr in 9101 9102 9103; do
+  nodaric s3-user delete --addr "127.0.0.1:$addr" --secret "$SECRET" \
+    --access-key <ak> && break
+done
+```
+
+Secret-Handling:
+
+- Das Secret wird bei der Erzeugung **einmalig** gedruckt und laesst sich
+  spaeter nicht mehr beschaffen (`list` zeigt nur die Maske). Verlorenes
+  Secret: Benutzer loeschen und neu anlegen.
+- Benutzer und Secrets liegen im Klartext in der Config-SM — dieselbe
+  Vertrauensdomaene wie das raft-secret (LAN-Trust, kein TLS:
+  Betreiber-Entscheid).
+- Secrets nie ins Repo oder in Status-Outputs schreiben; im Dev-Cluster
+  leben sie nur in der Shell-Ausgabe des Erzeugungs-Schritts.
+
 ## S3-Clients: aws-cli / rclone / s3fs (Plan 3, Task 13)
 
 Die Akzeptanz-Suite `scripts/tests/s3_clients.sh` bootet einen frischen
@@ -318,6 +391,140 @@ Close pruefen). Ohne `-o listobjectsv2` listet s3fs mit V1 — beide funktionier
   Prozent-Dekodierung); Versioning ist kein Plan-3-Thema.
 - **Multi-Range**: wird als ganzer Inhalt (200) serviert (dokumentierter
   Shortcut seit Task 11; keine der Zielsendern braucht Multi-Range).
+
+## Node-Tod: das Fenster bis zum Rebuild
+
+Ablauf (Konstanten in `crates/nodaric-node/src/runtime.rs`, Failure-Modell in
+`nodaric-membership::failure`):
+
+1. **Ping** laeuft alle 1 s gegen alle Peers (`GET /v1/status`).
+2. Erster Fehlschlag -> **Suspect**; bleiben die Fehlschlaege 3 s an, wird der
+   Peer **Dead** (Failure-Timeout 3 s). Tote Nodes wandern in den
+   Dead-Node-Cache und werden alle 10 s erneut geprueft — ein wieder
+   erreichbarer Knoten lebt automatisch wieder auf.
+3. **Rebuild-Erkennung** laeuft alle 10 s auf dem Config-Leader und zaehlt
+   nur **Dead**-Peers (Suspect ist ein einzelner Ping-Fehlschlag — zu
+   aggressiv fuer einen Rebuild).
+4. Einreihung und Worker-Pass laufen im selben Takt.
+
+Resultat: vom Node-Tod bis zum Job-Start typischerweise **~5–20 s** (Dead-
+Erkennung ~3–4 s + Erkennungs-Takt bis 10 s). Die UI pollt mit ~2 s und zeigt
+den Job direkt danach.
+
+**Grenze: 3 Knoten + Default-Faktor 3 (r=3).** Ein Chunk hat drei Owner;
+faellt einer aus, sind die uebrigen zwei die Quellen — es gibt keinen
+vierten, disjunkten Ziel-Knoten. Die Erkennung loggt dann
+`Eintraege ohne disjunktes Ziel` (no_target) und reiht NICHTS ein: die
+Replikation ist erst mit weiteren Knoten wiederherstellbar. Im 3-Knoten-
+Cluster erscheint der Rebuild-Job ueber den **Replace-Weg** (Abschnitt
+«Replace-Crash-Fenster»): der Ersatz-Knoten ist Kandidat, aber kein Owner —
+er wird zum Ziel, und der Worker fuellt ihn.
+
+Was Admins NICHT tun:
+
+- **Chunk-Dateien (`<data_dir>/chunks/`) nie manuell loeschen:** der Chunk-GC
+  besitzt die Loeschung. Chunks sind content-addressed; nur sein
+  Referenz-Scan weiss, welche Chunks noch referenziert sind (Manifeste ueber
+  alle Gruppen, samt In-Flight-Writes hinter der Grace). Manuelles Loeschen
+  zerstoert lebende Daten.
+- `rebuild-queue.json` bei laufendem Koordinator nicht per Hand editieren:
+  der Koordinator ist der einzige Writer und ueberschreibt beim naechsten
+  Save.
+- Stale-Chunks eines rueckkehrenden Knotens nicht manuell aufraumen:
+  redundanten Kopien sind harmlos (Reads nutzen die Manifest-Owner); eine
+  Ownership-bewusste GC ist ein spaeterer Task.
+
+## Admin-UI: Bedeutung des Rebuild-Rings
+
+UI oeffnen: `http://127.0.0.1:8091` (node-1). Das Panel gibt es auf dem UI-
+Port aller drei Nodes — auf Followern steht statt der Jobs ein Pointer auf
+den Config-Leader. Tab **Rebuild**.
+
+- **Ring:** die Cluster-Knoten auf einem Kreis (sortiert nach Node-ID, im
+  Uhrzeigersinn ab oben; Label = erste 8 Hex-Zeichen der Node-ID).
+  Animierte Kanten = aktive Flüsse Quelle -> Ziel. Kanten gibt es nur fuer
+  Jobs in `queued`/`running`; Endpunkte ausserhalb der Mitgliedschaft (z. B.
+  ein bereits ersetzter Knoten) bekommen keine Kante — die Tabelle zeigt die
+  Zeile trotzdem.
+- **Job-States:** `queued` (wartend, grau), `running` (laeuft, gruen
+  pulsierend), `done` (abgeschlossen, blau, blendet aus), `failed`
+  (fehlgeschlagen, rot).
+- **Fluss-Tabelle** unter dem Ring: von -> nach | Objekt | MB/s |
+  Fortschritt | ETA | Status. Polling ~2 s, sequenziell (die naechste Abfrage
+  startet erst nach der vorherigen).
+- **Historie:** die letzten 20 `done`/`failed`-Jobs (neueste zuerst) mit
+  Dauer. Dieselbe Job-ID kann nach einem `failed`-Historieeintrag wieder in
+  der Aktiv-Liste auftauchen (Retry) — die Historie wird nicht geloescht.
+- **Bandbreiten-Deckel:** `rebuild_max_mib_per_s` paced den Kopiestrom je
+  Job; die MB/s-Spalte ist die gemessene Kopier-Rate.
+- **ETA:** `eta_s` = Rest-Bytes / aktuelle Rate. Caveat: wechselt der Worker
+  auf einen anderen Source zurueck (Fallback), kann die Rate kurz einbrechen
+  (bytes_done konvergiert — Ledger T15-M4), und die ETA springt mit. Die ETA
+  ist Schaetzung, nicht Zusage.
+- **Retry-Verhalten:** ein failed-Job wird vom Worker retryt (Backoff 10 s ×
+  2^Versuch, gesaettigt; max. 3 Versuche). Die Erkennung reiht ihn waehrend
+  seines Daseins in der Queue NICHT erneut ein (Dedupe ueber alle States) —
+  Retries sind Worker-Politik. Nach Erschoepfung bleibt der Job `failed` +
+  warn im Leader-Log; der Fehler (`last_error`) steht dort, die UI zeigt nur
+  State und Versuche.
+- **Operator-Aktion bei erschoepftem Job:** Ursache beheben (Ziel-Knoten
+  erreichbar, Platz im data_dir), dann Queue-Reset: den koordinierenden Knoten
+  stoppen, `data_dir/rebuild-queue.json` loeschen, neu starten. Die Erkennung
+  leitet alle offenen Migrationen neu ab (die Queue ist re-ableitbar; Dedupe
+  blockiert nur vorhandene Eintraege). Nebeneffekt: die Telemetrie-Historie
+  startet leer.
+
+## Manueller UI-Smoke (Rebuild-Ring gegen den echten Cluster)
+
+Voraussetzung: `ui/dist` existiert (sonst einmalig `cd ui && npm install &&
+npm run build`).
+
+```bash
+./scripts/dev-cluster.sh                        # Terminal 1, bis «Cluster laeuft»
+```
+
+Terminal 2 — Benutzer + Testobjekt (damit ueberhaupt Chunks im Cluster sind):
+
+```bash
+SECRET="$(cat .dev-cluster/raft.secret)"
+for addr in 9101 9102 9103; do
+  nodaric s3-user create --addr "127.0.0.1:$addr" --secret "$SECRET" \
+    --access-key smoke && break
+done
+# secret aus der Ausgabe uebernehmen:
+export AWS_ACCESS_KEY_ID=smoke AWS_SECRET_ACCESS_KEY=<secret>
+export AWS_DEFAULT_REGION=us-east-1 AWS_EC2_METADATA_DISABLED=true
+printf '[default]\nregion = us-east-1\nsignature_version = s3v4\n' > aws.config
+export AWS_CONFIG_FILE=aws.config
+aws --endpoint-url http://127.0.0.1:9001 s3 mb s3://smoke
+dd if=/dev/urandom of=/tmp/smoke.bin bs=1M count=20
+aws --endpoint-url http://127.0.0.1:9001 s3 cp /tmp/smoke.bin s3://smoke/x.bin
+```
+
+1. **Endpoint am echten Node:**
+   `curl -s http://127.0.0.1:8091/api/v1/rebuild | jq '{coordinator, jobs, history}'`
+   — `coordinator` = RPC-Adresse des Config-Leaders (hier: 9102); auf
+   Followern sind `jobs`/`history` leer (Pointer-Form).
+2. **Panel:** den UI-Port des Koordinaten öffnen (Koordinaten-Port 910X ->
+   UI-Port 809X, z. B. `http://127.0.0.1:8092`) -> Tab Rebuild ->
+   Leer-Zustand «Kein Rebuild aktiv»; auf den beiden anderen UI-Ports
+   (8091/8093) steht statt dem Ring die Info-Zeile «Koordinator: <rpc-addr>».
+3. **Kill-Szenario (3 Knoten, r=3):** einen Knoten killen, der NICHT der
+   Koordinat ist (Beispiel bei Koordinat 9102 — node-2):
+   `pkill -f "nodaric-node node --config .dev-cluster/node-3/node.toml"` ->
+   innerhalb ~20 s steht im Log des Koordinaten
+   (`.dev-cluster/logs/node-2.log`) pro Erkennungs-Takt (10 s)
+   `rebuild: N Eintraege ohne disjunktes Ziel` — kein Job (Grenze oben, kein
+   Fehler; N = Anzahl Fragmente + Manifest des Testobjekts). Das Cluster
+   bleibt schreibbar (Quorum 2/3).
+4. **Live-Job:** bewiesen durch den e2e-Test mit r=2-Testnaht:
+   `cargo test -p nodaric-node --test rebuild_e2e telemetry_visible_during_rebuild`
+   (Kill -> queued -> running mit pct/MB/s -> done in der Historie). Am
+   Dev-Cluster erscheint ein echter Job ueber den Replace-Weg (Ersatz-Knoten
+   = Ziel).
+5. **Raeumen:** Terminal 1 mit Strg-C beenden; node-3 zurueckbringen:
+   `target/debug/nodaric-node node --config .dev-cluster/node-3/node.toml &`
+   (Rejoin ueber Gossip + statische members-Liste).
 
 ## Bekannte Flake-Klassen und Watch-Items
 

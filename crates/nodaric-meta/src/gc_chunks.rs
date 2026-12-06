@@ -91,7 +91,8 @@ use crate::uploads::{parse_session, SessionPhase, SessionRow};
 /// Standard-Grace: ein unreferenzierter Chunk faellt erst nach einer
 /// Stunde — deutlich ueber jedem In-Flight-Put (Fragment-Stream +
 /// Register-Commit + all-applied-Ack, Sekunden), weit unter menschlicher
-/// Reaktionszeit. Test-Seam: [`SweepDeps::grace`].
+/// Reaktionszeit. Test-Seam: [`SweepDeps::grace`]. Reihenfolge (Task 18):
+/// `[data].orphan_grace_s` (Config) > diese Konstante > Test-Seam.
 pub const ORPHAN_GRACE: Duration = Duration::from_secs(3600);
 
 /// Standard-Alter einer Upload-Session bis zur Einsammlung (Task 12):
@@ -99,7 +100,8 @@ pub const ORPHAN_GRACE: Duration = Duration::from_secs(3600);
 /// damit eine laufende Session nie eingesammelt wird. Reife open/aborted-
 /// Sessions verlieren Zeile + unreferenzerte Part-Chunks; completed-
 /// Residuen nur ihre Zeile. Test-Seam: [`SweepDeps::upload_sweep_age`]
-/// (e2e-Seam `Duration::ZERO`: jede Session ist reif).
+/// (e2e-Seam `Duration::ZERO`: jede Session ist reif). Reihenfolge
+/// (Task 18): `[data].upload_sweep_age_s` > diese Konstante > Test-Seam.
 pub const UPLOAD_SWEEP_AGE: Duration = Duration::from_secs(86400);
 
 /// Seitengroesse des Register-Scans — dieselbe Kappe wie die G1-List-Route

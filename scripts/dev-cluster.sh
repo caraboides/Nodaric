@@ -86,6 +86,16 @@ join_token = "${TOKENS[$((i - 1))]}"
 metadata = 5000
 data = 5000
 
+# [data]-Feinjustierung (Plan 3, Task 18) — alle Felder optional, ohne Eintrag
+# gelten die Runtime-Defaults. Werte auf allen Nodes IDENTISCH halten (der
+# Rebuild-Koordinator liest seine lokale Konfiguration):
+# [data]
+# orphan_grace_s = 3600          # Karenz fuer verwaiste Chunks (s)
+# upload_sweep_age_s = 86400     # Frist fuer verlassene Upload-Sessions (s)
+# rebuild_max_mib_per_s = 200    # Bandbreiten-Deckel des Rebuilds (MiB/s)
+# rebuild_max_parallel = 2       # parallele Rebuild-Jobs
+# rebuild_interval_s = 10        # Rebuild-Erkennungs-Takt (s)
+
 [raft]
 secret = "$RAFT_SECRET"
 members = ["${IDS[0]}:127.0.0.1:9101", "${IDS[1]}:127.0.0.1:9102", "${IDS[2]}:127.0.0.1:9103"]
@@ -146,7 +156,7 @@ echo
 echo "Web-UI:     http://127.0.0.1:8091  (node-1)"
 echo "Node-RPC:   127.0.0.1:9101..9103"
 echo "Meta-API: http://127.0.0.1:9101/v1/meta/list?prefix="
-echo "S3-API:     http://127.0.0.1:9001/v1/s3/  (SigV4; Benutzer: nodaric s3-user create)"
+echo "S3-API:     http://127.0.0.1:9001/  (SigV4, Root-Mount oder /v1/s3/; Benutzer: nodaric s3-user create)"
 echo
 echo "Cluster läuft. Strg-C zum Beenden (State bleibt erhalten)."
 while kill -0 "${PIDS[0]}" 2>/dev/null; do

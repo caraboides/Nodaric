@@ -17,7 +17,7 @@ use nodaric_config::{
     config_group, raft_config, ConfigRaft, ConfigRole, PeerWire, SnapshotData as CfgSnapshot,
     StateMachineStore, TypeConfig as CfgType, HTTP_GROUP,
 };
-use nodaric_core::config::{NodeConfig, RaftSection};
+use nodaric_core::config::{DataSection, NodeConfig, RaftSection};
 use nodaric_core::identity::NodeIdentity;
 use nodaric_data::rebuild::{
     detect_and_enqueue, run_rebuild_pass, RebuildDeps, RebuildQueue, RebuildWorkerDeps,
@@ -65,6 +65,7 @@ pub const CHUNK_GC_INTERVAL: Duration = PLANNER_INTERVAL;
 /// Queue). Laeuft NUR auf dem Config-Leader (Leader-Guard im Takt, wie der
 /// Planner/Chunk-GC): ein Scan pro Takt, nicht einer pro Knoten.
 /// Test-Seam: die Konstante (Muster PLANNER_INTERVAL/CHUNK_GC_INTERVAL).
+/// `[data]`-Feld (Task 18): `rebuild_interval_s`.
 pub const REBUILD_INTERVAL: Duration = PLANNER_INTERVAL;
 /// Einzel-Request-Frist des Stats-Polls (Task 12): deutlich unter dem 10-s-
 /// Takt — ein toter Shard-Leader blockiert hoechstens seine Replika-Sweep-
@@ -312,12 +313,13 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
         tasks.push(spawn_shard_watcher(p.clone()));
         tasks.push(spawn_planner(p.clone()));
         tasks.push(spawn_group_gc(p.clone()));
-        tasks.push(spawn_chunk_gc(p.clone()));
+        tasks.push(spawn_chunk_gc(p.clone(), config.data.clone()));
         tasks.push(spawn_rebuild(
             p.clone(),
             rebuild_view,
             rebuild_cluster_id,
             rebuild_queue.expect("[raft]-Plane -> Queue vorhanden"),
+            config.data.clone(),
         ));
     }
 
@@ -1040,6 +1042,14 @@ fn spawn_group_gc(plane: Arc<RaftPlane>) -> JoinHandle<()> {
     })
 }
 
+/// Task-18-Reihenfolge (Config > Konstante > Test-Seam): ein `[data]`-Feld
+/// oder sein Runtime-Wert. Die Konstante ist zugleich der Test-Seam-Wert —
+/// Tests fuellen die Deps-Strukturen (SweepDeps/RebuildWorkerDeps) direkt und
+/// umgehen Config wie Konstante.
+fn data_secs(field: Option<u64>, fallback: Duration) -> Duration {
+    field.map(Duration::from_secs).unwrap_or(fallback)
+}
+
 /// Chunk-GC (Task 7): der Waisen-Sweep der Datenbene — NUR auf dem Config-
 /// Leader (Leader-Guard wie der Planner/Auto-Split: ein Referenz-Scan pro
 /// Takt). Der Sweep liest die Register ueber alle Shard-Gruppen, laedt die
@@ -1048,8 +1058,11 @@ fn spawn_group_gc(plane: Arc<RaftPlane>) -> JoinHandle<()> {
 /// Fehler (Fuehrungswechsel, unerreichbare Knoten) werden im Sweep selbst
 /// fail-closed abgefangen (Null-Loeschungen + Warnung); der naechste Takt
 /// versucht erneut. Shutdown: wie beim Watcher — `NodeHandle::shutdown`
-/// bricht den Task ab.
-fn spawn_chunk_gc(plane: Arc<RaftPlane>) -> JoinHandle<()> {
+/// bricht den Task ab. Karenz/Sweep-Alter kommen aus `[data]` (Task 18);
+/// fehlt ein Feld, gilt die Runtime-Konstante (zugleich Test-Seam-Wert).
+fn spawn_chunk_gc(plane: Arc<RaftPlane>, data: DataSection) -> JoinHandle<()> {
+    let grace = data_secs(data.orphan_grace_s, ORPHAN_GRACE);
+    let upload_sweep_age = data_secs(data.upload_sweep_age_s, UPLOAD_SWEEP_AGE);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(CHUNK_GC_INTERVAL);
         loop {
@@ -1060,8 +1073,8 @@ fn spawn_chunk_gc(plane: Arc<RaftPlane>) -> JoinHandle<()> {
             let rep = orphan_sweep(&SweepDeps {
                 role: &plane.role,
                 meta: &plane.meta,
-                grace: ORPHAN_GRACE,
-                upload_sweep_age: UPLOAD_SWEEP_AGE,
+                grace,
+                upload_sweep_age,
             })
             .await;
             if rep.deleted > 0 || rep.bytes_freed > 0 || rep.sessions_expired > 0 {
@@ -1094,15 +1107,21 @@ fn spawn_chunk_gc(plane: Arc<RaftPlane>) -> JoinHandle<()> {
 /// haelt doppelte Einreihungen fern). Fehler (Fuehrungswechsel, unerreichbare
 /// Knoten) faengt Erkennung und Worker selbst ab (warn, naechster Takt
 /// retryt); Shutdown: wie beim Watcher — `NodeHandle::shutdown` bricht den
-/// Task ab.
+/// Task ab. Takt/Parallelitaet/Bandbreiten-Deckel kommen aus `[data]`
+/// (Task 18); fehlt ein Feld, gilt die Runtime-Konstante (zugleich
+/// Test-Seam-Wert der Worker-Deps).
 fn spawn_rebuild(
     plane: Arc<RaftPlane>,
     view: Arc<SharedView>,
     cluster_id: String,
     queue: Arc<tokio::sync::Mutex<RebuildQueue>>,
+    data: DataSection,
 ) -> JoinHandle<()> {
+    let interval = data_secs(data.rebuild_interval_s, REBUILD_INTERVAL);
+    let max_parallel = data.rebuild_max_parallel.unwrap_or(REBUILD_MAX_PARALLEL);
+    let cap_mib_per_s = data.rebuild_max_mib_per_s.unwrap_or(REBUILD_MAX_MIB_PER_S);
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(REBUILD_INTERVAL);
+        let mut tick = tokio::time::interval(interval);
         // Nach einem langen Takt nicht sofort nachholen (Muster Planner).
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Geteilte Queue (in `start()` geladen, Task 16): Erkennung und
@@ -1141,8 +1160,8 @@ fn spawn_rebuild(
                 cluster_id: &cluster_id,
                 dead: &dead,
                 queue: queue.clone(),
-                max_parallel: REBUILD_MAX_PARALLEL,
-                cap_mib_per_s: REBUILD_MAX_MIB_PER_S,
+                max_parallel,
+                cap_mib_per_s,
                 max_attempts: REBUILD_MAX_ATTEMPTS,
                 retry_backoff: REBUILD_RETRY_BACKOFF,
             })
@@ -1164,7 +1183,11 @@ fn spawn_rebuild(
 
 #[cfg(test)]
 mod tests {
-    use super::writes_per_sec;
+    use super::{
+        data_secs, writes_per_sec, DataSection, REBUILD_INTERVAL, REBUILD_MAX_MIB_PER_S,
+        REBUILD_MAX_PARALLEL,
+    };
+    use nodaric_meta::gc_chunks::{ORPHAN_GRACE, UPLOAD_SWEEP_AGE};
     use std::time::Duration;
 
     /// Task 12: Rate aus Delta/verstrichener Zeit — Inklusive Gegenprobe auf
@@ -1183,5 +1206,40 @@ mod tests {
             writes_per_sec(0, u64::MAX, Duration::from_micros(1)),
             u64::MAX
         );
+    }
+
+    /// Task 18: Reihenfolge-Beweis Config > Konstante > Test-Seam. Leere
+    /// `[data]`-Felder fallen auf die Runtime-Konstanten zurueck (die zugleich
+    /// die Test-Seam-Werte der Deps-Strukturen sind); gesetzte Felder
+    /// gewinnen. Die Konstanten muessen damit die dokumentierten Defaults
+    /// bleiben (Runbook/Spec) — hier mitgepinnt, damit kein stiller Drift.
+    #[test]
+    fn data_felder_fallen_auf_konstanten_zurueck() {
+        let leer = DataSection::default();
+        assert_eq!(data_secs(leer.orphan_grace_s, ORPHAN_GRACE), ORPHAN_GRACE);
+        assert_eq!(
+            data_secs(leer.upload_sweep_age_s, UPLOAD_SWEEP_AGE),
+            UPLOAD_SWEEP_AGE
+        );
+        assert_eq!(
+            data_secs(leer.rebuild_interval_s, REBUILD_INTERVAL),
+            REBUILD_INTERVAL
+        );
+        assert_eq!(
+            leer.rebuild_max_parallel.unwrap_or(REBUILD_MAX_PARALLEL),
+            REBUILD_MAX_PARALLEL
+        );
+        assert_eq!(
+            leer.rebuild_max_mib_per_s.unwrap_or(REBUILD_MAX_MIB_PER_S),
+            REBUILD_MAX_MIB_PER_S
+        );
+        // Gesetzter Wert gewinnt gegen die Konstante.
+        assert_eq!(data_secs(Some(60), ORPHAN_GRACE), Duration::from_secs(60));
+        // Konstanten == dokumentierte Defaults (3600/86400/200/2/10 s).
+        assert_eq!(ORPHAN_GRACE, Duration::from_secs(3600));
+        assert_eq!(UPLOAD_SWEEP_AGE, Duration::from_secs(86400));
+        assert_eq!(REBUILD_MAX_MIB_PER_S, 200);
+        assert_eq!(REBUILD_MAX_PARALLEL, 2);
+        assert_eq!(REBUILD_INTERVAL, Duration::from_secs(10));
     }
 }
