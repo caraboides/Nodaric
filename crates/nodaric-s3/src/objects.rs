@@ -130,6 +130,7 @@ pub(crate) async fn object_put(
     Extension(_auth): Extension<AuthUser>,
     axum::extract::Path((bucket, key)): axum::extract::Path<(String, String)>,
     headers: HeaderMap,
+    axum::extract::RawQuery(q): axum::extract::RawQuery,
     body: Body,
 ) -> Response {
     let Some(backend) = state.backend() else {
@@ -137,6 +138,28 @@ pub(crate) async fn object_put(
     };
     if !valid_bucket_name(&bucket) || !valid_object_key(&key) {
         return S3Error::InvalidRequest.to_response();
+    }
+    // ?uploadId= -> UploadPart (Task 12; partNumber Pflicht). Ohne
+    // uploadId: normaler PUT (fremde Query-Paare ignoriert — S3-Regel).
+    match strict_param(q.as_deref(), "uploadId") {
+        Ok(Some(upload_id)) => {
+            let part_number = match strict_param(q.as_deref(), "partNumber") {
+                Ok(Some(n)) => n,
+                Ok(None) => return S3Error::InvalidArgument.to_response(),
+                Err(()) => return S3Error::InvalidRequest.to_response(),
+            };
+            return crate::multipart::upload_part(
+                &backend,
+                &bucket,
+                &key,
+                &upload_id,
+                &part_number,
+                body,
+            )
+            .await;
+        }
+        Ok(None) => {}
+        Err(()) => return S3Error::InvalidRequest.to_response(),
     }
     // aws-chunked-Framing: Dekodierung ist Task 13 (Brief) — bis dahin
     // explizit ablehnen statt das Chunk-Framing als Inhalt zu speichern.
@@ -180,12 +203,21 @@ pub(crate) async fn object_get(
     Extension(_auth): Extension<AuthUser>,
     axum::extract::Path((bucket, key)): axum::extract::Path<(String, String)>,
     headers: HeaderMap,
+    axum::extract::RawQuery(q): axum::extract::RawQuery,
 ) -> Response {
     let Some(backend) = state.backend() else {
         return S3Error::ServiceUnavailable.to_response();
     };
     if !valid_bucket_name(&bucket) || !valid_object_key(&key) {
         return S3Error::InvalidRequest.to_response();
+    }
+    // ?uploadId= -> ListParts (Task 12); sonst GetObject.
+    match strict_param(q.as_deref(), "uploadId") {
+        Ok(Some(upload_id)) => {
+            return crate::multipart::list_parts(&backend, &bucket, &key, &upload_id).await;
+        }
+        Ok(None) => {}
+        Err(()) => return S3Error::InvalidRequest.to_response(),
     }
     let range = headers
         .get(header::RANGE)
@@ -233,12 +265,21 @@ pub(crate) async fn object_delete(
     State(state): State<S3State>,
     Extension(_auth): Extension<AuthUser>,
     axum::extract::Path((bucket, key)): axum::extract::Path<(String, String)>,
+    axum::extract::RawQuery(q): axum::extract::RawQuery,
 ) -> Response {
     let Some(backend) = state.backend() else {
         return S3Error::ServiceUnavailable.to_response();
     };
     if !valid_bucket_name(&bucket) || !valid_object_key(&key) {
         return S3Error::InvalidRequest.to_response();
+    }
+    // ?uploadId= -> AbortMultipartUpload (Task 12); sonst DeleteObject.
+    match strict_param(q.as_deref(), "uploadId") {
+        Ok(Some(upload_id)) => {
+            return crate::multipart::abort(&backend, &bucket, &key, &upload_id).await;
+        }
+        Ok(None) => {}
+        Err(()) => return S3Error::InvalidRequest.to_response(),
     }
     match backend.delete_object(bucket, key).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
@@ -499,8 +540,9 @@ pub(crate) fn parse_range(header: &str) -> Option<ByteRange> {
 /// die S3-List-Parameter): rohes `'+'` = Leerzeichen, kodiertes `%2B` =
 /// Plus; defekte Prozent-Bytes/ungueltiges UTF-8 -> `Err(())` (400).
 /// Erste Parameter-Stelle zaehlt. Paar ohne `'='` wird uebersprungen
-/// (Form wie `strict_query_string` der Meta-API).
-fn strict_param(raw_query: Option<&str>, want: &str) -> Result<Option<String>, ()> {
+/// (Form wie `strict_query_string` der Meta-API). pub(crate) seit Task 12
+/// (Multipart-Dispatch in denselben Handlern).
+pub(crate) fn strict_param(raw_query: Option<&str>, want: &str) -> Result<Option<String>, ()> {
     let Some(qs) = raw_query else {
         return Ok(None);
     };

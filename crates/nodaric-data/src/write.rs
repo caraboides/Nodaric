@@ -832,7 +832,7 @@ pub async fn delete_object(
 /// POSTet `bytes` unter `hash` parallel an alle Owner; `Ok` nur wenn ALLE r
 /// mit 200 antworten (der Store fsynct vor der Antwort — fsync-Ack,
 /// design.md:49).
-async fn replicate_to_owners(
+pub(crate) async fn replicate_to_owners(
     client: &reqwest::Client,
     ring: &RingInfo,
     hash: &[u8; 32],
@@ -889,7 +889,7 @@ async fn replicate_to_owners(
 /// GETet den Chunk vom ersten Owner, der antwortet (gemeldete Owner-Reihen-
 ///folge); verifiziert BLAKE3 gegen `expected` (Integritaets-Vertrag,
 /// design.md:81 — ein Chunk, der nicht zum Hash passt, wird nie liefern).
-async fn fetch_chunk(
+pub(crate) async fn fetch_chunk(
     client: &reqwest::Client,
     ring: &RingInfo,
     hash: &[u8; 32],
@@ -930,7 +930,7 @@ async fn fetch_chunk(
 }
 
 /// Hex des gestreamten MD5 (ETag — Kleinbuchstaben-Hex, S3-Form).
-fn md5_hex(md5: Md5) -> String {
+pub(crate) fn md5_hex(md5: Md5) -> String {
     let out: [u8; 16] = md5.finalize().into();
     out.iter().map(|b| format!("{b:02x}")).collect()
 }

@@ -106,6 +106,67 @@ pub trait S3Backend: Send + Sync + 'static {
         bucket: String,
         params: crate::objects::ListParams,
     ) -> BoxFuture<'static, Result<crate::objects::ListOutcome, S3Error>>;
+
+    // -- Multipart-Operationen (Plan 3, Task 12) — implementiert der Knoten
+    // gegen die Task-12-Pipeline (Session-Zeile unter `!uploads/...`,
+    // Part-Chunks, Manifest-Montage, Register-Commit); Fehler kommen schon
+    // als [`S3Error`] zurueck (Mapping Pipeline-Fehler -> S3-Code sitzt im
+    // Knoten). Der Bucket-FAKTOR geht dort als `replication` in die
+    // Pipeline (Ledger H2 — auch fuer die Part-Platzierung).
+
+    /// CreateMultipartUpload: schreibt die offene Session-Zeile via
+    /// internem Pfad (`client_write`/G1-Register-Route — die oeffentliche
+    /// Meta-API sperrt `!`-Praefixe; Task-4-Review). `upload_id` wurde von
+    /// der S3-Schicht erzeugt (16 Hex, OS-Zufall).
+    fn create_multipart_upload(
+        &self,
+        bucket: String,
+        key: String,
+        upload_id: String,
+    ) -> BoxFuture<'static, Result<(), S3Error>>;
+
+    /// UploadPart: Part <= 16 MiB als EIN Fragment (r-fache Replikation mit
+    /// fsync-Ack), Session-Zeile updaten (gleiche Nummer ueberschreibt).
+    /// ETag = MD5 des Parts.
+    fn upload_part(
+        &self,
+        bucket: String,
+        key: String,
+        upload_id: String,
+        part_number: u32,
+        body: axum::body::Body,
+    ) -> BoxFuture<'static, Result<crate::multipart::PartPut, S3Error>>;
+
+    /// ListParts: Session-Zeile (nur open — sonst NoSuchUpload); Parts
+    /// sortiert nach part_number.
+    fn list_parts(
+        &self,
+        bucket: String,
+        key: String,
+        upload_id: String,
+    ) -> BoxFuture<'static, Result<crate::multipart::PartsList, S3Error>>;
+
+    /// CompleteMultipartUpload: Manifest aus den Parts bauen (kein
+    /// Re-Streaming), Manifest-Chunk r-fach replizieren, EIN Register-Commit
+    /// (ETag `md5-N`), Session-Zeile loeschen. `parts` wurde aus dem
+    /// Complete-XML geparst (Quotes gestrippt).
+    fn complete_multipart_upload(
+        &self,
+        bucket: String,
+        key: String,
+        upload_id: String,
+        parts: Vec<crate::multipart::CompletePart>,
+    ) -> BoxFuture<'static, Result<crate::multipart::CompleteOut, S3Error>>;
+
+    /// AbortMultipartUpload: Part-Chunks loeschen (T2-Route) + Session-Zeile
+    /// loeschen. `Ok(false)` = Zeile fehlte/tot (S3-Schicht: 404
+    /// NoSuchUpload — dokumentierte Wahl statt 409).
+    fn abort_multipart_upload(
+        &self,
+        bucket: String,
+        key: String,
+        upload_id: String,
+    ) -> BoxFuture<'static, Result<bool, S3Error>>;
 }
 
 /// ListBuckets-XML (GET /v1/s3/): `caller` ist der Access-Key des

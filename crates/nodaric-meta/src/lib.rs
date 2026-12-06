@@ -11,7 +11,11 @@
 //! reservierte Upload-Praefix (`UPLOADS_PREFIX` — die oeffentliche API
 //! sperrt `!`). Task 7 (Plan 3) liefert `gc_chunks`: den koordinators-
 //! gesteuerten Waisen-Sweep der Datenbene (Referenz-Scan ueber alle
-//! Register-Gruppen + Grace — Details am Modul).
+//! Register-Gruppen + Grace — Details am Modul). Task 12 (Plan 3) liefert
+//! `uploads`: die Session-Zeilen-Codecs unter `!uploads/` (Multipart-Upload)
+//! und die Sweeper-Erweiterung in `gc_chunks` (Session-Expiry — die
+//! Task-7-Blocker-Bedingung: eine Session-Zeile darf den GC nicht
+//! dauerhaft einfrieren).
 
 pub mod api;
 pub mod gc_chunks;
@@ -21,6 +25,7 @@ pub mod replace;
 pub mod service;
 pub mod sm;
 pub mod split;
+pub mod uploads;
 
 pub use gc_chunks::SweepReport;
 pub use group_gc::GcReport;
@@ -38,3 +43,4 @@ pub use split::{
     compute_plan, find_leader, plan_matches, witness_matches, SplitDriver, SplitError, SplitPlan,
     COMMIT_ATTEMPTS,
 };
+pub use uploads::{parse_session, session_bytes, session_key, PartMeta, SessionPhase, SessionRow};

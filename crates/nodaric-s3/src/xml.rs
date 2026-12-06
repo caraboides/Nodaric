@@ -17,6 +17,10 @@ pub enum S3Error {
     /// 404 — Objekt-Key existiert nicht (Task 11: GET/HEAD/Copy-Quelle).
     /// DELETE bleibt bewusst immer 204 (S3-Idempotenz).
     NoSuchKey,
+    /// 404 — Upload-Session existiert nicht (oder ist abgeschlossen/
+    /// abgebrochen — Task 12: ListParts/UploadPart/Complete/Abort auf
+    /// unbekannter oder toter uploadId).
+    NoSuchUpload,
     /// 409 — Bucket existiert bereits (Config-Code `already_exists`).
     BucketAlreadyExists,
     /// 409 — Bucket ist nicht leer (Leere-Regel, Ledger H-a: DeleteBucket
@@ -30,8 +34,22 @@ pub enum S3Error {
     SignatureDoesNotMatch,
     /// 400 — missgebildeter Request: missgebildete SigV4-Daten, leerer Name,
     /// Config-Code `invalid_factor`/`invalid`; Task 11: missgebildene
-    /// List-Parameter (delimiter/max-keys/NUL im prefix/token).
+    /// List-Parameter (delimiter/max-keys/NUL im prefix/token); Task 12:
+    /// missgebildete Multipart-Query (uploadId/partNumber).
     InvalidRequest,
+    /// 400 — ungueltiger Argumentwert (Task 12: partNumber ausserhalb
+    /// 1..=10000, uploadId mit `/`/NUL/leer).
+    InvalidArgument,
+    /// 400 — Part-Angabe im Complete-Request passt nicht zur Session
+    /// (Nummer/ETag/Reihenfolge/Anzahl — Task 12).
+    InvalidPart,
+    /// 400 — nicht-letzter Part unter 5 MiB (S3-Regel, am Complete
+    /// geprueft — Task 12).
+    EntityTooSmall,
+    /// 400 — Part groesser als 16 MiB (ein Part = ein Fragment — Task 12).
+    EntityTooLarge,
+    /// 400 — missgebildetes CompleteMultipartUpload-XML (Task 12).
+    MalformedXML,
     /// 416 — Range nicht erfuellbar (Task 11: GET mit ungueltiger Range).
     InvalidRange,
     /// 503 — wiederholbar: kein Leader, Shard nicht lokal repliziert, oder
@@ -50,12 +68,18 @@ impl S3Error {
         match self {
             S3Error::NoSuchBucket => "NoSuchBucket",
             S3Error::NoSuchKey => "NoSuchKey",
+            S3Error::NoSuchUpload => "NoSuchUpload",
             S3Error::BucketAlreadyExists => "BucketAlreadyExists",
             S3Error::BucketNotEmpty => "BucketNotEmpty",
             S3Error::AccessDenied => "AccessDenied",
             S3Error::InvalidAccessKeyId => "InvalidAccessKeyId",
             S3Error::SignatureDoesNotMatch => "SignatureDoesNotMatch",
             S3Error::InvalidRequest => "InvalidRequest",
+            S3Error::InvalidArgument => "InvalidArgument",
+            S3Error::InvalidPart => "InvalidPart",
+            S3Error::EntityTooSmall => "EntityTooSmall",
+            S3Error::EntityTooLarge => "EntityTooLarge",
+            S3Error::MalformedXML => "MalformedXML",
             S3Error::InvalidRange => "InvalidRange",
             S3Error::ServiceUnavailable => "ServiceUnavailable",
             S3Error::InternalError => "InternalError",
@@ -66,12 +90,19 @@ impl S3Error {
     /// HTTP-Status nach S3-Spec.
     pub fn status(self) -> StatusCode {
         match self {
-            S3Error::NoSuchBucket | S3Error::NoSuchKey => StatusCode::NOT_FOUND,
+            S3Error::NoSuchBucket | S3Error::NoSuchKey | S3Error::NoSuchUpload => {
+                StatusCode::NOT_FOUND
+            }
             S3Error::BucketAlreadyExists | S3Error::BucketNotEmpty => StatusCode::CONFLICT,
             S3Error::AccessDenied
             | S3Error::InvalidAccessKeyId
             | S3Error::SignatureDoesNotMatch => StatusCode::FORBIDDEN,
-            S3Error::InvalidRequest => StatusCode::BAD_REQUEST,
+            S3Error::InvalidRequest
+            | S3Error::InvalidArgument
+            | S3Error::InvalidPart
+            | S3Error::EntityTooSmall
+            | S3Error::EntityTooLarge
+            | S3Error::MalformedXML => StatusCode::BAD_REQUEST,
             S3Error::InvalidRange => StatusCode::RANGE_NOT_SATISFIABLE,
             S3Error::ServiceUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             S3Error::InternalError => StatusCode::INTERNAL_SERVER_ERROR,
@@ -85,6 +116,9 @@ impl S3Error {
         match self {
             S3Error::NoSuchBucket => "The specified bucket does not exist",
             S3Error::NoSuchKey => "The specified key does not exist",
+            S3Error::NoSuchUpload => {
+                "The specified upload does not exist. The upload ID may be invalid, or the upload may have been aborted or completed."
+            }
             S3Error::BucketAlreadyExists => {
                 "The requested bucket name is not available. The bucket namespace is shared by all users of the system. Please select a different name and try again."
             }
@@ -97,6 +131,17 @@ impl S3Error {
                 "The request signature we calculated does not match the signature you provided. Check your key and signing method."
             }
             S3Error::InvalidRequest => "Invalid Request",
+            S3Error::InvalidArgument => "Invalid Argument",
+            S3Error::InvalidPart => {
+                "One or more of the specified parts could not be found or do not match the upload session."
+            }
+            S3Error::EntityTooSmall => {
+                "Each part except the last one in a multipart upload must be at least 5 MiB."
+            }
+            S3Error::EntityTooLarge => "The part you provided exceeds the maximum size of 16 MiB.",
+            S3Error::MalformedXML => {
+                "The XML you provided was not well-formed or did not validate against our published schema."
+            }
             S3Error::InvalidRange => "The requested range is not satisfiable",
             S3Error::ServiceUnavailable => "Service temporarily unavailable, try again later",
             S3Error::InternalError => "Internal error on your request",
@@ -146,12 +191,18 @@ mod tests {
         let table = [
             (S3Error::NoSuchBucket, 404u16, "NoSuchBucket"),
             (S3Error::NoSuchKey, 404, "NoSuchKey"),
+            (S3Error::NoSuchUpload, 404, "NoSuchUpload"),
             (S3Error::BucketAlreadyExists, 409, "BucketAlreadyExists"),
             (S3Error::BucketNotEmpty, 409, "BucketNotEmpty"),
             (S3Error::AccessDenied, 403, "AccessDenied"),
             (S3Error::InvalidAccessKeyId, 403, "InvalidAccessKeyId"),
             (S3Error::SignatureDoesNotMatch, 403, "SignatureDoesNotMatch"),
             (S3Error::InvalidRequest, 400, "InvalidRequest"),
+            (S3Error::InvalidArgument, 400, "InvalidArgument"),
+            (S3Error::InvalidPart, 400, "InvalidPart"),
+            (S3Error::EntityTooSmall, 400, "EntityTooSmall"),
+            (S3Error::EntityTooLarge, 400, "EntityTooLarge"),
+            (S3Error::MalformedXML, 400, "MalformedXML"),
             (S3Error::InvalidRange, 416, "InvalidRange"),
             (S3Error::ServiceUnavailable, 503, "ServiceUnavailable"),
             (S3Error::InternalError, 500, "InternalError"),

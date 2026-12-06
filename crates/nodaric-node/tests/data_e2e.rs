@@ -40,7 +40,7 @@ use nodaric_data::write::{
     delete_object, get_object, put_object, DeleteError, ReadError, RingInfo, RingMember,
     WriteDeps, WriteError, DEFAULT_REPLICATION, FRAGMENT_SIZE,
 };
-use nodaric_meta::gc_chunks::{orphan_sweep, SweepDeps};
+use nodaric_meta::gc_chunks::{orphan_sweep, SweepDeps, UPLOAD_SWEEP_AGE};
 use nodaric_meta::{manifest_bytes, meta_group_key, parse_register};
 use nodaric_node::runtime::{start, NodeHandle};
 use nodaric_raftbase::{group_id_for_range, NodeId as RaftNodeId};
@@ -782,6 +782,7 @@ async fn orphan_chunk_gc_collects_unreferenced() {
             role: handles[li].config_role().expect("config-Rolle"),
             meta: &handles[li].meta_arc().expect("meta-service"),
             grace: Duration::ZERO,
+            upload_sweep_age: UPLOAD_SWEEP_AGE,
         })
         .await
     };
@@ -794,7 +795,7 @@ async fn orphan_chunk_gc_collects_unreferenced() {
     assert_eq!(rep.kept_referenced, 6, "2 referierte Chunks x 3 Knoten");
     assert_eq!(rep.kept_fresh, 0, "Grace 0: nichts bleibt frisch");
     assert_eq!(rep.registers_scanned, 1, "nur das echte Objekt hat ein Register");
-    assert_eq!(rep.session_rows, 0, "keine Upload-Sessions (Task 12 steht aus)");
+    assert_eq!(rep.session_rows, 0, "keine Upload-Sessions");
     assert_eq!(rep.unparsed_rows, 0, "keine fremden Zeilen-Formen");
 
     // Datei-Wahrheit: Waise + freed-Chunks ueberall weg; das echte Objekt

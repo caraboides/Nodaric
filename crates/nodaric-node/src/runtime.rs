@@ -21,7 +21,7 @@ use nodaric_core::config::{NodeConfig, RaftSection};
 use nodaric_core::identity::NodeIdentity;
 use nodaric_data::ChunkStore;
 use nodaric_membership::view::{PeerEntry, ShuffleRequest, ShuffleResponse};
-use nodaric_meta::gc_chunks::{orphan_sweep, SweepDeps, ORPHAN_GRACE};
+use nodaric_meta::gc_chunks::{orphan_sweep, SweepDeps, ORPHAN_GRACE, UPLOAD_SWEEP_AGE};
 use nodaric_meta::{find_leader, meta_group_key, MetaService, SplitDriver, SplitPlan};
 use nodaric_raftbase::{
     authenticated_client, GroupId, HttpFactory, LogStore, NodeId as RaftId, NodeInfo,
@@ -1028,13 +1028,15 @@ fn spawn_chunk_gc(plane: Arc<RaftPlane>) -> JoinHandle<()> {
                 role: &plane.role,
                 meta: &plane.meta,
                 grace: ORPHAN_GRACE,
+                upload_sweep_age: UPLOAD_SWEEP_AGE,
             })
             .await;
-            if rep.deleted > 0 || rep.bytes_freed > 0 {
+            if rep.deleted > 0 || rep.bytes_freed > 0 || rep.sessions_expired > 0 {
                 tracing::info!(
-                    "chunk-gc: {} waisen-chunks getilgt, {} bytes frei (referiert {} behalten, frisch {})",
+                    "chunk-gc: {} waisen-chunks getilgt, {} bytes frei, {} sessions eingesammelt (referiert {} behalten, frisch {})",
                     rep.deleted,
                     rep.bytes_freed,
+                    rep.sessions_expired,
                     rep.kept_referenced,
                     rep.kept_fresh
                 );

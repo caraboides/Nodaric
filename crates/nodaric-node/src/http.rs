@@ -21,6 +21,7 @@ use base64::Engine as _;
 use nodaric_config::{PeerWire, ShardMap};
 use nodaric_core::config::NodeConfig;
 use nodaric_core::join::JoinToken;
+use nodaric_data::multipart::{AbortOutcome, FollowerResult, PartRequest, UploadError};
 use nodaric_data::write::{DeleteError, ReadError, WriteError};
 use nodaric_data::ChunkStore;
 use nodaric_membership::failure::PeerState;
@@ -29,6 +30,7 @@ use nodaric_meta::{SplitDriver, SplitPlan};
 use nodaric_raftbase::{raft_router, GroupId, NodeId as RaftNodeId, RaftHttpState};
 use nodaric_s3::{
     buckets::BoxFuture,
+    multipart::{CompleteOut, CompletePart, PartInfo, PartPut, PartsList},
     objects::{ByteRange, ListOutcome, ListParams, ListedObject, ObjectGet, ObjectMeta, ObjectPut},
     BucketEntry, S3Error, S3User,
 };
@@ -1638,6 +1640,263 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                 next_token,
             })
         })
+    }
+
+    // -- Multipart-Operationen (Plan 3, Task 12) — gegen die Task-12-
+    // Pipeline (Session-Zeile unter `!uploads/...`, Part-Chunks,
+    // Manifest-Montage). Der Bucket-FAKTOR geht als `replication` in die
+    // Pipeline (Ledger H2 — auch fuer die Part-Platzierung). Follower:
+    // wie beim PUT/DELETE forwardet jeder Zweig die Zeile(n) genau einmal
+    // an die G1-Register-Route des Leaders (das berechnete Resultat liegt
+    // im Follower-Fehler bereit).
+
+    fn create_multipart_upload(
+        &self,
+        bucket: String,
+        key: String,
+        upload_id: String,
+    ) -> BoxFuture<'static, Result<(), S3Error>> {
+        let role = self.role.clone();
+        let meta = self.meta.clone();
+        let chunks = self.chunks.clone();
+        let cluster_id = self.cluster_id.clone();
+        let secret_hex = self.secret_hex.clone();
+        Box::pin(async move {
+            let Some(ctx) = object_ctx_for(&role, &cluster_id, &bucket).await else {
+                return Err(S3Error::NoSuchBucket);
+            };
+            let deps = write_deps(&meta, &chunks, &ctx);
+            match nodaric_data::multipart::create_upload(&deps, &bucket, &key, &upload_id).await {
+                Ok(()) => Ok(()),
+                Err(UploadError::Follower {
+                    key, value, leader, ..
+                }) => match forward_target(&role, leader).await {
+                    Some(addr) => forward_register_put(&secret_hex, &addr, &key, &value)
+                        .await
+                        .map(|_| ()),
+                    None => Err(S3Error::ServiceUnavailable),
+                },
+                Err(e) => Err(upload_error_to_s3(&e)),
+            }
+        })
+    }
+
+    fn upload_part(
+        &self,
+        bucket: String,
+        key: String,
+        upload_id: String,
+        part_number: u32,
+        body: axum::body::Body,
+    ) -> BoxFuture<'static, Result<PartPut, S3Error>> {
+        let role = self.role.clone();
+        let meta = self.meta.clone();
+        let chunks = self.chunks.clone();
+        let cluster_id = self.cluster_id.clone();
+        let secret_hex = self.secret_hex.clone();
+        Box::pin(async move {
+            let Some(ctx) = object_ctx_for(&role, &cluster_id, &bucket).await else {
+                return Err(S3Error::NoSuchBucket);
+            };
+            let deps = write_deps(&meta, &chunks, &ctx);
+            let reader = AxumBodyReader::new(body);
+            match nodaric_data::multipart::upload_part(
+                &deps,
+                &bucket,
+                &key,
+                &upload_id,
+                part_number,
+                reader,
+                ctx.factor,
+            )
+            .await
+            {
+                Ok(part) => Ok(PartPut {
+                    etag: hex_bytes(&part.md5),
+                }),
+                Err(UploadError::Follower {
+                    key,
+                    value,
+                    leader,
+                    result,
+                }) => match forward_target(&role, leader).await {
+                    Some(addr) => {
+                        forward_register_put(&secret_hex, &addr, &key, &value).await?;
+                        match result {
+                            FollowerResult::PartUploaded(etag) => Ok(PartPut { etag }),
+                            _ => Err(S3Error::InternalError),
+                        }
+                    }
+                    None => Err(S3Error::ServiceUnavailable),
+                },
+                Err(e) => Err(upload_error_to_s3(&e)),
+            }
+        })
+    }
+
+    fn list_parts(
+        &self,
+        bucket: String,
+        key: String,
+        upload_id: String,
+    ) -> BoxFuture<'static, Result<PartsList, S3Error>> {
+        let role = self.role.clone();
+        let meta = self.meta.clone();
+        let chunks = self.chunks.clone();
+        let cluster_id = self.cluster_id.clone();
+        Box::pin(async move {
+            // list_parts braucht keinen Faktor (kein Chunk-Fetch) — der
+            // Kontext liefert die Bucket-Existenz (NoSuchBucket-Semantik).
+            let Some(ctx) = object_ctx_for(&role, &cluster_id, &bucket).await else {
+                return Err(S3Error::NoSuchBucket);
+            };
+            let deps = write_deps(&meta, &chunks, &ctx);
+            match nodaric_data::multipart::list_parts(&deps, &bucket, &key, &upload_id).await {
+                Ok(row) => Ok(PartsList {
+                    created_at_ms: row.created_at_ms,
+                    parts: row
+                        .parts
+                        .iter()
+                        .map(|p| PartInfo {
+                            part_number: p.part_number,
+                            size: p.size,
+                            etag: hex_bytes(&p.md5),
+                        })
+                        .collect(),
+                }),
+                Err(e) => Err(upload_error_to_s3(&e)),
+            }
+        })
+    }
+
+    fn complete_multipart_upload(
+        &self,
+        bucket: String,
+        key: String,
+        upload_id: String,
+        parts: Vec<CompletePart>,
+    ) -> BoxFuture<'static, Result<CompleteOut, S3Error>> {
+        let role = self.role.clone();
+        let meta = self.meta.clone();
+        let chunks = self.chunks.clone();
+        let cluster_id = self.cluster_id.clone();
+        let secret_hex = self.secret_hex.clone();
+        Box::pin(async move {
+            let Some(ctx) = object_ctx_for(&role, &cluster_id, &bucket).await else {
+                return Err(S3Error::NoSuchBucket);
+            };
+            let deps = write_deps(&meta, &chunks, &ctx);
+            let parts_req: Vec<PartRequest> = parts
+                .into_iter()
+                .map(|p| PartRequest {
+                    part_number: p.part_number,
+                    etag: p.etag,
+                })
+                .collect();
+            match nodaric_data::multipart::complete_upload(
+                &deps, &bucket, &key, &upload_id, &parts_req, ctx.factor,
+            )
+            .await
+            {
+                Ok(out) => Ok(CompleteOut {
+                    etag: out.etag,
+                    size: out.size,
+                }),
+                Err(UploadError::Follower {
+                    key: rkey,
+                    value,
+                    leader,
+                    result,
+                }) => match forward_target(&role, leader).await {
+                    Some(addr) => {
+                        if value.is_empty() {
+                            // Nur der Zeilen-Loeser haengt (Register steht):
+                            // Forward des Deletes.
+                            forward_register_delete(&secret_hex, &addr, &rkey).await?;
+                        } else {
+                            // Register-Zeile forwarden, danach die Session-
+                            // Zeile loeschen (beide an den Leader — der
+                            // kennt die Session-Zeile nicht anders).
+                            forward_register_put(&secret_hex, &addr, &rkey, &value).await?;
+                            let session_key = nodaric_meta::session_key(&bucket, &key, &upload_id);
+                            forward_register_delete(&secret_hex, &addr, &session_key).await?;
+                        }
+                        match result {
+                            FollowerResult::Complete(r) => Ok(CompleteOut {
+                                etag: r.etag,
+                                size: r.size,
+                            }),
+                            _ => Err(S3Error::InternalError),
+                        }
+                    }
+                    None => Err(S3Error::ServiceUnavailable),
+                },
+                Err(e) => Err(upload_error_to_s3(&e)),
+            }
+        })
+    }
+
+    fn abort_multipart_upload(
+        &self,
+        bucket: String,
+        key: String,
+        upload_id: String,
+    ) -> BoxFuture<'static, Result<bool, S3Error>> {
+        let role = self.role.clone();
+        let meta = self.meta.clone();
+        let chunks = self.chunks.clone();
+        let cluster_id = self.cluster_id.clone();
+        let secret_hex = self.secret_hex.clone();
+        Box::pin(async move {
+            let Some(ctx) = object_ctx_for(&role, &cluster_id, &bucket).await else {
+                return Err(S3Error::NoSuchBucket);
+            };
+            let deps = write_deps(&meta, &chunks, &ctx);
+            match nodaric_data::multipart::abort_upload(&deps, &bucket, &key, &upload_id).await {
+                Ok(AbortOutcome::Aborted) => Ok(true),
+                Ok(AbortOutcome::Gone) => Ok(false),
+                Err(UploadError::Follower {
+                    key,
+                    value: _,
+                    leader,
+                    result,
+                }) => {
+                    // Der Abort-Forward ist immer ein Zeilen-Loescher (die
+                    // Part-Chunks sind bereites data-plane-seitig weg).
+                    match forward_target(&role, leader).await {
+                        Some(addr) => {
+                            forward_register_delete(&secret_hex, &addr, &key).await?;
+                            match result {
+                                FollowerResult::Aborted => Ok(true),
+                                _ => Err(S3Error::InternalError),
+                            }
+                        }
+                        None => Err(S3Error::ServiceUnavailable),
+                    }
+                }
+                Err(e) => Err(upload_error_to_s3(&e)),
+            }
+        })
+    }
+}
+
+/// Pipeline-Multipart-Fehler -> S3-Code (Tabelle im task-12-report):
+/// Kante -> 400er-Codes, Fenster/Replikate/Platzierung -> 503 (wiederholbar),
+/// Korruption/Stream -> 500. `Follower` wird in den Zweigen gefangen
+/// (Forward) — defensiv ebenfalls 503.
+fn upload_error_to_s3(e: &UploadError) -> S3Error {
+    match e {
+        UploadError::InvalidKey => S3Error::InvalidRequest,
+        UploadError::Body(_) => S3Error::InternalError,
+        UploadError::Placement(_)
+        | UploadError::ReplicaUnavailable(_)
+        | UploadError::Meta(_)
+        | UploadError::Follower { .. } => S3Error::ServiceUnavailable,
+        UploadError::NoSuchUpload => S3Error::NoSuchUpload,
+        UploadError::EntityTooLarge => S3Error::EntityTooLarge,
+        UploadError::EntityTooSmall => S3Error::EntityTooSmall,
+        UploadError::InvalidPart(_) => S3Error::InvalidPart,
+        UploadError::Corrupt(_) => S3Error::InternalError,
     }
 }
 

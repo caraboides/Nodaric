@@ -26,10 +26,19 @@
 //!      (sein Storage-Key); sein Platzierungs-Key (`manifest_chunk_key`,
 //!      T5) ist KEIN Storage-Key und landet nicht in der Referenzmenge —
 //!      der Chunk liegt unter dem Content-Hash.
-//! 3. Zeilen unter `UPLOADS_PREFIX` (`!uploads/`, Task 12) zaehlen als
-//!    lebende Referenzen. Das Zeilenformat existiert noch nicht: bis
-//!    Task 12 kommt, blockiert JEDE Session-Zeile den Loesch-Teil des
-//!    Passes (fail-closed: ein In-Flight-Upload-Part darf nie wegfallen).
+//! 3. Zeilen unter `UPLOADS_PREFIX` (`!uploads/`, Task 12): geparste
+//!    Session-Zeilen referenzieren ihre Part-Hashes (In-Flight-Schutz —
+//!    ein laufender Upload verliert keine Parts). Reife Zeilen (Alter >=
+//!    [`UPLOAD_SWEEP_AGE`]) werden eingesammelt: die Zeile wird geloescht;
+//!    bei open/aborted zusaetzlich die Part-Chunks ueber ihre Owner (T2-
+//!    Route) — aber nur wenn kein lebendes Register sie referenziert
+//!    (content-addressed: ein geteiltes Fragment gehoert dem Objekt). Die
+//!    fruehere Blocker-Regel ("jede Session-Zeile friert den Loesch-Teil
+//!    ein, weil das Format steht") ist damit beendet: die Expiry
+//!    garantiert, dass der GC nie dauerhaft einfriert (Task-7-Review-
+//!    Bedingung). Ein nicht parsebarer `!`-Fremdstempel zaehlt als
+//!    `unparsed_rows` (referenziert nichts — nur unser Codec schreibt
+//!    dort; fail-closed waere ein Dauerblocker).
 //! 4. Zeilen, die kein Register parsen (etwa die MetaRecord-Form der
 //!    oeffentlichen `/v1/meta`-API) referenzieren keine Chunks und
 //!    zaehlen nur als `unparsed_rows` (Sichtbarkeit).
@@ -44,7 +53,9 @@
 //! zwischen Inventory-Scan und DELETE neu geschriebener Chunk (Re-Put
 //! desselben Inhalts) sonst ein lebendes Objekt zerstoeren koennte.
 //! Default [`ORPHAN_GRACE`] = 3600 s; Test-Seam = der `grace`-Parameter
-//! von [`SweepDeps`] (Muster T14 `ttl_ms` / T15 `grace`).
+//! von [`SweepDeps`] (Muster T14 `ttl_ms` / T15 `grace`). Die Session-
+//! Expiry hat die eigene Frist [`UPLOAD_SWEEP_AGE`] (Default 86400 s,
+//! Test-Seam `SweepDeps::upload_sweep_age`).
 //!
 //! **Fail-Closed-Regel:** Kann der Pass den Referenzsatz NICHT vollstaendig
 //! aufbauen (eine Gruppe ohne erreichbaren Leader, ein Manifest bei keinem
@@ -68,17 +79,28 @@ use std::collections::HashSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nodaric_config::{ConfigRole, ShardMap, ShardWire};
+use nodaric_raftbase::NodeId;
 use serde::Deserialize;
 
 use crate::meta_group_key;
 use crate::object::{parse_manifest, parse_register, Manifest, UPLOADS_PREFIX};
 use crate::service::MetaService;
+use crate::sm::MetaCmd;
+use crate::uploads::{parse_session, SessionPhase, SessionRow};
 
 /// Standard-Grace: ein unreferenzierter Chunk faellt erst nach einer
 /// Stunde — deutlich ueber jedem In-Flight-Put (Fragment-Stream +
 /// Register-Commit + all-applied-Ack, Sekunden), weit unter menschlicher
 /// Reaktionszeit. Test-Seam: [`SweepDeps::grace`].
 pub const ORPHAN_GRACE: Duration = Duration::from_secs(3600);
+
+/// Standard-Alter einer Upload-Session bis zur Einsammlung (Task 12):
+/// 86400 s = 24 h — deutlich ueber jedem realistischen Multipart-Upload,
+/// damit eine laufende Session nie eingesammelt wird. Reife open/aborted-
+/// Sessions verlieren Zeile + unreferenzerte Part-Chunks; completed-
+/// Residuen nur ihre Zeile. Test-Seam: [`SweepDeps::upload_sweep_age`]
+/// (e2e-Seam `Duration::ZERO`: jede Session ist reif).
+pub const UPLOAD_SWEEP_AGE: Duration = Duration::from_secs(86400);
 
 /// Seitengroesse des Register-Scans — dieselbe Kappe wie die G1-List-Route
 /// (`LIST_MAX_KEYS_CAP`, api.rs): Seiten mit Cursor `start_after`, bis eine
@@ -92,12 +114,15 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Abhaengigkeiten eines Sweeps (Muster `WriteDeps`, Task 5): die
 /// committete Config-Rolle (Map + Mitglieder-adressen), der MetaService
-/// (Register-Scan ueber die Gruppen-Handles) und die Grace — der Test kann
-/// sie auf `Duration::ZERO` setzen (e2e-Seam wie T14s `ttl_ms`).
+/// (Register-Scan ueber die Gruppen-Handles), die Grace und das
+/// Session-Alter — der Test kann beide auf `Duration::ZERO` setzen (e2e-
+/// Seam wie T14s `ttl_ms`).
 pub struct SweepDeps<'a> {
     pub role: &'a ConfigRole,
     pub meta: &'a MetaService,
     pub grace: Duration,
+    /// Frist bis zur Session-Expiry (Task 12; [`UPLOAD_SWEEP_AGE`]).
+    pub upload_sweep_age: Duration,
 }
 
 /// Ergebnis eines Sweep-Passes — fuer Protokoll und Tests.
@@ -115,8 +140,17 @@ pub struct SweepReport {
     pub kept_fresh: usize,
     /// Geparste Register-Zeilen ueber alle Gruppen.
     pub registers_scanned: usize,
-    /// Zeilen unter `!uploads/` (Task 12): > 0 blockiert den Loesch-Teil.
+    /// Zeilen unter `!uploads/` (Task 12): gezaehlt — lebende Sessions
+    /// referenzieren ihre Part-Hashes, reife werden eingesammelt (die
+    /// fruehere Blocker-Regel ist beendet).
     pub session_rows: usize,
+    /// Reife Session-Zeilen (open/aborted/completed) dieses Passes: Zeile
+    /// geloescht, bei open/aborted zusaetzlich die unreferenzerten
+    /// Part-Chunks.
+    pub sessions_expired: usize,
+    /// Part-Chunks reifer Sessions, getilgt ueber ihre Owner ( nur wenn
+    /// kein lebendes Register sie referenziert).
+    pub session_chunks_deleted: usize,
     /// Zeilen, die kein Register parsen (MetaRecord-Form etc.).
     pub unparsed_rows: usize,
 }
@@ -151,9 +185,14 @@ pub async fn orphan_sweep(deps: &SweepDeps<'_>) -> SweepReport {
     let map = deps.role.local_shard_map().await;
     let data_addrs = data_node_addrs(&map);
     let mut rep = SweepReport::default();
+    let now_ms = epoch_now_ms();
 
     // Phase 1: Referenz-Scan ueber ALLE Shard-Gruppen der committeten Map.
     let mut referenced: HashSet<String> = HashSet::new();
+    // Reife Session-Zeilen (Task 12): (Zeilen-Key, Zeile) — open/aborted
+    // verlieren Zeile + unreferenzerte Part-Chunks; completed nur die Zeile.
+    let mut expired: Vec<(Vec<u8>, SessionRow)> = Vec::new();
+    let mut completed_expired: Vec<Vec<u8>> = Vec::new();
     for shard in map.shards.values() {
         let rows = match scan_group_rows(deps.meta, shard).await {
             Ok(rows) => rows,
@@ -169,13 +208,39 @@ pub async fn orphan_sweep(deps: &SweepDeps<'_>) -> SweepReport {
         };
         for (key, value) in rows {
             if key.starts_with(UPLOADS_PREFIX) {
-                // Task 12: Session-Zeilen zaehlen als lebende Referenzen.
-                // shortcut: Das Zeilenformat existiert noch nicht — bis
-                // Task 12 kommt, blockiert JEDE Session-Zeile den
-                // Loesch-Teil des Passes; dann parst die Sweeper-
-                // Erweiterung die Part-Hashes und referenziert genau sie
-                // (dieser Zweig faellt dann weg).
+                // Task 12: Session-Zeilen referenzieren ihre Part-Hashes
+                // (In-Flight-Schutz); reife Zeilen kommen in die Expiry-
+                // Liste. Ein nicht parsebarer Fremdstempel referenziert
+                // nichts (shortcut: nur unser Codec schreibt unter
+                // `!uploads/` — fail-closed zaehlte ihn als Blocker und
+                // war ein Dauerblocker).
                 rep.session_rows += 1;
+                match parse_session(&value) {
+                    Ok(row) => {
+                        if session_expired(row.created_at_ms, now_ms, deps.upload_sweep_age) {
+                            // Reif: die Zeile faellt raus — ihre Parts
+                            // zaehlen AB hier nicht mehr als Referenzen
+                            // (sonstueberlebte sie der Ziel-Loescher unten
+                            // sich selbst). completed-Residuen verlieren nur
+                            // die Zeile (die Parts referenziert das Objekt).
+                            if row.phase == SessionPhase::Completed {
+                                completed_expired.push(key.clone());
+                            } else {
+                                expired.push((key.clone(), row));
+                            }
+                        } else {
+                            // Lebende Session: ihre Parts sind Referenzen
+                            // (In-Flight-Schutz — ein laufender Upload
+                            // verliert keine Parts).
+                            for part in &row.parts {
+                                if part.len > 0 {
+                                    referenced.insert(hex32(&part.hash));
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => rep.unparsed_rows += 1,
+                }
                 continue;
             }
             match parse_register(&value) {
@@ -214,17 +279,59 @@ pub async fn orphan_sweep(deps: &SweepDeps<'_>) -> SweepReport {
         }
     }
 
-    // Session-Zeilen (Task 12): Format steht aus — jede Zeile blockiert.
-    if rep.session_rows > 0 {
-        tracing::warn!(
-            "chunk-gc: {} Upload-Session-Zeile(n) — Loesch-Teil uebersprungen (Task-12-Format steht aus)",
-            rep.session_rows
-        );
-        return rep;
+    // Phase 1b: Session-Expiry (Task 12) — reife Zeilen + ihre
+    // unreferenzerten Part-Chunks. Zuerst die Chunks (idempotentes DELETE
+    // ueber die festgehaltenen Owner), dann die Zeile: ein Absturz dazwischen
+    // wiederholt den naechsten Takt; ueberlebende Chunks holt die
+    // Waisen-GC (Phase 2) nach der Grace ein. Ein Part-Chunk, den ein
+    // lebendes Register referenziert (content-addressed, Ledger H1), bleibt
+    // stehen — er gehoert dem Objekt.
+    for (row_key, row) in &expired {
+        for part in &row.parts {
+            if part.len == 0 {
+                continue; // Leerer Part: kein Chunk.
+            }
+            let hex = hex32(&part.hash);
+            if referenced.contains(&hex) {
+                continue;
+            }
+            for owner in &part.owners {
+                let Some(addr) = member_addr(&map, *owner) else {
+                    continue;
+                };
+                match delete_chunk(deps.meta.raft_client(), addr, &hex, Duration::ZERO).await {
+                    Ok(true) => {
+                        rep.session_chunks_deleted += 1;
+                        rep.bytes_freed += part.len;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::warn!("chunk-gc: Session-Part-Chunk {hex} an {addr}: {e}")
+                    }
+                }
+            }
+        }
+        match delete_sm_row(deps.meta, row_key).await {
+            Ok(()) => rep.sessions_expired += 1,
+            Err(e) => tracing::warn!(
+                "chunk-gc: Session-Zeile {}: {e} (naechster Takt)",
+                String::from_utf8_lossy(row_key)
+            ),
+        }
+    }
+    // Completed-Residuen (Zeilen-Loeschung nach dem Register-Commit war
+    // fehlgeschlagen): nur die Zeile — die Parts referenziert das Objekt.
+    for row_key in &completed_expired {
+        match delete_sm_row(deps.meta, row_key).await {
+            Ok(()) => rep.sessions_expired += 1,
+            Err(e) => tracing::warn!(
+                "chunk-gc: completed Session-Zeile {}: {e} (naechster Takt)",
+                String::from_utf8_lossy(row_key)
+            ),
+        }
     }
 
     // Phase 2: pro Daten-Knoten Inventory -> unreferenzerte, reife Chunks.
-    let now_ms = epoch_now_ms();
     for addr in &data_addrs {
         let stats = match fetch_inventory_stats(deps.meta.raft_client(), addr).await {
             Ok(stats) => stats,
@@ -488,6 +595,50 @@ fn data_node_addrs(map: &ShardMap) -> Vec<String> {
     addrs
 }
 
+/// Adresse eines Owners aus der committeten Mitglieder-Liste — die
+/// Session-Part-Chunks liegen bei ihren festgehaltenen Ownern (E13); der
+/// Map-Key ist die 32-stellige Hex-Node-ID.
+fn member_addr(map: &ShardMap, id: NodeId) -> Option<&str> {
+    let hex: String = id.0.iter().map(|b| format!("{b:02x}")).collect();
+    map.members
+        .get(&hex)
+        .map(|p| p.addr.as_str())
+        .filter(|a| !a.is_empty())
+}
+
+/// Idempotenter Zeilen-Loesch-Commit fuer den Session-Sweep (Task 12):
+/// Route -> gepinnte Gruppe -> `client_write` mit Frist. Kein all-applied-
+/// Ack: der naechste Takt scannt linearisierbar (ReadIndex) — ein
+/// committeter Loescher ist nie wieder sichtbar; Apply-Lag verzoegert
+/// nur den Retry um einen Takt.
+async fn delete_sm_row(meta: &MetaService, key: &[u8]) -> Result<(), String> {
+    let gid = meta
+        .route(key)
+        .ok_or_else(|| "kein shard fuer die zeile (map leer?)".to_string())?;
+    let raft = meta
+        .pinned_group(gid)
+        .await
+        .ok_or_else(|| format!("meta-gruppe {gid:?} wird nicht lokal repliziert"))?;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        raft.client_write(MetaCmd::Delete { key: key.to_vec() }),
+    )
+    .await
+    .map_err(|_| "write ack timeout".to_string())?
+    .map_err(|e| format!("client_write: {e}"))?;
+    Ok(())
+}
+
+/// Reine Entscheidung (Unit-Test-Fundament, Muster `plan_deletions`): eine
+/// Session-Zeile ist reif, wenn ihr Alter (now - created_at_ms) die
+/// Expiry-Frist erreicht. Frist 0: JEDE Zeile ist reif (e2e-Seam); eine Uhr
+/// vor der Epoch saettigt das Alter auf 0 -> reif (loesende Richtung, wie
+/// `epoch_now_ms`).
+fn session_expired(created_at_ms: u64, now_ms: u64, age: Duration) -> bool {
+    let age_ms = age.as_millis().min(u64::MAX as u128) as u64;
+    now_ms.saturating_sub(created_at_ms) >= age_ms
+}
+
 /// 64-stelliges Kleinbuchstaben-Hex — die Form der T2-Routen (Referenz-
 /// menge und Inventory-Hashes vergleichen sich direkt als Strings).
 fn hex32(hash: &[u8; 32]) -> String {
@@ -585,5 +736,28 @@ mod tests {
         assert_eq!(kept_fresh, 0, "Grace 0: nichts bleibt frisch");
         let doomed_hashes: Vec<String> = doomed.iter().map(|(h, _)| h.clone()).collect();
         assert_eq!(doomed_hashes, vec!["bb".repeat(32), "cc".repeat(32)]);
+    }
+
+    /// Task 12: Session-Expiry — reif, wenn das Alter die Frist erreicht
+    /// (86400 s genau = reif, 86399 s = nicht); Frist 0 (e2e-Seam) laesst
+    /// JEDE Zeile fallen; ein in der Zukunft liegendes created_at (Clock-
+    /// Skew) saettigt das Alter auf 0 -> NICHT reif (schonende Richtung —
+    /// eine junge Session darf nie frueh fallen).
+    #[test]
+    fn session_expiry_reife_grenzen() {
+        let age = Duration::from_secs(86400);
+        assert!(
+            !session_expired(1_000, 1_000 + 86_399_000, age),
+            "1 s zufrueh"
+        );
+        assert!(
+            session_expired(1_000, 1_000 + 86_400_000, age),
+            "genau reif"
+        );
+        assert!(session_expired(1_000, 1_000_000, Duration::ZERO), "Seam 0");
+        assert!(
+            !session_expired(u64::MAX, 0, age),
+            "Clock-Skew (created in der Zukunft): Alter 0 -> bleibt"
+        );
     }
 }

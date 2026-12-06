@@ -46,9 +46,10 @@ pub struct AuthUser {
 
 /// Der S3-Router: `/v1/s3/` (ListBuckets) + `/v1/s3/{bucket}`
 /// (GET/HEAD/PUT/DELETE) + `/v1/s3/{bucket}/{*key}` (Objekt-Operationen,
-/// Task 11 — Put/Get/Head/Delete/Copy + ListObjectsV2 am Bucket-Pfad).
-/// Root-Mount/Path-Style-Wire-Entscheidung ist Task 13 (Mount-Form bleibt
-/// hier: gleicher Router, dieselbe Middleware).
+/// Task 11 — Put/Get/Head/Delete/Copy + ListObjectsV2 am Bucket-Pfad;
+/// Task 12 — Multipart: POST ?uploads/?uploadId=, PUT/GET/DELETE mit
+/// ?uploadId=). Root-Mount/Path-Style-Wire-Entscheidung ist Task 13
+/// (Mount-Form bleibt hier: gleicher Router, dieselbe Middleware).
 pub fn s3_router(backend: Option<Arc<dyn S3Backend>>) -> Router {
     let state = S3State { backend };
     Router::new()
@@ -65,7 +66,10 @@ pub fn s3_router(backend: Option<Arc<dyn S3Backend>>) -> Router {
             get(crate::objects::object_get)
                 .head(crate::objects::object_head)
                 .put(crate::objects::object_put)
-                .delete(crate::objects::object_delete),
+                .delete(crate::objects::object_delete)
+                // Task 12: POST = Multipart (Create ?uploads / Complete
+                // ?uploadId=); der Handler dispatcht selbst.
+                .post(crate::multipart::object_post),
         )
         // Reihenfolge laut axum-Doku: Routen zuerst, dann Layer (wirkt nur
         // auf bestehende Routen).
@@ -241,9 +245,10 @@ fn xml_response(body: String) -> Response {
         .into_response()
 }
 
-/// Query-Parameter vorhanden? (`?location` und `?location=` zaehlen; rohe
-/// Paare wie beim Signieren — keine Dekodierung noetig fuer diesen Namen.)
-fn has_param(query: Option<&str>, name: &str) -> bool {
+/// Query-Parameter vorhanden? (`?location`, `?location=` und Misch-Queries
+/// zaehlen; rohe Paare wie beim Signieren — keine Dekodierung noetig fuer
+/// diesen Namen.) pub(crate) seit Task 12 (Multipart-Dispatch: `?uploads`).
+pub(crate) fn has_param(query: Option<&str>, name: &str) -> bool {
     query.is_some_and(|q| {
         q.split('&').any(|pair| match pair.split_once('=') {
             Some((k, _)) => k == name,

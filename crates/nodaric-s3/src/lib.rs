@@ -2,8 +2,10 @@
 //! (Task 8), die client-facing Bucket-Routen mit XML-Fehlerformat (Task 10)
 //! und die Objekt-Operationen Put/Get(+Range)/Head/Delete/Copy +
 //! ListObjectsV2 (Task 11 — [`objects`], am selben Router/gegene dieselbe
-//! Middleware). Task 13 baut die Client-Akzeptanz (Mount-Form, aws-chunked)
-//! darauf.
+//! Middleware). Task 12 liefert die Multipart-Operationen
+//! (Create/UploadPart/ListParts/Complete/Abort — [`multipart`], gegengecheckt
+//! an denselben Objekt-Routen). Task 13 baut die Client-Akzeptanz (Mount-Form,
+//! aws-chunked) darauf.
 //!
 //! Vertrauensdomaene: das Secret liegt im Klartext im Config-State-Manager —
 //! wie das raft-secret eine interne Cluster-Adresse; IAM/Policy ist ein
@@ -14,6 +16,7 @@
 //! [`buckets::S3Backend`] (Config-Rolle + MetaService) an [`routes::s3_router`].
 
 pub mod buckets;
+pub mod multipart;
 pub mod objects;
 pub mod routes;
 pub mod sigv4;
