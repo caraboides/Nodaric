@@ -92,9 +92,14 @@ Presigning wäre eine neue Server-Feature; CORS bleibt; zwei Request-Wege pro Op
   Session-Cookie (`HttpOnly`, `SameSite=Strict`, `Path=/`, Inhalt = random Session-ID + Ablauf;
   Server hält Sessions im RAM pro Knoten, TTL 12 h, Sliding-Refresh bei Aktivität). Fehlversuche:
   generischer Fehler, kein User-Enumerations-Leak; simple Rate-Limit-Schwelle pro IP (Warn-Log).
-- **Middleware**: jede `/v1/ui/*`-Route (ausser `/v1/ui/login`) verlangt gültige Session **vor**
-  Handler-Arbeit (401 JSON otherwise); Schreib-Routen zusätzlich `X-Nodar-UI: 1`-Header-Pflicht
-  (Double-Simple-Schutz gegen CSRF bei Cookie-Auth).
+- **Revocation tötet Sessions sofort** (Betreiber-Entscheid 2026-12-06): die Middleware prüft bei
+  JEDEM Request den Revocierungs-Status des zugehörigen Tokens gegen die lokale Config-SM
+  (≤2 s alt, BTreeMap-Lookup, kein Raft-Read — Muster `local_s3_users`); ein revoked Token macht die
+  Session sofort unbrauchbar (401), nicht erst nach TTL-Ablauf. Revocation ist der Incident-Hebel —
+  ein Stunden-Fenster wäre keiner.
+- **Middleware**: jede `/v1/ui/*`-Route (ausser `/v1/ui/login`) verlangt gültige Session **und**
+  nicht-revoced Token-Status **vor** Handler-Arbeit (401 JSON otherwise); Schreib-Routen zusätzlich
+  `X-Nodar-UI: 1`-Header-Pflicht (Double-Simple-Schutz gegen CSRF bei Cookie-Auth).
 - **Grenze**: Token gilt clusterweit (Config-SM); ein Knoten ohne `[raft]` hat keine Config-SM →
   UI-Schreib-Routen dort 503 (Analogon zu S3 ohne raft).
 
@@ -108,26 +113,49 @@ mit Follower-Forwarding wie die S3-Handler):
 | `GET /v1/ui/buckets` | Liste (Name, Faktor, Owner, erstellt) | Status-`buckets`-Quelle / Config-SM |
 | `POST /v1/ui/buckets {name, factor?}` | anlegen | `ConfigCmd::AddBucketWithFactor` (Owner = login-berechtigter Admin-Kontext „admin"; S3-User-Context entfällt — UI-Admin ist eigener Kontext) |
 | `PATCH /v1/ui/buckets/{name} {factor?, owner?}` | Faktor/Owner ändern | `SetBucketFactor` existierend; **neu:** `ConfigCmd::SetBucketOwner { name, owner }` |
-| `DELETE /v1/ui/buckets/{name}?recursive=true` | Bucket löschen | leer → `RemoveBucket`; `recursive=true` → erst alle Keys via DeleteObjects-Batch-Loop (≤1000/Batch), dann `RemoveBucket`; ohne Parameter: nur leer (S3-Regel) |
+| `DELETE /v1/ui/buckets/{name}?recursive=true` | Bucket löschen | **Hintergrund-Job** (siehe unten); `?dry_run=true` liefert die Objektzahl für den Confirm-Dialog (meine Call: Bucket bekommt dieselbe Count-Vorstufe wie Ordner); ohne Parameter: nur leer (S3-Regel, synchron, `RemoveBucket`) |
 | `GET /v1/ui/buckets/{name}/objects?prefix=&delimiter=&start_after=&max_keys=` | Browser-Listing | ListObjectsV2-Logik (Merge, CommonPrefixes) — Handler-Reuse, Keys ohne `bucket\0` zurückgegeben |
 | `PUT /v1/ui/buckets/{name}/objects/{key..}` (Body-Stream, Query `?folder=` für Marker) | Upload / Ordner anlegen | put-_pipeline (Fragmentierung intern, all-r-ACK); `?folder=` setzt Trailing-Slash-Marker |
 | `GET /v1/ui/buckets/{name}/objects/{key..}` | Download | get-Objekt-Pipeline (Stream, Range nicht nötig für Download — volle Datei) |
 | `DELETE /v1/ui/buckets/{name}/objects/{key..}` | Datei löschen | delete-Pipeline (register-only; GC einsammeln) |
-| `POST /v1/ui/buckets/{name}/folders/{folder..}/delete` | Ordner löschen inkl. Keys | Listing des Präfixes (Count first → Response für Bestätigungs-UX getrennt: `POST .../delete?dry_run=true` liefert Key-Anzahl) → DeleteObjects-Batch-Loop inkl. Marker |
+| `POST /v1/ui/buckets/{name}/folders/{folder..}/delete` | Ordner löschen inkl. Keys | **Hintergrund-Job** (siehe unten); `POST .../delete?dry_run=true` liefert Key-Anzahl für den Confirm-Dialog |
+| `GET /v1/ui/deletes/{job_id}` | Job-Status (Polling) | `{state: queued\|running\|done\|failed\|cancelled, deleted_keys, total_keys, error?}` — Rebuild-Panel-Muster (2-s-Polling) |
+| `POST /v1/ui/deletes/{job_id}/cancel` | Job abbrechen | Flag am Job; Batch-Loop hält zwischen Batches |
 
 - **Forwarding**: Config-Schreib-Kommandos laufen wie bei den S3-Bucket-Routen (ein Forward-Versuch an
   den Config-Leader, retryable 503); Objekt-Reads/Write-Register folgen dem Follower-Forwarding-Muster
   aus Plan 3 (`ReadError::Meta` → einmal forward).
 - **Fehlerformat**: JSON `{error, code}` (UI-eigen, nicht S3-XML — die UI spricht keine S3-Clients).
 
+### Rekursive Lösch-Jobs (Betreiber-Entscheid: Hintergrund-Job, nicht synchron)
+
+- **Modell**: `DELETE /v1/ui/buckets/{name}?recursive=true` und `POST .../folders/{folder..}/delete`
+  starten einen Job und antworten sofort mit `{job_id}`; Status via `GET /v1/ui/deletes/{job_id}`
+  (Polling wie das Rebuild-Panel), Abbruch via `POST /v1/ui/deletes/{job_id}/cancel`.
+- **Ablauf**: Job determiniert `total_keys` per Präfix-Listing (dieselbe Zählung, die der
+  Confirm-Dialog per `dry_run` zeigt) → DeleteObjects-Batch-Loop (≤ 1000 Keys/Batch, jeder Batch über
+  die bestehende Delete-Pipeline: register-only, GC sammelt ein) → Bucket-Fall zusätzlich
+  `RemoveBucket` nach letztem Batch.
+- **Teilfehler**: ein fehlschlagender Batch bricht den Job ab (`state: failed` + `error` + bereits
+  `deleted_keys`); KEIN automatischer Retry (Operator entscheidet neu — Idempotenz: erneuter Lauf
+  setzt fort, was übrig ist). Ein halb gelöschter Bucket bleibt mit Rest-Keys stehen — Report sagt, wie viel weg ist.
+- **Cancel**: Flag wird zwischen Batches geprüft; ein laufender Batch beendet sich selbst (keine halben
+  Register-Commits — jeder Batch ist einzeln linearisierbar).
+- **Leben**: Job-Registry im RAM des annehmenden Knotens (flüchtig wie Sessions; ein Node-Neustart
+  macht den Job verloren — Status dann `failed`/404, Operator startet neu; für LAN-Verwaltung ok,
+  persistenz wie die Rebuild-Queue wäre Overkill für diese Aktion).
+- **Grenze**: ein einzelner Datei-Delete bleibt synchron (eine Pipeline, keine Job-Maschine nötig).
+
 ### UI-Seiten (bestehende SPA, additive)
 
 - **Login-Seite**: Token-Feld → Session; Fehler/abgelaufen → zurück zum Login.
 - **Buckets-Seite**: Liste + Aktionen (anlegen-Dialog mit Faktor; Faktor/Owner-Ändern; Löschen mit
-  Bestätigungsdialog; „rekursiv löschen" warnt mit Objektzahl aus einem Count-Listing).
+  Bestätigungsdialog + Objektzahl aus `dry_run`; „rekursiv löschen" startet den Job und pollt
+  `GET /v1/ui/deletes/{id}` (2 s) bis `done`/`failed`/`cancelled` — Fortschritt `deleted_keys/total_keys`).
 - **Datei-Browser** (pro Bucket): Ordner-/Objekt-Listing mit Delimiter-Navigation (Breadcrumbs),
   Upload (Datei-Wähler, Stream-PUT, Fortschritt via XHR), Download (Blob), Löschen (Confirm),
-  „Ordner anlegen" (Name → Marker-PUT), „Ordner löschen" (Confirm mit Key-Anzahl aus dry_run).
+  „Ordner anlegen" (Name → Marker-PUT), „Ordner löschen" (Confirm mit Key-Anzahl aus dry_run,
+  dann Job-Polling wie oben).
 - Bestehende Seiten (Status, Rebuild-Ring) unverändert; Navigation additiv.
 - Keine neuen npm-Deps; Charts/Icons via CoreUI/Bestand.
 
@@ -138,23 +166,39 @@ Admin-Login (Token-Verwaltung via CLI); read-only gilt nur für den öffentliche
 
 ### Akzeptanz-Kette
 
-1. **HTTP-e2e** (in-process, echte Routen): login (gültig/ungültig/revoked) → Bucket anlegen →
+1. **HTTP-e2e** (in-process, echte Routen): login (gültig/ungültig/revoked) → **Login → revoke →
+   Session-Request → 401 (Betreiber-Entscheid: sofortiger Tod)** → Bucket anlegen →
    Faktor/Owner ändern → Upload (klein + 20-MiB-File, Fragmentierung intern) → Listing mit
    Delimiter/Ordner → Download (Bytes identisch, md5) → Datei löschen → Ordner anlegen +
-   rekursiv löschen inkl. Keys (dry_run-Count stimmt) → Bucket (rekursiv) löschen → Config-Kommandos
-   in der SM nachweisbar; Follower-Knoten: Aktion via Forward funktioniert.
+   rekursiv löschen inkl. Keys (Job: Start → Polling bis `done`, dry_run-Count stimmt, Keys weg) →
+   **Cancel-Fall** (Job startet, cancel zwischen Batches, Rest bleibt stehen, Status `cancelled`) →
+   Bucket (rekursiv) löschen → Config-Kommandos in der SM nachweisbar; Follower-Knoten: Aktion via
+   Forward funktioniert.
 2. **vitest**: Login-Guard, Bucket-Dialoge, Browser-Listing mit Mock-JSON (Contract wie types.ts),
-   Confirm-Flows mit Key-Anzahl; Bestand 9/9 bleibt grün.
-3. **CLI-e2e**: `admin-token create/list/revoke` gegen echten Knoten (Token danach 401).
-4. **Runbook**: Admin-UI-Abschnitt (Login, Rotation, Grenzen: kein Editing, kein Rename, LAN-Trust).
+   Confirm-Flows mit Key-Anzahl, Delete-Job-Polling + Fortschrittsanzeige; Bestand 9/9 bleibt grün.
+3. **CLI-e2e**: `admin-token create/list/revoke` gegen echten Knoten (Token danach 401 — Login UND
+   bestehende Session).
+4. **Runbook**: Admin-UI-Abschnitt (Login, Rotation, was die Seiten können, Grenzen: kein Editing,
+   kein Rename, LAN-Trust, Lösch-Jobs flüchtig bei Node-Neustart).
 5. Manueller Smoke (Runbook-Schritt): Browser gegen dev-cluster — anlegen/hochladen/herunterladen/löschen.
 
 ## Was dem Builder überlassen bleibt
 
 - Cookie-/Session-Details (RAM-Store-Struktur, Refresh-Logik, Cleanup).
-- Exakte Batch-Loop-Grenzen und Teilfehler-Semantik im rekursiven Löschen (was passiert bei
-  Batch-Fehler Mitte: abbrechen + Report vs. weiter; Vorschlag: abbrechen, UI zeigt Fortschritt).
+- Batch-Loop-Grenzen und Detailfehler im Delete-Job (Abbruch-Semantik ist fest: Batch-Fehler →
+  Job `failed` + Report, kein Retry; was Builder bleibt: Timeout pro Batch-Request).
 - Rate-Limit-Schwelle/Format des Login-Fehlertextes.
 - UI-Layout-Feinheiten (CoreUI-Komponenten-Wahl), Breadcrumb-Detailgrade.
 - Ob `SetBucketOwner` Owner als freien String oder nur auf existierende S3-User-Zulässt (Vorschlag:
   freier String, gleiche Validierung wie beim Anlegen).
+
+## Entscheidungen (Stand 2026-12-06)
+
+**Betreiber-entschieden:** Ansatz A (UI-Proxy, Admin-Token) · Admin-Token-Login · kein Inhalts-Editing ·
+Bucket-Aktionen anlegen/Faktor/Owner/löschen · Ordner löschen inkl. Keys · **Revocation tötet Sessions
+sofort** · **rekursives Löschen als Hintergrund-Job**.
+
+**Meine Calls (korrigierbar beim Abnehmen):** `dry_run`-Count auch auf der Bucket-Route ·
+Teilfehler im Job = abbrechen + Report, kein Auto-Retry · Job-Registry flüchtig (RAM) ·
+UI-Admin als eigener Owner-Kontext · Upload = eine PUT-Anfrage (interne Fragmentierung) ·
+`design.md`-Amendement-Satz.
