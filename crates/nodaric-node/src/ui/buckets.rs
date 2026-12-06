@@ -219,6 +219,9 @@ async fn bucket_patch(
 /// `bucket_not_empty` (Leere-Regel, Ledger H-a); unbekannt -> 404
 /// `not_found`. `?dry_run=true` (strikt) zaehlt die Objekte, ohne zu
 /// loeschen: 200 `{count}`; unbekanntes Bucket -> 404.
+/// `?recursive=true` (strikt, Task 6) startet den rekursiven Loesch-Job:
+/// 202 `{job_id, total_keys}`. Beide Parameter gleichzeitig: dry_run geht
+/// vor (eine trockene Vorlage startet nie einen Job).
 async fn bucket_delete(
     State(state): State<Arc<crate::http::AppState>>,
     Path(name): Path<String>,
@@ -229,6 +232,9 @@ async fn bucket_delete(
     };
     if params.get("dry_run").is_some_and(|v| v == "true") {
         return dry_run_count(&plane, &name).await;
+    }
+    if params.get("recursive").is_some_and(|v| v == "true") {
+        return super::deletes::start_bucket_job(&state, &plane, &name).await;
     }
     // Leer-Check VOR RemoveBucket — dieselbe Mechanik wie der S3-
     // DeleteBucket-Pfad (http.rs `delete_bucket`, Ledger H-a): Objektregister-
@@ -347,14 +353,17 @@ async fn dry_run_count(plane: &UiPlane, name: &str) -> Response {
 
 /// Der Knoten-Hintergrund fuer die Handler. Die Middleware hat 503 ohne
 /// `[raft]` schon gefiltert; diese Absicherung schliesst jeden Panic-Pfad
-/// (Muster `login` in auth.rs).
-struct UiPlane {
-    role: Arc<nodaric_config::ConfigRole>,
-    meta: Arc<nodaric_meta::MetaService>,
-    secret_hex: String,
+/// (Muster `login` in auth.rs). pub(crate) seit Plan 4 Task 6: der
+/// Loesch-Job-Runner ([`super::deletes`]) nutzt dieselbe Plane fuer den
+/// RemoveBucket-Commit.
+pub(crate) struct UiPlane {
+    pub(crate) role: Arc<nodaric_config::ConfigRole>,
+    pub(crate) meta: Arc<nodaric_meta::MetaService>,
+    pub(crate) secret_hex: String,
 }
 
-fn plane(state: &Arc<crate::http::AppState>) -> Option<UiPlane> {
+/// pub(crate) seit Plan 4 Task 6 (Loesch-Job-Runner).
+pub(crate) fn plane(state: &Arc<crate::http::AppState>) -> Option<UiPlane> {
     let view = state.raft.as_ref()?;
     Some(UiPlane {
         role: view.role.clone(),
@@ -367,8 +376,10 @@ fn plane(state: &Arc<crate::http::AppState>) -> Option<UiPlane> {
 /// auf dem Follower genau einmal an die G1-Admin-Route des Leaders
 /// weiterleiten (Haus-Muster `forward_bucket_write`: ein Versuch, kein
 /// Retry-Loop; toter/unbekannter Leader = wiederholbarer 503
-/// `forward_failed`). `Err` ist die Response fuer den Client.
-async fn run_bucket_write(
+/// `forward_failed`). `Err` ist die Response fuer den Client. pub(crate)
+/// seit Plan 4 Task 6: der Loesch-Job-Runner committet damit das
+/// RemoveBucket nach dem letzten Batch.
+pub(crate) async fn run_bucket_write(
     plane: &UiPlane,
     cmd: nodaric_config::ConfigCmd,
     method: reqwest::Method,
@@ -524,7 +535,8 @@ fn fallback_code(status: u16) -> &'static str {
 
 /// Name als percent-kodiertes Pfad-Segment (Review-Minor des S3-Forwards:
 /// `/ ? # %` wuerden den Forward umleiten; die G1-Route dekodiert zurueck).
-fn pct_encode(name: &str) -> String {
+/// pub(crate) seit Plan 4 Task 6 (Loesch-Job-Runner).
+pub(crate) fn pct_encode(name: &str) -> String {
     percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC).to_string()
 }
 
@@ -547,8 +559,9 @@ fn ui_unavailable() -> Response {
 /// Page-Loop ueber `merged_prefix_scan`: summiert die Seiten-Eintraege ueber
 /// alle Seiten (`start_after` = `next_raw`, bis !truncated). Ueber ein
 /// scan-Closure synthetisch testbar — Haus-Muster `merge_list`
-/// (nodaric-meta api.rs): e2e beweist den HTTP-Pfad.
-async fn page_count<F, Fut>(mut scan: F) -> Result<u64, String>
+/// (nodaric-meta api.rs): e2e beweist den HTTP-Pfad. pub(crate) seit Plan 4
+/// Task 6: dieselbe Zaehlung fuer die Job-`total_keys`.
+pub(crate) async fn page_count<F, Fut>(mut scan: F) -> Result<u64, String>
 where
     F: FnMut(Option<Vec<u8>>) -> Fut,
     Fut: std::future::Future<Output = Result<nodaric_meta::api::MergeOutcome, String>>,

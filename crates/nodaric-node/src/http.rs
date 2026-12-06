@@ -38,6 +38,7 @@ use nodaric_s3::{
 
 use crate::composition::{SharedView, ViewStore};
 use crate::ui::auth::{UiLoginRates, UiSessionStore};
+use crate::ui::deletes::DeleteRegistry;
 
 pub struct AppState {
     pub config: NodeConfig,
@@ -58,6 +59,11 @@ pub struct AppState {
     /// Pro-IP-Zaehler fuer fehlgeschlagene UI-Logins (Plan 4, Task 3):
     /// 10 Fehlschläge je 60 s -> 60 s Sperre (RAM, nie Token-Material).
     pub ui_login_rates: UiLoginRates,
+    /// RAM-Registry der UI-Loesch-Jobs (Plan 4, Task 6): rekursive
+    /// Bucket-/Ordner-Loeschung als asynchrone Jobs. Fluechtig bei einem
+    /// Node-Neustart (GET -> 404, ehrlich); die Loesch-Commits selbst
+    /// ueberleben.
+    pub ui_deletes: DeleteRegistry,
 }
 
 /// Read-only view of the raft plane on the HTTP side: the shared
@@ -1284,6 +1290,7 @@ async fn bucket_list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
 /// Writes das Register-Commit (die Daten-Fragmente sind bereits repliziert
 /// — content-addressed); der S3-Client braucht den Leader nicht zu kennen:
 /// "S3-Gateway auf jedem Node".
+#[derive(Clone)]
 pub(crate) struct S3NodeBackend {
     role: Arc<nodaric_config::ConfigRole>,
     meta: Arc<nodaric_meta::MetaService>,
@@ -2899,6 +2906,7 @@ mod tests {
             rebuild_queue: None,
             ui_sessions: UiSessionStore::default(),
             ui_login_rates: UiLoginRates::default(),
+            ui_deletes: DeleteRegistry::default(),
         })
     }
 
@@ -3024,6 +3032,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        // CARRY Task-3-M1: die UI-Flaeche lebt AUF dem UI-Port, nicht auf
+        // dem RPC-Port — /v1/ui/login existiert dort gar nicht.
+        let res = rpc_app(test_state())
+            .oneshot(
+                Request::post("/v1/ui/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -3078,6 +3098,7 @@ mod tests {
             rebuild_queue: None,
             ui_sessions: UiSessionStore::default(),
             ui_login_rates: UiLoginRates::default(),
+            ui_deletes: DeleteRegistry::default(),
         });
         let res = app(state.clone())
             .oneshot(

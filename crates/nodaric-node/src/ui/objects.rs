@@ -254,8 +254,11 @@ async fn object_delete(
 /// S3-Oberflaeche (Pipelines + Merge-Engine + Follower-Forwards — nur die
 /// Wire-Form unterscheidet sich). Die Middleware hat 503 ohne `[raft]`
 /// schon gefiltert; diese Absicherung schliesst jeden Panic-Pfad (Muster
-/// `plane` in ui/buckets.rs).
-fn object_backend(state: &Arc<crate::http::AppState>) -> Option<crate::http::S3NodeBackend> {
+/// `plane` in ui/buckets.rs). pub(crate) seit Plan 4 Task 6: der
+/// Loesch-Job-Runner nutzt dieselbe Delete-Pipeline.
+pub(crate) fn object_backend(
+    state: &Arc<crate::http::AppState>,
+) -> Option<crate::http::S3NodeBackend> {
     let raft = state.raft.as_ref()?;
     Some(crate::http::S3NodeBackend::new(
         raft.role.clone(),
@@ -318,12 +321,13 @@ fn s3_error_response(e: S3Error, put_path: bool) -> Response {
 // valid_bucket_name/valid_object_key — dort pub(crate), nicht exportiert;
 // daher gespiegelt statt importiert): nicht leer, kein NUL-Byte. Das NUL
 // wuerde die Register-Kodierung `bucket\0key` verschmelzen lassen (T9-
-// Grenze); leerer Key = nur Trailingslash.
-fn valid_bucket(name: &str) -> bool {
+// Grenze); leerer Key = nur Trailingslash. pub(crate) seit Plan 4 Task 6
+// (Ordner-Validierung der Loesch-Route).
+pub(crate) fn valid_bucket(name: &str) -> bool {
     !name.is_empty() && !name.contains('\0')
 }
 
-fn valid_key(key: &str) -> bool {
+pub(crate) fn valid_key(key: &str) -> bool {
     !key.is_empty() && !key.contains('\0')
 }
 

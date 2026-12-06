@@ -4,6 +4,7 @@
 
 pub mod auth;
 pub mod buckets;
+pub mod deletes;
 pub mod objects;
 
 use std::sync::Arc;
@@ -13,17 +14,10 @@ use axum::{middleware, Router};
 use crate::http::AppState;
 
 /// UI-Router: Login/Logout + Bucket-Routen (Task 4) + Objekt-Routen
-/// (Task 5) + Auth-Middleware. Task 6 haengt seinen Sub-Router hierAN —
-/// als `merge` VOR dem Layer
-/// (axum-Layer wirken nur auf Routen, die schon existieren; Muster
-/// s3 routes.rs). Sub-Routen als `Router<Arc<AppState>>` bauen (OHNE
-/// `with_state`) und hier mergen:
-///
-/// ```ignore
-/// let routes = auth::login_logout()
-///     .merge(buckets::ui_routes())   // Task 4
-///     .merge(objects::ui_routes());  // Task 5
-/// ```
+/// (Task 5) + Loesch-Jobs (Task 6) + Auth-Middleware. Sub-Routen werden als
+/// `merge` VOR dem Layer gehaengt (axum-Layer wirken nur auf Routen, die
+/// schon existieren; Muster s3 routes.rs): Sub-Routen als
+/// `Router<Arc<AppState>>` bauen (OHNE `with_state`) und hier mergen.
 ///
 /// Die Middleware [`auth::ui_auth`] laeuft dann vor JEDEM dieser Routen:
 /// Session + Token-Status (sofortiger Tod) + CSRF-Header fuer Writes; der
@@ -32,6 +26,7 @@ pub fn ui_router(state: Arc<AppState>) -> Router {
     auth::login_logout()
         .merge(buckets::ui_routes())
         .merge(objects::ui_routes())
+        .merge(deletes::ui_routes())
         .layer(middleware::from_fn_with_state(state.clone(), auth::ui_auth))
         .with_state(state)
 }
