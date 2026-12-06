@@ -1163,6 +1163,7 @@ name = "nodaric-config"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "blake3",
  "futures",
  "nodaric-raftbase",
  "nodaric-s3",
