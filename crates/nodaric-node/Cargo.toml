@@ -21,6 +21,9 @@ ed25519-dalek.workspace = true
 # Task 11: der Put-Handler streamt den axum-Body als AsyncRead in die
 # Task-5-Pipeline (BoxStream + poll_next + AsyncRead-Trait).
 futures = "0.3"
+# Plan 4, Task 2: Zufallsbytes fuer Admin-Token-id (Route) und -Klartext (CLI)
+# — derselbe OS-Zufallspfad wie `generate_user` in nodaric-s3.
+getrandom.workspace = true
 percent-encoding = "2"
 rand.workspace = true
 reqwest.workspace = true

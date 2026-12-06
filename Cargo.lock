@@ -1257,6 +1257,7 @@ dependencies = [
  "clap",
  "ed25519-dalek",
  "futures",
+ "getrandom 0.4.3",
  "hyper",
  "md-5",
  "nodaric-config",

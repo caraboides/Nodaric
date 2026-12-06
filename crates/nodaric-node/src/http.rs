@@ -248,6 +248,14 @@ pub fn rpc_app(state: Arc<AppState>) -> Router {
                     .route("/v1/config/replace-member", post(replace_member))
                     .route("/v1/config/gc", post(gc_once))
                     .route("/v1/config/s3-users", get(s3_user_list).post(s3_user_write))
+                    .route(
+                        "/v1/config/admin-tokens",
+                        get(admin_token_list).post(admin_token_create),
+                    )
+                    .route(
+                        "/v1/config/admin-tokens/{id}/revoke",
+                        post(admin_token_revoke),
+                    )
                     .route("/v1/config/buckets", get(bucket_list).post(bucket_create))
                     .route("/v1/config/buckets/{name}", delete(bucket_delete))
                     .with_state(state),
@@ -874,6 +882,147 @@ async fn s3_user_list(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
     (StatusCode::OK, Json(serde_json::json!({"users": list}))).into_response()
 }
 
+/// Body von `POST /v1/config/admin-tokens` (Plan 4, Task 2): der
+/// 64-Zeichen-Klein-Hex-Klartext vom CLI. Die id erzeugt der Server, der
+/// Klartext wird nie persistiert — nur der keyed BLAKE3-Hash
+/// (`nodaric_config::admin_token_hash`).
+#[derive(Debug, Deserialize)]
+pub struct AdminTokenCreateRequest {
+    pub token: String,
+}
+
+/// Admin-Token erzeugen (Plan 4, Task 2) hinter G1 + Config-Leaderschaft
+/// (gleiches Gate wie die S3-User-Route): die id ist 8 Zufalls-Bytes als
+/// Klein-Hex (16 Zeichen), committiert wird NUR der Hash. 200 = {id, token}
+/// EINMALIG (der Klartext existiert sonst nirgends — Ledger-Regel); 400 bei
+/// falscher Token-Form (Trust-Grenze: der Vertrag sagt 64 Klein-Hex);
+/// Ablehnungen/Konsensfehler wie beim S3-User-Write gemappt.
+async fn admin_token_create(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<AdminTokenCreateRequest>,
+) -> impl IntoResponse {
+    let (_meta, role) = match split_guard(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if req.token.len() != 64
+        || !req
+            .token
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "code": nodaric_config::code::INVALID,
+                "error": "token muss 64 Zeichen Klein-Hex sein",
+            })),
+        )
+            .into_response();
+    }
+    let id = random_hex(8);
+    let token_hash = nodaric_config::admin_token_hash(&id, &req.token);
+    let created_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    match role
+        .execute(nodaric_config::ConfigCmd::AdminToken {
+            id: id.clone(),
+            token_hash,
+            created_at_ms,
+            revoked: false,
+        })
+        .await
+    {
+        Ok(resp) if resp.ok => (
+            StatusCode::OK,
+            Json(serde_json::json!({"id": id, "token": req.token})),
+        )
+            .into_response(),
+        // Apply-Ablehnung ist kein Konsensfehler: 400 mit Grund (wie S3-User).
+        Ok(resp) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": resp.reason.unwrap_or_else(|| "abgelehnt".into())
+            })),
+        )
+            .into_response(),
+        Err(e) => config_err_response("admin-token create", &e),
+    }
+}
+
+/// Liste der Admin-Tokens (Plan 4, Task 2): id + Fingerprint (erste 8 Hex des
+/// Hashes) + Erstellungszeit + Revocierungs-Flag — aus der lokal angewandten
+/// Config-Sicht (authoritative, wie beim S3-User-List). Nie der Klartext, nie
+/// der volle Hash (Anti-Ziel-Regel).
+async fn admin_token_list(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let (_meta, role) = match split_guard(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let tokens = role.local_admin_tokens().await;
+    let list: Vec<serde_json::Value> = tokens
+        .iter()
+        .map(|(id, rec)| {
+            serde_json::json!({
+                "id": id,
+                "fingerprint": rec.token_hash.chars().take(8).collect::<String>(),
+                "created_at_ms": rec.created_at_ms,
+                "revoked": rec.revoked,
+            })
+        })
+        .collect();
+    (StatusCode::OK, Json(serde_json::json!({"tokens": list}))).into_response()
+}
+
+/// Admin-Token revocieren (Plan 4, Task 2): 204 = revoked; 404 `not_found` —
+/// unbekannte id UND bereits revoked lehnt die Apply mit demselben Code ab,
+/// daher committet die Route blind (Task-1-Vertrag, kein Precheck noetig).
+/// Revoked tötet die UI-Sessions dieser id sofort (Task 3).
+async fn admin_token_revoke(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let (_meta, role) = match split_guard(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match role
+        .execute(nodaric_config::ConfigCmd::AdminToken {
+            id,
+            token_hash: String::new(),
+            created_at_ms: 0,
+            revoked: true,
+        })
+        .await
+    {
+        Ok(resp) if resp.ok => StatusCode::NO_CONTENT.into_response(),
+        Ok(resp) => {
+            let code = resp
+                .code
+                .as_deref()
+                .unwrap_or(nodaric_config::code::INVALID);
+            let status = if code == nodaric_config::code::NOT_FOUND {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (
+                status,
+                Json(serde_json::json!({"code": code, "error": resp.reason})),
+            )
+                .into_response()
+        }
+        Err(e) => config_err_response("admin-token revoke", &e),
+    }
+}
+
 /// Request fuer `POST /v1/config/buckets` (Plan 3, Task 9): Bucket-Name;
 /// Faktor optional (Default 3; validiert in der SM gegen das committete
 /// Mitgliederregister — T14-Lehre: nicht die Watcher-Kopie). Owner defaultet
@@ -1211,6 +1360,15 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
     (0..s.len() / 2)
         .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok())
         .collect()
+}
+
+/// Zufallsbytes als Klein-Hex — derselbe OS-Zufallspfad wie `generate_user`
+/// (nodaric-s3): getrandom 0.4. 8 Bytes = Admin-Token-id (16 Zeichen, Route),
+/// 32 Bytes = Admin-Token-Klartext (64 Zeichen, CLI-Seite).
+pub(crate) fn random_hex(len: usize) -> String {
+    let mut buf = vec![0u8; len];
+    getrandom::fill(&mut buf).expect("kein Zufallsgenerator verfügbar");
+    hex_bytes(&buf)
 }
 
 /// Leader-Adresse aus der committeten Membership (gleiche Quelle wie die
