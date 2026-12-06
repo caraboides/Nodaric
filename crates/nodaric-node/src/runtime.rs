@@ -260,9 +260,12 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
         let backend: Option<Arc<dyn nodaric_s3::S3Backend>> = plane.as_ref().map(|p| {
             let role = p.role.clone();
             let meta = p.meta.clone();
+            let chunks = p.view.chunks.clone();
+            let cluster_id = config.cluster.id.clone();
             let secret_hex = p.view.secret_hex.clone();
-            Arc::new(crate::http::S3NodeBackend::new(role, meta, secret_hex))
-                as Arc<dyn nodaric_s3::S3Backend>
+            Arc::new(crate::http::S3NodeBackend::new(
+                role, meta, chunks, cluster_id, secret_hex,
+            )) as Arc<dyn nodaric_s3::S3Backend>
         });
         let app = nodaric_s3::s3_router(backend);
         tasks.push(tokio::spawn(async move {

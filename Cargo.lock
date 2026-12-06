@@ -1253,6 +1253,7 @@ dependencies = [
  "blake3",
  "clap",
  "ed25519-dalek",
+ "futures",
  "hyper",
  "md-5",
  "nodaric-config",
@@ -1305,6 +1306,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "getrandom 0.4.3",
+ "percent-encoding",
  "serde",
  "sha2 0.11.3",
  "thiserror 1.0.69",

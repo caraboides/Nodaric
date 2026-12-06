@@ -1,6 +1,9 @@
 //! S3-Oberflaeche (Plan 3): SigV4-Authentiksschicht, S3-Benutzerverwaltung
-//! (Task 8) und die client-facing Bucket-Routen mit XML-Fehlerformat
-//! (Task 10). Tasks 11-13 bauen Objekt-Routen und Client-Akzeptanz darauf.
+//! (Task 8), die client-facing Bucket-Routen mit XML-Fehlerformat (Task 10)
+//! und die Objekt-Operationen Put/Get(+Range)/Head/Delete/Copy +
+//! ListObjectsV2 (Task 11 — [`objects`], am selben Router/gegene dieselbe
+//! Middleware). Task 13 baut die Client-Akzeptanz (Mount-Form, aws-chunked)
+//! darauf.
 //!
 //! Vertrauensdomaene: das Secret liegt im Klartext im Config-State-Manager —
 //! wie das raft-secret eine interne Cluster-Adresse; IAM/Policy ist ein
@@ -11,12 +14,16 @@
 //! [`buckets::S3Backend`] (Config-Rolle + MetaService) an [`routes::s3_router`].
 
 pub mod buckets;
+pub mod objects;
 pub mod routes;
 pub mod sigv4;
 pub mod users;
 pub mod xml;
 
 pub use buckets::{BucketEntry, S3Backend};
+pub use objects::{
+    ByteRange, ListOutcome, ListParams, ListedObject, ObjectGet, ObjectMeta, ObjectPut,
+};
 pub use routes::s3_router;
 pub use sigv4::{parse_authorization, verify_sigv4, Credential, RequestParts, SigV4Error};
 pub use users::{generate_user, lookup, masked_secret, S3User};

@@ -52,6 +52,60 @@ pub trait S3Backend: Send + Sync + 'static {
 
     /// Alle Buckets (ListBuckets).
     fn list_buckets(&self) -> BoxFuture<'static, Vec<BucketEntry>>;
+
+    // -- Objekt-Operationen (Plan 3, Task 11) — implementiert der Knoten
+    // gegen die Task-5/6-Pipelines; Fehler kommen schon als [`S3Error`]
+    // zurueck (Mapping Pipeline-Fehler -> S3-Code sitzt im Knoten).
+
+    /// Objekt anlegen (PutObject): streamt `body` unangebrochen in die
+    /// Pipeline (Fragmente <= 16 MiB, ETag = MD5). Der Replikationsfaktor
+    /// kommt aus dem Bucket-Register (Ledger H2) — der Knoten liest ihn
+    /// aus der committeten Config-Map. Auf einem Meta-Follower forwardet
+    /// der Knoten die Register-Zeile genau einmal an den Leader (G1-
+    /// Register-Route, task-10-report §6).
+    fn put_object(
+        &self,
+        bucket: String,
+        key: String,
+        content_type: Option<String>,
+        body: axum::body::Body,
+    ) -> BoxFuture<'static, Result<crate::objects::ObjectPut, S3Error>>;
+
+    /// Objekt lesen (GetObject): `range` wird vom Knoten gegen die
+    /// Register-Groesse aufgelöst (unerfuellbar -> InvalidRange/416);
+    /// `None` = ganzer Inhalt.
+    fn get_object(
+        &self,
+        bucket: String,
+        key: String,
+        range: Option<crate::objects::ByteRange>,
+    ) -> BoxFuture<'static, Result<crate::objects::ObjectGet, S3Error>>;
+
+    /// Objekt-Metadata (HeadObject) — kein Chunk-Fetch (Register-Zeile
+    /// reicht fuer s3fs-Attribut-Caching).
+    fn head_object(
+        &self,
+        bucket: String,
+        key: String,
+    ) -> BoxFuture<'static, Result<crate::objects::ObjectMeta, S3Error>>;
+
+    /// Objekt loeschen (DeleteObject): idempotent — `Ok(false)` = fehlte
+    /// (keine Nebenwirkung); die S3-Schicht antwortet in jedem Fall 204.
+    fn delete_object(
+        &self,
+        bucket: String,
+        key: String,
+    ) -> BoxFuture<'static, Result<bool, S3Error>>;
+
+    /// ListObjectsV2: Cross-Shard-Merge ueber alle den Bucket-Präfix
+    /// schneidenden Meta-Shards (`nodaric_meta::api::merged_prefix_scan`
+    /// auf der Knotenseite); Roh-Keys werden auf S3-Form zurueckgemappt
+    /// (`bucket\0key` -> `key`).
+    fn list_objects_v2(
+        &self,
+        bucket: String,
+        params: crate::objects::ListParams,
+    ) -> BoxFuture<'static, Result<crate::objects::ListOutcome, S3Error>>;
 }
 
 /// ListBuckets-XML (GET /v1/s3/): `caller` ist der Access-Key des
@@ -99,8 +153,31 @@ pub(crate) fn xml_escape(s: &str) -> String {
     out
 }
 
-/// Epoch-Sekunden -> ISO8601 (`YYYY-MM-DDTHH:MM:SSZ`) fuer `<CreationDate>`.
-/// Zivil-Datum aus Tagen (Hinnant-Algorithmus) — kein chrono im Workspace.
+/// Epoch-Millisekunden -> HTTP-Datum (RFC 7231: `EEE, dd MMM yyyy HH:mm:ss
+/// GMT`) fuer `Last-Modified` (T10-Uebergabe (c): zweiter Helfer neben
+/// `iso8601` — dieselbe Zivil-Datum-Urechnung, aber das HTTP-Wireformat).
+/// Wochentag: 1970-01-01 war ein Donnerstag.
+pub fn http_date(epoch_ms: u64) -> String {
+    // Days[0] = Donnerstag (Epoche).
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let secs = (epoch_ms / 1000) as i64;
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    let (hour, minute, sec) = (rem / 3600, (rem / 60) % 60, rem % 60);
+    let (year, month, day) = civil_from_days(days);
+    let weekday = DAYS[days.rem_euclid(7) as usize];
+    format!(
+        "{weekday}, {day:02} {} {year:04} {hour:02}:{minute:02}:{sec:02} GMT",
+        MONTHS[(month - 1) as usize]
+    )
+}
+
+/// Epoch-Sekunden -> ISO8601 (`YYYY-MM-DDTHH:MM:SSZ`) fuer `<CreationDate>`
+/// und `<LastModified>` der Objekt-Liste. Zivil-Datum aus Tagen
+/// (Hinnant-Algorithmus) — kein chrono im Workspace.
 pub fn iso8601(epoch_secs: u64) -> String {
     let secs = epoch_secs as i64;
     let days = secs.div_euclid(86400);
@@ -191,5 +268,30 @@ mod tests {
     fn escape_sonderzeichen() {
         assert_eq!(xml_escape("&<>\"'"), "&amp;&lt;&gt;&quot;&apos;");
         assert_eq!(xml_escape("plain"), "plain");
+    }
+
+    /// HTTP-Datum (RFC 7231) gegen handgerechnete Fixpunkte: Epochen-Null
+    /// (Donnerstag), 2024-01-01 (Montag), 2026-12-05 (Samstag) + Tageszeit.
+    #[test]
+    fn http_date_fixpunkte() {
+        assert_eq!(http_date(0), "Thu, 01 Jan 1970 00:00:00 GMT");
+        assert_eq!(
+            http_date(1_704_067_200_000),
+            "Mon, 01 Jan 2024 00:00:00 GMT"
+        );
+        assert_eq!(
+            http_date(1_796_428_800_000),
+            "Sat, 05 Dec 2026 00:00:00 GMT"
+        );
+        // 2026-12-05 + 12 h + 34 min + 5 s.
+        assert_eq!(
+            http_date(1_796_474_045_000),
+            "Sat, 05 Dec 2026 12:34:05 GMT"
+        );
+        // Millisekunden-Anteil wird abgeschnitten (Sekunden-Raster).
+        assert_eq!(
+            http_date(1_796_474_045_999),
+            "Sat, 05 Dec 2026 12:34:05 GMT"
+        );
     }
 }

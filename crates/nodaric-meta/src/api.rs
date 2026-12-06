@@ -587,16 +587,22 @@ fn common_prefix(key: &[u8], prefix: &[u8], delimiter: Option<u8>) -> Option<Vec
 
 /// Ein logischer Merge-Eintrag auf Rohbyte-Ebene (vor API-Kodierung).
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum RawLogical {
+pub enum RawLogical {
     Content(ListEntry),
     CommonPrefix(Vec<u8>),
 }
 
+/// Ergebnis eines `merge_list`/`merged_prefix_scan`-Laufs.
 #[derive(Debug, PartialEq, Eq)]
-struct MergeOutcome {
-    entries: Vec<RawLogical>,
-    truncated: bool,
-    next_raw: Option<Vec<u8>>,
+pub struct MergeOutcome {
+    /// Seite: Contents UND Common-Prefixe in Sortierreihenfolge.
+    pub entries: Vec<RawLogical>,
+    /// Genau dann, wenn das Limit erreicht wurde UND ein Peek echten Rest
+    /// zeigt (Regel d).
+    pub truncated: bool,
+    /// Cursor der naechsten Seite = der ZULETZT GELESENE rohe Schluessel
+    /// (nie der emittierte cp); nur bei truncated.
+    pub next_raw: Option<Vec<u8>>,
 }
 
 /// Lese-Zustand eines Shard-Scans waehrend des Merges.
@@ -650,7 +656,10 @@ where
 ///   Gruppe beim Nachblättern erneut listen (`dir/x` > `dir/`).
 /// - `truncated` genau dann, wenn das Limit erreicht wurde UND ein Peek
 ///   echten Rest zeigt; `next_raw` nur dann Some.
-async fn merge_list<F, Fut>(
+///
+/// Oeffentlich seit Task 11: die S3-Backend-Seite (ListObjectsV2) baut auf
+/// derselben Merge-Engine auf (via `merged_prefix_scan`).
+pub async fn merge_list<F, Fut>(
     shard_count: usize,
     prefix: &[u8],
     delimiter: Option<u8>,
@@ -744,6 +753,123 @@ where
     })
 }
 
+/// Cross-Shard-Prefix-Scan mit k-way-Merge (T10-List-Engine — geteilt mit
+/// der S3-Backend-Seite, Task 11): alle Shards, deren Range
+/// `[prefix, upper)` schneidet, werden je ueber ihre Leader-Route
+/// (`/raft/{group}/list`, G1) gelesen und zu einer Seite gemergt
+/// (`merge_list`). Fehler (kein Shard, kein Leader, unerreichbar) als
+/// String — der Aufrufer mappt auf seinen Fehlercode (Meta-API: 503;
+/// S3-Backend: S3Error).
+pub async fn merged_prefix_scan(
+    service: &MetaService,
+    prefix: &[u8],
+    upper: Option<&[u8]>,
+    delimiter: Option<u8>,
+    start_after: Option<&[u8]>,
+    max_keys: usize,
+) -> Result<MergeOutcome, String> {
+    let shards = service.shards_intersecting(prefix, upper);
+    if shards.is_empty() {
+        return Err("kein shard ueberschneidet den praefix-bereich (map luckenhaft?)".into());
+    }
+    // Leader je Shard: aus lokalem Handle (current_leader) + committeter
+    // Membership-Adresse — dieselbe Quelle wie T9-Forwards. Fehlende
+    // Lokalitaet/Fuehrung/Adresse -> Err (kein Beweis, keine halbe Liste).
+    // Task 14: die Range des Map-Eintrags wird mitgenommen — der Fetch filtert
+    // die Treffer auf [start, end) des Shards. Die Mutter-Gruppe laesst nach
+    // einem Split Rechts-Key-Zeilen als RESIDUEN in ihrer redb (SM hat keinen
+    // Drop-Mechanismus); ohne diesen Filter erschiene solch ein Key zweimal
+    // (links gefiltert aus, rechts korrekt) bzw. als Schatten — mit Filter ist
+    // die Union ueber die Map-Kinder exakt einmal.
+    let mut leaders: Vec<(String, String, Vec<u8>, Vec<u8>)> = Vec::with_capacity(shards.len());
+    for s in shards {
+        let gid = s.id;
+        let raft = match service.group(gid).await {
+            Some(r) => r,
+            None => return Err(format!("meta-shard {gid:?} wird nicht lokal repliziert")),
+        };
+        let lid = match raft.current_leader().await {
+            Some(l) => l,
+            None => return Err(format!("meta-shard {gid:?}: kein leader bekannt")),
+        };
+        match service.member_addr(lid) {
+            Some(a) if !a.is_empty() => leaders.push((meta_group_key(gid), a, s.start, s.end)),
+            _ => return Err(format!("leader-adresse unbekannt fuer shard {gid:?}")),
+        }
+    }
+    let client = service.raft_client().clone();
+    let shard_count = leaders.len();
+    let prefix_param = String::from_utf8(prefix.to_vec()).expect("kodierter praefix ist UTF-8");
+    let mut fetch = move |i: usize,
+                          start: Option<Vec<u8>>,
+                          lim: usize|
+          -> BoxFuture<'static, Result<Vec<ListEntry>, String>> {
+        let (gkey, addr, sstart, send) = leaders[i].clone();
+        let client = client.clone();
+        let mut params: Vec<(String, String)> = vec![
+            ("prefix".into(), prefix_param.clone()),
+            ("limit".into(), lim.to_string()),
+        ];
+        let start_str = match start.map(String::from_utf8) {
+            None => None,
+            Some(Err(_)) => {
+                return Box::pin(
+                    async move { Err("shard-cursor ist kein gueltiges UTF-8".to_string()) },
+                )
+            }
+            Some(Ok(s)) => Some(s),
+        };
+        if let Some(s) = &start_str {
+            params.push(("start_after".into(), s.clone()));
+        }
+        Box::pin(async move {
+            let url = format!("http://{addr}/raft/{gkey}/list");
+            match client.get(url).query(&params).send().await {
+                Ok(res) if res.status().is_success() => res
+                    .json::<LeaderListResp>()
+                    .await
+                    .map(|r| {
+                        // Range-Fence (Task 14): Treffer ausserhalb der
+                        // Map-Range dieses Shards sind Residuen (z. B.
+                        // Rechts-Key-Zeilen der Mutter nach Split) und werden
+                        // hier verworfen — der Nachbar-Shard liefert sie
+                        // korrekt. Nach dem Filter bleibt der Rest sortiert
+                        // und luckenlos: Residuen liegen geschlossen jenseits
+                        // der Grenze, die Exhaustions-Heuristik (Seite <
+                        // Batch) bleibt korrekt.
+                        r.entries
+                            .into_iter()
+                            .filter(|h| {
+                                let k = h.key.as_bytes();
+                                k >= sstart.as_slice() && (send.is_empty() || k < send.as_slice())
+                            })
+                            .map(|h| ListEntry {
+                                key: h.key.into_bytes(),
+                                version: h.version,
+                                value: h.value.into_bytes(),
+                            })
+                            .collect()
+                    })
+                    .map_err(|e| format!("body der leader-liste {gkey}: {e}")),
+                Ok(res) => Err(format!(
+                    "leader-liste {gkey}@{addr}: HTTP {}",
+                    res.status().as_u16()
+                )),
+                Err(e) => Err(format!("leader-liste {gkey}@{addr}: {e}")),
+            }
+        })
+    };
+    merge_list(
+        shard_count,
+        prefix,
+        delimiter,
+        start_after,
+        max_keys,
+        &mut fetch,
+    )
+    .await
+}
+
 fn max_key(prev: Option<Vec<u8>>, k: Vec<u8>) -> Vec<u8> {
     match prev {
         Some(p) if p >= k => p,
@@ -796,104 +922,17 @@ async fn list_h(State(api): State<MetaApi>, uri: Uri, Query(q): Query<ListQuery>
         Err(e) => return err400(e),
     };
     let upper = prefix_upper(&p.prefix);
-    let shards = api.service.shards_intersecting(&p.prefix, upper.as_deref());
-    if shards.is_empty() {
-        return err503("kein shard ueberschneidet den praefix-bereich (map luckenhaft?)");
-    }
-    // Leader je Shard: aus lokalem Handle (current_leader) + committeter
-    // Membership-Adresse — dieselbe Quelle wie T9-Forwards. Fehlende
-    // Lokalitaet/Fuehrung/Adresse -> 503 (kein Beweis, keine halbe Liste).
-    // Task 14: die Range des Map-Eintrags wird mitgenommen — der Fetch filtert
-    // die Treffer auf [start, end) des Shards. Die Mutter-Gruppe laesst nach
-    // einem Split Rechts-Key-Zeilen als RESIDUEN in ihrer redb (SM hat keinen
-    // Drop-Mechanismus); ohne diesen Filter erschiene solch ein Key zweimal
-    // (links gefiltert aus, rechts korrekt) bzw. als Schatten — mit Filter ist
-    // die Union ueber die Map-Kinder exakt einmal.
-    let mut leaders: Vec<(String, String, Vec<u8>, Vec<u8>)> = Vec::with_capacity(shards.len());
-    for s in shards {
-        let gid = s.id;
-        let raft = match api.service.group(gid).await {
-            Some(r) => r,
-            None => return err503(format!("meta-shard {gid:?} wird nicht lokal repliziert")),
-        };
-        let lid = match raft.current_leader().await {
-            Some(l) => l,
-            None => return err503(format!("meta-shard {gid:?}: kein leader bekannt")),
-        };
-        match api.service.member_addr(lid) {
-            Some(a) if !a.is_empty() => leaders.push((meta_group_key(gid), a, s.start, s.end)),
-            _ => return err503(format!("leader-adresse unbekannt fuer shard {gid:?}")),
-        }
-    }
-    let client = api.service.raft_client().clone();
-    let shard_count = leaders.len();
-    let prefix_param = String::from_utf8(p.prefix.clone()).expect("kodierter praefix ist UTF-8");
-    let mut fetch = move |i: usize,
-                          start: Option<Vec<u8>>,
-                          lim: usize|
-          -> BoxFuture<'static, Result<Vec<ListEntry>, String>> {
-        let (gkey, addr, sstart, send) = leaders[i].clone();
-        let client = client.clone();
-        let mut params: Vec<(String, String)> = vec![
-            ("prefix".into(), prefix_param.clone()),
-            ("limit".into(), lim.to_string()),
-        ];
-        let start_str = match start.map(String::from_utf8) {
-            None => None,
-            Some(Err(_)) => {
-                return Box::pin(
-                    async move { Err("shard-cursor ist kein gueltiges UTF-8".to_string()) },
-                )
-            }
-            Some(Ok(s)) => Some(s),
-        };
-        if let Some(s) = &start_str {
-            params.push(("start_after".into(), s.clone()));
-        }
-        Box::pin(async move {
-            let url = format!("http://{addr}/raft/{gkey}/list");
-            match client.get(url).query(&params).send().await {
-                Ok(res) if res.status().is_success() => res
-                    .json::<LeaderListResp>()
-                    .await
-                    .map(|r| {
-                        // Range-Fence (Task 14): Treffer auBerhalb der
-                        // Map-Range dieses Shards sind Residuen (z. B.
-                        // Rechts-Key-Zeilen der Mutter nach Split) und werden
-                        // hier verworfen — der Nachbar-Shard liefert sie
-                        // korrekt. Nach dem Filter bleibt der Rest sortiert
-                        // und luckenlos: Residuen liegen geschlossen jenseits
-                        // der Grenze, die Exhaustions-Heuristik (Seite <
-                        // Batch) bleibt korrekt.
-                        r.entries
-                            .into_iter()
-                            .filter(|h| {
-                                let k = h.key.as_bytes();
-                                k >= sstart.as_slice() && (send.is_empty() || k < send.as_slice())
-                            })
-                            .map(|h| ListEntry {
-                                key: h.key.into_bytes(),
-                                version: h.version,
-                                value: h.value.into_bytes(),
-                            })
-                            .collect()
-                    })
-                    .map_err(|e| format!("body der leader-liste {gkey}: {e}")),
-                Ok(res) => Err(format!(
-                    "leader-liste {gkey}@{addr}: HTTP {}",
-                    res.status().as_u16()
-                )),
-                Err(e) => Err(format!("leader-liste {gkey}@{addr}: {e}")),
-            }
-        })
-    };
-    let outcome = match merge_list(
-        shard_count,
+    // Task 11: der Scan+Merge selbst ist die geteilte Engine
+    // `merged_prefix_scan` (dieselbe nutzt die S3-Backend-Seite fuer
+    // ListObjectsV2) — list_h bleibt die Param-Validierung + das
+    // API-Sicht-Mapping der Roh-Treffer.
+    let outcome = match merged_prefix_scan(
+        &api.service,
         &p.prefix,
+        upper.as_deref(),
         p.delimiter,
         p.start_after.as_deref(),
         p.max_keys,
-        &mut fetch,
     )
     .await
     {

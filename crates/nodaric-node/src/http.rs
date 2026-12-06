@@ -21,12 +21,17 @@ use base64::Engine as _;
 use nodaric_config::{PeerWire, ShardMap};
 use nodaric_core::config::NodeConfig;
 use nodaric_core::join::JoinToken;
+use nodaric_data::write::{DeleteError, ReadError, WriteError};
 use nodaric_data::ChunkStore;
 use nodaric_membership::failure::PeerState;
 use nodaric_membership::view::{PeerEntry, ShuffleRequest, ShuffleResponse};
 use nodaric_meta::{SplitDriver, SplitPlan};
 use nodaric_raftbase::{raft_router, GroupId, NodeId as RaftNodeId, RaftHttpState};
-use nodaric_s3::{buckets::BoxFuture, BucketEntry, S3Error, S3User};
+use nodaric_s3::{
+    buckets::BoxFuture,
+    objects::{ByteRange, ListOutcome, ListParams, ListedObject, ObjectGet, ObjectMeta, ObjectPut},
+    BucketEntry, S3Error, S3User,
+};
 
 use crate::composition::{SharedView, ViewStore};
 
@@ -222,6 +227,9 @@ pub fn rpc_app(state: Arc<AppState>) -> Router {
                 view.meta.clone(),
                 view.role.clone(),
             ))
+            // Interne Register-Route (Task 11): das Forward-Ziel der S3-
+            // Schicht fuer Objekt-Writes auf Meta-Followern (G1).
+            .merge(object_router(view.meta.clone(), view.http.clone()))
             .nest("/v1/meta", nodaric_meta::api::router(view.meta.clone()))
             .merge(
                 Router::new()
@@ -981,18 +989,28 @@ async fn bucket_list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
 
 /// Backend der S3-Handler: Config-Rolle (client_write fuer die Bucket-
 /// Kommandos — derselbe Pfad wie die G1-Admin-Route) + MetaService (Leere-
-/// Check von DeleteBucket, Ledger H-a). Die Schicht-Regel zwingt hierher:
-/// nodaric-s3 kennt Config/Meta nicht (Zyklus ueber `S3User`), der Knoten
-/// ist der Adapter (Muster wie das `RaftInstance`-Trait in raftbase).
+/// Check von DeleteBucket, Ledger H-a; Objekt-Register + Merge-Engine) +
+/// Chunk-Store/Ring (Task-5/6-Pipelines, Task 11). Die Schicht-Regel
+/// zwingt hierher: nodaric-s3 kennt Config/Meta/Data nicht (Zyklus ueber
+/// `S3User`), der Knoten ist der Adapter (Muster wie das
+/// `RaftInstance`-Trait in raftbase).
 ///
 /// Schreibt der Knoten auf einem FOLLOWER, geht der Write genau einmal per
 /// HTTP an die G1-Admin-Route des Leaders (Haus-Muster fuer client-facing
 /// Writes — die Meta-API leitet ebenfalls genau einmal weiter; die G1-Route
-/// selbst leitet nicht weiter, daher keine Hop-Schleife). Der S3-Client
-/// braucht den Leader nicht zu kennen: "S3-Gateway auf jedem Node".
+/// selbst leitet nicht weiter, daher keine Hop-Schleife). fuer Objek-
+/// Writes das Register-Commit (die Daten-Fragmente sind bereits repliziert
+/// — content-addressed); der S3-Client braucht den Leader nicht zu kennen:
+/// "S3-Gateway auf jedem Node".
 pub(crate) struct S3NodeBackend {
     role: Arc<nodaric_config::ConfigRole>,
     meta: Arc<nodaric_meta::MetaService>,
+    /// Chunk-Store dieses Knotens (WriteDeps-Feld `data` — reserviert fuer
+    /// T12/T14, wie in der Pipeline-Doku).
+    chunks: Arc<ChunkStore>,
+    /// `[cluster]`-id — cluster_id des Daten-Rings (Ledger M1: der Ring
+    /// wird aus der committeten Mitgliedschaft gebaut, data_e2e `ring_of`).
+    cluster_id: String,
     /// Kanonisches Secret-Hex (G1-Header) fuer den Weiterleitungs-Client.
     secret_hex: String,
 }
@@ -1001,14 +1019,154 @@ impl S3NodeBackend {
     pub(crate) fn new(
         role: Arc<nodaric_config::ConfigRole>,
         meta: Arc<nodaric_meta::MetaService>,
+        chunks: Arc<ChunkStore>,
+        cluster_id: String,
         secret_hex: String,
     ) -> Self {
         Self {
             role,
             meta,
+            chunks,
+            cluster_id,
             secret_hex,
         }
     }
+}
+
+/// Kontext einer Objekt-Operation: Bucket-FAKTOR (Ledger H2 — aus der
+/// committeten Config-Map) + Daten-Ring aus DERSELBEN Map
+/// (Mitgliedschaft -> RingMember, data_e2e `ring_of`-Muster: public_key
+/// WORTVERSTAENDLICH aus PeerWire, Base64). `None` = Bucket nicht im
+/// Register (NoSuchBucket-Semantik). Freie Funktion (nicht Methode):
+/// die Trait-Methoden boxed ihre Futures ueber Klone.
+async fn object_ctx_for(
+    role: &Arc<nodaric_config::ConfigRole>,
+    cluster_id: &str,
+    bucket: &str,
+) -> Option<ObjectCtx> {
+    let map = role.local_shard_map().await;
+    let factor = map.buckets.get(bucket)?.factor;
+    let members: Vec<nodaric_data::write::RingMember> = map
+        .members
+        .values()
+        .filter_map(|w| {
+            Some(nodaric_data::write::RingMember {
+                node_id: w.node_id.parse().ok()?,
+                public_key: w.public_key.clone(),
+                addr: w.addr.clone(),
+                data_weight: w.data_weight,
+            })
+        })
+        .collect();
+    Some(ObjectCtx {
+        factor: factor as usize,
+        ring: nodaric_data::write::RingInfo {
+            cluster_id: cluster_id.to_string(),
+            members,
+        },
+    })
+}
+
+/// Kontext einer Objekt-Operation (siehe `object_ctx_for`).
+struct ObjectCtx {
+    factor: usize,
+    ring: nodaric_data::write::RingInfo,
+}
+
+/// WriteDeps fuer die Task-5/6-Pipelines aus dem Kontext + den
+/// Backend-Referenzen (der Chunk-Store ist das `data`-Feld — die Pipeline
+/// spricht die Owner per HTTP, das Feld ist T12/T14-reserviert).
+fn write_deps(
+    meta: &Arc<nodaric_meta::MetaService>,
+    chunks: &Arc<ChunkStore>,
+    ctx: &ObjectCtx,
+) -> nodaric_data::write::WriteDeps {
+    nodaric_data::write::WriteDeps {
+        meta: meta.clone(),
+        data: chunks.clone(),
+        ring: ctx.ring.clone(),
+    }
+}
+
+/// AsyncRead-Adapter ueber einen axum-Body (Task 11: der Put-Handler
+/// streamt den Client-Koerper unangebrochen in die Task-5-Pipeline —
+/// kein Puffern ueber Fragment-Groesse hinaus, die 16-MiB-Regel bleibt
+/// in der Pipeline). Pro Stream-Chuck ein Stück Puffer; die Pipeline
+/// liest mit ihrem eigenen 16-MiB-Buffer.
+struct AxumBodyReader {
+    stream: Option<futures::stream::BoxStream<'static, Result<axum::body::Bytes, axum::Error>>>,
+    buf: Vec<u8>,
+    eof: bool,
+}
+
+impl AxumBodyReader {
+    fn new(body: axum::body::Body) -> Self {
+        use futures::StreamExt;
+        Self {
+            stream: Some(body.into_data_stream().boxed()),
+            buf: Vec::new(),
+            eof: false,
+        }
+    }
+}
+
+impl futures::AsyncRead for AxumBodyReader {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut [u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = &mut *self;
+        loop {
+            if !this.buf.is_empty() {
+                let n = std::cmp::min(buf.len(), this.buf.len());
+                buf[..n].copy_from_slice(&this.buf[..n]);
+                this.buf.drain(..n);
+                return std::task::Poll::Ready(std::io::Result::Ok(n));
+            }
+            if this.eof {
+                return std::task::Poll::Ready(std::io::Result::Ok(0));
+            }
+            use futures::stream::StreamExt;
+            let mut pinned =
+                std::pin::Pin::new(this.stream.as_mut().expect("stream bis eof gesetzt"));
+            match pinned.poll_next_unpin(cx) {
+                std::task::Poll::Ready(Some(Ok(chunk))) => {
+                    this.buf.extend_from_slice(&chunk);
+                }
+                std::task::Poll::Ready(Some(Err(_))) => {
+                    this.eof = true;
+                    this.buf.clear();
+                    return std::task::Poll::Ready(std::io::Result::Err(std::io::Error::other(
+                        "body-stream",
+                    )));
+                }
+                std::task::Poll::Ready(None) => {
+                    this.eof = true;
+                }
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            }
+        }
+    }
+}
+
+/// Kleinbuchstaben-Hex (Register-Zeilen reisen als Hex ueber den
+/// Forward-Body — kompakt und eindeutig).
+fn hex_bytes(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len() / 2)
+        .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok())
+        .collect()
 }
 
 /// Leader-Adresse aus der committeten Membership (gleiche Quelle wie die
@@ -1240,6 +1398,490 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                 })
                 .collect()
         })
+    }
+
+    // -- Objekt-Operationen (Plan 3, Task 11) — gegen die Task-5/6-
+    // Pipelines; der Bucket-FAKTOR aus der Config-Map geht als
+    // `replication` in die Pipeline (Ledger H2).
+
+    fn put_object(
+        &self,
+        bucket: String,
+        key: String,
+        content_type: Option<String>,
+        body: axum::body::Body,
+    ) -> BoxFuture<'static, Result<ObjectPut, S3Error>> {
+        let role = self.role.clone();
+        let meta = self.meta.clone();
+        let chunks = self.chunks.clone();
+        let cluster_id = self.cluster_id.clone();
+        let secret_hex = self.secret_hex.clone();
+        Box::pin(async move {
+            // Bucket-Register: Faktor + Existenz (Ledger H2) — ein Map-Read.
+            let Some(ctx) = object_ctx_for(&role, &cluster_id, &bucket).await else {
+                return Err(S3Error::NoSuchBucket);
+            };
+            let deps = write_deps(&meta, &chunks, &ctx);
+            let reader = AxumBodyReader::new(body);
+            match nodaric_data::write::put_object(
+                &deps,
+                &bucket,
+                &key,
+                reader,
+                content_type,
+                ctx.factor,
+            )
+            .await
+            {
+                Ok(out) => Ok(ObjectPut {
+                    etag: out.etag,
+                    size: out.size,
+                    mtime_ms: out.mtime_ms,
+                }),
+                // Follower: die Daten-Fragmente sind bereits repliziert
+                // (content-addressed); nur das Register-Commit forwardet
+                // genau einmal an die G1-Route des Leaders (Haus-Muster,
+                // task-10-report §6 — ein Versuch, keine Hop-Schleife).
+                Err(WriteError::Follower {
+                    key: rkey,
+                    value,
+                    leader,
+                }) => match forward_target(&role, leader).await {
+                    Some(addr) => forward_register_put(&secret_hex, &addr, &rkey, &value).await,
+                    None => Err(S3Error::ServiceUnavailable),
+                },
+                Err(e) => Err(put_error_to_s3(&e)),
+            }
+        })
+    }
+
+    fn get_object(
+        &self,
+        bucket: String,
+        key: String,
+        range: Option<ByteRange>,
+    ) -> BoxFuture<'static, Result<ObjectGet, S3Error>> {
+        let role = self.role.clone();
+        let meta = self.meta.clone();
+        let chunks = self.chunks.clone();
+        let cluster_id = self.cluster_id.clone();
+        Box::pin(async move {
+            let Some(ctx) = object_ctx_for(&role, &cluster_id, &bucket).await else {
+                return Err(S3Error::NoSuchBucket);
+            };
+            let deps = write_deps(&meta, &chunks, &ctx);
+            // S3-Wire-Range -> Pipeline-Typ (Schicht-Regel: nodaric-s3
+            // kennt nodaric-data nicht — Uebersetzung hier).
+            let pipeline_range = range.map(|r| match r {
+                ByteRange::FromTo(a, b) => nodaric_data::write::ByteRange::FromTo(a, b),
+                ByteRange::From(a) => nodaric_data::write::ByteRange::From(a),
+                ByteRange::Suffix(n) => nodaric_data::write::ByteRange::Suffix(n),
+            });
+            match nodaric_data::write::get_object(&deps, &bucket, &key, pipeline_range, ctx.factor)
+                .await
+            {
+                Ok(data) => Ok(ObjectGet {
+                    meta: ObjectMeta {
+                        size: data.register.size,
+                        etag: data.register.etag,
+                        mtime_ms: data.register.mtime_ms,
+                        content_type: data.register.content_type,
+                    },
+                    bytes: data.bytes,
+                    range: data.range,
+                }),
+                Err(e) => Err(read_error_to_s3(&e)),
+            }
+        })
+    }
+
+    fn head_object(
+        &self,
+        bucket: String,
+        key: String,
+    ) -> BoxFuture<'static, Result<ObjectMeta, S3Error>> {
+        let role = self.role.clone();
+        let meta = self.meta.clone();
+        let chunks = self.chunks.clone();
+        let cluster_id = self.cluster_id.clone();
+        Box::pin(async move {
+            let Some(ctx) = object_ctx_for(&role, &cluster_id, &bucket).await else {
+                return Err(S3Error::NoSuchBucket);
+            };
+            let deps = write_deps(&meta, &chunks, &ctx);
+            // head_object braucht keinen Faktor (kein Chunk-Fetch) — der
+            // Kontext liefert die Bucket-Existenz (NoSuchBucket-Semantik).
+            match nodaric_data::write::head_object(&deps, &bucket, &key).await {
+                Ok(register) => Ok(ObjectMeta {
+                    size: register.size,
+                    etag: register.etag,
+                    mtime_ms: register.mtime_ms,
+                    content_type: register.content_type,
+                }),
+                Err(e) => Err(read_error_to_s3(&e)),
+            }
+        })
+    }
+
+    fn delete_object(
+        &self,
+        bucket: String,
+        key: String,
+    ) -> BoxFuture<'static, Result<bool, S3Error>> {
+        let role = self.role.clone();
+        let meta = self.meta.clone();
+        let chunks = self.chunks.clone();
+        let cluster_id = self.cluster_id.clone();
+        let secret_hex = self.secret_hex.clone();
+        Box::pin(async move {
+            let Some(ctx) = object_ctx_for(&role, &cluster_id, &bucket).await else {
+                return Err(S3Error::NoSuchBucket);
+            };
+            let deps = write_deps(&meta, &chunks, &ctx);
+            match nodaric_data::write::delete_object(&deps, &bucket, &key).await {
+                Ok(existed) => Ok(existed),
+                // Follower: genau ein Forward des Deletes an die G1-Route
+                // des Leaders (Vor-Lesen oder Commit — beide melden
+                // Follower strukturiert). Das Key-Feld ist der VOLLE
+                // Register-Key (`bucket\0key`) — nicht der S3-Key.
+                Err(DeleteError::Follower { key, leader }) => {
+                    match forward_target(&role, leader).await {
+                        Some(addr) => forward_register_delete(&secret_hex, &addr, &key).await,
+                        None => Err(S3Error::ServiceUnavailable),
+                    }
+                }
+                Err(e) => Err(delete_error_to_s3(&e)),
+            }
+        })
+    }
+
+    fn list_objects_v2(
+        &self,
+        bucket: String,
+        params: ListParams,
+    ) -> BoxFuture<'static, Result<ListOutcome, S3Error>> {
+        let role = self.role.clone();
+        let meta = self.meta.clone();
+        Box::pin(async move {
+            // Bucket-Existenz (ein Map-Read; NoSuchBucket-Semantik).
+            if !role.local_shard_map().await.buckets.contains_key(&bucket) {
+                return Err(S3Error::NoSuchBucket);
+            }
+            // S3-Form -> Register-Keys: `bucket\0` + prefix (object_key —
+            // gleiche Kodierung wie die Pipeline).
+            let prefix = nodaric_meta::object_key(&bucket, &params.prefix);
+            // Exklusive Obergrenze: letztes Byte +1 (shortcut wie im
+            // delete_bucket-Leere-Check — der prefix ist gueltiges UTF-8
+            // und endet fruehestens auf dem NUL-Separator, kein 0xFF-
+            // Ueberlauf moeglich; prefix_upper der Meta-API deckt
+            // 0xFF-Ketten ab, ist aber privat).
+            let mut upper = prefix.clone();
+            *upper.last_mut().expect("objektschluessel nicht leer") += 1;
+            // Cursor: continuation-token hat Vorrang vor start-after
+            // (S3-Semantik); beide in S3-Form -> zurueckkodiert.
+            let start_after = params
+                .continuation_token
+                .or(params.start_after)
+                .map(|s| nodaric_meta::object_key(&bucket, &s));
+            // delimiter: an der Wire-Kante auf '/' geklemmt (parse_list_params).
+            let delimiter = params
+                .delimiter
+                .as_deref()
+                .and_then(|d| d.as_bytes().first().copied());
+            let outcome = nodaric_meta::api::merged_prefix_scan(
+                &meta,
+                &prefix,
+                Some(&upper),
+                delimiter,
+                start_after.as_deref(),
+                params.max_keys,
+            )
+            .await
+            .map_err(|_| S3Error::ServiceUnavailable)?;
+            // Roh-Treffer -> S3-Form: `bucket\0` absneiden, Record lesen.
+            let strip = bucket.len() + 1;
+            let mut contents = Vec::new();
+            let mut common_prefixes = Vec::new();
+            for e in outcome.entries {
+                match e {
+                    nodaric_meta::api::RawLogical::Content(l) => {
+                        let Some(key) = raw_to_s3_key(&l.key, strip) else {
+                            continue;
+                        };
+                        // shortcut: Zeilen, die kein Objekt-Register
+                        // parsen, sind keine S3-Objekte — sie koennen nur
+                        // via Direkt-Schreib auf die Meta-API (Test/Admin)
+                        // existieren; still uebersprungen statt die ganze
+                        // Seite failen zu lassen.
+                        let Ok(register) = nodaric_meta::parse_register(&l.value) else {
+                            continue;
+                        };
+                        contents.push(ListedObject {
+                            key,
+                            size: register.size,
+                            etag: register.etag,
+                            mtime_ms: register.mtime_ms,
+                        });
+                    }
+                    nodaric_meta::api::RawLogical::CommonPrefix(cp) => {
+                        if let Some(p) = raw_to_s3_key(&cp, strip) {
+                            common_prefixes.push(p);
+                        }
+                    }
+                }
+            }
+            let next_token = outcome.next_raw.and_then(|r| raw_to_s3_key(&r, strip));
+            Ok(ListOutcome {
+                contents,
+                common_prefixes,
+                truncated: outcome.truncated,
+                next_token,
+            })
+        })
+    }
+}
+
+/// Roh-Key -> S3-Key-Form (`bucket\0`-Praefix abschneiden; UTF-8).
+fn raw_to_s3_key(raw: &[u8], strip: usize) -> Option<String> {
+    String::from_utf8(raw.get(strip..)?.to_vec()).ok()
+}
+
+/// Pipeline-Schreibfehler -> S3-Code (Tabelle im task-11-report):
+/// Wiederholbares (Fenster, Replikate, Platzierung) -> 503, Kante -> 400,
+/// Korruption/Stream -> 500. `Follower` wird im put-Zweig gefangen
+/// (Forward) — defensiv ebenfalls 503.
+fn put_error_to_s3(e: &WriteError) -> S3Error {
+    match e {
+        WriteError::InvalidKey => S3Error::InvalidRequest,
+        WriteError::Body(_) => S3Error::InternalError,
+        WriteError::Placement(_)
+        | WriteError::ReplicaUnavailable(_)
+        | WriteError::Meta(_)
+        | WriteError::Follower { .. } => S3Error::ServiceUnavailable,
+    }
+}
+
+/// Pipeline-Lesefehler -> S3-Code: fehlendes Objekt -> NoSuchKey (404),
+/// unerfuellbare Range -> InvalidRange (416), Fenster/Chunks -> 503
+/// (wiederholbar), Korruption -> 500, Kante -> 400.
+fn read_error_to_s3(e: &ReadError) -> S3Error {
+    match e {
+        ReadError::InvalidKey => S3Error::InvalidRequest,
+        ReadError::NotFound(_) => S3Error::NoSuchKey,
+        ReadError::Meta(_) | ReadError::ChunkUnavailable(_) => S3Error::ServiceUnavailable,
+        ReadError::Corrupt(_) => S3Error::InternalError,
+        ReadError::InvalidRange => S3Error::InvalidRange,
+    }
+}
+
+/// Pipeline-Loeschefehler -> S3-Code (Follower wird im delete-Zweig
+/// gefangen — Forward; defensiv 503).
+fn delete_error_to_s3(e: &DeleteError) -> S3Error {
+    match e {
+        DeleteError::InvalidKey => S3Error::InvalidRequest,
+        DeleteError::Meta(_) | DeleteError::Follower { .. } => S3Error::ServiceUnavailable,
+    }
+}
+
+/// Leader-Adresse fuer ein ForwardToLeader (dieselbe Quelle wie die
+/// Bucket-Forwards); None = unbekannt -> wiederholbarer 503.
+async fn forward_target(
+    role: &Arc<nodaric_config::ConfigRole>,
+    leader: Option<RaftNodeId>,
+) -> Option<String> {
+    leader_addr(role, leader?).await
+}
+
+/// Einmaliger Forward einer Register-Zeile an die G1-Register-Route des
+/// Leaders (`POST /v1/object/register`): die Antwort (200 + etag/size/
+/// mtime_ms aus der Zeile) wird zurueckgemappt — gleiche Ordnung wie
+/// `forward_bucket_write`. Ein Versuch, kein Retry-Loop: ein toter Leader
+/// ist ein wiederholbarer 503-Fall fuer den S3-Client.
+async fn forward_register_put(
+    secret_hex: &str,
+    addr: &str,
+    key: &[u8],
+    value: &[u8],
+) -> Result<ObjectPut, S3Error> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|_| S3Error::InternalError)?;
+    let res = client
+        .post(format!("http://{addr}/v1/object/register"))
+        .header(nodaric_raftbase::http::RAFT_AUTH_HEADER, secret_hex)
+        .json(&serde_json::json!({
+            "key_hex": hex_bytes(key),
+            "value_hex": hex_bytes(value),
+        }))
+        .send()
+        .await
+        .map_err(|_| S3Error::ServiceUnavailable)?;
+    let status = res.status();
+    if !status.is_success() {
+        return Err(register_route_status(status));
+    }
+    let body: serde_json::Value = res.json().await.map_err(|_| S3Error::InternalError)?;
+    Ok(ObjectPut {
+        etag: body["etag"].as_str().unwrap_or_default().to_string(),
+        size: body["size"].as_u64().unwrap_or(0),
+        mtime_ms: body["mtime_ms"].as_u64().unwrap_or(0),
+    })
+}
+
+/// Einmaliger Forward eines Deletes an die G1-Register-Route des
+/// Leaders (`DELETE /v1/object/register?key_hex=`); 200 + `existed`.
+async fn forward_register_delete(
+    secret_hex: &str,
+    addr: &str,
+    key: &[u8],
+) -> Result<bool, S3Error> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|_| S3Error::InternalError)?;
+    let res = client
+        .delete(format!("http://{addr}/v1/object/register"))
+        .header(nodaric_raftbase::http::RAFT_AUTH_HEADER, secret_hex)
+        .query(&[("key_hex", hex_bytes(key))])
+        .send()
+        .await
+        .map_err(|_| S3Error::ServiceUnavailable)?;
+    let status = res.status();
+    if !status.is_success() {
+        return Err(register_route_status(status));
+    }
+    let body: serde_json::Value = res.json().await.map_err(|_| S3Error::InternalError)?;
+    Ok(body["existed"].as_bool().unwrap_or(false))
+}
+
+/// Status der G1-Register-Route -> S3-Code (gleiche Ordnung wie
+/// `forward_bucket_write`).
+fn register_route_status(status: reqwest::StatusCode) -> S3Error {
+    match status.as_u16() {
+        400 => S3Error::InvalidRequest,
+        404 => S3Error::NoSuchKey,
+        503 => S3Error::ServiceUnavailable,
+        _ => S3Error::InternalError,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Interne Register-Route (Plan 3, Task 11): das Forward-Ziel der S3-
+// Schicht — laeuft ein Objekt-Write auf einem Meta-FOLLOWER an, forwardet
+// das Backend die Register-Zeile (oder den Delete) genau einmal hierher
+// (Haus-Muster, task-10-report §6: ein Versuch, die Route leitet selbst
+// NICHT weiter). G1 (`x-nodar-raft`, gleiche Vertrauensdominanz wie die
+// Daten-Routen — Ledger-Entscheidung Task 2).
+// ---------------------------------------------------------------------------
+
+/// Request-Body von `POST /v1/object/register` (Register-Zeile als Hex).
+#[derive(Debug, Deserialize)]
+struct RegisterPutRequest {
+    key_hex: String,
+    value_hex: String,
+}
+
+#[derive(Clone)]
+struct ObjectRouteState {
+    meta: Arc<nodaric_meta::MetaService>,
+    http: RaftHttpState,
+}
+
+/// Mountet die interne Register-Route.
+fn object_router(meta: Arc<nodaric_meta::MetaService>, http: RaftHttpState) -> Router {
+    Router::new()
+        .route(
+            "/v1/object/register",
+            post(object_register_put).delete(object_register_delete),
+        )
+        .with_state(ObjectRouteState { meta, http })
+}
+
+/// G1-Prolog (Muster data_router / raftbase `dispatch`): 401 erreicht nie
+/// den Handler-Koerper.
+fn object_g1_denied(state: &ObjectRouteState, headers: &HeaderMap) -> bool {
+    let given = headers
+        .get(nodaric_raftbase::http::RAFT_AUTH_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    !state.http.verify_secret(given)
+}
+
+/// POST /v1/object/register: committet die Register-Zeile (das
+/// Forward-Ziel fuer Follower-Writes). 200 + version/existed +
+/// etag/size/mtime_ms (best effort aus der Zeile — die S3-Schicht braucht
+/// den ETag fuer die PUT-Antwort). Follower (veraltete Fuehrungs-Sicht)
+/// oder Meta-Fehler -> 503 (die Route leitet nicht weiter).
+async fn object_register_put(
+    State(state): State<ObjectRouteState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if object_g1_denied(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let req: RegisterPutRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let (Some(key), Some(value)) = (hex_decode(&req.key_hex), hex_decode(&req.value_hex)) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match nodaric_data::write::commit_register(
+        &state.meta,
+        nodaric_meta::MetaCmd::Put {
+            key,
+            value: value.clone(),
+        },
+    )
+    .await
+    {
+        Ok(commit) => {
+            let reg = nodaric_meta::parse_register(&value).ok();
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "version": commit.version,
+                    "existed": commit.existed,
+                    "etag": reg.as_ref().map(|r| r.etag.clone()),
+                    "size": reg.as_ref().map(|r| r.size),
+                    "mtime_ms": reg.as_ref().map(|r| r.mtime_ms),
+                })),
+            )
+                .into_response()
+        }
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+/// DELETE /v1/object/register?key_hex=: committet das Loeschen
+/// (idempotent — 200 + `existed`, nie 404).
+async fn object_register_delete(
+    State(state): State<ObjectRouteState>,
+    headers: HeaderMap,
+    axum::extract::RawQuery(q): axum::extract::RawQuery,
+) -> Response {
+    if object_g1_denied(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    // key_hex aus dem rohen Query (nur unser eigenes Forward-Format —
+    // Hex ist prozent-kodierungsfest).
+    let key_hex = q
+        .as_deref()
+        .and_then(|q| q.split('&').find_map(|pair| pair.strip_prefix("key_hex=")));
+    let Some(key) = key_hex.and_then(hex_decode) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match nodaric_data::write::commit_register(&state.meta, nodaric_meta::MetaCmd::Delete { key })
+        .await
+    {
+        Ok(commit) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "existed": commit.existed })),
+        )
+            .into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
 

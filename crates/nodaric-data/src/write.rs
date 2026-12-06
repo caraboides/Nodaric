@@ -25,11 +25,13 @@
 //! `x-nodar-raft`-Header auf jedem Request bereits (network.rs: "Task 5/8
 //! bauen damit ihre Clients"). Ein zweites Daten-Secret gibt es bewusst nicht.
 //!
-//! Replikationsfaktor v1: `DEFAULT_REPLICATION = 3` (design.md:164 Default;
-//! r=2 lehnt design.md ab). Der Faktor wird mit dem Bucket-Register (T9/T10,
-//! `AddBucketWithFactor`) pro Bucket konfigurierbar — bis dahin Konstante;
-//! ein Cluster mit weniger als r Knoten ohne Daten-Gewicht lehnt via
-//! `PlacementError::NotEnoughDataNodes` ab (kein unterreplizierter Betrieb).
+//! Replikationsfaktor (Ledger H2 — mit Task 11 geschlossen): `put_object`
+//! und `get_object` nehmen den Faktor als Parameter `replication` — die
+//! oeffentliche S3-Schicht reicht den `factor` aus dem Bucket-Register
+//! (`BucketInfo.factor`, Task 9) weiter; `DEFAULT_REPLICATION = 3` bleibt der
+//! dokumentierte Default (Tests, Admin-Route). Ein Cluster mit weniger als r
+//! Knoten ohne Daten-Gewicht lehnt via `PlacementError::NotEnoughDataNodes`
+//! ab (kein unterreplizierter Betrieb).
 //!
 //! Chunk-Keys (design.md:155: "pro Objekt gebildet, nicht global ueber den
 //! Content-Hash"): der Platzierungs-Key eines Fragments ist
@@ -39,13 +41,17 @@
 //! Platzierungs-Key ist INHALTSABGELEITET (`manifest_chunk_key`, s.u. Doku —
 //! Abweichung von design.md:155 mit Begruendung).
 //!
-//! Follower-Grenze (dokumentiert fuer T6/T8): `put_object` schreibt ueber den
-//! LOKALEN Gruppen-Handle (T9-Muster). Auf einem Followern antwortet
-//! `client_write` mit ForwardToLeader — die oeffentliche `/v1/meta/put` kann
-//! keine Register-Zeilen tragen (NUL-bucketierte MetaRecord-Form, T4-Review),
-//! ein Roh-Write-Route fehlt noch: der Fehler nennt den Leader, das
-//! Forwarding ist ein Folge-Task. Gleiches gilt fuer `get_object` (Lesung am
-//! Follow -> `ReadError::Meta`).
+//! Follower-Verhalten (Task 11): `put_object`/`delete_object` schreiben ueber
+//! den LOKALEN Gruppen-Handle (T9-Muster). Auf einem Followern antwortet
+//! `client_write` mit ForwardToLeader — strukturiert als
+//! `WriteError::Follower`/`DeleteError::Follower` (Key/Wert liegen bereit;
+//! ForwardToLeader heisst: abgelehnt VOR dem Append, nichts committet). Die
+//! oeffentliche S3-Schicht forwardet diese Zeile genau einmal an die interne
+//! G1-Register-Route `/v1/object/register` des Leaders (Haus-Muster,
+//! task-10-report §6); die Library selbst bleibt lokal. `get_object`/
+//! `head_object` lesen linearisierbar (ReadIndex) — am Follow ->
+//! `ReadError::Meta` (Leader-Routing der Reads waere ein Proxy-Pfad; 503 ist
+//! hier die wiederholbare Antwort).
 //!
 //! Reading back: `get_object` ist die minimale Library-Variante fuer die
 //! T5-e2e (Register -> Manifest -> Fragmente ueber die Owner, BLAKE3-
@@ -77,8 +83,9 @@ use crate::ChunkStore;
 /// Fragment-Groesse: 16 MiB (design.md:49, verbindlich).
 pub const FRAGMENT_SIZE: usize = 16 * 1024 * 1024;
 
-/// Replikationsfaktor v1: 3 (design.md:164 Default; Bucket-Faktor folgt mit
-/// T9/T10 — siehe Modul-Doku).
+/// Dokumentierter Default-Faktor (design.md:164): 3. Der echte Faktor pro
+/// Objekt-Operation kommt aus dem Bucket-Register (Ledger H2, Task 11:
+/// `put_object`/`get_object`-Parameter `replication`).
 pub const DEFAULT_REPLICATION: usize = 3;
 
 /// Einzel-Request-Frist gegen die Daten-Nodes (POST/GET): ein haengender
@@ -179,6 +186,22 @@ pub struct PutResult {
     /// Raft-Log-Index des Register-Commits (T9-Konvention: version =
     /// Log-Index; ein identischer Retry hebt ihn).
     pub version: u64,
+    /// Erstellungszeit des Register-Eintrags in ms seit der Epoch —
+    /// Last-Modified-Quelle fuer HEAD/GET/CopyObject-Antwort (Task 11).
+    pub mtime_ms: u64,
+}
+
+/// Byte-Range eines GETs (S3-Form: inclusive Enden wie das HTTP-Format).
+/// Der Leser loest sie gegen die Register-Groesse auf — unerfuellbar ->
+/// `ReadError::InvalidRange` (S3-Semantik 416).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ByteRange {
+    /// `bytes=a-b` — beide Enden inklusiv.
+    FromTo(u64, u64),
+    /// `bytes=a-` — bis zum Ende.
+    From(u64),
+    /// `bytes=-n` — die letzten n Bytes.
+    Suffix(u64),
 }
 
 /// Fehler der Schreib-Pipeline.
@@ -203,11 +226,31 @@ pub enum WriteError {
     #[error("replikat nicht erreichbar: {0}")]
     ReplicaUnavailable(String),
 
-    /// Meta-Ebene: kein Shard, keine lokale Gruppe, Follow (Forwarding fehlt
-    /// noch — Modul-Doku), Raft-Fehler oder Ack-Abbruch. Ein fehlgeschlagener
-    /// Schreibversuch KANN committet sein (Retry-Hinweis in der Meldung).
+    /// Meta-Ebene: kein Shard, keine lokale Gruppe, Raft-Fehler oder Ack-
+    /// Abbruch. Ein fehlgeschlagener Schreibversuch KANN committet sein
+    /// (Retry-Hinweis in der Meldung).
     #[error("meta: {0}")]
     Meta(String),
+
+    /// Register-Commit auf einem FOLLOWER (ForwardToLeader — openraft lehnt
+    /// den Entry VOR dem Append ab, also ist nichts committet). Die
+    /// oeffentliche HTTP-Schicht (Task 11) forwardet Key/Wert genau einmal
+    /// an die G1-Register-Route des Leaders; die Library bleibt lokal.
+    #[error("meta: follower (leader {leader:?}); register-Zeile bereit zum Forward")]
+    Follower {
+        key: Vec<u8>,
+        value: Vec<u8>,
+        leader: Option<NodeId>,
+    },
+}
+
+/// Ergebnis eines Register-Commits (`commit_register`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegisterCommit {
+    /// SM-Version des Commits (T9-Konvention wie `PutResult::version`).
+    pub version: u64,
+    /// Beim Delete: existierte die Zeile (Put: irrelevant).
+    pub existed: bool,
 }
 
 /// Platzierungs-Key des Manifest-Chunks: BLAKE3("nodaric:manifest:" ||
@@ -238,12 +281,16 @@ fn fragment_chunk_key(bucket: &str, key: &str, index: u64) -> Vec<u8> {
 
 /// Streamt `body` in ≤ 16-MiB-Fragmente und repliziert sie; liefert das
 /// Ergebnis von `put_object`. Siehe Modul-Doku fuer den Ablauf.
+/// `replication`: Faktor aus dem Bucket-Register (Ledger H2, Task 11) —
+/// Fragment- UND Manifest-Platzierung nutzen denselben Wert, damit der
+/// Leser (get_object) die Owner deterministisch nachrechnen kann.
 pub async fn put_object(
     deps: &WriteDeps,
     bucket: &str,
     key: &str,
     mut body: impl AsyncRead + Unpin,
     content_type: Option<String>,
+    replication: usize,
 ) -> Result<PutResult, WriteError> {
     // NUL-Regel an der API-Grenze (T9): object_key ist nur ohne NUL-Bytes
     // injektiv. Die S3-Schicht validiert zusaetzlich; die Library wehrt ab.
@@ -284,7 +331,7 @@ pub async fn put_object(
         // Konversion placement::NodeId -> raftbase-NodeId per Tuple-Feld
         // (byte-identisch, T3-Uebergabe).
         let chunk_key = fragment_chunk_key(bucket, key, index);
-        let owners: Vec<NodeId> = placement::place(&chunk_key, &candidates, DEFAULT_REPLICATION)
+        let owners: Vec<NodeId> = placement::place(&chunk_key, &candidates, replication)
             .map_err(WriteError::Placement)?
             .into_iter()
             .map(|o| NodeId(o.0))
@@ -322,7 +369,7 @@ pub async fn put_object(
     let manifest_content = manifest_bytes(&manifest);
     let manifest_hash = *blake3::hash(&manifest_content).as_bytes();
     let mkey = manifest_chunk_key(&manifest_hash);
-    let mowners: Vec<NodeId> = placement::place(&mkey, &candidates, DEFAULT_REPLICATION)
+    let mowners: Vec<NodeId> = placement::place(&mkey, &candidates, replication)
         .map_err(WriteError::Placement)?
         .into_iter()
         .map(|o| NodeId(o.0))
@@ -338,8 +385,8 @@ pub async fn put_object(
         )));
     }
 
-    // (5) EIN linearisierbarer Register-Commit (T9-Muster: client_write auf
-    // der Gruppe des Objekts + all-applied-Ack).
+    // (5) EIN linearisierbarer Register-Commit (T9-Muster — geteilt mit der
+    // G1-Register-Route; Follower -> WriteError::Follower mit Zeile).
     let register = ObjectRegister {
         size,
         etag: md5_hex(md5),
@@ -351,48 +398,74 @@ pub async fn put_object(
         content_type,
     };
     let key_bytes = object_key(bucket, key);
-    let gid = deps
-        .meta
-        .route(&key_bytes)
-        .ok_or_else(|| WriteError::Meta("kein shard fuer den objektschluessel (map leer?)".into()))?;
-    let raft = deps
-        .meta
-        .pinned_group(gid)
-        .await
-        .ok_or_else(|| WriteError::Meta(format!("meta-gruppe {gid:?} wird nicht lokal repliziert")))?;
     let cmd = MetaCmd::Put {
         key: key_bytes,
         value: register_bytes(&register),
     };
+    let commit = commit_register(&deps.meta, cmd).await?;
+    Ok(PutResult {
+        etag: register.etag,
+        size,
+        version: commit.version,
+        mtime_ms: register.mtime_ms,
+    })
+}
+
+/// EIN Register-Commit im T9-Muster: Route -> gepinnte Gruppe ->
+/// `client_write` mit Frist -> all-applied-Ack. Geteilt zwischen
+/// `put_object` (Schritt 5), `delete_object` (Schritt 2) und der internen
+/// G1-Register-Route des Knotens (Task 11 — das Forward-Ziel, wenn ein
+/// Objekt-Write auf einem Meta-FOLLOWER anlief; die Route leitet selbst
+/// NICHT weiter, Ein-Versuch-Muster wie task-10-report §6).
+///
+/// Fehler: `WriteError::Meta` (inkl. Retry-Note — der Commit KANN
+/// committet sein) oder `WriteError::Follower` (ForwardToLeader: abgelehnt
+/// VOR dem Append, nichts committet; Key/Wert liegen bereit).
+pub async fn commit_register(meta: &MetaService, cmd: MetaCmd) -> Result<RegisterCommit, WriteError> {
+    let (key, value) = match &cmd {
+        MetaCmd::Put { key, value } => (key.clone(), value.clone()),
+        MetaCmd::Delete { key } => (key.clone(), Vec::new()),
+    };
+    // Retry-Note je Kommando (Schreib- vs. Loesch-Semantik).
+    let retry_note = if matches!(cmd, MetaCmd::Delete { .. }) {
+        DELETE_RETRY_NOTE
+    } else {
+        RETRY_NOTE
+    };
+    let gid = meta
+        .route(&key)
+        .ok_or_else(|| WriteError::Meta("kein shard fuer den objektschluessel (map leer?)".into()))?;
+    let raft = meta
+        .pinned_group(gid)
+        .await
+        .ok_or_else(|| WriteError::Meta(format!("meta-gruppe {gid:?} wird nicht lokal repliziert")))?;
     let resp = match tokio::time::timeout(META_WRITE_TIMEOUT, raft.client_write(cmd)).await {
-        Err(_) => return Err(WriteError::Meta(format!("write ack timeout: {RETRY_NOTE}"))),
+        Err(_) => return Err(WriteError::Meta(format!("write ack timeout: {retry_note}"))),
         Ok(Ok(resp)) => resp,
         Ok(Err(e)) => {
-            // Follow: Forwarding der Register-Zeile ist ein Folge-Task
-            // (Modul-Doku) — der Fehler nennt den Leader als Hinweis.
-            match e.forward_to_leader().and_then(|f| f.leader_id) {
-                Some(l) => {
-                    return Err(WriteError::Meta(format!(
-                        "meta-gruppe {gid:?}: follower, leader {l}; {RETRY_NOTE}"
-                    )))
-                }
-                None => {
-                    return Err(WriteError::Meta(format!(
-                        "meta-gruppe {gid:?}: {e}; {RETRY_NOTE}"
-                    )))
-                }
-            }
+            // Follow: strukturiert — die oeffentliche S3-Schicht (Task 11)
+            // forwardet Key/Wert genau einmal an den Leader.
+            return match e.forward_to_leader() {
+                Some(fwd) => Err(WriteError::Follower {
+                    key,
+                    value,
+                    leader: fwd.leader_id,
+                }),
+                None => Err(WriteError::Meta(format!(
+                    "meta-gruppe {gid:?}: {e}; {retry_note}"
+                ))),
+            };
         }
     };
     // All-applied-Ack (T9): alle Replikate muessen applied >= Schreib-Index
     // melden. Adressen wie im T9-Handler: committete Map, sonst die
     // committete Mitgliedschaft der Gruppe selbst.
     let target = resp.log_id.index();
-    let addrs: Vec<String> = match deps.meta.shard(gid) {
+    let addrs: Vec<String> = match meta.shard(gid) {
         Some(shard) => shard
             .replicas
             .iter()
-            .map(|r| deps.meta.member_addr(*r).unwrap_or_default())
+            .map(|r| meta.member_addr(*r).unwrap_or_default())
             .collect(),
         None => raft
             .metrics()
@@ -403,7 +476,7 @@ pub async fn put_object(
             .collect(),
     };
     if !nodaric_meta::api::wait_all_applied(
-        client,
+        meta.raft_client(),
         &meta_group_key(gid),
         &addrs,
         target,
@@ -412,19 +485,18 @@ pub async fn put_object(
     .await
     {
         return Err(WriteError::Meta(format!(
-            "all-applied ack timeout: {RETRY_NOTE}"
+            "all-applied ack timeout: {retry_note}"
         )));
     }
-    Ok(PutResult {
-        etag: register.etag,
-        size,
+    Ok(RegisterCommit {
         version: resp.data.version,
+        existed: resp.data.existed,
     })
 }
 
 // ---------------------------------------------------------------------------
-// Lese-Pipeline (minimale Library-Variante fuer die T5-e2e; Task 11
-// formalisiert die S3-Oberflaeche).
+// Lese-Pipeline (Task 5 minimal, Task 11 formalisiert: head_object,
+// Range-Lesung, Bucket-Faktor).
 // ---------------------------------------------------------------------------
 
 /// Vollstaendige Lesung eines Objekts.
@@ -436,6 +508,10 @@ pub struct ObjectData {
     pub manifest: Manifest,
     /// Konkatenierte Fragment-Bytes in Offset-Reihenfolge.
     pub bytes: Vec<u8>,
+    /// Aufgeloeste ABSOLUTE Range der `bytes` (inkklusive Enden); `None` =
+    /// ganzer Inhalt (Task 11: die S3-Schicht braucht sie fuer
+    /// Content-Range — der Knoten kennt die Objekt-Groesse nicht).
+    pub range: Option<(u64, u64)>,
 }
 
 /// Fehler der Lese-Pipeline.
@@ -461,19 +537,25 @@ pub enum ReadError {
     /// Bytes weichen vom Schema/Hash ab (Korruption oder fremde Daten).
     #[error("beschaedigt: {0}")]
     Corrupt(String),
+
+    /// Unerfuellbare Range (Start hinter dem Objekt-Ende, leeres Suffix) —
+    /// S3-Semantik 416 InvalidRange (Task 11).
+    #[error("range nicht erfuellbar")]
+    InvalidRange,
 }
 
-/// Liest ein Objekt: Register-Zeile (linearisierbar, T9-GET-Muster) ->
-/// Manifest-Chunk (Platzierung aus `manifest_chunk_key` nachgerechnet) ->
-/// Fragmente ueber die im Manifest festgehaltenen Owner (BLAKE3-verifiziert).
+/// Reine Register-Lesung (HeadObject, Task 11): linearisierbar wie der
+/// T9-GET (ReadIndex bestaetigt die Fuehrung per Quorum-Rundflug am Leader),
+/// aber OHNE Manifest-/Chunk-Fetch — HEAD braucht nur die Register-Zeile
+/// (s3fs-Attribut-Caching).
 ///
-/// Follow-Grenze: wie beim Schreiben laeuft die Lesung am lokalen Handle —
-/// ein Follow antwortet mit `ReadError::Meta` (Leader-Routing ist Task 11).
-pub async fn get_object(
+/// Follow-Verhalten: die Lesung laeuft am lokalen Handle — ein Follow
+/// antwortet mit `ReadError::Meta` (503-Semantik, wiederholbar).
+pub async fn head_object(
     deps: &WriteDeps,
     bucket: &str,
     key: &str,
-) -> Result<ObjectData, ReadError> {
+) -> Result<ObjectRegister, ReadError> {
     if bucket.contains('\0') || key.contains('\0') {
         return Err(ReadError::InvalidKey);
     }
@@ -487,27 +569,45 @@ pub async fn get_object(
         .pinned_handle(gid)
         .await
         .ok_or_else(|| ReadError::Meta(format!("meta-gruppe {gid:?} wird nicht lokal repliziert")))?;
-    // Linearisierbar wie der T9-GET: ReadIndex bestaetigt die Fuehrung per
-    // Quorum-Rundflug am Leader.
     handle
         .raft
         .ensure_linearizable(LinearizerOption::from(ReadPolicy::ReadIndex))
         .await
         .map_err(|e| {
-            ReadError::Meta(format!("linearisierbare lesung: {e} (follower? Leader-Routing ist Task 11)"))
+            ReadError::Meta(format!(
+                "linearisierbare lesung: {e} (follower? Leader-Routing der Reads waere ein Proxy-Pfad)"
+            ))
         })?;
     let value = handle
         .sm
         .get(&key_bytes)
         .map_err(|e| ReadError::Meta(format!("state-machine: {e}")))?
         .ok_or_else(|| ReadError::NotFound(key.to_string()))?;
-    let register = parse_register(&value.value)
-        .map_err(|e| ReadError::Corrupt(format!("register-zeile: {e}")))?;
+    parse_register(&value.value).map_err(|e| ReadError::Corrupt(format!("register-zeile: {e}")))
+}
+
+/// Liest ein Objekt: Register-Zeile (linearisierbar, T9-GET-Muster —
+/// `head_object`) -> Manifest-Chunk (Platzierung aus `manifest_chunk_key`
+/// nachgerechnet) -> Fragmente ueber die im Manifest festgehaltenen Owner
+/// (BLAKE3-verifiziert).
+///
+/// `range`: optional — nur die Fragmente, die [start, ende] schneiden,
+/// werden geholt und uber Chunk-Grenzen hinweg geslicet (Task 11);
+/// unerfuellbar -> `ReadError::InvalidRange` (416). `replication`: derselbe
+/// Bucket-Faktor wie beim Schreiben (Manifest-Platzierung).
+pub async fn get_object(
+    deps: &WriteDeps,
+    bucket: &str,
+    key: &str,
+    range: Option<ByteRange>,
+    replication: usize,
+) -> Result<ObjectData, ReadError> {
+    let register = head_object(deps, bucket, key).await?;
 
     // Manifest-Chunk: Platzierungs-Key ist inhaltsabgeleitet (s. Doku) —
     // aus dem manifest_hash allein nachrechenbar.
     let mkey = manifest_chunk_key(&register.manifest_hash);
-    let mowners_read: Vec<NodeId> = placement::place(&mkey, &deps.ring.candidates(), DEFAULT_REPLICATION)
+    let mowners_read: Vec<NodeId> = placement::place(&mkey, &deps.ring.candidates(), replication)
         .map_err(|e| ReadError::ChunkUnavailable(format!("manifest-platzierung: {e}")))?
         .into_iter()
         .map(|o| NodeId(o.0))
@@ -524,12 +624,21 @@ pub async fn get_object(
     let manifest = parse_manifest(&mbytes)
         .map_err(|e| ReadError::Corrupt(format!("manifest: {e}")))?;
 
+    // Range gegen die Register-Groesse aufloesen (416 = unerfuellbar).
+    let (start, end) = resolve_range(range, register.size)?;
+
     // Fragmente in Manifest-Reihenfolge (Put-Vertrag: offset-aufwaerts);
-    // jeder Owner-Eintrag ist bei der Platzierung festgehalten (E13).
-    // Kappe bei 1 GiB: ein beschaedigtes Register mit riesiger size darf
-    // keine Riesen-Allokation ausloesen (extend waechst bei Bedarf).
-    let mut bytes = Vec::with_capacity(register.size.min(1 << 30) as usize);
+    // jeder Owner-Eintrag ist bei der Platzierung festgehalten (E13). Nur
+    // Fragmente, die die Range schneiden, werden geholt (Task 11: Range
+    // quer ueber Chunk-Grenzen — Slice pro Treffer). Kappe bei 1 GiB: ein
+    // beschaedigtes Register mit riesiger size darf keine Riesen-Allokation
+    // ausloesen (extend waechst bei Bedarf).
+    let mut bytes = Vec::with_capacity((end - start).min(1 << 30) as usize);
     for entry in &manifest.entries {
+        let entry_end = entry.offset + entry.len;
+        if entry.offset >= end || entry_end <= start {
+            continue; // Fragment liegt nicht in der Range — kein Fetch.
+        }
         let frag = fetch_chunk(
             deps.meta.raft_client(),
             &deps.ring,
@@ -547,20 +656,52 @@ pub async fn get_object(
                 entry.len
             )));
         }
-        bytes.extend_from_slice(&frag);
+        let from = (start.max(entry.offset) - entry.offset) as usize;
+        let to = (end.min(entry_end) - entry.offset) as usize;
+        bytes.extend_from_slice(&frag[from..to]);
     }
-    if bytes.len() as u64 != register.size {
+    let want = if range.is_none() { register.size } else { end - start };
+    if bytes.len() as u64 != want {
         return Err(ReadError::Corrupt(format!(
-            "gesamtgroesse {} != register {}",
+            "gesamtgroesse {} != erwartet {}",
             bytes.len(),
-            register.size
+            want
         )));
     }
     Ok(ObjectData {
         register,
         manifest,
         bytes,
+        // Absolute Slice-Grenze (inklusiv) fuer die S3-Schicht; ohne
+        // Range-Wunsch: None (ganzer Inhalt, 200-Antwort).
+        range: range.map(|_| (start, end.saturating_sub(1))),
     })
+}
+
+/// Range -> (start, ende_exklusiv) gegen die Objekt-Groesse; unerfuellbare
+/// Lage -> `ReadError::InvalidRange` (S3-416-Semantik).
+fn resolve_range(range: Option<ByteRange>, size: u64) -> Result<(u64, u64), ReadError> {
+    match range {
+        None => Ok((0, size)),
+        Some(ByteRange::FromTo(a, b)) => {
+            if a >= size || a > b {
+                return Err(ReadError::InvalidRange);
+            }
+            Ok((a, b.min(size - 1) + 1))
+        }
+        Some(ByteRange::From(a)) => {
+            if a >= size {
+                return Err(ReadError::InvalidRange);
+            }
+            Ok((a, size))
+        }
+        Some(ByteRange::Suffix(n)) => {
+            if n == 0 || size == 0 {
+                return Err(ReadError::InvalidRange);
+            }
+            Ok((size.saturating_sub(n), size))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -575,18 +716,24 @@ pub enum DeleteError {
     #[error("bucket und key duerfen kein NUL-Byte enthalten")]
     InvalidKey,
 
-    /// Meta-Ebene: kein Shard, keine lokale Gruppe, Follow (Forwarding fehlt
-    /// noch — Ledger H3; der Fehler nennt den Leader), Raft-Fehler oder
-    /// Ack-Abbruch. Ein fehlgeschlagener Loeschversuch KANN committet sein
+    /// Meta-Ebene: kein Shard, keine lokale Gruppe, Raft-Fehler oder Ack-
+    /// Abbruch. Ein fehlgeschlagener Loeschversuch KANN committet sein
     /// (Retry-Hinweis in der Meldung; ein Retry ist idempotent: das Objekt
     /// bleibt weg).
     #[error("meta: {0}")]
     Meta(String),
+
+    /// Loesch-Vorgang auf einem FOLLOWER (Vor-Lesen oder Commit —
+    /// ForwardToLeader). Die oeffentliche HTTP-Schicht (Task 11) forwardet
+    /// den Delete genau einmal an den Leader (G1-Register-Route).
+    #[error("meta: follower (leader {leader:?})")]
+    Follower { key: Vec<u8>, leader: Option<NodeId> },
 }
 
 /// Retry-Hinweis nach ack-Abbruch im Loeschen: der Delete KANN committet
 /// sein — ein Retry meldet dann `false` (das Objekt ist weg), hebt nichts
-/// wieder her (Analogon zu `RETRY_NOTE` fuer den Schreibpfad).
+/// wieder her (Analogon zu `RETRY_NOTE` fuer den Schreibpfad;
+/// `commit_register` waehlt je nach Kommando).
 const DELETE_RETRY_NOTE: &str = "delete may be committed - retry is idempotent";
 
 /// Loescht ein Objekt: die Register-Zeile ist die Wahrheit (design.md:73) —
@@ -607,10 +754,10 @@ const DELETE_RETRY_NOTE: &str = "delete may be committed - retry is idempotent";
 /// HIER NICHT geloescht; die GC holt sie als Waisen nach der Frist ein. Der
 /// Register-Weg ist die Wahrheit: nach dem Delete sind Get/List 404.
 ///
-/// Follow-Grenze: wie `put_object` laeuft der Commit ueber den lokalen
-/// Gruppen-Handle — ein Follow antwortet mit ForwardToLeader ->
-/// `DeleteError::Meta` mit Leader-Hinweis (Forwarding ist ein Folge-Task,
-/// Ledger H3).
+/// Follow-Verhalten (Task 11): wie `put_object` laeuft der Commit ueber den
+/// lokalen Gruppen-Handle — ein Follow liefert `DeleteError::Follower`
+/// (Vor-Lesen oder Commit); die oeffentliche S3-Schicht forwardet den
+/// Delete genau einmal an den Leader (G1-Register-Route).
 pub async fn delete_object(
     deps: &WriteDeps,
     bucket: &str,
@@ -629,6 +776,7 @@ pub async fn delete_object(
     // (1) Linearisierbar Existenz-Lesen (T9-GET-Muster: ReadIndex bestaetigt
     // die Fuehrung per Quorum-Rundflug am Leader). Der Wert selbst wird nicht
     // gebraucht — ob die Zeile da ist, entscheidet ueber `true`/`false`.
+    // Follow (Task 11): strukturiert — die oeffentliche Schicht forwardet.
     let handle = deps
         .meta
         .pinned_handle(gid)
@@ -638,10 +786,14 @@ pub async fn delete_object(
         .raft
         .ensure_linearizable(LinearizerOption::from(ReadPolicy::ReadIndex))
         .await
-        .map_err(|e| {
-            DeleteError::Meta(format!(
-                "linearisierbare lesung: {e} (follower? Leader-Routing ist ein Folge-Task)"
-            ))
+        .map_err(|e| match e.forward_to_leader() {
+            Some(fwd) => DeleteError::Follower {
+                key: key_bytes.clone(),
+                leader: fwd.leader_id,
+            },
+            None => DeleteError::Meta(format!(
+                "linearisierbare lesung: {e} (follower? Leader-Routing der Loeschung waere ein Proxy-Pfad)"
+            )),
         })?;
     let present = handle
         .sm
@@ -654,62 +806,16 @@ pub async fn delete_object(
     }
 
     // (2) Register-Zeile: EIN linearisierbarer Delete-Commit (T5-Schreib-
-    // Muster: client_write auf der Gruppe + all-applied-Ack).
+    // Muster + all-applied-Ack — geteilt mit put_object und der
+    // G1-Register-Route; Follower -> DeleteError::Follower).
     let cmd = MetaCmd::Delete { key: key_bytes };
-    let resp = match tokio::time::timeout(META_WRITE_TIMEOUT, handle.raft.client_write(cmd)).await {
-        Err(_) => {
-            return Err(DeleteError::Meta(format!("write ack timeout: {DELETE_RETRY_NOTE}")))
+    match commit_register(&deps.meta, cmd).await {
+        Ok(_) => {}
+        Err(WriteError::Follower { key, leader, .. }) => {
+            return Err(DeleteError::Follower { key, leader });
         }
-        Ok(Ok(resp)) => resp,
-        Ok(Err(e)) => {
-            // Follow: Forwarding der Register-Zeile ist ein Folge-Task
-            // (Ledger H3) — der Fehler nennt den Leader als Hinweis.
-            match e.forward_to_leader().and_then(|f| f.leader_id) {
-                Some(l) => {
-                    return Err(DeleteError::Meta(format!(
-                        "meta-gruppe {gid:?}: follower, leader {l}; {DELETE_RETRY_NOTE}"
-                    )))
-                }
-                None => {
-                    return Err(DeleteError::Meta(format!(
-                        "meta-gruppe {gid:?}: {e}; {DELETE_RETRY_NOTE}"
-                    )))
-                }
-            }
-        }
-    };
-
-    // (3) All-applied-Ack (T9): alle Replikate muessen applied >=
-    // Schreib-Index melden. Adressen wie im T5-Schreibpfad: committete Map,
-    // sonst die committete Mitgliedschaft der Gruppe selbst.
-    let target = resp.log_id.index();
-    let addrs: Vec<String> = match deps.meta.shard(gid) {
-        Some(shard) => shard
-            .replicas
-            .iter()
-            .map(|r| deps.meta.member_addr(*r).unwrap_or_default())
-            .collect(),
-        None => handle
-            .raft
-            .metrics()
-            .borrow_watched()
-            .committed_membership_config
-            .nodes()
-            .map(|(_id, node)| node.addr.clone())
-            .collect(),
-    };
-    if !nodaric_meta::api::wait_all_applied(
-        deps.meta.raft_client(),
-        &meta_group_key(gid),
-        &addrs,
-        target,
-        META_ACK_TIMEOUT,
-    )
-    .await
-    {
-        return Err(DeleteError::Meta(format!(
-            "all-applied ack timeout: {DELETE_RETRY_NOTE}"
-        )));
+        Err(WriteError::Meta(m)) => return Err(DeleteError::Meta(m)),
+        Err(e) => return Err(DeleteError::Meta(e.to_string())),
     }
 
     // (4) Fragment- + Manifest-Chunks: KEIN Loeschen hier — Delegation an

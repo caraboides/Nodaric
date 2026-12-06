@@ -14,6 +14,9 @@ use axum::response::{IntoResponse, Response};
 pub enum S3Error {
     /// 404 — Bucket existiert nicht (Config-Code `not_found`).
     NoSuchBucket,
+    /// 404 — Objekt-Key existiert nicht (Task 11: GET/HEAD/Copy-Quelle).
+    /// DELETE bleibt bewusst immer 204 (S3-Idempotenz).
+    NoSuchKey,
     /// 409 — Bucket existiert bereits (Config-Code `already_exists`).
     BucketAlreadyExists,
     /// 409 — Bucket ist nicht leer (Leere-Regel, Ledger H-a: DeleteBucket
@@ -26,14 +29,18 @@ pub enum S3Error {
     /// 403 — Signaturpruefung fehlgeschlagen (falsches Secret).
     SignatureDoesNotMatch,
     /// 400 — missgebildeter Request: missgebildete SigV4-Daten, leerer Name,
-    /// Config-Code `invalid_factor`/`invalid`.
+    /// Config-Code `invalid_factor`/`invalid`; Task 11: missgebildene
+    /// List-Parameter (delimiter/max-keys/NUL im prefix/token).
     InvalidRequest,
+    /// 416 — Range nicht erfuellbar (Task 11: GET mit ungueltiger Range).
+    InvalidRange,
     /// 503 — wiederholbar: kein Leader, Shard nicht lokal repliziert, oder
     /// Nodes ohne `[raft]`-Ebene (S3-Flaeche ohne Config-Plane).
     ServiceUnavailable,
     /// 500 — innerer Fehler.
     InternalError,
-    /// 501 — Operation noch nicht implementiert (ListObjectsV2 landed Task 11).
+    /// 501 — Operation noch nicht implementiert (GET-Bucket ohne
+    /// `?list-type=2`; ListObjectsV2 landed Task 11 an derselben Route).
     NotImplemented,
 }
 
@@ -42,12 +49,14 @@ impl S3Error {
     pub fn code(self) -> &'static str {
         match self {
             S3Error::NoSuchBucket => "NoSuchBucket",
+            S3Error::NoSuchKey => "NoSuchKey",
             S3Error::BucketAlreadyExists => "BucketAlreadyExists",
             S3Error::BucketNotEmpty => "BucketNotEmpty",
             S3Error::AccessDenied => "AccessDenied",
             S3Error::InvalidAccessKeyId => "InvalidAccessKeyId",
             S3Error::SignatureDoesNotMatch => "SignatureDoesNotMatch",
             S3Error::InvalidRequest => "InvalidRequest",
+            S3Error::InvalidRange => "InvalidRange",
             S3Error::ServiceUnavailable => "ServiceUnavailable",
             S3Error::InternalError => "InternalError",
             S3Error::NotImplemented => "NotImplemented",
@@ -57,12 +66,13 @@ impl S3Error {
     /// HTTP-Status nach S3-Spec.
     pub fn status(self) -> StatusCode {
         match self {
-            S3Error::NoSuchBucket => StatusCode::NOT_FOUND,
+            S3Error::NoSuchBucket | S3Error::NoSuchKey => StatusCode::NOT_FOUND,
             S3Error::BucketAlreadyExists | S3Error::BucketNotEmpty => StatusCode::CONFLICT,
             S3Error::AccessDenied
             | S3Error::InvalidAccessKeyId
             | S3Error::SignatureDoesNotMatch => StatusCode::FORBIDDEN,
             S3Error::InvalidRequest => StatusCode::BAD_REQUEST,
+            S3Error::InvalidRange => StatusCode::RANGE_NOT_SATISFIABLE,
             S3Error::ServiceUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             S3Error::InternalError => StatusCode::INTERNAL_SERVER_ERROR,
             S3Error::NotImplemented => StatusCode::NOT_IMPLEMENTED,
@@ -74,6 +84,7 @@ impl S3Error {
     pub fn message(self) -> &'static str {
         match self {
             S3Error::NoSuchBucket => "The specified bucket does not exist",
+            S3Error::NoSuchKey => "The specified key does not exist",
             S3Error::BucketAlreadyExists => {
                 "The requested bucket name is not available. The bucket namespace is shared by all users of the system. Please select a different name and try again."
             }
@@ -86,6 +97,7 @@ impl S3Error {
                 "The request signature we calculated does not match the signature you provided. Check your key and signing method."
             }
             S3Error::InvalidRequest => "Invalid Request",
+            S3Error::InvalidRange => "The requested range is not satisfiable",
             S3Error::ServiceUnavailable => "Service temporarily unavailable, try again later",
             S3Error::InternalError => "Internal error on your request",
             S3Error::NotImplemented => "A feature you requested is not implemented",
@@ -133,12 +145,14 @@ mod tests {
     fn code_und_status_tabelle() {
         let table = [
             (S3Error::NoSuchBucket, 404u16, "NoSuchBucket"),
+            (S3Error::NoSuchKey, 404, "NoSuchKey"),
             (S3Error::BucketAlreadyExists, 409, "BucketAlreadyExists"),
             (S3Error::BucketNotEmpty, 409, "BucketNotEmpty"),
             (S3Error::AccessDenied, 403, "AccessDenied"),
             (S3Error::InvalidAccessKeyId, 403, "InvalidAccessKeyId"),
             (S3Error::SignatureDoesNotMatch, 403, "SignatureDoesNotMatch"),
             (S3Error::InvalidRequest, 400, "InvalidRequest"),
+            (S3Error::InvalidRange, 416, "InvalidRange"),
             (S3Error::ServiceUnavailable, 503, "ServiceUnavailable"),
             (S3Error::InternalError, 500, "InternalError"),
             (S3Error::NotImplemented, 501, "NotImplemented"),
