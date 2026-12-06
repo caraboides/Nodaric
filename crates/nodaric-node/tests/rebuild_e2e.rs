@@ -23,6 +23,16 @@
 //! - `bandwidth_cap_respected`: max_parallel=1 (Seam) bei zwei Jobs — ein
 //!   Pass issued nie mehr als die Kappe; beide Jobs fertig.
 //!
+//! Plan 3, Task 16: Rebuild-Telemetrie (GET /api/v1/rebuild).
+//!
+//! - `telemetry_visible_during_rebuild`: 3-Knoten-Cluster, 16-MiB-Objekt
+//!   (r=2, node1 Owner), node1 gestoppt -> der Koordinator-UI-Endpunkt
+//!   zeigt den Live-Job (pct > 0 + mb_per_s > 0 — das Pacing-Budget von
+//!   200 MiB/s garantiert ein Kopier-Fenster >= ~80 ms), danach erscheint
+//!   der Job in der Historie (End-State + Dauer). Ein Follower zeigt die
+//!   Pointer-Form (coordinator = Adresse des Config-Leaders, jobs/history
+//!   leer).
+//!
 //! Muster: data_e2e.rs (boot + manueller Shard-Seed ueber den Config-Leader)
 //! und der Task-7-e2e (der Sweep wird direkt aufgerufen; hier zusaetzlich
 //! der Hintergrund-Takt des Koordinators).
@@ -694,6 +704,7 @@ async fn rebuild_survives_coordinator_restart() {
         bytes_done: 0,
         started_ms: None,
         finished_ms: None,
+        observed_sources: None,
     });
 
     // Crash-Fenster: der Worker hat den Job geclamt (queued -> running),
@@ -829,6 +840,7 @@ async fn bandwidth_cap_respected() {
             bytes_done: 0,
             started_ms: None,
             finished_ms: None,
+            observed_sources: None,
         });
     }
 
@@ -897,6 +909,162 @@ async fn bandwidth_cap_respected() {
     for entry in &obj2.manifest.entries {
         assert!(!entry.owners.contains(&node1), "toter Owner ersetzt");
     }
+
+    for h in handles {
+        h.shutdown().await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Task 16: Rebuild-Telemetrie (GET /api/v1/rebuild).
+// ---------------------------------------------------------------------------
+
+/// Brief Step 1 (Task 16): `telemetry_visible_during_rebuild` — 3-Knoten-
+/// Cluster, 16-MiB-Objekt (ein Fragment, r=2; node1 Owner), node1 gestoppt
+/// (Task-14-e2e-Muster). Der UI-Endpunkt des Koordinators zeigt den Live-
+/// Job (pct > 0 + mb_per_s > 0 — das Pacing-Budget 200 MiB/s garantiert ein
+/// Kopier-Fenster >= ~80 ms, der Poll rattert mit ~30 ms daneben), danach
+/// erscheint der Job in der Historie (End-State + Dauer). Ein Follower
+/// zeigt die Pointer-Form (coordinator = RPC-Adresse des Config-Leaders aus
+/// der committeten Mitgliedschaft; jobs/history leer).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn telemetry_visible_during_rebuild() {
+    let (_dir, mut handles) = cluster_with_shard().await;
+    let ring = ring_of(&handles).await;
+
+    // Key, bei dem node1 (handles[0]) Owner des Fragments ist (r=2) —
+    // Task-14/15-Muster.
+    let candidates = ring.candidates();
+    let node1 = RaftNodeId::from(&handles[0].node_id);
+    let mut key = None;
+    for i in 0..20u32 {
+        let k = format!("telemetry-{i}.bin");
+        let fkey = [object_key("medien", &k), 0u64.to_be_bytes().to_vec()].concat();
+        let owners: Vec<RaftNodeId> = placement::place(&fkey, &candidates, 2)
+            .expect("drei Knoten reichen fuer r=2")
+            .into_iter()
+            .map(|o| RaftNodeId(o.0))
+            .collect();
+        if owners.contains(&node1) {
+            key = Some(k);
+            break;
+        }
+    }
+    let key = key.expect("nach 20 Keys ist node1 Owner eines Fragments");
+
+    // 16-MiB-Objekt = genau EIN Fragment (FRAGMENT_SIZE): das Pacing-Budget
+    // (200 MiB/s) garantiert ein Kopier-Fenster >= ~80 ms — lang genug, um
+    // es per Poll zu sehen.
+    let li = meta_leader_idx(&handles).await;
+    let deps = deps_of(&handles[li], ring.clone());
+    let content: Vec<u8> = (0..16 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+    put_object(&deps, "medien", &key, content.as_slice(), None, 2)
+        .await
+        .expect("put r=2 auf dem Leader");
+    let obj = get_object(&deps, "medien", &key, None, 2)
+        .await
+        .expect("read-back");
+    assert!(
+        obj.manifest.entries[0].owners.contains(&node1),
+        "node1 ist Owner des Fragments (Vorbedingung)"
+    );
+    let chunk_hex = blake3_hex(&content);
+
+    // node1 stoppen (Task-14-e2e-Muster: SIGKILL-Aequivalent).
+    let n1 = handles.remove(0);
+    n1.shutdown().await;
+
+    // Poll auf allen ueberlebenden UI-Endpunkten (bounded): der Koordinator
+    // zeigt Live-Job + Historie, Follower zeigen den Pointer. Beobachtungen:
+    // Live-Samples (pct/rate) bis der Job `done` in der Historie steht.
+    let urls: Vec<String> = handles
+        .iter()
+        .map(|h| format!("http://{}/api/v1/rebuild", h.ui_addr))
+        .collect();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    let mut saw_live = false;
+    let mut saw_progress = false;
+    let mut max_pct = 0u64;
+    let mut history_done = false;
+    while tokio::time::Instant::now() < deadline && !history_done {
+        for url in &urls {
+            let Ok(res) = reqwest::get(url).await else {
+                continue; // Node waehrend der Fuehrungswechsel nicht erreichbar.
+            };
+            let Ok(body) = res.json::<Value>().await else {
+                continue;
+            };
+            if let Some(j) = body["jobs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|j| j["chunk_hex"] == json!(chunk_hex))
+            {
+                saw_live = true;
+                let pct = j["pct"].as_u64().expect("pct");
+                assert!(pct <= 100, "pct ist geklemmt (Ledger M4): {pct}");
+                max_pct = max_pct.max(pct);
+                if j["state"] == json!("running")
+                    && pct > 0
+                    && j["mb_per_s"].as_u64().unwrap_or(0) > 0
+                {
+                    saw_progress = true;
+                }
+            }
+            if let Some(h) = body["history"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|h| h["chunk_hex"] == json!(chunk_hex))
+            {
+                history_done = true;
+                assert_eq!(h["state"], json!("done"), "End-State in der Historie");
+                assert_eq!(h["bytes_done"], json!(content.len() as u64));
+                assert!(h["duration_s"].as_u64().is_some(), "Dauer getragen");
+                assert!(h["finished_ms"].as_u64().unwrap_or(0) > 0);
+                assert!(
+                    h["mb_per_s"].as_u64().unwrap_or(0) > 0,
+                    "Endrate > 0 (16 MiB / elapsed >= 1 ms)"
+                );
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(saw_live, "Job live am Koordinator sichtbar");
+    assert!(saw_progress, "pct > 0 + mb_per_s > 0 observationiert");
+    assert!(max_pct > 0, "pct ist gewachsen");
+    assert!(history_done, "done erscheint in der Historie");
+
+    // Pointer-Form auf einem Follower: coordinator = RPC-Adresse des
+    // Config-Leaders (committete Mitgliedschaft; Watcher-Sicht <= 2 s),
+    // jobs/history leer.
+    let leader_idx = config_leader_idx(&handles).await;
+    let follower_idx = (0..handles.len())
+        .find(|i| *i != leader_idx)
+        .expect("Follower unter den ueberlebenden Nodes");
+    let expected = handles[leader_idx].rpc_addr.to_string();
+    let follower_url = format!("http://{}/api/v1/rebuild", handles[follower_idx].ui_addr);
+    wait_until(Duration::from_secs(30), || async {
+        let Ok(res) = reqwest::get(&follower_url).await else {
+            return false;
+        };
+        let Ok(body) = res.json::<Value>().await else {
+            return false;
+        };
+        body["coordinator"] == json!(expected)
+            && body["jobs"] == json!([])
+            && body["history"] == json!([])
+    })
+    .await;
+
+    // Am Koordinator selbst: coordinator = die eigene Adresse.
+    let body: Value = reqwest::get(&urls[leader_idx])
+        .await
+        .expect("Koordinator antwortet")
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["coordinator"], json!(expected));
 
     for h in handles {
         h.shutdown().await;

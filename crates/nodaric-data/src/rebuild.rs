@@ -283,6 +283,14 @@ pub struct RebuildJob {
     /// Abschlusszeit (done-Jobs; Rate-Berechnung, Task 16).
     #[serde(default)]
     pub finished_ms: Option<u64>,
+    /// Quellen, die der Worker zur Laufzeit observationiert hat (Task 16,
+    /// Ledger M1): gesunde Source-Adressen zum Job-Start (aus den betroffenen
+    /// Manifesten, aktuelle Mitgliedschaft) — fresher als die Erkennungs-
+    /// Zeit. Additiv (serde-Default): alte Queue-Dateien laden ohne das Feld;
+    /// `None` = der Job lief noch nicht (Telemetrie faellt auf `sources`
+    /// zurueck).
+    #[serde(default)]
+    pub observed_sources: Option<Vec<String>>,
 }
 
 /// Wire-Codec `chunk`: 32 Bytes <-> 64-stelliges Hex (Dekodierung mit der
@@ -611,6 +619,7 @@ pub async fn detect_and_enqueue(deps: &mut RebuildDeps<'_>) -> usize {
             bytes_done: 0,
             started_ms: None,
             finished_ms: None,
+            observed_sources: None,
         });
         enqueued += 1;
     }
@@ -833,7 +842,7 @@ pub struct RebuildPassReport {
 
 /// Jetzt als ms seit der Epoch (Uhr vor der Epoch saettigt auf u64::MAX —
 /// wie `gc_chunks::epoch_now_ms`).
-fn now_ms() -> u64 {
+pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
@@ -977,6 +986,162 @@ pub fn eta_seconds(remaining_bytes: u64, rate_mib_per_s: u64) -> u64 {
     }
     let secs = (remaining_bytes as u128) / ((rate_mib_per_s as u128) * 1024 * 1024);
     secs.min(u64::MAX as u128) as u64
+}
+
+// ---------------------------------------------------------------------------
+// Task 16: Telemetrie (GET /api/v1/rebuild)
+// ---------------------------------------------------------------------------
+
+/// Historie-Kappe: die letzten N done/failed-Jobs meldet der Report (Brief).
+pub const REBUILD_HISTORY_LIMIT: usize = 20;
+
+/// Fortschritts-Prozent (Task 16, Ledger M4): bytes_done/bytes_total, auf
+/// [0, 100] geklemmt. bytes_done kann bei Source-Fallback ruecklaeufig
+/// werden (konvergiert — hier nicht "gerettet"); die Prozent folgen dem
+/// IST-Stand, sind aber nie negativ und nie > 100. bytes_total=0 -> 0.
+pub fn percent_done(bytes_done: u64, bytes_total: u64) -> u64 {
+    if bytes_total == 0 {
+        return 0;
+    }
+    ((bytes_done as u128 * 100) / (bytes_total as u128)).min(100) as u64
+}
+
+/// Abschlusszeit eines beendeten Jobs (done: finished_ms; failed:
+/// last_attempt_ms; 0 = nicht gebucht).
+fn completion_ms(job: &RebuildJob) -> u64 {
+    match job.state {
+        JobState::Done => job.finished_ms.unwrap_or(0),
+        JobState::Failed => job.last_attempt_ms.unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Verstrichene Zeit fuer die Rate-Buchung je State (Task 16): running =
+/// jetzt - Start; done/failed = Abschluss - Start (nicht "jetzt" — die Rate
+/// beendeter Jobs ist ihre Endrate); queued = None (nicht gestartet).
+fn elapsed_ms(job: &RebuildJob, now_ms: u64) -> Option<u64> {
+    let started = job.started_ms?;
+    let end = match job.state {
+        JobState::Running => now_ms,
+        JobState::Done | JobState::Failed => completion_ms(job),
+        JobState::Queued => return None,
+    };
+    Some(end.saturating_sub(started))
+}
+
+/// Ein Job in Telemetrie-Form (Task 16 — Feldvertrag fuer Task-17s types.ts).
+#[derive(Debug, Clone, Serialize)]
+pub struct JobReport {
+    pub id: u64,
+    /// Source-Adressen: worker-beobachtet zur Laufzeit (`sources_observed =
+    /// true`, Ledger M1), sonst Erkennungs-Zeit (queued, noch nicht laufen).
+    pub from: Vec<String>,
+    /// Ziel-Knoten (32-stelliges Hex).
+    pub to: String,
+    /// Fragment-Hash (64-stelliges Hex).
+    pub chunk_hex: String,
+    /// SM-Zeilen-Key des Objekts (`bucket\0key`) als Hex.
+    pub object: String,
+    pub bytes_total: u64,
+    pub bytes_done: u64,
+    /// Gebuchte Rate in MiB/s: running = bytes_done/verstrichen; done/failed
+    /// = Endrate; queued = 0 (nicht gestartet).
+    pub mb_per_s: u64,
+    /// Fortschritt in Prozent, geklemmt auf [0, 100] (Ledger M4).
+    pub pct: u64,
+    /// ETA in Sekunden (Rest-Bytes/Rate; 0 = unbekannt oder fertig).
+    pub eta_s: u64,
+    pub state: JobState,
+    pub attempts: u32,
+    /// true = `from` stammt aus der worker-seitigen Laufzeit-Beobachtung.
+    pub sources_observed: bool,
+}
+
+/// Ein Historie-Eintrag (Task 16): Job-Form (geflatten) + End-State + Dauer
+/// (Brief) + Abschlusszeit.
+#[derive(Debug, Clone, Serialize)]
+pub struct HistoryEntry {
+    #[serde(flatten)]
+    pub job: JobReport,
+    /// Dauer in Sekunden (done: finished-started; failed: last_attempt-
+    /// started; 0 = nicht buchbar).
+    pub duration_s: u64,
+    /// Abschlusszeit in ms seit Epoch (done: finished_ms; failed:
+    /// last_attempt_ms).
+    pub finished_ms: u64,
+}
+
+/// Telemetrie-Report (Task 16): `coordinator` = Adresse des Config-Leaders
+/// (None ohne [raft]); `jobs` = aktive Jobs (queued/running); `history` =
+/// die letzten [`REBUILD_HISTORY_LIMIT`] done/failed-Jobs (neueste zuerst).
+#[derive(Debug, Clone, Serialize)]
+pub struct RebuildReport {
+    pub coordinator: Option<String>,
+    pub jobs: Vec<JobReport>,
+    pub history: Vec<HistoryEntry>,
+}
+
+/// Baut den Telemetrie-Report (Task 16, pur — Unit-Test-Fundament): aktive
+/// Jobs (queued/running) nach `jobs`, die letzten [`REBUILD_HISTORY_LIMIT`]
+/// done/failed-Jobs (neueste zuerst) nach `history`. Ein failed-Job im
+/// Retry-Backoff erscheint daher doppelt — einmal in der Historie (als
+/// failed) und, sobald der Retry faellt, erneut in `jobs` (als queued): die
+/// ehrliche Sicht, Fehler und Erfolg beide sichtbar.
+pub fn build_report(
+    jobs: &[RebuildJob],
+    coordinator: Option<String>,
+    now_ms: u64,
+) -> RebuildReport {
+    let active: Vec<JobReport> = jobs
+        .iter()
+        .filter(|j| matches!(j.state, JobState::Queued | JobState::Running))
+        .map(|j| job_report(j, now_ms))
+        .collect();
+    let mut finished: Vec<&RebuildJob> = jobs
+        .iter()
+        .filter(|j| matches!(j.state, JobState::Done | JobState::Failed))
+        .collect();
+    finished.sort_by_key(|j| completion_ms(j));
+    let history: Vec<HistoryEntry> = finished
+        .iter()
+        .rev()
+        .take(REBUILD_HISTORY_LIMIT)
+        .map(|j| HistoryEntry {
+            duration_s: elapsed_ms(j, now_ms).unwrap_or(0) / 1000,
+            finished_ms: completion_ms(j),
+            job: job_report(j, now_ms),
+        })
+        .collect();
+    RebuildReport {
+        coordinator,
+        jobs: active,
+        history,
+    }
+}
+
+/// Ein Job in Telemetrie-Form: Rate/ETA/Pct aus der Buchhaltung
+/// ([`rate_mib_per_s`]/[`eta_seconds`]/[`percent_done`]); `from` =
+/// Laufzeit-Beobachtung oder Erkennungs-Zeit-Fallback (Ledger M1).
+fn job_report(job: &RebuildJob, now_ms: u64) -> JobReport {
+    let mb_per_s = rate_mib_per_s(job.bytes_done, elapsed_ms(job, now_ms).unwrap_or(0));
+    JobReport {
+        id: job.id,
+        from: job
+            .observed_sources
+            .clone()
+            .unwrap_or_else(|| job.sources.clone()),
+        to: job.target.to_string(),
+        chunk_hex: crate::hash_hex(&job.chunk),
+        object: hex_encode(&job.object_key),
+        bytes_total: job.bytes_total,
+        bytes_done: job.bytes_done,
+        mb_per_s,
+        pct: percent_done(job.bytes_done, job.bytes_total),
+        eta_s: eta_seconds(job.bytes_total.saturating_sub(job.bytes_done), mb_per_s),
+        state: job.state,
+        attempts: job.attempts,
+        sources_observed: job.observed_sources.is_some(),
+    }
 }
 
 /// Ein von der Migration betroffenes Manifest + die Register-Zeilen, die es
@@ -1492,6 +1657,16 @@ where
             crate::hash_hex(&job.chunk)
         ));
     }
+    // Task 16 (Ledger M1): die zur Laufzeit observationierten Quellen in die
+    // Queue buchen — die Telemetrie (`from`) zeigt den worker-seitigen Stand
+    // statt der Erkennungs-Zeit. Kein Save hier: der naechste Fortschritts-
+    // Save (mindestens sekoentlich) bzw. der Ergebnis-Save sichert das Feld.
+    {
+        let mut q = deps.queue.lock().await;
+        if let Some(j) = q.job_mut(job.id) {
+            j.observed_sources = Some(sources.clone());
+        }
+    }
     let queue_targets: Vec<NodeId> = {
         let q = deps.queue.lock().await;
         q.targets_for_chunk(&job.chunk)
@@ -1774,6 +1949,7 @@ mod tests {
             bytes_done: 0,
             started_ms: None,
             finished_ms: None,
+            observed_sources: None,
         });
         let (drafts2, _) = plan_rebuild_jobs(&registers, &manifests, &committed, &ring, &dead, &q2);
         assert!(drafts2.is_empty(), "Dedupe: Job existiert bereits");
@@ -1902,6 +2078,7 @@ mod tests {
             bytes_done: 0,
             started_ms: None,
             finished_ms: None,
+            observed_sources: None,
         });
         q.push(RebuildJob {
             id: 0,
@@ -1918,6 +2095,7 @@ mod tests {
             bytes_done: 0,
             started_ms: None,
             finished_ms: None,
+            observed_sources: None,
         });
         assert_eq!(q.get(1).expect("job 1").state, JobState::Queued);
         assert!(q.set_state(1, JobState::Done).unwrap(), "Uebergang bekannt");
@@ -1954,6 +2132,7 @@ mod tests {
             bytes_done: 0,
             started_ms: None,
             finished_ms: None,
+            observed_sources: None,
         });
         let jobs3 = q2.jobs();
         let last = jobs3.last().expect("dritter Job");
@@ -1984,6 +2163,7 @@ mod tests {
             bytes_done: 0,
             started_ms: None,
             finished_ms: None,
+            observed_sources: None,
         }
     }
 
@@ -2305,5 +2485,202 @@ mod tests {
                 "missing nach Migration kein Owner mehr"
             );
         }
+    }
+
+    // --- Task 16: Telemetrie (GET /api/v1/rebuild) --------------------------
+
+    /// Brief Step 1: Report-Form — stabile Feldnamen fuer Task-17s types.ts.
+    /// Wurzel: coordinator/jobs/history; jobs[] = queued+running (aktiv);
+    /// history = done/failed mit End-State + Dauer. Werte: Rate/ETA/Pct aus
+    /// Buchhaltung; `from` = worker-beobachtete Quellen (M1) mit Flag,
+    /// queued-Fallback auf Erkennungs-Zeit.
+    #[test]
+    fn telemetrie_report_form() {
+        use serde_json::json;
+        let now = 6_000_000u64;
+
+        // Running: 5 MiB in 5 s = 1 MiB/s, 50 % von 10 MiB, ETA 5 s.
+        let mut running = job(1, JobState::Running);
+        running.bytes_total = 10 * 1024 * 1024;
+        running.bytes_done = 5 * 1024 * 1024;
+        running.started_ms = Some(5_995_000); // jetzt - 5 s.
+        running.attempts = 2;
+        running.observed_sources = Some(vec!["127.0.0.1:9002".into()]);
+
+        // Queued: nicht gestartet — Fallback auf Erkennungs-Quellen.
+        let queued = job(2, JobState::Queued);
+
+        // Done: 2 MiB in 1 s = 2 MiB/s Endrate, Dauer 1 s.
+        let mut done = job(3, JobState::Done);
+        done.bytes_total = 2 * 1024 * 1024;
+        done.bytes_done = 2 * 1024 * 1024;
+        done.started_ms = Some(2_999_000); // jetzt - 1 s (finished 3_000_000).
+        done.finished_ms = Some(3_000_000);
+
+        let jobs = vec![running, queued, done];
+        let report = build_report(&jobs, Some("127.0.0.1:9004".into()), now);
+        assert_eq!(report.coordinator.as_deref(), Some("127.0.0.1:9004"));
+        assert_eq!(report.jobs.len(), 2, "queued + running sind aktiv");
+        assert_eq!(report.history.len(), 1, "done lauft in die Historie");
+
+        let v = serde_json::to_value(&report).unwrap();
+        assert!(v["coordinator"].is_string());
+        assert!(v["jobs"].is_array() && v["history"].is_array());
+
+        // Job-Feldnamen (Vertrag fuer Task 17).
+        let jr = &v["jobs"][0];
+        for field in [
+            "id",
+            "from",
+            "to",
+            "chunk_hex",
+            "object",
+            "bytes_total",
+            "bytes_done",
+            "mb_per_s",
+            "pct",
+            "eta_s",
+            "state",
+            "attempts",
+            "sources_observed",
+        ] {
+            assert!(jr.get(field).is_some(), "Job-Feld {field} fehlt");
+        }
+        assert_eq!(jr["id"], json!(1));
+        assert_eq!(jr["state"], json!("running"));
+        assert_eq!(jr["mb_per_s"], json!(1), "5 MiB / 5 s");
+        assert_eq!(jr["pct"], json!(50));
+        assert_eq!(jr["eta_s"], json!(5), "5 MiB Rest bei 1 MiB/s");
+        assert_eq!(jr["bytes_total"], json!(10 * 1024 * 1024));
+        assert_eq!(jr["bytes_done"], json!(5 * 1024 * 1024));
+        assert_eq!(jr["attempts"], json!(2));
+        assert_eq!(jr["from"], json!(["127.0.0.1:9002"]), "beobachtete Quellen");
+        assert_eq!(jr["sources_observed"], json!(true), "M1-Flag");
+        assert_eq!(jr["chunk_hex"], json!(crate::hash_hex(&[1u8; 32])));
+        assert_eq!(jr["to"], json!(node(4).to_string()), "Ziel als Hex");
+        assert_eq!(
+            jr["object"],
+            json!(hex_encode(b"b\0p")),
+            "SM-Zeilen-Key als Hex"
+        );
+
+        // Queued: kein Lauf -> keine beobachteten Quellen.
+        let jq = &v["jobs"][1];
+        assert_eq!(jq["state"], json!("queued"));
+        assert_eq!(jq["sources_observed"], json!(false));
+        assert_eq!(
+            jq["from"],
+            json!(["127.0.0.1:9002"]),
+            "Erkennungs-Zeit-Fallback"
+        );
+        assert_eq!(jq["mb_per_s"], json!(0), "nicht gestartet");
+        assert_eq!(jq["pct"], json!(0));
+        assert_eq!(jq["eta_s"], json!(0));
+
+        // Historie-Eintrag: Job-Form (geflatten) + End-State + Dauer.
+        let h = &v["history"][0];
+        for field in [
+            "id",
+            "from",
+            "to",
+            "chunk_hex",
+            "object",
+            "bytes_total",
+            "bytes_done",
+            "mb_per_s",
+            "pct",
+            "eta_s",
+            "state",
+            "attempts",
+            "sources_observed",
+            "duration_s",
+            "finished_ms",
+        ] {
+            assert!(h.get(field).is_some(), "Historie-Feld {field} fehlt");
+        }
+        assert_eq!(h["id"], json!(3));
+        assert_eq!(h["state"], json!("done"), "End-State");
+        assert_eq!(h["duration_s"], json!(1), "3_000_000 - 2_999_000 ms");
+        assert_eq!(h["finished_ms"], json!(3_000_000));
+        assert_eq!(h["mb_per_s"], json!(2), "Endrate: 2 MiB / 1 s");
+        assert_eq!(h["pct"], json!(100));
+        assert_eq!(h["eta_s"], json!(0), "fertig");
+    }
+
+    /// Brief Step 1 (Ledger M4): bytes_done kann bei Source-Fallback
+    /// ruecklaeufig werden (konvergiert — nicht "gerettet"). Die Prozent
+    /// folgen dem IST-Stand, sind aber nie negativ und nie > 100.
+    #[test]
+    fn percent_klemmung_und_ruecklauf() {
+        assert_eq!(percent_done(0, 100), 0);
+        assert_eq!(percent_done(50, 100), 50);
+        assert_eq!(percent_done(100, 100), 100);
+        assert_eq!(percent_done(150, 100), 100, "ueber Total geklemmt");
+        assert_eq!(
+            percent_done(5, 0),
+            0,
+            "Total 0: kein Divisionsschutz noetig"
+        );
+        // Ruecklauf im Report: pct folgt dem aktuellen Stand (nie negativ).
+        let mut j = job(1, JobState::Running);
+        j.bytes_total = 100;
+        j.started_ms = Some(0);
+        j.bytes_done = 80;
+        let r1 = build_report(&[j.clone()], None, 1_000);
+        assert_eq!(r1.jobs[0].pct, 80);
+        j.bytes_done = 30; // Source-Fallback: Regress.
+        let r2 = build_report(&[j], None, 1_000);
+        assert_eq!(
+            r2.jobs[0].pct, 30,
+            "Regress: geklemmter IST-Stand, nie negativ"
+        );
+    }
+
+    /// Brief Step 1: Historie-Kappe — die letzten [`REBUILD_HISTORY_LIMIT`]
+    /// done/failed-Jobs nach Abschlusszeit (neueste zuerst); running/queued
+    /// gehoren nicht in die Historie. failed zaehlt mit (Abschluss =
+    /// last_attempt_ms).
+    #[test]
+    fn historie_kappe_zwanzig() {
+        let mut jobs = Vec::new();
+        for id in 1..=25u64 {
+            let mut j = job(id, JobState::Done);
+            j.started_ms = Some(0);
+            j.finished_ms = Some(1_000 * id); // Abschlusszeit waechst mit id.
+            j.bytes_total = 1;
+            j.bytes_done = 1;
+            jobs.push(j);
+        }
+        for id in 26..=28u64 {
+            jobs.push(job(id, JobState::Running));
+        }
+        let report = build_report(&jobs, None, 100_000);
+        assert_eq!(REBUILD_HISTORY_LIMIT, 20);
+        assert_eq!(report.history.len(), REBUILD_HISTORY_LIMIT);
+        assert_eq!(report.jobs.len(), 3, "running bleiben aktiv");
+        // Neueste zuerst: id 25..=6 (die 20 letzten von 25).
+        assert_eq!(report.history.first().unwrap().job.id, 25);
+        assert_eq!(report.history.last().unwrap().job.id, 6);
+        let ids: Vec<u64> = report.history.iter().map(|h| h.job.id).collect();
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        sorted.reverse();
+        assert_eq!(ids, sorted, "absteigend nach Abschlusszeit");
+
+        // failed zaehlt in die Historie (Abschluss = last_attempt_ms).
+        let mut f = job(29, JobState::Failed);
+        f.started_ms = Some(50_000);
+        f.last_attempt_ms = Some(51_000);
+        let report2 = build_report(&[jobs.clone(), vec![f]].concat(), None, 100_000);
+        assert_eq!(
+            report2.history.first().unwrap().job.id,
+            29,
+            "neuester Abschluss zuerst"
+        );
+        assert_eq!(
+            report2.history.first().unwrap().duration_s,
+            1,
+            "51_000 - 50_000 ms"
+        );
     }
 }

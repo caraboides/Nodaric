@@ -22,6 +22,7 @@ use nodaric_config::{PeerWire, ShardMap};
 use nodaric_core::config::NodeConfig;
 use nodaric_core::join::JoinToken;
 use nodaric_data::multipart::{AbortOutcome, FollowerResult, PartRequest, UploadError};
+use nodaric_data::rebuild::{build_report, now_ms, RebuildReport};
 use nodaric_data::write::{DeleteError, ReadError, WriteError};
 use nodaric_data::ChunkStore;
 use nodaric_membership::failure::PeerState;
@@ -45,6 +46,10 @@ pub struct AppState {
     /// Only set with `[raft]`: route registry for the `/raft/*` mount and the
     /// config map snapshot of the watcher (2 s).
     pub raft: Option<Arc<RaftView>>,
+    /// Task 16: die Rebuild-Queue (geteilt mit dem Koordinator-Task — der
+    /// Endpunkt `/api/v1/rebuild` liest den Live-Stand als Snapshot). Nur mit
+    /// `[raft]` gesetzt: die Queue lebt auf dem Config-Leader.
+    pub rebuild_queue: Option<Arc<tokio::sync::Mutex<nodaric_data::rebuild::RebuildQueue>>>,
 }
 
 /// Read-only view of the raft plane on the HTTP side: the shared
@@ -203,6 +208,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/v1/status", get(status))
         .route("/api/v1/status", get(status))
+        .route("/api/v1/rebuild", get(rebuild))
         .route("/v1/join", post(join))
         .route("/v1/gossip/shuffle", post(shuffle))
         .with_state(state)
@@ -321,6 +327,47 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
         shard_map_version,
         config_leader,
         meta_stats,
+    })
+}
+
+/// Task 16: Rebuild-Telemetrie (read-only, oeffentliche UI-Flaeche wie
+/// `/api/v1/status` — keine zusaetzliche Auth). Auf dem Koordinator
+/// (Config-Leader, wo der Rebuild-Koordinator-Task lebt): Live-Snapshot der
+/// geteilten Queue — aktive Jobs + Historie. Auf anderen Nodes: Pointer-
+/// Muster — `coordinator` = Adresse des aktuellen Config-Leaders aus der
+/// committeten Mitgliedschaft (Watcher-Sicht <= 2 s alt), `jobs`/`history`
+/// leer. Ohne `[raft]`: kein Koordinator — `coordinator: null`, leer.
+async fn rebuild(State(state): State<Arc<AppState>>) -> Json<RebuildReport> {
+    let Some(view) = &state.raft else {
+        return Json(RebuildReport {
+            coordinator: None,
+            jobs: Vec::new(),
+            history: Vec::new(),
+        });
+    };
+    if view.role.is_leader().await {
+        // Koordinator: Live-Stand der Queue (Snapshot unter dem Lock; der
+        // Koordinator-Task bleibt der einzige Writer).
+        let jobs = match &state.rebuild_queue {
+            Some(q) => q.lock().await.jobs(),
+            None => Vec::new(),
+        };
+        return Json(build_report(
+            &jobs,
+            Some(state.self_entry.addr.to_string()),
+            now_ms(),
+        ));
+    }
+    // Pointer: Leader-Adresse aus der committeten Mitgliedschaft (Watcher-
+    // Sicht) — dieselbe Aufloesung wie `config_leader` im Status.
+    let g = view.state.read().expect("RaftView lock");
+    let coordinator = g
+        .leader
+        .and_then(|id| g.map.members.get(&id.to_string()).map(|w| w.addr.clone()));
+    Json(RebuildReport {
+        coordinator,
+        jobs: Vec::new(),
+        history: Vec::new(),
     })
 }
 
@@ -2598,6 +2645,7 @@ mod tests {
             view: Arc::new(view),
             started: Instant::now(),
             raft: None,
+            rebuild_queue: None,
         })
     }
 
@@ -2770,6 +2818,7 @@ mod tests {
             view,
             started: Instant::now(),
             raft: None,
+            rebuild_queue: None,
         });
         let res = app(state.clone())
             .oneshot(

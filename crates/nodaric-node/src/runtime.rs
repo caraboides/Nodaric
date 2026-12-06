@@ -9,7 +9,6 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -201,12 +200,23 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
         )),
         None => None,
     };
+    // Task 16: die Rebuild-Queue wird mit der HTTP-Seite geteilt — der
+    // Telemetrie-Endpunkt `/api/v1/rebuild` liest auf dem Koordinator den
+    // Live-Stand; der Koordinator-Task bleibt der einzige Writer
+    // (Single-Writer-Invariant, Task 14). Nur mit `[raft]`: ohne
+    // Config-Gruppe gibt es keinen Koordinator.
+    let rebuild_queue: Option<Arc<tokio::sync::Mutex<RebuildQueue>>> = plane.as_ref().map(|_| {
+        Arc::new(tokio::sync::Mutex::new(RebuildQueue::load(
+            config.node.data_dir.join("rebuild-queue.json"),
+        )))
+    });
     let state = Arc::new(AppState {
         config: config.clone(),
         self_entry: self_entry.clone(),
         view: view.clone(),
         started: Instant::now(),
         raft: plane.as_ref().map(|p| p.view.clone()),
+        rebuild_queue: rebuild_queue.clone(),
     });
 
     let client = reqwest::Client::builder()
@@ -307,7 +317,7 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
             p.clone(),
             rebuild_view,
             rebuild_cluster_id,
-            config.node.data_dir.join("rebuild-queue.json"),
+            rebuild_queue.expect("[raft]-Plane -> Queue vorhanden"),
         ));
     }
 
@@ -1074,13 +1084,14 @@ fn spawn_chunk_gc(plane: Arc<RaftPlane>) -> JoinHandle<()> {
 /// Owner-Migration). Der Task besitzt die persistierte Queue (einziger
 /// Writer; der Neustart laedt `data_dir/rebuild-queue.json` — Re-Admission
 /// von queued UND running, running-Jobs fuehrt der Worker idempotent erneut
-/// aus). Dead-Check-Naht: der Plan-1-Dead-Node-Cache aus der Gossip-Sicht
-/// (SharedView) — nur `PeerState::Dead` zaehlt (Suspect ist ein einzelner
-/// Ping-Fehlschlag, zu aggressiv fuer einen Rebuild); die committete
-/// Mitgliedschaft bleibt die Autoritaet fuer Mitglieder/Adressen.
-/// Fuehrungswechsel: der neue Leader leitet die Jobs aus seinem eigenen
-/// data_dir neu ab (die Erkennung ist re-ableitbar; das Dedupe haelt
-/// doppelte Einreihungen fern). Fehler (Fuehrungswechsel, unerreichbare
+/// aus). Die Queue wird in `start()` geladen und mit dem HTTP-Endpunkt
+/// `/api/v1/rebuild` (Task 16) geteilt. Dead-Check-Naht: der Plan-1-
+/// Dead-Node-Cache aus der Gossip-Sicht (SharedView) — nur `PeerState::Dead`
+/// zaehlt (Suspect ist ein einzelner Ping-Fehlschlag, zu aggressiv fuer einen
+/// Rebuild); die committete Mitgliedschaft bleibt die Autoritaet fuer
+/// Mitglieder/Adressen. Fuehrungswechsel: der neue Leader leitet die Jobs aus
+/// seinem eigenen data_dir neu ab (die Erkennung ist re-ableitbar; das Dedupe
+/// haelt doppelte Einreihungen fern). Fehler (Fuehrungswechsel, unerreichbare
 /// Knoten) faengt Erkennung und Worker selbst ab (warn, naechster Takt
 /// retryt); Shutdown: wie beim Watcher — `NodeHandle::shutdown` bricht den
 /// Task ab.
@@ -1088,16 +1099,16 @@ fn spawn_rebuild(
     plane: Arc<RaftPlane>,
     view: Arc<SharedView>,
     cluster_id: String,
-    queue_path: PathBuf,
+    queue: Arc<tokio::sync::Mutex<RebuildQueue>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(REBUILD_INTERVAL);
         // Nach einem langen Takt nicht sofort nachholen (Muster Planner).
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // Geteilte Queue: Erkennung und Worker-Pass desselben Tasks; der
-        // Worker aktualisiert `bytes_done` live (Task-16-Telemetrie) — alle
-        // Writes laufen ueber das Lock (Single-Writer-Invariant, Task 14).
-        let queue = Arc::new(tokio::sync::Mutex::new(RebuildQueue::load(&queue_path)));
+        // Geteilte Queue (in `start()` geladen, Task 16): Erkennung und
+        // Worker-Pass desselben Tasks; der Worker aktualisiert `bytes_done`
+        // live (Task-16-Telemetrie) — alle Writes laufen ueber das Lock
+        // (Single-Writer-Invariant, Task 14).
         let dead = move |hex: &str| -> bool {
             hex.parse::<nodaric_core::identity::NodeId>()
                 .map(|id| view.state_of(&id) == PeerState::Dead)
