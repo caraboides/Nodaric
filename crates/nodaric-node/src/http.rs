@@ -265,7 +265,10 @@ pub fn rpc_app(state: Arc<AppState>) -> Router {
                         post(admin_token_revoke),
                     )
                     .route("/v1/config/buckets", get(bucket_list).post(bucket_create))
-                    .route("/v1/config/buckets/{name}", delete(bucket_delete))
+                    .route(
+                        "/v1/config/buckets/{name}",
+                        delete(bucket_delete).patch(bucket_patch),
+                    )
                     .with_state(state),
             ),
     }
@@ -1161,6 +1164,84 @@ async fn bucket_delete(
     }
 }
 
+/// Request fuer `PATCH /v1/config/buckets/{name}` (Plan 4, Task 4): Faktor
+/// und/oder Owner aendern; beide Felder optional, mindestens eins.
+#[derive(Debug, Deserialize)]
+pub struct BucketPatchRequest {
+    #[serde(default)]
+    pub factor: Option<u16>,
+    #[serde(default)]
+    pub owner: Option<String>,
+}
+
+/// Bucket-Faktor/-Owner patchen (Plan 4, Task 4): die UI-Bucket-Routen haben
+/// auf Followern keinen eigenen Konsenspfad — dieser Endpunkt ist deren
+/// Forward-Ziel (gleiche `split_guard`-Ordnung wie create/delete: G1 +
+/// Leaderschaft). Beide Felder werden NACHEINANDER committet (Faktor
+/// zuerst); faellt der zweite Teil ab, bleibt der erste angewandt (Teil-
+/// Anwendung — der Client sieht den Code des abgelehnten Teils). Ein leerer
+/// Owner wird FRUEH abgefangen, damit die haeufigste Teil-Anwendung (Faktor
+/// ja, Owner leer) gar nicht erst entsteht; die SM bleibt die letzte
+/// Instanz (`invalid_owner`).
+async fn bucket_patch(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(req): Json<BucketPatchRequest>,
+) -> impl IntoResponse {
+    let (_meta, role) = match split_guard(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if req.factor.is_none() && req.owner.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "code": nodaric_config::code::INVALID,
+                "error": "weder factor noch owner angegeben",
+            })),
+        )
+            .into_response();
+    }
+    if req.owner.as_deref() == Some("") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "code": nodaric_config::code::INVALID_OWNER,
+                "error": "owner darf nicht leer sein",
+            })),
+        )
+            .into_response();
+    }
+    if let Some(factor) = req.factor {
+        match role
+            .execute(nodaric_config::ConfigCmd::SetBucketFactor {
+                name: name.clone(),
+                factor,
+            })
+            .await
+        {
+            Ok(resp) if resp.ok => {}
+            Ok(resp) => return bucket_rejection(&resp),
+            Err(e) => return config_err_response("bucket patch factor", &e),
+        }
+    }
+    if let Some(owner) = req.owner {
+        match role
+            .execute(nodaric_config::ConfigCmd::SetBucketOwner {
+                name: name.clone(),
+                owner,
+            })
+            .await
+        {
+            Ok(resp) if resp.ok => {}
+            Ok(resp) => return bucket_rejection(&resp),
+            Err(e) => return config_err_response("bucket patch owner", &e),
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
 /// Bucket-Liste (Plan 3, Task 9): Name, Faktor, Owner, created_at — aus der
 /// lokal angewandten Config-Sicht (authoritative, wie beim S3-User-List).
 async fn bucket_list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
@@ -1380,8 +1461,10 @@ pub(crate) fn random_hex(len: usize) -> String {
 }
 
 /// Leader-Adresse aus der committeten Membership (gleiche Quelle wie die
-/// Redirects der Node-Runtime); unbekannt/leer -> None.
-async fn leader_addr(
+/// Redirects der Node-Runtime); unbekannt/leer -> None. pub(crate) seit
+/// Plan 4 Task 4: die UI-Bucket-Routen (ui/buckets.rs) forwarden nach dem
+/// gleichen Muster an die G1-Admin-Route des Leaders.
+pub(crate) async fn leader_addr(
     role: &Arc<nodaric_config::ConfigRole>,
     id: nodaric_raftbase::NodeId,
 ) -> Option<String> {
@@ -1428,8 +1511,9 @@ async fn forward_bucket_write(
     }
 }
 
-/// Sekunden seit der Epoch (wie beim G1-Bucket-Create).
-fn now_epoch_secs() -> u64 {
+/// Sekunden seit der Epoch (wie beim G1-Bucket-Create). pub(crate) seit
+/// Plan 4 Task 4: die UI-Bucket-Routen schreiben dieselbe Register-Einheit.
+pub(crate) fn now_epoch_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
