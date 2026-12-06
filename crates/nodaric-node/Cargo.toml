@@ -10,12 +10,18 @@ nodaric-membership = { path = "../nodaric-membership" }
 nodaric-config = { path = "../nodaric-config" }
 nodaric-meta = { path = "../nodaric-meta" }
 nodaric-raftbase = { path = "../nodaric-raftbase" }
+nodaric-s3 = { path = "../nodaric-s3" }
 nodaric-store = { path = "../nodaric-store" }
+nodaric-data = { path = "../nodaric-data" }
 axum.workspace = true
 base64.workspace = true
 blake3.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true
+# Task 11: der Put-Handler streamt den axum-Body als AsyncRead in die
+# Task-5-Pipeline (BoxStream + poll_next + AsyncRead-Trait).
+futures = "0.3"
+percent-encoding = "2"
 rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -30,6 +36,8 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 hyper.workspace = true
+md-5.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 toml.workspace = true
 tower.workspace = true

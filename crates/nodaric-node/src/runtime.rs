@@ -17,9 +17,16 @@ use nodaric_config::{
     config_group, raft_config, ConfigRaft, ConfigRole, PeerWire, SnapshotData as CfgSnapshot,
     StateMachineStore, TypeConfig as CfgType, HTTP_GROUP,
 };
-use nodaric_core::config::{NodeConfig, RaftSection};
+use nodaric_core::config::{DataSection, NodeConfig, RaftSection};
 use nodaric_core::identity::NodeIdentity;
+use nodaric_data::rebuild::{
+    detect_and_enqueue, run_rebuild_pass, RebuildDeps, RebuildQueue, RebuildWorkerDeps,
+    REBUILD_MAX_ATTEMPTS, REBUILD_MAX_MIB_PER_S, REBUILD_MAX_PARALLEL, REBUILD_RETRY_BACKOFF,
+};
+use nodaric_data::ChunkStore;
+use nodaric_membership::failure::PeerState;
 use nodaric_membership::view::{PeerEntry, ShuffleRequest, ShuffleResponse};
+use nodaric_meta::gc_chunks::{orphan_sweep, SweepDeps, ORPHAN_GRACE, UPLOAD_SWEEP_AGE};
 use nodaric_meta::{find_leader, meta_group_key, MetaService, SplitDriver, SplitPlan};
 use nodaric_raftbase::{
     authenticated_client, GroupId, HttpFactory, LogStore, NodeId as RaftId, NodeInfo,
@@ -46,6 +53,20 @@ pub const PLANNER_INTERVAL: Duration = Duration::from_secs(10);
 /// nicht taktdaehlend) — ein grober 10-s-Takt reicht, um Residuen zeitnah, aber
 /// ohne heissen Loop zu tilgen.
 pub const GC_INTERVAL: Duration = Duration::from_secs(10);
+/// Chunk-GC-Takt (Task 7): Planner-Takt — der Waisen-Sweep ist auf v1-Skala
+/// billig (Register-Scan + Manifest-Holung + Inventory je Daten-Knoten), und
+/// die 3600-s-Grace dominiert die Wiedererkennungs-Latenz beliebig. Laeuft
+/// NUR auf dem Config-Leader (Leader-Guard im Takt, wie der Planner): ein
+/// Referenz-Scan pro Takt, nicht einer pro Knoten.
+pub const CHUNK_GC_INTERVAL: Duration = PLANNER_INTERVAL;
+/// Rebuild-Erkennungs-Takt (Task 14): Planner-Takt — der Scan ist auf
+/// v1-Skala billig (Register-Scan ueber alle Gruppen + Manifest-Holung je
+/// Objekt), und die Erkennung ist idempotent (Dedupe ueber die persistierte
+/// Queue). Laeuft NUR auf dem Config-Leader (Leader-Guard im Takt, wie der
+/// Planner/Chunk-GC): ein Scan pro Takt, nicht einer pro Knoten.
+/// Test-Seam: die Konstante (Muster PLANNER_INTERVAL/CHUNK_GC_INTERVAL).
+/// `[data]`-Feld (Task 18): `rebuild_interval_s`.
+pub const REBUILD_INTERVAL: Duration = PLANNER_INTERVAL;
 /// Einzel-Request-Frist des Stats-Polls (Task 12): deutlich unter dem 10-s-
 /// Takt — ein toter Shard-Leader blockiert hoechstens seine Replika-Sweep-
 /// Runde, nie den Planner selbst.
@@ -69,6 +90,10 @@ pub struct NodeHandle {
     pub node_id: nodaric_core::identity::NodeId,
     pub rpc_addr: SocketAddr,
     pub ui_addr: SocketAddr,
+    /// Dedizierter S3-Port (Plan 3, Task 10): `None` wenn kein `s3_listen`
+    /// konfiguriert ist. Die S3-Flaeche lebt AUF diesem Port (SigV4-Auth,
+    /// kein G1-Secret).
+    pub s3_addr: Option<SocketAddr>,
     tasks: Vec<JoinHandle<()>>,
     /// Nur mit `[raft]`: Config-Rolle + MetaService auf geteiltem Store.
     raft: Option<Arc<RaftPlane>>,
@@ -103,15 +128,38 @@ impl NodeHandle {
     pub fn meta(&self) -> Option<&MetaService> {
         self.raft.as_ref().map(|p| p.meta.as_ref())
     }
+
+    /// Arc auf den MetaService dieses Nodes (Test-Seam, Task 5: die
+    /// Objekt-Pipeline-e2e bauen `WriteDeps{meta, data, ring}`; Normalbetrieb
+    /// laeuft ueber HTTP).
+    #[doc(hidden)]
+    pub fn meta_arc(&self) -> Option<Arc<MetaService>> {
+        self.raft.as_ref().map(|p| p.meta.clone())
+    }
+
+    /// Arc auf den Chunk-Store dieses Nodes (Test-Seam, Task 5: `WriteDeps`
+    /// der Pipeline-e2e; im Normalbetrieb bedienen die Daten-Routen den
+    /// Store).
+    #[doc(hidden)]
+    pub fn chunks(&self) -> Option<Arc<ChunkStore>> {
+        self.raft.as_ref().map(|p| p.view.chunks.clone())
+    }
 }
 
 pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
     let identity = NodeIdentity::load_or_create(&config.node.identity_path)?;
     let rpc_listener = tokio::net::TcpListener::bind(config.node.listen).await?;
     let ui_listener = tokio::net::TcpListener::bind(config.node.ui_listen).await?;
+    // Dedizierter S3-Listener (Plan 3, Task 10): fehlendes s3_listen = keine
+    // S3-Flaeche. Fail-fast beim Binden wie die anderen Listener.
+    let s3_listener = match config.node.s3_listen {
+        Some(addr) => Some(tokio::net::TcpListener::bind(addr).await?),
+        None => None,
+    };
 
     let rpc_addr = rpc_listener.local_addr()?;
     let ui_addr = ui_listener.local_addr()?;
+    let s3_addr = s3_listener.as_ref().map(|l| l.local_addr()).transpose()?;
     // Advertise: Ports übernehmen, die tatsächlich gebunden wurden.
     let advertise = {
         let mut a = config.node.advertise_addr;
@@ -153,12 +201,23 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
         )),
         None => None,
     };
+    // Task 16: die Rebuild-Queue wird mit der HTTP-Seite geteilt — der
+    // Telemetrie-Endpunkt `/api/v1/rebuild` liest auf dem Koordinator den
+    // Live-Stand; der Koordinator-Task bleibt der einzige Writer
+    // (Single-Writer-Invariant, Task 14). Nur mit `[raft]`: ohne
+    // Config-Gruppe gibt es keinen Koordinator.
+    let rebuild_queue: Option<Arc<tokio::sync::Mutex<RebuildQueue>>> = plane.as_ref().map(|_| {
+        Arc::new(tokio::sync::Mutex::new(RebuildQueue::load(
+            config.node.data_dir.join("rebuild-queue.json"),
+        )))
+    });
     let state = Arc::new(AppState {
         config: config.clone(),
         self_entry: self_entry.clone(),
         view: view.clone(),
         started: Instant::now(),
         raft: plane.as_ref().map(|p| p.view.clone()),
+        rebuild_queue: rebuild_queue.clone(),
     });
 
     let client = reqwest::Client::builder()
@@ -218,8 +277,31 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
     tasks.push(tokio::spawn(async move {
         axum::serve(ui_listener, ui_app).await.ok();
     }));
+    if let Some(listener) = s3_listener {
+        // S3-Oberflaeche (Plan 3, Task 10): das Backend braucht die
+        // [raft]-Ebene (Benutzer-/Bucket-Register + Objektregister). Ohne
+        // [raft] antwortet der Router 503 auf alle Routen (dokumentiert).
+        let backend: Option<Arc<dyn nodaric_s3::S3Backend>> = plane.as_ref().map(|p| {
+            let role = p.role.clone();
+            let meta = p.meta.clone();
+            let chunks = p.view.chunks.clone();
+            let cluster_id = config.cluster.id.clone();
+            let secret_hex = p.view.secret_hex.clone();
+            Arc::new(crate::http::S3NodeBackend::new(
+                role, meta, chunks, cluster_id, secret_hex,
+            )) as Arc<dyn nodaric_s3::S3Backend>
+        });
+        let app = nodaric_s3::s3_router(backend);
+        tasks.push(tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        }));
+    }
     tasks.push(spawn_shuffle(client.clone(), state.clone()));
     tasks.push(spawn_ping(client.clone(), state.clone()));
+    // Rebuild-Erkennung (Task 14) braucht die Gossip-Sicht (Dead-Check-
+    // Naht) — herausziehen, bevor `state` in den Dead-Check wandert.
+    let rebuild_view = state.view.clone();
+    let rebuild_cluster_id = config.cluster.id.clone();
     tasks.push(spawn_dead_check(client, state));
     if let Some(p) = &plane {
         tasks.push(spawn_config_self_join(
@@ -231,12 +313,21 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
         tasks.push(spawn_shard_watcher(p.clone()));
         tasks.push(spawn_planner(p.clone()));
         tasks.push(spawn_group_gc(p.clone()));
+        tasks.push(spawn_chunk_gc(p.clone(), config.data.clone()));
+        tasks.push(spawn_rebuild(
+            p.clone(),
+            rebuild_view,
+            rebuild_cluster_id,
+            rebuild_queue.expect("[raft]-Plane -> Queue vorhanden"),
+            config.data.clone(),
+        ));
     }
 
     Ok(NodeHandle {
         node_id: identity.node_id(),
         rpc_addr,
         ui_addr,
+        s3_addr,
         tasks,
         raft: plane,
     })
@@ -470,7 +561,21 @@ impl RaftPlane {
             .await
             .map_err(|e| NodeError::Raft(format!("bootstrap: {e}")))?;
         let role = Arc::new(role);
-        let view = Arc::new(RaftView::new(http, meta.clone(), role.clone()));
+        // Chunk-Store der Datenbene (Plan 3, Task 2): Ablage unter
+        // `data_dir/chunks/` (Vertrag aus nodaric-data). Der Daten-Router
+        // wird nur im [raft]-Zweig gemountet und teilt das Raft-Secret —
+        // eine Vertrauensdominanz (Ledger-Entscheidung Task 2).
+        let chunks = Arc::new(
+            ChunkStore::open(&config.node.data_dir.join("chunks"))
+                .map_err(|e| NodeError::Raft(format!("chunk store: {e}")))?,
+        );
+        let view = Arc::new(RaftView::new(
+            http,
+            meta.clone(),
+            role.clone(),
+            chunks,
+            nodaric_raftbase::http::raft_secret_hex(&secret),
+        ));
         Ok(Self {
             role,
             meta,
@@ -937,9 +1042,151 @@ fn spawn_group_gc(plane: Arc<RaftPlane>) -> JoinHandle<()> {
     })
 }
 
+/// Task-18-Reihenfolge (Config > Konstante > Test-Seam): ein `[data]`-Feld
+/// oder sein Runtime-Wert. Die Konstante ist zugleich der Test-Seam-Wert —
+/// Tests fuellen die Deps-Strukturen (SweepDeps/RebuildWorkerDeps) direkt und
+/// umgehen Config wie Konstante.
+fn data_secs(field: Option<u64>, fallback: Duration) -> Duration {
+    field.map(Duration::from_secs).unwrap_or(fallback)
+}
+
+/// Chunk-GC (Task 7): der Waisen-Sweep der Datenbene — NUR auf dem Config-
+/// Leader (Leader-Guard wie der Planner/Auto-Split: ein Referenz-Scan pro
+/// Takt). Der Sweep liest die Register ueber alle Shard-Gruppen, laedt die
+/// Manifeste der lebenden Register und tilgt pro Daten-Knoten die
+/// unreferenzierten, reifen Chunks (Grace am Ort via `?max_age_ms=`).
+/// Fehler (Fuehrungswechsel, unerreichbare Knoten) werden im Sweep selbst
+/// fail-closed abgefangen (Null-Loeschungen + Warnung); der naechste Takt
+/// versucht erneut. Shutdown: wie beim Watcher — `NodeHandle::shutdown`
+/// bricht den Task ab. Karenz/Sweep-Alter kommen aus `[data]` (Task 18);
+/// fehlt ein Feld, gilt die Runtime-Konstante (zugleich Test-Seam-Wert).
+fn spawn_chunk_gc(plane: Arc<RaftPlane>, data: DataSection) -> JoinHandle<()> {
+    let grace = data_secs(data.orphan_grace_s, ORPHAN_GRACE);
+    let upload_sweep_age = data_secs(data.upload_sweep_age_s, UPLOAD_SWEEP_AGE);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(CHUNK_GC_INTERVAL);
+        loop {
+            tick.tick().await;
+            if !plane.role.is_leader().await {
+                continue;
+            }
+            let rep = orphan_sweep(&SweepDeps {
+                role: &plane.role,
+                meta: &plane.meta,
+                grace,
+                upload_sweep_age,
+            })
+            .await;
+            if rep.deleted > 0 || rep.bytes_freed > 0 || rep.sessions_expired > 0 {
+                tracing::info!(
+                    "chunk-gc: {} waisen-chunks getilgt, {} bytes frei, {} sessions eingesammelt (referiert {} behalten, frisch {})",
+                    rep.deleted,
+                    rep.bytes_freed,
+                    rep.sessions_expired,
+                    rep.kept_referenced,
+                    rep.kept_fresh
+                );
+            }
+        }
+    })
+}
+
+/// Rebuild-Erkennung (Task 14) + Worker (Task 15): der Koordinator-Scan der
+/// Datenbene — NUR auf dem Config-Leader (Leader-Guard wie Planner/Chunk-GC).
+/// Ein Takt = Erkennung + Worker-Pass (Retry-Policy, Claim, Ausfuehrung,
+/// Owner-Migration). Der Task besitzt die persistierte Queue (einziger
+/// Writer; der Neustart laedt `data_dir/rebuild-queue.json` — Re-Admission
+/// von queued UND running, running-Jobs fuehrt der Worker idempotent erneut
+/// aus). Die Queue wird in `start()` geladen und mit dem HTTP-Endpunkt
+/// `/api/v1/rebuild` (Task 16) geteilt. Dead-Check-Naht: der Plan-1-
+/// Dead-Node-Cache aus der Gossip-Sicht (SharedView) — nur `PeerState::Dead`
+/// zaehlt (Suspect ist ein einzelner Ping-Fehlschlag, zu aggressiv fuer einen
+/// Rebuild); die committete Mitgliedschaft bleibt die Autoritaet fuer
+/// Mitglieder/Adressen. Fuehrungswechsel: der neue Leader leitet die Jobs aus
+/// seinem eigenen data_dir neu ab (die Erkennung ist re-ableitbar; das Dedupe
+/// haelt doppelte Einreihungen fern). Fehler (Fuehrungswechsel, unerreichbare
+/// Knoten) faengt Erkennung und Worker selbst ab (warn, naechster Takt
+/// retryt); Shutdown: wie beim Watcher — `NodeHandle::shutdown` bricht den
+/// Task ab. Takt/Parallelitaet/Bandbreiten-Deckel kommen aus `[data]`
+/// (Task 18); fehlt ein Feld, gilt die Runtime-Konstante (zugleich
+/// Test-Seam-Wert der Worker-Deps).
+fn spawn_rebuild(
+    plane: Arc<RaftPlane>,
+    view: Arc<SharedView>,
+    cluster_id: String,
+    queue: Arc<tokio::sync::Mutex<RebuildQueue>>,
+    data: DataSection,
+) -> JoinHandle<()> {
+    let interval = data_secs(data.rebuild_interval_s, REBUILD_INTERVAL);
+    let max_parallel = data.rebuild_max_parallel.unwrap_or(REBUILD_MAX_PARALLEL);
+    let cap_mib_per_s = data.rebuild_max_mib_per_s.unwrap_or(REBUILD_MAX_MIB_PER_S);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(interval);
+        // Nach einem langen Takt nicht sofort nachholen (Muster Planner).
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Geteilte Queue (in `start()` geladen, Task 16): Erkennung und
+        // Worker-Pass desselben Tasks; der Worker aktualisiert `bytes_done`
+        // live (Task-16-Telemetrie) — alle Writes laufen ueber das Lock
+        // (Single-Writer-Invariant, Task 14).
+        let dead = move |hex: &str| -> bool {
+            hex.parse::<nodaric_core::identity::NodeId>()
+                .map(|id| view.state_of(&id) == PeerState::Dead)
+                .unwrap_or(false)
+        };
+        loop {
+            tick.tick().await;
+            if !plane.role.is_leader().await {
+                continue;
+            }
+            // (1) Erkennung (Task 14).
+            {
+                let mut q = queue.lock().await;
+                let n = detect_and_enqueue(&mut RebuildDeps {
+                    role: &plane.role,
+                    meta: &plane.meta,
+                    cluster_id: &cluster_id,
+                    dead: &dead,
+                    queue: &mut q,
+                })
+                .await;
+                if n > 0 {
+                    tracing::info!("rebuild: {n} Jobs eingereiht");
+                }
+            }
+            // (2) Worker-Pass (Task 15): Retry + Claim + Kopie + Migration.
+            let report = run_rebuild_pass(&RebuildWorkerDeps {
+                role: &plane.role,
+                meta: &plane.meta,
+                cluster_id: &cluster_id,
+                dead: &dead,
+                queue: queue.clone(),
+                max_parallel,
+                cap_mib_per_s,
+                max_attempts: REBUILD_MAX_ATTEMPTS,
+                retry_backoff: REBUILD_RETRY_BACKOFF,
+            })
+            .await;
+            if report.requeued + report.claimed + report.resumed + report.done + report.failed > 0 {
+                tracing::info!(
+                    "rebuild-worker: {} geclampt, {} fortgesetzt, {} done, {} failed, {} requeued",
+                    report.claimed,
+                    report.resumed,
+                    report.done,
+                    report.failed,
+                    report.requeued
+                );
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::writes_per_sec;
+    use super::{
+        data_secs, writes_per_sec, DataSection, REBUILD_INTERVAL, REBUILD_MAX_MIB_PER_S,
+        REBUILD_MAX_PARALLEL,
+    };
+    use nodaric_meta::gc_chunks::{ORPHAN_GRACE, UPLOAD_SWEEP_AGE};
     use std::time::Duration;
 
     /// Task 12: Rate aus Delta/verstrichener Zeit — Inklusive Gegenprobe auf
@@ -958,5 +1205,40 @@ mod tests {
             writes_per_sec(0, u64::MAX, Duration::from_micros(1)),
             u64::MAX
         );
+    }
+
+    /// Task 18: Reihenfolge-Beweis Config > Konstante > Test-Seam. Leere
+    /// `[data]`-Felder fallen auf die Runtime-Konstanten zurueck (die zugleich
+    /// die Test-Seam-Werte der Deps-Strukturen sind); gesetzte Felder
+    /// gewinnen. Die Konstanten muessen damit die dokumentierten Defaults
+    /// bleiben (Runbook/Spec) — hier mitgepinnt, damit kein stiller Drift.
+    #[test]
+    fn data_felder_fallen_auf_konstanten_zurueck() {
+        let leer = DataSection::default();
+        assert_eq!(data_secs(leer.orphan_grace_s, ORPHAN_GRACE), ORPHAN_GRACE);
+        assert_eq!(
+            data_secs(leer.upload_sweep_age_s, UPLOAD_SWEEP_AGE),
+            UPLOAD_SWEEP_AGE
+        );
+        assert_eq!(
+            data_secs(leer.rebuild_interval_s, REBUILD_INTERVAL),
+            REBUILD_INTERVAL
+        );
+        assert_eq!(
+            leer.rebuild_max_parallel.unwrap_or(REBUILD_MAX_PARALLEL),
+            REBUILD_MAX_PARALLEL
+        );
+        assert_eq!(
+            leer.rebuild_max_mib_per_s.unwrap_or(REBUILD_MAX_MIB_PER_S),
+            REBUILD_MAX_MIB_PER_S
+        );
+        // Gesetzter Wert gewinnt gegen die Konstante.
+        assert_eq!(data_secs(Some(60), ORPHAN_GRACE), Duration::from_secs(60));
+        // Konstanten == dokumentierte Defaults (3600/86400/200/2/10 s).
+        assert_eq!(ORPHAN_GRACE, Duration::from_secs(3600));
+        assert_eq!(UPLOAD_SWEEP_AGE, Duration::from_secs(86400));
+        assert_eq!(REBUILD_MAX_MIB_PER_S, 200);
+        assert_eq!(REBUILD_MAX_PARALLEL, 2);
+        assert_eq!(REBUILD_INTERVAL, Duration::from_secs(10));
     }
 }

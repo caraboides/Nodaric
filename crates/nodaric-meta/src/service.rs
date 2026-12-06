@@ -22,6 +22,7 @@ use nodaric_raftbase::{
     RaftInstance,
 };
 use nodaric_store::{group_bounds, Store, LOG_TABLE, SM_TABLE};
+use openraft::{LinearizerOption, ReadPolicy};
 use redb::ReadableTable;
 use serde::{Deserialize, Serialize};
 
@@ -210,6 +211,41 @@ impl MetaService {
     /// Lokal laufende Gruppen-Handles (T9: client_write, reads, stats).
     pub async fn group(&self, id: GroupId) -> Option<Arc<MetaRaft>> {
         self.groups.lock().await.get(&id).map(|h| h.raft.clone())
+    }
+
+    /// Linearisierbare Einzel-Zeilen-Lesung (ReadIndex) fuer einen
+    /// Objektschluessel (Task 13 — Read-Forwarding der S3-Schicht): Shard,
+    /// lokale Gruppe und Fuehrung werden geprueft; ein Follower oder eine
+    /// tote Gruppe ist `Err` (der Aufrufer forwardt an den Leader).
+    pub async fn linearizable_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        let gid = self
+            .route(key)
+            .ok_or_else(|| "kein shard fuer den schluessel".to_string())?;
+        let handle = self
+            .pinned_handle(gid)
+            .await
+            .ok_or_else(|| format!("meta-gruppe {gid:?} wird nicht lokal repliziert"))?;
+        handle
+            .raft
+            .ensure_linearizable(LinearizerOption::from(ReadPolicy::ReadIndex))
+            .await
+            .map_err(|e| format!("linearisierbare lesung: {e}"))?;
+        handle
+            .sm
+            .get(key)
+            .map(|v| v.map(|m| m.value))
+            .map_err(|e| format!("state-machine: {e}"))
+    }
+
+    /// Adresse des Leaders der Gruppe, die den Schluessel beherbergt
+    /// (Task 13 — Forward-Ziel der Reads; dieselbe Quelle wie der
+    /// Merge-Scan: lokale Fuehrungssicht + committete Membership).
+    /// `None` = kein Shard/keine lokale Gruppe/kein Leader/keine Adresse.
+    pub async fn group_leader_addr(&self, key: &[u8]) -> Option<String> {
+        let gid = self.route(key)?;
+        let raft = self.group(gid).await?;
+        let lid = raft.current_leader().await?;
+        self.member_addr(lid)
     }
 
     /// Handle fuer ein Fencing-Ziel (Task 14): map-bekannte Gruppen wie

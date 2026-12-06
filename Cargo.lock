@@ -1116,6 +1116,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
+name = "md-5"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
+dependencies = [
+ "cfg-if",
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1155,6 +1165,7 @@ dependencies = [
  "axum",
  "futures",
  "nodaric-raftbase",
+ "nodaric-s3",
  "nodaric-store",
  "openraft",
  "redb",
@@ -1182,6 +1193,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "nodaric-data"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "blake3",
+ "futures",
+ "md-5",
+ "nodaric-config",
+ "nodaric-meta",
+ "openraft",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "nodaric-membership"
 version = "0.1.0"
 dependencies = [
@@ -1198,6 +1229,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64",
+ "blake3",
  "futures",
  "nodaric-config",
  "nodaric-raftbase",
@@ -1223,17 +1255,23 @@ dependencies = [
  "blake3",
  "clap",
  "ed25519-dalek",
+ "futures",
  "hyper",
+ "md-5",
  "nodaric-config",
  "nodaric-core",
+ "nodaric-data",
  "nodaric-membership",
  "nodaric-meta",
  "nodaric-raftbase",
+ "nodaric-s3",
  "nodaric-store",
+ "percent-encoding",
  "rand",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "shaku",
  "tempfile",
  "thiserror 1.0.69",
@@ -1262,6 +1300,19 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "nodaric-s3"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures",
+ "getrandom 0.4.3",
+ "percent-encoding",
+ "serde",
+ "sha2 0.11.3",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -1533,6 +1584,7 @@ dependencies = [
  "base64",
  "bytes",
  "futures-core",
+ "futures-util",
  "http",
  "http-body",
  "http-body-util",
@@ -1553,12 +1605,14 @@ dependencies = [
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tower",
  "tower-http 0.6.11",
  "tower-service",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasm-streams",
  "web-sys",
 ]
 
@@ -2459,6 +2513,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "wasm-streams"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d1ec4f6517c9e11ae630e200b2b65d193279042e28edd4a2cda233e46670bbb"
+dependencies = [
+ "futures-util",
+ "js-sys",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

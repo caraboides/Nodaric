@@ -70,6 +70,7 @@ start_node() {
 name = "node-$i"
 listen = "127.0.0.1:$rpc"
 ui_listen = "127.0.0.1:$ui"
+s3_listen = "127.0.0.1:$s3"
 advertise_addr = "127.0.0.1:$rpc"
 data_dir = "$d"
 ui_dir = "ui/dist"
@@ -85,6 +86,16 @@ join_token = "${TOKENS[$((i - 1))]}"
 metadata = 5000
 data = 5000
 
+# [data]-Feinjustierung (Plan 3, Task 18) — alle Felder optional, ohne Eintrag
+# gelten die Runtime-Defaults. Werte auf allen Nodes IDENTISCH halten (der
+# Rebuild-Koordinator liest seine lokale Konfiguration):
+# [data]
+# orphan_grace_s = 3600          # Karenz fuer verwaiste Chunks (s)
+# upload_sweep_age_s = 86400     # Frist fuer verlassene Upload-Sessions (s)
+# rebuild_max_mib_per_s = 200    # Bandbreiten-Deckel des Rebuilds (MiB/s)
+# rebuild_max_parallel = 2       # parallele Rebuild-Jobs
+# rebuild_interval_s = 10        # Rebuild-Erkennungs-Takt (s)
+
 [raft]
 secret = "$RAFT_SECRET"
 members = ["${IDS[0]}:127.0.0.1:9101", "${IDS[1]}:127.0.0.1:9102", "${IDS[2]}:127.0.0.1:9103"]
@@ -98,10 +109,10 @@ EOF
 
   "$BIN" node --config "$d/node.toml" > "$DIR/logs/node-$i.log" 2>&1 &
   PIDS+=($!)
-  echo "  node-$i  RPC 127.0.0.1:$rpc  UI http://127.0.0.1:$ui  (S3 geplant: $s3)  Log: $DIR/logs/node-$i.log"
+  echo "  node-$i  RPC 127.0.0.1:$rpc  UI http://127.0.0.1:$ui  S3 http://127.0.0.1:$s3  Log: $DIR/logs/node-$i.log"
 }
 
-for p in 9101 9102 9103 8091 8092 8093; do
+for p in 9101 9102 9103 8091 8092 8093 9001 9002 9003; do
   if (echo >/dev/tcp/127.0.0.1/"$p") 2>/dev/null; then
     echo "Port $p belegt — läuft bereits ein Dev-Cluster? Erst dort beenden (Strg-C)."
     exit 1
@@ -145,7 +156,7 @@ echo
 echo "Web-UI:     http://127.0.0.1:8091  (node-1)"
 echo "Node-RPC:   127.0.0.1:9101..9103"
 echo "Meta-API: http://127.0.0.1:9101/v1/meta/list?prefix="
-echo "S3-API:     noch nicht in diesem Stand (Plan 3), Ports 9001..9003 vorbehalten"
+echo "S3-API:     http://127.0.0.1:9001/  (SigV4, Root-Mount oder /v1/s3/; Benutzer: nodaric s3-user create)"
 echo
 echo "Cluster läuft. Strg-C zum Beenden (State bleibt erhalten)."
 while kill -0 "${PIDS[0]}" 2>/dev/null; do

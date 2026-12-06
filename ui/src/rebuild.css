@@ -1,0 +1,81 @@
+/* Task 17: Rebuild-Ring — Node-Kreis + animierte Flow-Kanten.
+   Reines CSS (keine neuen Deps); Farben = CoreUI/Bootstrap-Tokens. */
+
+.rebuild-ring {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+
+.rebuild-node {
+  fill: #f8f9fa;
+  stroke: #6c757d;
+  stroke-width: 2;
+}
+
+.rebuild-node-label {
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  font-size: 10px;
+  fill: #212529;
+}
+
+/* Objekt-Hex (bucket\0key) kann lang sein: visuell kuerzen, Vollstandiges
+   im title-Tooltip. */
+.rebuild-object {
+  display: inline-block;
+  max-width: 14rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+
+.rebuild-edge {
+  stroke-width: 2.5;
+  fill: none;
+}
+
+/* running: gruen, gestrichelte Kante fliesst von source nach target + Pulsieren */
+.rebuild-edge-running {
+  stroke: #198754;
+  stroke-dasharray: 6 6;
+  animation:
+    rebuild-flow 0.9s linear infinite,
+    rebuild-pulse 1.6s ease-in-out infinite;
+}
+
+/* queued: grau, statisch */
+.rebuild-edge-queued {
+  stroke: #6c757d;
+  stroke-dasharray: 3 7;
+}
+
+@keyframes rebuild-flow {
+  to {
+    stroke-dashoffset: -12;
+  }
+}
+
+@keyframes rebuild-pulse {
+  0%,
+  100% {
+    stroke-opacity: 1;
+  }
+  50% {
+    stroke-opacity: 0.35;
+  }
+}
+
+/* done: blau, blendet aus (Historie-Badge) */
+.rebuild-state-done {
+  animation: rebuild-fade 2.4s ease-out forwards;
+}
+
+@keyframes rebuild-fade {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0.45;
+  }
+}

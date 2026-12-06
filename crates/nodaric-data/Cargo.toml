@@ -1,0 +1,32 @@
+[package]
+name = "nodaric-data"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+blake3.workspace = true
+futures = "0.3"
+md-5.workspace = true
+# Task 5 (Schreib-Pipeline): die Objekt-Pipeline integriert die Meta-SM
+# (Register-Zeile, Manifest-Schemata, Gruppen-Handles) — die Content-Schicht
+# (lib/http/placement) bleibt dep-frei wie in T1/T2/T3 festgehalten.
+nodaric-meta = { path = "../nodaric-meta" }
+# Task 14 (Rebuild-Erkennung): der Koordinator-Takt braucht die committete
+# Config-Rolle (Mitglieder + Shard-Map fuer den Register-Scan) — dieselbe
+# Quelle wie der Sweep in nodaric-meta::gc_chunks. Kein Dep-Zyklus
+# (nodaric-config haengt an keiner Daten-Komponente).
+nodaric-config = { path = "../nodaric-config" }
+openraft.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+# Task 12 (Multipart): der Abort-Teil meldet Chunk-Loesch-Fehler (GC ist der
+# Rueckhalt) — stille Fehler waeren hier unbrauchbar.
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

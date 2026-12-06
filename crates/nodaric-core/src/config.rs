@@ -38,6 +38,12 @@ pub struct NodeSection {
     pub name: String,
     pub listen: SocketAddr,
     pub ui_listen: SocketAddr,
+    /// Dedizierter S3-Listener (Plan 3, Task 10): `None` = kein S3-Port, die
+    /// S3-Oberfläche existiert dann gar nicht. Auth ist SigV4 (Public-Fläche,
+    /// kein G1-Secret — Ledger-Regel G1: nur `/v1/s3/**` nutzt SigV4). Alte
+    /// node.toml ohne das Feld bleiben lesbar (`serde(default)`).
+    #[serde(default)]
+    pub s3_listen: Option<SocketAddr>,
     /// Adresse, unter der andere Nodes diesen Node erreichen. Der effektive
     /// Peer-Port wird nach dem Binden gesetzt (Port 0 erlaubt).
     pub advertise_addr: SocketAddr,
@@ -158,6 +164,60 @@ pub struct ClusterSection {
     pub join_token: Option<String>,
 }
 
+/// Optionale `[data]`-Sektion (Plan 3, Task 18): Feinjustierung der Datenbene
+/// (GC-Karenz, Upload-Sweep, Rebuild). Alle Felder optional — fehlt ein Feld
+/// (oder die ganze Sektion), gilt im Runtime die entsprechende Konstante
+/// (`ORPHAN_GRACE`/`UPLOAD_SWEEP_AGE` in `nodaric-meta::gc_chunks`,
+/// `REBUILD_*` in `nodaric-data::rebuild`, `REBUILD_INTERVAL` in der Node-
+/// Runtime). Reihenfolge: Config-Wert > Konstante > Test-Seam (Tests setzen
+/// die Deps-Strukturen direkt und umgehen beide). Alte node.toml ohne
+/// `[data]` bleiben lesbar (`serde(default)` — Ruewaertskompatilitaet).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct DataSection {
+    /// Karenz fuer verwaiste Chunks in Sekunden (Default-Konstante 3600).
+    #[serde(default)]
+    pub orphan_grace_s: Option<u64>,
+    /// Frist bis zur Session-Expiry verlassener Uploads in Sekunden
+    /// (Default-Konstante 86400).
+    #[serde(default)]
+    pub upload_sweep_age_s: Option<u64>,
+    /// Bandbreiten-Deckel des Rebuilds in MiB/s (Default-Konstante 200).
+    #[serde(default)]
+    pub rebuild_max_mib_per_s: Option<u64>,
+    /// Maximal parallele Rebuild-Jobs (Default-Konstante 2).
+    #[serde(default)]
+    pub rebuild_max_parallel: Option<usize>,
+    /// Takt der Rebuild-Erkennung in Sekunden (Default-Konstante =
+    /// Planner-Takt, 10).
+    #[serde(default)]
+    pub rebuild_interval_s: Option<u64>,
+}
+
+impl DataSection {
+    /// Task-18-Validierung: alle Schwellen (falls gesetzt) strikt > 0 —
+    /// gleiche strenge Regel wie die `[raft]`-Split-Schwellen (T16): eine
+    /// 0 waere ein Dauersweep bzw. ein Dauer-Rebuild; lieber frueh
+    /// fail-fast beim Laden.
+    fn validate(&self) -> Result<(), ConfigError> {
+        for (field, value) in [
+            ("orphan_grace_s", self.orphan_grace_s),
+            ("upload_sweep_age_s", self.upload_sweep_age_s),
+            ("rebuild_max_mib_per_s", self.rebuild_max_mib_per_s),
+            ("rebuild_interval_s", self.rebuild_interval_s),
+        ] {
+            if value == Some(0) {
+                return Err(ConfigError::Parse(format!("[data] {field} muss > 0 sein")));
+            }
+        }
+        if self.rebuild_max_parallel == Some(0) {
+            return Err(ConfigError::Parse(
+                "[data] rebuild_max_parallel muss > 0 sein".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct NodeConfig {
     pub node: NodeSection,
@@ -166,6 +226,10 @@ pub struct NodeConfig {
     /// Fehlend = Node ohne Konsens-Ebene (Plan-1-Verhalten).
     #[serde(default)]
     pub raft: Option<RaftSection>,
+    /// Fehlend/leer = alle Datenbene-Werte ueber die Runtime-Konstanten
+    /// (Task 18; Sektion ist komplett optional).
+    #[serde(default)]
+    pub data: DataSection,
 }
 
 impl NodeConfig {
@@ -178,13 +242,14 @@ impl NodeConfig {
             raft.secret_bytes()?;
             raft.validate_split_thresholds()?;
         }
+        cfg.data.validate()?;
         Ok(cfg)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ConfigError, NodeConfig, Weights};
+    use super::{ConfigError, DataSection, NodeConfig, Weights};
 
     const BAD_WEIGHTS: &str = r#"
 [node]
@@ -323,5 +388,66 @@ members = [
             NodeConfig::from_toml_str(&bad),
             Err(ConfigError::Parse(_))
         ));
+    }
+
+    /// Plan 3, Task 10: `s3_listen` ist optional — alte node.toml ohne das
+    /// Feld bleiben lesbar (None = kein S3-Port), setzes Feld wird gelesen.
+    #[test]
+    fn s3_listen_ist_optional() {
+        // Ohne Feld: None (Ruewaertskompatilitaet — alle obigen TOML-Strings
+        // haben kein s3_listen und parsen damit ohnehin schon).
+        let cfg = NodeConfig::from_toml_str(WITH_RAFT).expect("ohne s3_listen");
+        assert_eq!(cfg.node.s3_listen, None);
+        // Mit Feld:Some(Adresse).
+        let mit = WITH_RAFT.replace(
+            "ui_listen = \"127.0.0.1:8090\"",
+            "ui_listen = \"127.0.0.1:8090\"\ns3_listen = \"127.0.0.1:9001\"",
+        );
+        let cfg = NodeConfig::from_toml_str(&mit).expect("mit s3_listen");
+        assert_eq!(cfg.node.s3_listen, Some("127.0.0.1:9001".parse().unwrap()));
+    }
+
+    /// Plan 3, Task 18: `[data]` ist optional (alte node.toml ohne die
+    /// Sektion parsen mit lauter None-Rueckgabe — der Runtime faellt dann auf
+    /// die Konstanten zurueck), gesetzte Felder werden gelesen, und jede
+    /// Schwelle muss strikt > 0 sein (Muster T16).
+    #[test]
+    fn data_section_defaults_and_validation() {
+        // Ohne [data]: alle Felder None (Rueckwaertskompat mit den obigen
+        // TOML-Strings, die keine [data]-Sektion haben).
+        let cfg = NodeConfig::from_toml_str(WITH_RAFT).expect("ohne [data]");
+        assert_eq!(cfg.data, DataSection::default());
+        assert_eq!(cfg.data.orphan_grace_s, None);
+        assert_eq!(cfg.data.rebuild_max_parallel, None);
+
+        // Mit [data]: alle vier Felder gelesen. Die Sektion haengt ans Ende
+        // (eigene Tabelle — ein Replace in [raft] verschriebe die Felder in
+        // die falsche Tabelle).
+        let mit = format!(
+            "{WITH_RAFT}\n[data]\norphan_grace_s = 60\nupload_sweep_age_s = 120\n\
+             rebuild_max_mib_per_s = 50\nrebuild_max_parallel = 4\nrebuild_interval_s = 5\n"
+        );
+        let cfg = NodeConfig::from_toml_str(&mit).expect("mit [data]");
+        assert_eq!(cfg.data.orphan_grace_s, Some(60));
+        assert_eq!(cfg.data.upload_sweep_age_s, Some(120));
+        assert_eq!(cfg.data.rebuild_max_mib_per_s, Some(50));
+        assert_eq!(cfg.data.rebuild_max_parallel, Some(4));
+        assert_eq!(cfg.data.rebuild_interval_s, Some(5));
+
+        // Jede Schwelle strikt > 0: eine 0 ist ein Dauersweep/Dauer-Rebuild
+        // -> Parse-Fehler (gleiche strenge Regel wie [raft]-Split, T16).
+        for field in [
+            "orphan_grace_s",
+            "upload_sweep_age_s",
+            "rebuild_max_mib_per_s",
+            "rebuild_max_parallel",
+            "rebuild_interval_s",
+        ] {
+            let zero = format!("{WITH_RAFT}\n[data]\n{field} = 0\n");
+            assert!(
+                matches!(NodeConfig::from_toml_str(&zero), Err(ConfigError::Parse(_))),
+                "{field} = 0 muss ablehnen"
+            );
+        }
     }
 }
