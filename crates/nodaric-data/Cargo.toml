@@ -13,6 +13,11 @@ md-5.workspace = true
 # (Register-Zeile, Manifest-Schemata, Gruppen-Handles) — die Content-Schicht
 # (lib/http/placement) bleibt dep-frei wie in T1/T2/T3 festgehalten.
 nodaric-meta = { path = "../nodaric-meta" }
+# Task 14 (Rebuild-Erkennung): der Koordinator-Takt braucht die committete
+# Config-Rolle (Mitglieder + Shard-Map fuer den Register-Scan) — dieselbe
+# Quelle wie der Sweep in nodaric-meta::gc_chunks. Kein Dep-Zyklus
+# (nodaric-config haengt an keiner Daten-Komponente).
+nodaric-config = { path = "../nodaric-config" }
 openraft.workspace = true
 reqwest.workspace = true
 serde.workspace = true

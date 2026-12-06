@@ -407,8 +407,10 @@ fn plan_deletions(
 /// `SCAN_PAGE`, Cursor `start_after`; ein 503-Follower oder eine tote
 /// Adresse -> naechste Replika-Adresse). Alle fehlschlagen -> `Err`: der
 /// Pass bricht fail-closed ab, ein unvollstaendiger Referenzsatz loescht
-/// nie.
-async fn scan_group_rows(
+/// nie. pub (Task 14): der Rebuild-Koordinator wiederverwendet denselben
+/// Register-Scan ueber alle Shard-Gruppen (seine Politik ist fail-open —
+/// Erkennung ist nicht-destruktiv, s. rebuild.rs).
+pub async fn scan_group_rows(
     meta: &MetaService,
     shard: &ShardWire,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
@@ -510,8 +512,13 @@ async fn scan_group_rows(
 /// (Integritaets-Vertrag design.md:81: ein Chunk, der nicht zum Hash passt,
 /// liefert nie; eine beschaedigte Kopie auf Knoten A wuerde sonst wie ein
 /// korrektes Manifest zaehlen). Streng geparst; kein Knoten -> `Err` (der
-/// Pass bricht fail-closed ab).
-async fn fetch_manifest(
+/// Pass bricht fail-closed ab). pub (Task 14): der Rebuild-Koordinator
+/// liest Manifeste content-addressed ueber dieselbe Route — bewusst NICHT
+/// ueber die Platzierung (manifest_chunk_key): bei Mitgliedschafts-Drift
+/// zwischen Write und Read koennte die Platzierung streuen (Ledger H4) und
+/// das Manifest "unsichtbar" werden — ein ueberlebender Traeger liefert es
+/// immer.
+pub async fn fetch_manifest(
     client: &reqwest::Client,
     addrs: &[String],
     manifest_hash: &[u8; 32],
@@ -592,8 +599,9 @@ async fn delete_chunk(
 /// (dedupliziert, leere Adressen fallen weg). Chunks liegen nur auf
 /// Knoten mit `data_weight > 0`, aber auch ein gewichts-0-Knoten kann
 /// Alt-Bestand halten — der Sweep faehrt ALLE Mitglieder ein (ein
-/// unerreichbarer wird einzeln uebersprungen).
-fn data_node_addrs(map: &ShardMap) -> Vec<String> {
+/// unerreichbarer wird einzeln uebersprungen). pub (Task 14): der
+/// Rebuild-Koordinator fuellt dieselbe Liste fuer `fetch_manifest`.
+pub fn data_node_addrs(map: &ShardMap) -> Vec<String> {
     let mut addrs: Vec<String> = Vec::new();
     for peer in map.members.values() {
         if !peer.addr.is_empty() && !addrs.contains(&peer.addr) {

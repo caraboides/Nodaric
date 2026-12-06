@@ -28,6 +28,7 @@
 pub mod http;
 pub mod multipart;
 pub mod placement;
+pub mod rebuild;
 pub mod write;
 
 use std::fs;
@@ -304,7 +305,10 @@ pub(crate) fn hash_from_hex(stem: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-fn nibble(c: u8) -> Option<u8> {
+/// Nibble-Dekodierung (Haus-Disziplin, s. `hash_from_hex`): manuell statt
+/// `from_str_radix`, damit keine Vorzeichen-Formen wie `+1` durchgehen.
+/// pub(crate) fuer die Wiederverwendung (Task 14: Queue-File-Codec).
+pub(crate) fn nibble(c: u8) -> Option<u8> {
     match c {
         b'0'..=b'9' => Some(c - b'0'),
         b'a'..=b'f' => Some(c - b'a' + 10),

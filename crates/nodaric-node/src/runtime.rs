@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,7 +20,9 @@ use nodaric_config::{
 };
 use nodaric_core::config::{NodeConfig, RaftSection};
 use nodaric_core::identity::NodeIdentity;
+use nodaric_data::rebuild::{detect_and_enqueue, RebuildDeps, RebuildQueue};
 use nodaric_data::ChunkStore;
+use nodaric_membership::failure::PeerState;
 use nodaric_membership::view::{PeerEntry, ShuffleRequest, ShuffleResponse};
 use nodaric_meta::gc_chunks::{orphan_sweep, SweepDeps, ORPHAN_GRACE, UPLOAD_SWEEP_AGE};
 use nodaric_meta::{find_leader, meta_group_key, MetaService, SplitDriver, SplitPlan};
@@ -54,6 +57,13 @@ pub const GC_INTERVAL: Duration = Duration::from_secs(10);
 /// NUR auf dem Config-Leader (Leader-Guard im Takt, wie der Planner): ein
 /// Referenz-Scan pro Takt, nicht einer pro Knoten.
 pub const CHUNK_GC_INTERVAL: Duration = PLANNER_INTERVAL;
+/// Rebuild-Erkennungs-Takt (Task 14): Planner-Takt — der Scan ist auf
+/// v1-Skala billig (Register-Scan ueber alle Gruppen + Manifest-Holung je
+/// Objekt), und die Erkennung ist idempotent (Dedupe ueber die persistierte
+/// Queue). Laeuft NUR auf dem Config-Leader (Leader-Guard im Takt, wie der
+/// Planner/Chunk-GC): ein Scan pro Takt, nicht einer pro Knoten.
+/// Test-Seam: die Konstante (Muster PLANNER_INTERVAL/CHUNK_GC_INTERVAL).
+pub const REBUILD_INTERVAL: Duration = PLANNER_INTERVAL;
 /// Einzel-Request-Frist des Stats-Polls (Task 12): deutlich unter dem 10-s-
 /// Takt — ein toter Shard-Leader blockiert hoechstens seine Replika-Sweep-
 /// Runde, nie den Planner selbst.
@@ -274,6 +284,10 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
     }
     tasks.push(spawn_shuffle(client.clone(), state.clone()));
     tasks.push(spawn_ping(client.clone(), state.clone()));
+    // Rebuild-Erkennung (Task 14) braucht die Gossip-Sicht (Dead-Check-
+    // Naht) — herausziehen, bevor `state` in den Dead-Check wandert.
+    let rebuild_view = state.view.clone();
+    let rebuild_cluster_id = config.cluster.id.clone();
     tasks.push(spawn_dead_check(client, state));
     if let Some(p) = &plane {
         tasks.push(spawn_config_self_join(
@@ -286,6 +300,12 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
         tasks.push(spawn_planner(p.clone()));
         tasks.push(spawn_group_gc(p.clone()));
         tasks.push(spawn_chunk_gc(p.clone()));
+        tasks.push(spawn_rebuild(
+            p.clone(),
+            rebuild_view,
+            rebuild_cluster_id,
+            config.node.data_dir.join("rebuild-queue.json"),
+        ));
     }
 
     Ok(NodeHandle {
@@ -1040,6 +1060,56 @@ fn spawn_chunk_gc(plane: Arc<RaftPlane>) -> JoinHandle<()> {
                     rep.kept_referenced,
                     rep.kept_fresh
                 );
+            }
+        }
+    })
+}
+
+/// Rebuild-Erkennung (Task 14): der Koordinator-Scan der Datenbene — NUR
+/// auf dem Config-Leader (Leader-Guard wie Planner/Chunk-GC). Der Task
+/// besitzt die persistierte Queue (einziger Writer; der Neustart laedt
+/// `data_dir/rebuild-queue.json` — Re-Admission von queued UND running,
+/// running-Jobs fuehrt der Worker (Task 15) idempotent erneut aus).
+/// Dead-Check-Naht: der Plan-1-Dead-Node-Cache aus der Gossip-Sicht
+/// (SharedView) — nur `PeerState::Dead` zaehlt (Suspect ist ein einzelner
+/// Ping-Fehlschlag, zu aggressiv fuer einen Rebuild); die committete
+/// Mitgliedschaft bleibt die Autoritaet fuer Mitglieder/Adressen.
+/// Fuehrungswechsel: der neue Leader leitet die Jobs aus seinem eigenen
+/// data_dir neu ab (die Erkennung ist re-ableitbar; das Dedupe haelt
+/// doppelte Einreihungen fern). Fehler (Fuehrungswechsel, unerreichbare
+/// Knoten) faengt die Erkennung selbst ab (warn, naechster Takt retryt);
+/// Shutdown: wie beim Watcher — `NodeHandle::shutdown` bricht den Task ab.
+fn spawn_rebuild(
+    plane: Arc<RaftPlane>,
+    view: Arc<SharedView>,
+    cluster_id: String,
+    queue_path: PathBuf,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(REBUILD_INTERVAL);
+        // Nach einem langen Takt nicht sofort nachholen (Muster Planner).
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut queue = RebuildQueue::load(&queue_path);
+        let dead = move |hex: &str| -> bool {
+            hex.parse::<nodaric_core::identity::NodeId>()
+                .map(|id| view.state_of(&id) == PeerState::Dead)
+                .unwrap_or(false)
+        };
+        loop {
+            tick.tick().await;
+            if !plane.role.is_leader().await {
+                continue;
+            }
+            let n = detect_and_enqueue(&mut RebuildDeps {
+                role: &plane.role,
+                meta: &plane.meta,
+                cluster_id: &cluster_id,
+                dead: &dead,
+                queue: &mut queue,
+            })
+            .await;
+            if n > 0 {
+                tracing::info!("rebuild: {n} Jobs eingereiht");
             }
         }
     })
