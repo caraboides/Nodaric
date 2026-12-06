@@ -227,17 +227,26 @@ fn normalize_header_value(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Kanonische Query wie bei botocore/aws-cli (empirisch verifiziert): die
-/// rohen `name=value`-Paare des Wire-Requests werden sortiert und mit '&'
-/// geovert — decode und re-encode bleiben weg. Echte Clients signieren die
-/// bereits kodierte Query; ein erneutes Kodieren wuerde % zu %25 machen und
-/// z.B. Continuation-Tokens (base64 mit +//== als %2B/%2F/%3D) brechen.
-/// Paar ohne '=' folgt botocore: Schluessel mit leerem Wert.
+/// Kanonische Query nach SigV4-Spec (Task 13): jedes Paar wird
+/// percent-dekodiert und pro Komponente neu kodiert (unreserved =
+/// A-Za-z0-9 + '-','.','_','~', RFC 3986), dann sortiert. Diese Form
+/// bedient beide Client-Welten: botocore/aws-cli sendet die bereits
+/// kodierte Query 1:1 und signiert dieselbe — Decode+Re-Encode ist fuer
+/// wohlgeformte Kodierung identisch (Round-Trip; kein %25-Doppelencoding).
+/// s3fs dagegen sendet die ROHE Query (z. B. `delimiter=/`) signiert aber
+/// die kodierte Form (`delimiter=%2F`, s3fs urlEncodeQuery) — ohne
+/// Decode+Re-Encode waere das ein SignatureMismatch.
+/// Defekte Prozent-Kodierung (kein gueltiges UTF-8 nach Decode) faellt auf
+/// das rohe Paar zurueck (dokumentierter Shortcut — solche Queries kommen
+/// von Spec-Clients nicht vor).
 fn canonical_query(query: &str) -> String {
-    let mut pairs: Vec<(&str, &str)> = query
+    let mut pairs: Vec<(String, String)> = query
         .split('&')
         .filter(|p| !p.is_empty())
-        .map(|p| p.split_once('=').unwrap_or((p, "")))
+        .map(|p| {
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            (canonical_component(k), canonical_component(v))
+        })
         .collect();
     pairs.sort();
     pairs
@@ -245,6 +254,25 @@ fn canonical_query(query: &str) -> String {
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
         .join("&")
+}
+
+/// Eine kanonische Query-Komponente: Decode + Re-Encode mit dem
+/// unreserved-Set (RFC 3986). Defekte Kodierung -> roh (Shortcut).
+fn canonical_component(s: &str) -> String {
+    match percent_encoding::percent_decode(s.as_bytes()).decode_utf8() {
+        Ok(decoded) => {
+            let mut out = String::with_capacity(decoded.len());
+            for b in decoded.as_bytes() {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                    out.push(*b as char);
+                } else {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+            }
+            out
+        }
+        Err(_) => s.to_string(),
+    }
 }
 
 /// HMAC-SHA256 ohne zusaetzliche Abhaengigkeit (sha2 0.11 hat kein HMAC):
@@ -672,13 +700,13 @@ mod tests {
         ));
     }
 
-    /// Review-Befund Task 8: echte Clients (botocore/aws-cli) signieren die
-    /// bereits kodierte Wire-Query 1:1 — kein Re-Encode (% duerfte nicht zu
-    /// %25 werden), Sonst SignatureMismatch auf legitimen Requests (z.B.
-    /// ListObjectsV2-Continuation-Tokens mit base64-Zeichen +//==).
+    /// Review-Befund Task 8 + Task-13-Fund (s3fs): echte Clients signieren
+    /// die kodierte Query — botocore sendet sie bereits kodierte 1:1
+    /// (Round-Trip identisch), s3fs sendet roh und signiert kodiert
+    /// (Decode+Re-Encode holt die kodierte Form heraus).
     #[test]
-    fn canonical_query_roh_wie_am_draht() {
-        // Already-encoded Query bleibt unveraendert.
+    fn canonical_query_kodiert_wie_signiert() {
+        // Already-encoded Query bleibt unveraendert (botocore-Round-Trip).
         assert_eq!(canonical_query("prefix=my%20dir"), "prefix=my%20dir");
         // Zwei Paare: sortiert, kodierte Zeichen bleiben wie am Draht.
         assert_eq!(
@@ -687,6 +715,18 @@ mod tests {
         );
         // Paar ohne '=' folgt botocore: Schluessel mit leerem Wert.
         assert_eq!(canonical_query("uploads"), "uploads=");
+        // s3fs-Form (Task 13): rohe Query am Draht, signiert wird kodiert —
+        // `delimiter=/` wird zu `delimiter=%2F`.
+        assert_eq!(
+            canonical_query("delimiter=/&list-type=2&max-keys=2&prefix="),
+            "delimiter=%2F&list-type=2&max-keys=2&prefix="
+        );
+        // Leerzeichen im Wert: Decode -> Re-Encode.
+        assert_eq!(canonical_query("prefix=a+b"), "prefix=a%2Bb");
+        // Ungueltige Prozent-Folge: percent_decode laesst sie passierend
+        // durch, der Re-Encode macht daraus %25 (die Spec-Form fuer ein
+        // literals '%'); nur nach Decode deftiges UTF-8 faellt auf roh.
+        assert_eq!(canonical_query("prefix=a%zzb"), "prefix=a%25zzb");
     }
 
     #[test]

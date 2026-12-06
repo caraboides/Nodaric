@@ -215,6 +215,110 @@ Snapshot-Install-Mid-Crash auf der rechten Gruppe ist ueber die Ship-Variante
 abgedeckt, ein Kill zwischen `split-start` und letztem Verify-Schritt ist
 statistisch, nicht deterministisch getroffen.
 
+## S3-Clients: aws-cli / rclone / s3fs (Plan 3, Task 13)
+
+Die Akzeptanz-Suite `scripts/tests/s3_clients.sh` bootet einen frischen
+Dev-Cluster, legt einen S3-Benutzer ueber die CLI an und laesst echte
+Clients gegen die S3-Ports 9001-9003 laufen (aws: klein + 50-MiB-Multipart +
+ls/rm, rclone: copy/lsl/Bulk-Delete, s3fs: Mount + Roundtrip — ueber alle
+drei Nodes, Read-/Write-Forwarding inbegriffen). Laufzeit < ~3 min; das
+Skript ist der Betriebsbeweis — bei Wire-Aenderungen zuerst hier lang laufen.
+
+### aws-cli (v1)
+
+```bash
+export AWS_ACCESS_KEY_ID=<ak> AWS_SECRET_ACCESS_KEY=<secret>
+export AWS_DEFAULT_REGION=us-east-1 AWS_EC2_METADATA_DISABLED=true
+# SigV4 explicit (die Oberflaeche verifiziert nur SigV4):
+printf '[default]\nregion = us-east-1\nsignature_version = s3v4\n' > aws.config
+export AWS_CONFIG_FILE=aws.config
+aws --endpoint-url http://127.0.0.1:9001 s3 mb s3://bucket
+aws --endpoint-url http://127.0.0.1:9001 s3 cp file.txt s3://bucket/file.txt
+```
+
+Path-Style ist bei IP-Endpoints automatisch (botocore). `s3 ls` nutzt
+ListObjectsV2 mit Delimiter; `--prefix` gibt es bei `s3 ls` nicht — das
+Praefix gehoert in die URI (`s3://bucket/sub/`).
+
+### rclone
+
+```ini
+; rclone.conf
+[acc]
+type = s3
+provider = Other
+access_key_id = <ak>
+secret_access_key = <secret>
+endpoint = http://127.0.0.1:9001
+force_path_style = true
+region = us-east-1
+```
+
+```bash
+rclone --config rclone.conf copy ./dir acc:bucket/prefix
+rclone --config rclone.conf lsl acc:bucket/prefix
+rclone --config rclone.conf delete acc:bucket/prefix   # Bulk DeleteObjects
+```
+
+rclone listet standardmaessig mit ListObjects **V1** (`marker`/`prefix`/
+`delimiter`) — die Surface serviert beide List-Formen (V1 seit Task 13).
+
+### s3fs (nur mit FUSE — headless/CI: SKIP ist ok)
+
+Manuelle Anleitung (das Skript mountet, ls't, schreibt 3 MiB und liest zurueck,
+sobald `/dev/fuse` + `s3fs` + `fusermount` existieren):
+
+```bash
+printf '%s:%s\n' <ak> <secret> > passwd-s3fs && chmod 600 passwd-s3fs
+mkdir -p /mnt/nodaric
+s3fs <bucket> /mnt/nodaric \
+  -o url=http://127.0.0.1:9001 \
+  -o use_path_request_style \
+  -o sigv4 \
+  -o passwd_file=passwd-s3fs \
+  -o endpoint=us-east-1 \
+  -o listobjectsv2
+ls /mnt/nodaric                      # Bucket-Inhalt (V2-Liste)
+dd if=/dev/urandom of=/tmp/x bs=1M count=3
+cp /tmp/x /mnt/nodaric/x.bin         # PUT beim Close
+cat /mnt/nodaric/x.bin | md5sum      # == md5sum /tmp/x
+mkdir /mnt/nodaric/sub               # Directory-Marker ("sub/", 0 Bytes)
+fusermount -u /mnt/nodaric
+```
+
+Erwartetes Verhalten: Mount dauert 1-2 s (CheckBucket-List); `ls` zeigt
+Objekte + Verzeichnisse; `cp` laedt beim Close hoch (Roundtrip erst nach
+Close pruefen). Ohne `-o listobjectsv2` listet s3fs mit V1 — beide funktionieren.
+
+### Wire-Vertrag, den die Clients sehen (Task-13-Fixes)
+
+- **Root-Mount**: `GET /` = ListBuckets, `/{bucket}`, `/{bucket}/`
+  (Trailingslash — s3fs-CheckBucket), `/{bucket}/{*key}`; der alte
+  `/v1/s3`-Praefix bleibt parallel. SigV4 wird gegen den REALLEN Wire-Pfad
+  verifiziert.
+- **Query-Kanonisierung** (SigV4): Decode + Re-Encode pro Komponente —
+  bedient botocore (kodierte Wire-Query) UND s3fs (rohe Wire-Query, kodierte
+  Signatur, z. B. `delimiter=/` vs `delimiter=%2F`).
+- **aws-chunked**: Dekodiert am Body-Strom (Chunk-Framing + Trailer);
+  `chunk-signature`-Werte und Trailer-Checksummen werden NICHT verifiziert
+  (Integritaet kommt aus BLAKE3/Manifest — Task-8-Regel). Der fruehere
+  501-Guard ist entfallen.
+- **Read-/Write-Forwarding**: jeder Nodebedienung — GET/HEAD auf einem
+  Meta-Follower forwardet die Register-Zeile an den Meta-Shard-Leader (G1);
+  Multipart-Part-Adds laufen atomar am Leader (parallele Parts, wie
+  aws-cli/s3transfer sie schickt, verlieren keine Updates).
+- **ListMultipartUploads**: bleibt 501 — kein Ziel-Client brauchte es
+  (aws/rclone completen aus ihrer eigenen Part-Liste; dokumentierte Wahl).
+- **CompleteMultipartUpload**: verlangt die exakte Part-Menge der Session
+  (strenger als S3 — fuer aws/rclone korrektes Verhalten, dokumentiert).
+- **Directory-Marker** (`dir/`, 0 Bytes): vollwertige Objekte (PUT/HEAD/
+  GET); mit Delimiter foldet die Merge-Engine sie in die Common-Prefix-
+  Gruppe (Clients sehen das Verzeichnis).
+- **CopyObject**: `?versionId=` wird am ROHEN Header verworfen (vor der
+  Prozent-Dekodierung); Versioning ist kein Plan-3-Thema.
+- **Multi-Range**: wird als ganzer Inhalt (200) serviert (dokumentierter
+  Shortcut seit Task 11; keine der Zielsendern braucht Multi-Range).
+
 ## Bekannte Flake-Klassen und Watch-Items
 
 - **Store-Lock beim In-Process-Re-Open (IM PRODUKT BEHOBEN, Task 18):** Ein

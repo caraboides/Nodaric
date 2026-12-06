@@ -227,7 +227,14 @@ fn validate(bucket: &str, key: &str, upload_id: &str) -> Result<(), UploadError>
 /// Linearisierbare Session-Lesung (T9-GET-Muster wie `head_object`:
 /// ReadIndex bestaetigt die Fuehrung; auch am Follow funktioniert der
 /// ReadIndex-Read). `None` = Zeile fehlt.
-async fn read_session(
+/// Die Session-Zeile linearisierbar lesen (ReadIndex) — `None` = Zeile fehlt.
+///
+/// pub seit Task 13: die Knoten-Seite liest die Zeile VOR den Multipart-
+/// Operationen (UploadPart/Complete/Abort/ListParts) und forwardet sie auf
+/// einem Meta-Follower einmalig an den Leader (G1-Register-Route — die
+/// Session-Zeile ist eine Register-Zeile). Ein Follower-Scheitern kommt als
+/// `UploadError::Meta` zurueck (die Library bleibt lokal — Haus-Regel).
+pub async fn read_session(
     deps: &WriteDeps,
     bucket: &str,
     key: &str,
@@ -358,7 +365,7 @@ pub async fn upload_part(
     key: &str,
     upload_id: &str,
     part_number: u32,
-    mut body: impl AsyncRead + Unpin,
+    body: impl AsyncRead + Unpin,
     replication: usize,
 ) -> Result<PartMeta, UploadError> {
     validate(bucket, key, upload_id)?;
@@ -375,7 +382,51 @@ pub async fn upload_part(
     if row.phase != SessionPhase::Open {
         return Err(UploadError::NoSuchUpload);
     }
+    let part = stage_part(deps, bucket, key, upload_id, part_number, body, replication).await?;
+    apply_part_to_session(&mut row, &part);
+    let cmd = MetaCmd::Put {
+        key: session_key(bucket, key, upload_id),
+        value: session_bytes(&row),
+    };
+    match commit_register(&deps.meta, cmd).await {
+        Ok(_) => Ok(part),
+        Err(WriteError::Follower { key, value, leader }) => Err(UploadError::Follower {
+            key,
+            value,
+            leader,
+            result: FollowerResult::PartUploaded(md5_digest_hex(&part.md5)),
+        }),
+        Err(e) => Err(UploadError::Meta(e.to_string())),
+    }
+}
 
+/// Body-Staging eines Parts (Task 13): Body lesen (<= 16 MiB), BLAKE3/MD5,
+/// Platzierung + r-fache Replikation der Fragment-Chunks — OHNE Session-
+/// Zeilen-Commit.
+///
+/// Warum getrennt: aws-cli laedt Parts PARALLEL (s3transfer). Der alte
+/// Weg (Read der Zeile -> Chunk -> Commit der ganzen Zeile) war ein
+/// loser Read-Modify-Write: zwei parallele Parts lasen dieselbe Zeile,
+/// der letzte Commit gewann — Updates gingen verloren. Der Knoten ruft
+/// daher hier nur das Staging auf und commitet die Zeile anschliessend
+/// atomar AM Leader (`apply_part_to_session` unter Leader-Mutex, Route
+/// `/v1/object/session-part`).
+pub async fn stage_part(
+    deps: &WriteDeps,
+    bucket: &str,
+    key: &str,
+    upload_id: &str,
+    part_number: u32,
+    mut body: impl AsyncRead + Unpin,
+    replication: usize,
+) -> Result<PartMeta, UploadError> {
+    validate(bucket, key, upload_id)?;
+    if !(PART_NUMBER_MIN..=PART_NUMBER_MAX).contains(&part_number) {
+        return Err(UploadError::InvalidPart(format!(
+            "partNumber {part_number} ausserhalb {}..={}",
+            PART_NUMBER_MIN, PART_NUMBER_MAX
+        )));
+    }
     // Body mit Obergrenze lesen: > 16 MiB -> EntityTooLarge (ein Part =
     // ein Fragment; darueber zerbroechte das Session-Schema).
     let mut buf = Vec::new();
@@ -418,36 +469,28 @@ pub async fn upload_part(
         }
     }
 
-    // Zeile updaten: gleiche PartNumber ueberschreibt (S3), Offsets neu.
     let len = buf.len() as u64;
-    let part = PartMeta {
+    Ok(PartMeta {
         part_number,
         offset: 0,
         len,
         hash,
         md5: md5_bytes,
         size: len,
-        owners: owners.clone(),
-    };
-    match row.parts.iter_mut().find(|p| p.part_number == part_number) {
+        owners,
+    })
+}
+
+/// Part in die Session-Zeile einfuegen: gleiche PartNumber ueberschreibt
+/// (S3), sonst anhaengen; Offsets neu berechnen. Geteilt zwischen der
+/// Pipeline (`upload_part`) und der Leader-Route `/v1/object/session-part`
+/// (Task 13 — atomarer Merge paralleler Parts).
+pub fn apply_part_to_session(row: &mut SessionRow, part: &PartMeta) {
+    match row.parts.iter_mut().find(|p| p.part_number == part.part_number) {
         Some(slot) => *slot = part.clone(),
         None => row.parts.push(part.clone()),
     }
     recompute_offsets(&mut row.parts);
-    let cmd = MetaCmd::Put {
-        key: session_key(bucket, key, upload_id),
-        value: session_bytes(&row),
-    };
-    match commit_register(&deps.meta, cmd).await {
-        Ok(_) => Ok(part),
-        Err(WriteError::Follower { key, value, leader }) => Err(UploadError::Follower {
-            key,
-            value,
-            leader,
-            result: FollowerResult::PartUploaded(md5_digest_hex(&md5_bytes)),
-        }),
-        Err(e) => Err(UploadError::Meta(e.to_string())),
-    }
 }
 
 /// ListParts: die Session-Zeile (nur open — fehlend/aborted/completed ->
@@ -465,6 +508,12 @@ pub async fn list_parts(
         None => return Err(UploadError::NoSuchUpload),
         Some(r) => r,
     };
+    list_parts_with_session(row)
+}
+
+/// Wie `list_parts`, aber mit bereits gelesener Session-Zeile (Task 13 —
+/// Read-Forwarding; synchron, keine weiteren Reads).
+pub fn list_parts_with_session(row: SessionRow) -> Result<SessionRow, UploadError> {
     if row.phase != SessionPhase::Open {
         return Err(UploadError::NoSuchUpload);
     }
@@ -550,7 +599,7 @@ pub async fn complete_upload(
     replication: usize,
 ) -> Result<CompleteResult, UploadError> {
     validate(bucket, key, upload_id)?;
-    let mut row = match read_session(deps, bucket, key, upload_id).await? {
+    let row = match read_session(deps, bucket, key, upload_id).await? {
         // Idempotenz (dokumentiert): Zeile weg oder completed -> das
         // Register ist die Wahrheit.
         None => return idempotent_result(deps, bucket, key).await,
@@ -560,6 +609,25 @@ pub async fn complete_upload(
         Some(r) if r.phase == SessionPhase::Aborted => return Err(UploadError::NoSuchUpload),
         Some(r) => r,
     };
+    complete_upload_with_session(deps, row, bucket, key, upload_id, parts, replication).await
+}
+
+/// Wie `complete_upload`, aber mit bereits gelesener Session-Zeile (Task 13
+/// — Read-Forwarding). Die Zeile muss `Open` sein: verschwunden/completed
+/// mappt der Wrapper auf die idempotente Register-Antwort, aborted auf
+/// NoSuchUpload.
+pub async fn complete_upload_with_session(
+    deps: &WriteDeps,
+    mut row: SessionRow,
+    bucket: &str,
+    key: &str,
+    upload_id: &str,
+    parts: &[PartRequest],
+    replication: usize,
+) -> Result<CompleteResult, UploadError> {
+    if row.phase != SessionPhase::Open {
+        return Err(UploadError::NoSuchUpload);
+    }
 
     // (1) Request gegen die Session pruefen + 5-MiB-Regel (S3: am Complete).
     // Defensive Sortierung: unsere Schreibpfade sortieren bei jedem Update,
@@ -718,6 +786,18 @@ pub async fn abort_upload(
         None => return Ok(AbortOutcome::Gone),
         Some(r) => r,
     };
+    abort_upload_with_session(deps, row, bucket, key, upload_id).await
+}
+
+/// Wie `abort_upload`, aber mit bereits gelesener Session-Zeile (Task 13 —
+/// Read-Forwarding); `None` (Zeile weg) mappt der Wrapper auf `Gone`.
+pub async fn abort_upload_with_session(
+    deps: &WriteDeps,
+    row: SessionRow,
+    bucket: &str,
+    key: &str,
+    upload_id: &str,
+) -> Result<AbortOutcome, UploadError> {
     if row.phase != SessionPhase::Open {
         // Residuum (completed/aborted-Zeile ueberlebt): nur die Zeile weg —
         // die Parts referenziert das Objekt (completed) bzw. sind schon weg.
@@ -816,6 +896,54 @@ mod tests {
         assert_eq!(order, vec![1, 2, 3]);
         let offsets: Vec<u64> = parts.iter().map(|p| p.offset).collect();
         assert_eq!(offsets, vec![0, 10, 10], " leerer Part verschiebt nichts");
+    }
+
+    /// apply_part_to_session (Task 13): neuer Part wird angehaengt, gleiche
+    /// PartNumber ueberschreibt (S3) — Offsets bleiben kumulativ sortiert.
+    #[test]
+    fn apply_part_to_session_anhaengen_und_ueberschreiben() {
+        let mut row = SessionRow {
+            phase: SessionPhase::Open,
+            created_at_ms: 0,
+            parts: vec![],
+        };
+        let p1 = PartMeta {
+            part_number: 1,
+            offset: 0,
+            len: 10,
+            hash: [1; 32],
+            md5: [1; 16],
+            size: 10,
+            owners: vec![],
+        };
+        let p2 = PartMeta {
+            part_number: 2,
+            offset: 0,
+            len: 5,
+            hash: [2; 32],
+            md5: [2; 16],
+            size: 5,
+            owners: vec![],
+        };
+        apply_part_to_session(&mut row, &p1);
+        apply_part_to_session(&mut row, &p2);
+        assert_eq!(row.parts.len(), 2);
+        assert_eq!(row.parts[1].offset, 10, "kumulativer Offset");
+        // Gleiche Nummer ueberschreibt (Laege bleibt, Inhalt neu).
+        let p1b = PartMeta {
+            part_number: 1,
+            offset: 0,
+            len: 7,
+            hash: [3; 32],
+            md5: [3; 16],
+            size: 7,
+            owners: vec![],
+        };
+        apply_part_to_session(&mut row, &p1b);
+        assert_eq!(row.parts.len(), 2, "Ueberschreiben, kein Anhaengen");
+        assert_eq!(row.parts[0].md5, [3; 16]);
+        let offsets: Vec<u64> = row.parts.iter().map(|p| p.offset).collect();
+        assert_eq!(offsets, vec![0, 7], "Offsets nach Ueberschreibung neu");
     }
 
     /// Kanten-Validierung: NUL in bucket/key, leere uploadId, '/' oder NUL

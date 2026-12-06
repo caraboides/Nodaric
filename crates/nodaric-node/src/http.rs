@@ -1467,6 +1467,7 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
         let meta = self.meta.clone();
         let chunks = self.chunks.clone();
         let cluster_id = self.cluster_id.clone();
+        let secret_hex = self.secret_hex.clone();
         Box::pin(async move {
             let Some(ctx) = object_ctx_for(&role, &cluster_id, &bucket).await else {
                 return Err(S3Error::NoSuchBucket);
@@ -1479,8 +1480,33 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                 ByteRange::From(a) => nodaric_data::write::ByteRange::From(a),
                 ByteRange::Suffix(n) => nodaric_data::write::ByteRange::Suffix(n),
             });
-            match nodaric_data::write::get_object(&deps, &bucket, &key, pipeline_range, ctx.factor)
-                .await
+            // Register-Zeile: lokal linearisierbar, oder — auf einem Meta-
+            // Follower — einmalig forwardet (Task 13, Read-Forwarding).
+            // Danach laufen Manifest + Fragmente LOkal (der Daten-Ring ist
+            // knotenuebergreifend; nur die Register-Lesung braucht den
+            // Leader der Meta-Gruppe).
+            let rkey = nodaric_meta::object_key(&bucket, &key);
+            let register = match nodaric_data::write::head_object(&deps, &bucket, &key).await {
+                Ok(register) => Ok(register),
+                Err(ReadError::Meta(_)) => {
+                    match forward_register_read(&secret_hex, &meta, &rkey).await {
+                        Ok(Some(value)) => {
+                            nodaric_meta::parse_register(&value).map_err(|_| S3Error::InternalError)
+                        }
+                        Ok(None) => Err(S3Error::NoSuchKey),
+                        Err(e) => Err(e),
+                    }
+                }
+                Err(e) => Err(read_error_to_s3(&e)),
+            };
+            let register = register?;
+            match nodaric_data::write::get_object_with_register(
+                &deps,
+                register,
+                pipeline_range,
+                ctx.factor,
+            )
+            .await
             {
                 Ok(data) => Ok(ObjectGet {
                     meta: ObjectMeta {
@@ -1506,6 +1532,7 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
         let meta = self.meta.clone();
         let chunks = self.chunks.clone();
         let cluster_id = self.cluster_id.clone();
+        let secret_hex = self.secret_hex.clone();
         Box::pin(async move {
             let Some(ctx) = object_ctx_for(&role, &cluster_id, &bucket).await else {
                 return Err(S3Error::NoSuchBucket);
@@ -1513,6 +1540,9 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
             let deps = write_deps(&meta, &chunks, &ctx);
             // head_object braucht keinen Faktor (kein Chunk-Fetch) — der
             // Kontext liefert die Bucket-Existenz (NoSuchBucket-Semantik).
+            // Read-Forwarding wie beim GET (Task 13): ein Follower forwardt
+            // die Zeilen-Lesung an den Meta-Shard-Leader.
+            let rkey = nodaric_meta::object_key(&bucket, &key);
             match nodaric_data::write::head_object(&deps, &bucket, &key).await {
                 Ok(register) => Ok(ObjectMeta {
                     size: register.size,
@@ -1520,6 +1550,22 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                     mtime_ms: register.mtime_ms,
                     content_type: register.content_type,
                 }),
+                Err(ReadError::Meta(_)) => {
+                    match forward_register_read(&secret_hex, &meta, &rkey).await {
+                        Ok(Some(value)) => {
+                            let register = nodaric_meta::parse_register(&value)
+                                .map_err(|_| S3Error::InternalError)?;
+                            Ok(ObjectMeta {
+                                size: register.size,
+                                etag: register.etag,
+                                mtime_ms: register.mtime_ms,
+                                content_type: register.content_type,
+                            })
+                        }
+                        Ok(None) => Err(S3Error::NoSuchKey),
+                        Err(e) => Err(e),
+                    }
+                }
                 Err(e) => Err(read_error_to_s3(&e)),
             }
         })
@@ -1646,9 +1692,11 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
     // Pipeline (Session-Zeile unter `!uploads/...`, Part-Chunks,
     // Manifest-Montage). Der Bucket-FAKTOR geht als `replication` in die
     // Pipeline (Ledger H2 — auch fuer die Part-Platzierung). Follower:
-    // wie beim PUT/DELETE forwardet jeder Zweig die Zeile(n) genau einmal
-    // an die G1-Register-Route des Leaders (das berechnete Resultat liegt
-    // im Follower-Fehler bereit).
+    // die Session-Zeilen-LESUNG forwardet einmal an den Meta-Shard-Leader
+    // (Task 13 — Read-Forwarding, `read_session_or_forward`); die
+    // Zeilen-COMMITS forwarden wie beim PUT/DELETE genau einmal an die G1-
+    // Register-Route (das berechnete Resultat liegt im Follower-Fehler
+    // bereit).
 
     fn create_multipart_upload(
         &self,
@@ -1699,38 +1747,38 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                 return Err(S3Error::NoSuchBucket);
             };
             let deps = write_deps(&meta, &chunks, &ctx);
-            let reader = AxumBodyReader::new(body);
-            match nodaric_data::multipart::upload_part(
+            // Vor-Check: Session existiert + offen (fruehes NoSuchUpload —
+            // kein Chunk fuer eine tote Session; Read-Forwarding wie beim
+            // GET, Task 13).
+            let Some(row) =
+                read_session_or_forward(&secret_hex, &meta, &deps, &bucket, &key, &upload_id)
+                    .await?
+            else {
+                return Err(S3Error::NoSuchUpload);
+            };
+            if row.phase != nodaric_meta::SessionPhase::Open {
+                return Err(S3Error::NoSuchUpload);
+            }
+            // Body -> Chunk + PartMeta (Replikation; KEIN Zeilen-Commit
+            // hier — der sitzt atomar am Leader).
+            let part = nodaric_data::multipart::stage_part(
                 &deps,
                 &bucket,
                 &key,
                 &upload_id,
                 part_number,
-                reader,
+                AxumBodyReader::new(body),
                 ctx.factor,
             )
             .await
-            {
-                Ok(part) => Ok(PartPut {
-                    etag: hex_bytes(&part.md5),
-                }),
-                Err(UploadError::Follower {
-                    key,
-                    value,
-                    leader,
-                    result,
-                }) => match forward_target(&role, leader).await {
-                    Some(addr) => {
-                        forward_register_put(&secret_hex, &addr, &key, &value).await?;
-                        match result {
-                            FollowerResult::PartUploaded(etag) => Ok(PartPut { etag }),
-                            _ => Err(S3Error::InternalError),
-                        }
-                    }
-                    None => Err(S3Error::ServiceUnavailable),
-                },
-                Err(e) => Err(upload_error_to_s3(&e)),
-            }
+            .map_err(|e| upload_error_to_s3(&e))?;
+            // Zeilen-Update atomar am Leader (Task 13: parallele Parts —
+            // der loser Read-Modify-Write verlor Updates).
+            let skey = nodaric_meta::session_key(&bucket, &key, &upload_id);
+            add_session_part_via_leader(&secret_hex, &meta, &skey, &part).await?;
+            Ok(PartPut {
+                etag: hex_bytes(&part.md5),
+            })
         })
     }
 
@@ -1744,6 +1792,7 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
         let meta = self.meta.clone();
         let chunks = self.chunks.clone();
         let cluster_id = self.cluster_id.clone();
+        let secret_hex = self.secret_hex.clone();
         Box::pin(async move {
             // list_parts braucht keinen Faktor (kein Chunk-Fetch) — der
             // Kontext liefert die Bucket-Existenz (NoSuchBucket-Semantik).
@@ -1751,7 +1800,14 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                 return Err(S3Error::NoSuchBucket);
             };
             let deps = write_deps(&meta, &chunks, &ctx);
-            match nodaric_data::multipart::list_parts(&deps, &bucket, &key, &upload_id).await {
+            // Session-Zeile: lokal oder Forward (Task 13 — Read-Forwarding).
+            let Some(row) =
+                read_session_or_forward(&secret_hex, &meta, &deps, &bucket, &key, &upload_id)
+                    .await?
+            else {
+                return Err(S3Error::NoSuchUpload);
+            };
+            match nodaric_data::multipart::list_parts_with_session(row) {
                 Ok(row) => Ok(PartsList {
                     created_at_ms: row.created_at_ms,
                     parts: row
@@ -1793,45 +1849,67 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                     etag: p.etag,
                 })
                 .collect();
-            match nodaric_data::multipart::complete_upload(
-                &deps, &bucket, &key, &upload_id, &parts_req, ctx.factor,
-            )
-            .await
-            {
-                Ok(out) => Ok(CompleteOut {
-                    etag: out.etag,
-                    size: out.size,
-                }),
-                Err(UploadError::Follower {
-                    key: rkey,
-                    value,
-                    leader,
-                    result,
-                }) => match forward_target(&role, leader).await {
-                    Some(addr) => {
-                        if value.is_empty() {
-                            // Nur der Zeilen-Loeser haengt (Register steht):
-                            // Forward des Deletes.
-                            forward_register_delete(&secret_hex, &addr, &rkey).await?;
-                        } else {
-                            // Register-Zeile forwarden, danach die Session-
-                            // Zeile loeschen (beide an den Leader — der
-                            // kennt die Session-Zeile nicht anders).
-                            forward_register_put(&secret_hex, &addr, &rkey, &value).await?;
-                            let session_key = nodaric_meta::session_key(&bucket, &key, &upload_id);
-                            forward_register_delete(&secret_hex, &addr, &session_key).await?;
-                        }
-                        match result {
-                            FollowerResult::Complete(r) => Ok(CompleteOut {
-                                etag: r.etag,
-                                size: r.size,
-                            }),
-                            _ => Err(S3Error::InternalError),
-                        }
+            // Session-Zeile: lokal oder Forward (Task 13 — Read-Forwarding).
+            let row = read_session_or_forward(&secret_hex, &meta, &deps, &bucket, &key, &upload_id)
+                .await?;
+            match row {
+                Some(r) if r.phase == nodaric_meta::SessionPhase::Open => {
+                    match nodaric_data::multipart::complete_upload_with_session(
+                        &deps, r, &bucket, &key, &upload_id, &parts_req, ctx.factor,
+                    )
+                    .await
+                    {
+                        Ok(out) => Ok(CompleteOut {
+                            etag: out.etag,
+                            size: out.size,
+                        }),
+                        Err(UploadError::Follower {
+                            key: rkey,
+                            value,
+                            leader,
+                            result,
+                        }) => match forward_target(&role, leader).await {
+                            Some(addr) => {
+                                if value.is_empty() {
+                                    // Nur der Zeilen-Loeser haengt (Register
+                                    // steht): Forward des Deletes.
+                                    forward_register_delete(&secret_hex, &addr, &rkey).await?;
+                                } else {
+                                    // Register-Zeile forwarden, danach die
+                                    // Session-Zeile loeschen (beide an den
+                                    // Leader — der kennt die Session-Zeile
+                                    // nicht anders).
+                                    forward_register_put(&secret_hex, &addr, &rkey, &value).await?;
+                                    let session_key =
+                                        nodaric_meta::session_key(&bucket, &key, &upload_id);
+                                    forward_register_delete(&secret_hex, &addr, &session_key)
+                                        .await?;
+                                }
+                                match result {
+                                    FollowerResult::Complete(r) => Ok(CompleteOut {
+                                        etag: r.etag,
+                                        size: r.size,
+                                    }),
+                                    _ => Err(S3Error::InternalError),
+                                }
+                            }
+                            None => Err(S3Error::ServiceUnavailable),
+                        },
+                        Err(e) => Err(upload_error_to_s3(&e)),
                     }
-                    None => Err(S3Error::ServiceUnavailable),
-                },
-                Err(e) => Err(upload_error_to_s3(&e)),
+                }
+                // Idempotenz (Task 12): Zeile weg oder completed -> das
+                // Register ist die Wahrheit (Read-Forwarding wie immer).
+                Some(r) if r.phase == nodaric_meta::SessionPhase::Completed => {
+                    idempotent_complete_from_register(&secret_hex, &meta, &deps, &bucket, &key)
+                        .await
+                }
+                // Aborted (oder andere Phase): NoSuchUpload — Task-12-Semantik.
+                Some(_) => Err(S3Error::NoSuchUpload),
+                None => {
+                    idempotent_complete_from_register(&secret_hex, &meta, &deps, &bucket, &key)
+                        .await
+                }
             }
         })
     }
@@ -1852,7 +1930,19 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                 return Err(S3Error::NoSuchBucket);
             };
             let deps = write_deps(&meta, &chunks, &ctx);
-            match nodaric_data::multipart::abort_upload(&deps, &bucket, &key, &upload_id).await {
+            // Session-Zeile: lokal oder Forward (Task 13 — Read-Forwarding).
+            // Zeile weg = Gone (die S3-Schicht antwortet 404 NoSuchUpload).
+            let Some(row) =
+                read_session_or_forward(&secret_hex, &meta, &deps, &bucket, &key, &upload_id)
+                    .await?
+            else {
+                return Ok(false);
+            };
+            match nodaric_data::multipart::abort_upload_with_session(
+                &deps, row, &bucket, &key, &upload_id,
+            )
+            .await
+            {
                 Ok(AbortOutcome::Aborted) => Ok(true),
                 Ok(AbortOutcome::Gone) => Ok(false),
                 Err(UploadError::Follower {
@@ -2015,6 +2105,141 @@ async fn forward_register_delete(
     Ok(body["existed"].as_bool().unwrap_or(false))
 }
 
+/// Einmaliger Forward einer linearisierbaren Register-Lesung an die G1-Route
+/// des Meta-Shard-Leaders (Task 13 — Read-Forwarding: GET/HEAD auf einem
+/// Meta-Follower). `Ok(None)` = Zeile fehlt (NoSuchKey-Semantik); `Err` =
+/// Leader unbekannt/unerreichbar/Fehler (wiederholbarer 503). Ein Versuch,
+/// kein Retry-Loop — gleiche Ordnung wie die Write-Forwards.
+async fn forward_register_read(
+    secret_hex: &str,
+    meta: &Arc<nodaric_meta::MetaService>,
+    key: &[u8],
+) -> Result<Option<Vec<u8>>, S3Error> {
+    let addr = meta
+        .group_leader_addr(key)
+        .await
+        .ok_or(S3Error::ServiceUnavailable)?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|_| S3Error::InternalError)?;
+    let res = client
+        .get(format!("http://{addr}/v1/object/register"))
+        .header(nodaric_raftbase::http::RAFT_AUTH_HEADER, secret_hex)
+        .query(&[("key_hex", hex_bytes(key))])
+        .send()
+        .await
+        .map_err(|_| S3Error::ServiceUnavailable)?;
+    if !res.status().is_success() {
+        return Err(register_route_status(res.status()));
+    }
+    let body: serde_json::Value = res.json().await.map_err(|_| S3Error::InternalError)?;
+    if !body["found"].as_bool().unwrap_or(false) {
+        return Ok(None);
+    }
+    let value_hex = body["value_hex"].as_str().ok_or(S3Error::InternalError)?;
+    hex_decode(value_hex)
+        .map(Some)
+        .ok_or(S3Error::InternalError)
+}
+
+/// Einmaliger Forward des Part-Zeilen-Updates an die G1-Session-Part-Route
+/// des Meta-Shard-Leaders (Task 13 — atomarer Merge paralleler Parts unter
+/// Leader-Mutex). Ein Versuch, kein Retry-Loop: 404 -> NoSuchUpload,
+/// 503/Transport -> wiederholbarer 503 (der Client wiederholt den Part —
+/// gleiche PartNumber ueberschreibt, idempotent).
+async fn add_session_part_via_leader(
+    secret_hex: &str,
+    meta: &Arc<nodaric_meta::MetaService>,
+    session_key: &[u8],
+    part: &nodaric_meta::PartMeta,
+) -> Result<(), S3Error> {
+    let addr = meta
+        .group_leader_addr(session_key)
+        .await
+        .ok_or(S3Error::ServiceUnavailable)?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|_| S3Error::InternalError)?;
+    let res = client
+        .post(format!("http://{addr}/v1/object/session-part"))
+        .header(nodaric_raftbase::http::RAFT_AUTH_HEADER, secret_hex)
+        .json(&serde_json::json!({
+            "session_key_hex": hex_bytes(session_key),
+            "part": part,
+        }))
+        .send()
+        .await
+        .map_err(|_| S3Error::ServiceUnavailable)?;
+    match res.status().as_u16() {
+        200 => Ok(()),
+        404 => Err(S3Error::NoSuchUpload),
+        503 => Err(S3Error::ServiceUnavailable),
+        _ => Err(S3Error::InternalError),
+    }
+}
+
+/// Session-Zeile einer Multipart-Operation: lokal lesen; auf einem Meta-
+/// Follower (ReadIndex-Scheitern) genau einmal forwarden (Task 13 —
+/// Read-Forwarding; die Session-Zeile ist eine Register-Zeile, dieselbe G1-
+/// Route wie die Objekt-Zeilen). `Ok(None)` = Zeile fehlt.
+async fn read_session_or_forward(
+    secret_hex: &str,
+    meta: &Arc<nodaric_meta::MetaService>,
+    deps: &nodaric_data::write::WriteDeps,
+    bucket: &str,
+    key: &str,
+    upload_id: &str,
+) -> Result<Option<nodaric_meta::SessionRow>, S3Error> {
+    let skey = nodaric_meta::session_key(bucket, key, upload_id);
+    match nodaric_data::multipart::read_session(deps, bucket, key, upload_id).await {
+        Ok(row) => Ok(row),
+        Err(UploadError::Meta(_)) => match forward_register_read(secret_hex, meta, &skey).await {
+            Ok(Some(value)) => nodaric_meta::parse_session(&value)
+                .map(Some)
+                .map_err(|_| S3Error::InternalError),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(upload_error_to_s3(&e)),
+    }
+}
+
+/// Idempotente Complete-Antwort aus der Objekt-Register-Zeile (Session-Zeile
+/// weg oder completed — das Register ist die Wahrheit, Task-12-Semantik).
+/// Die Register-Lesung forwardet auf einem Follower an den Meta-Shard-Leader
+/// (Task 13 — Read-Forwarding).
+async fn idempotent_complete_from_register(
+    secret_hex: &str,
+    meta: &Arc<nodaric_meta::MetaService>,
+    deps: &nodaric_data::write::WriteDeps,
+    bucket: &str,
+    key: &str,
+) -> Result<CompleteOut, S3Error> {
+    let rkey = nodaric_meta::object_key(bucket, key);
+    match nodaric_data::write::head_object(deps, bucket, key).await {
+        Ok(register) => Ok(CompleteOut {
+            etag: register.etag,
+            size: register.size,
+        }),
+        Err(ReadError::NotFound(_)) => Err(S3Error::NoSuchUpload),
+        Err(ReadError::Meta(_)) => match forward_register_read(secret_hex, meta, &rkey).await {
+            Ok(Some(value)) => {
+                let register =
+                    nodaric_meta::parse_register(&value).map_err(|_| S3Error::InternalError)?;
+                Ok(CompleteOut {
+                    etag: register.etag,
+                    size: register.size,
+                })
+            }
+            Ok(None) => Err(S3Error::NoSuchUpload),
+            Err(e) => Err(e),
+        },
+        Err(_) => Err(S3Error::InternalError),
+    }
+}
+
 /// Status der G1-Register-Route -> S3-Code (gleiche Ordnung wie
 /// `forward_bucket_write`).
 fn register_route_status(status: reqwest::StatusCode) -> S3Error {
@@ -2053,8 +2278,11 @@ fn object_router(meta: Arc<nodaric_meta::MetaService>, http: RaftHttpState) -> R
     Router::new()
         .route(
             "/v1/object/register",
-            post(object_register_put).delete(object_register_delete),
+            get(object_register_get)
+                .post(object_register_put)
+                .delete(object_register_delete),
         )
+        .route("/v1/object/session-part", post(object_session_part_post))
         .with_state(ObjectRouteState { meta, http })
 }
 
@@ -2066,6 +2294,124 @@ fn object_g1_denied(state: &ObjectRouteState, headers: &HeaderMap) -> bool {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     !state.http.verify_secret(given)
+}
+
+/// GET /v1/object/register?key_hex=: linearisierbare Einzel-Zeilen-Lesung
+/// (ReadIndex) — das Forward-Ziel der READS auf Meta-Followern (Task 13,
+/// Read-Forwarding der S3-Schicht). 200 `{found, value_hex?}`; Zeile fehlt ->
+/// `found: false` (der Forwarder mappt auf NoSuchKey). Kein Leader/Fehler ->
+/// 503 (die Route leitet nicht weiter — der Forwarder kennt den Leader).
+async fn object_register_get(
+    State(state): State<ObjectRouteState>,
+    headers: HeaderMap,
+    axum::extract::RawQuery(q): axum::extract::RawQuery,
+) -> Response {
+    if object_g1_denied(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    // key_hex aus dem rohen Query (gleiche Form wie der Delete-Zweig).
+    let key_hex = q
+        .as_deref()
+        .and_then(|q| q.split('&').find_map(|pair| pair.strip_prefix("key_hex=")));
+    let Some(key) = key_hex.and_then(hex_decode) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match state.meta.linearizable_get(&key).await {
+        Ok(Some(value)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "found": true,
+                "value_hex": hex_bytes(&value),
+            })),
+        )
+            .into_response(),
+        Ok(None) => (StatusCode::OK, Json(serde_json::json!({ "found": false }))).into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+/// Request-Body von `POST /v1/object/session-part` (Task 13).
+#[derive(Debug, Deserialize)]
+struct SessionPartRequest {
+    session_key_hex: String,
+    part: nodaric_meta::PartMeta,
+}
+
+/// Lock-Map der Per-Session-Mutexe (Task 13): Schluessel = Session-Zeilen-
+/// Key. shortcut: Eintraege bleiben fur die Lebensdauer (Anzahl Sessions
+/// ist durch den Sweeper begrenzt; kein Eviction-Mechanismus — bei
+/// Million-Session-Skalierung nachziehen).
+type SessionLockMap = std::collections::HashMap<Vec<u8>, Arc<tokio::sync::Mutex<()>>>;
+
+/// Per-Session-Mutex fuer den atomaren Part-Add (Task 13): ein Kritischer
+/// Abschnitt pro Session-Zeile auf diesem Knoten (Leader) — Read + Merge +
+/// Commit serialisiert.
+fn session_part_lock(key: &[u8]) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<std::sync::Mutex<SessionLockMap>> =
+        std::sync::OnceLock::new();
+    let map = LOCKS.get_or_init(|| std::sync::Mutex::new(SessionLockMap::new()));
+    let mut map = map.lock().expect("session-lock map");
+    map.entry(key.to_vec()).or_default().clone()
+}
+
+/// POST /v1/object/session-part (G1): fuegt ein Part atomar zur Session-
+/// Zeile hinzu — Read + Merge + Commit unter Per-Session-Mutex AM Leader
+/// (Task 13: aws-cli laedt Parts parallel; ein loser Read-Modify-Write
+/// pro Request verlor Updates). 200 `{ok}`; Session fehlt/tot -> 404
+/// `{nosuchupload}`; Konsensfehler -> 503 (wiederholbar — der Client
+/// wiederholt den Part, gleiche PartNumber ueberschreibt).
+async fn object_session_part_post(
+    State(state): State<ObjectRouteState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if object_g1_denied(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let req: SessionPartRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let Some(skey) = hex_decode(&req.session_key_hex) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let lock = session_part_lock(&skey);
+    let _guard = lock.lock().await;
+    let value = match state.meta.linearizable_get(&skey).await {
+        Ok(Some(value)) => value,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "nosuchupload": true })),
+            )
+                .into_response();
+        }
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let mut row = match nodaric_meta::parse_session(&value) {
+        Ok(r) => r,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    if row.phase != nodaric_meta::SessionPhase::Open {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "nosuchupload": true })),
+        )
+            .into_response();
+    }
+    nodaric_data::multipart::apply_part_to_session(&mut row, &req.part);
+    match nodaric_data::write::commit_register(
+        &state.meta,
+        nodaric_meta::MetaCmd::Put {
+            key: skey,
+            value: nodaric_meta::session_bytes(&row),
+        },
+    )
+    .await
+    {
+        Ok(_) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
 }
 
 /// POST /v1/object/register: committet die Register-Zeile (das

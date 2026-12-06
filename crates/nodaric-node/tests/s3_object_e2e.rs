@@ -20,6 +20,10 @@
 //! - object_write_on_follower_forwards:PUT ueber einen Meta-Follower ->
 //!   einmaliger Forward an die G1-Register-Route des Leaders (Haus-Muster,
 //!   task-10-report §6); Delete ueber den Follower -> 204.
+//! - Task 13 (Client-Akzeptanz): root_mount_and_delete_objects (Root-Mount +
+//!   DeleteObjects-Batch), aws_chunked_put_decodes (Framing-Dekodierung,
+//!   auch UploadPart), read_on_follower_forwards (GET/HEAD/Range ueber
+//!   Meta-Follower), directory_marker_roundtrip (Key "dir/" = Objekt).
 
 mod support;
 
@@ -960,6 +964,26 @@ async fn object_write_on_follower_forwards() {
 
     create_bucket(&client, leader_s3, &ak, &secret, "via-follower").await;
 
+    // Bucket-Sicht zum Follower absichern (Config-Apply-Lag ms — ohne das
+    // ist der PUT ein 404 NoSuchBucket vom lokalen Map-Read, kein
+    // Forward-Fehler; gleiche Regel wie die Benutzer-Propagierung oben).
+    wait_until(Duration::from_secs(10), || async {
+        let res = s3_req(
+            &client,
+            reqwest::Method::GET,
+            follower_s3,
+            "/v1/s3/via-follower",
+            "list-type=2",
+            &ak,
+            &secret,
+            None,
+        )
+        .send()
+        .await;
+        matches!(res, Ok(r) if r.status().is_success())
+    })
+    .await;
+
     // PUT ueber den Follower -> 200 (Forward der Register-Zeile).
     let content = b"follower-geschriebenes objekt".to_vec();
     let res = s3_req(
@@ -1043,6 +1067,815 @@ async fn object_write_on_follower_forwards() {
     .await
     .unwrap();
     assert_eq!(res.status(), 404);
+
+    for h in handles {
+        h.shutdown().await;
+    }
+    drop(dir);
+}
+
+// ---------------------------------------------------------------------------
+// Task 13: Client-Akzeptanz-Wire-Formen — Root-Mount/Path-Style,
+// DeleteObjects-Batch, aws-chunked-Dekodierung, Read-Forwarding auf
+// Meta-Followern und Directory-Marker.
+// ---------------------------------------------------------------------------
+
+/// Signierter Request mit DEKLARIERTEM Payload-Hash + zusaetzlichen Headern
+/// (aws-chunked: x-amz-content-sha256 = STREAMING-Wert, Content-Encoding-
+/// Header) — die Signatur steht ueber den deklarierten Wert, genau wie bei
+/// botocore.
+#[allow(clippy::too_many_arguments)]
+fn s3_req_declared(
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    addr: std::net::SocketAddr,
+    path: &str,
+    query: &str,
+    access_key: &str,
+    secret: &str,
+    declared_payload: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> reqwest::RequestBuilder {
+    let host = addr.to_string();
+    let url = if query.is_empty() {
+        format!("http://{host}{path}")
+    } else {
+        format!("http://{host}{path}?{query}")
+    };
+    let auth = sign(
+        method.as_str(),
+        path,
+        query,
+        &host,
+        access_key,
+        secret,
+        declared_payload,
+    );
+    let mut req = client
+        .request(method, url)
+        .header("authorization", auth)
+        .header("x-amz-date", AMZ_DATE)
+        .header("x-amz-content-sha256", declared_payload);
+    for (k, v) in extra_headers {
+        req = req.header(*k, *v);
+    }
+    if let Some(b) = body {
+        req = req.body(b.to_vec());
+    }
+    req
+}
+
+/// aws-chunked-Framing: Chunks der Groesse 4,7,7,... + Null-Chunk
+/// (Pseudosignaturen — der Dekodierer verifiziert sie nicht, die
+/// Request-Signatur steht ueber den STREAMING-Wert).
+fn aws_chunk_framing(content: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = content;
+    let mut size = 4usize;
+    while !rest.is_empty() {
+        let take = std::cmp::min(size, rest.len());
+        out.extend_from_slice(
+            format!("{take:x};chunk-signature={}\r\n", "a1".repeat(32)).as_bytes(),
+        );
+        out.extend_from_slice(&rest[..take]);
+        out.extend_from_slice(b"\r\n");
+        rest = &rest[take..];
+        size = 7;
+    }
+    out.extend_from_slice(format!("0;chunk-signature={}\r\n", "b2".repeat(32)).as_bytes());
+    out
+}
+
+/// Root-Mount (die Wire-Form echter Clients: GET / = ListBuckets,
+/// path-style `/{bucket}/{key}`) + DeleteObjects-Batch an beiden Mounts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn root_mount_and_delete_objects() {
+    let (dir, handles) = boot_3().await;
+    let l = config_leader_idx(&handles).await;
+    let (ak, secret) = create_s3_user(&handles[l]).await;
+    let client = reqwest::Client::new();
+    let s3 = handles[meta_leader_idx(&handles).await].s3_addr.unwrap();
+
+    // CreateBucket + ListBuckets auf dem Root-Pfad.
+    let res = s3_req(
+        &client,
+        reqwest::Method::PUT,
+        s3,
+        "/acc-bucket",
+        "",
+        &ak,
+        &secret,
+        None,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200, "PUT auf den Bucket-Pfad (Root-Mount)");
+    let res = s3_req(
+        &client,
+        reqwest::Method::GET,
+        s3,
+        "/",
+        "",
+        &ak,
+        &secret,
+        None,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+    let body = res.text().await.unwrap();
+    assert!(body.contains("<Name>acc-bucket</Name>"), "{body}");
+
+    // Objekt auf dem Root-Pfad: PUT/GET/DELETE.
+    let content = b"root mount inhalt".to_vec();
+    let res = s3_req(
+        &client,
+        reqwest::Method::PUT,
+        s3,
+        "/acc-bucket/datei.txt",
+        "",
+        &ak,
+        &secret,
+        Some(&content),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+    let res = s3_req(
+        &client,
+        reqwest::Method::GET,
+        s3,
+        "/acc-bucket/datei.txt",
+        "",
+        &ak,
+        &secret,
+        None,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.bytes().await.unwrap().as_ref(), content.as_slice());
+    let res = s3_req(
+        &client,
+        reqwest::Method::DELETE,
+        s3,
+        "/acc-bucket/datei.txt",
+        "",
+        &ak,
+        &secret,
+        None,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 204);
+
+    // DeleteObjects-Batch (Root-Mount): drei Keys, zwei gehen.
+    for k in ["a.txt", "dir/b.txt", "dir/c.txt"] {
+        let (status, _) = put_object(&client, s3, &ak, &secret, "acc-bucket", k, b"x").await;
+        assert_eq!(status, 200, "Vorbereitung {k}");
+    }
+    let xml =
+        b"<Delete><Object><Key>a.txt</Key></Object><Object><Key>dir/b.txt</Key></Object></Delete>";
+    let res = s3_req(
+        &client,
+        reqwest::Method::POST,
+        s3,
+        "/acc-bucket",
+        "delete",
+        &ak,
+        &secret,
+        Some(xml),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+    let body = res.text().await.unwrap();
+    assert!(body.contains("<DeleteResult"), "{body}");
+    assert!(body.contains("<Key>a.txt</Key>"), "{body}");
+    assert!(body.contains("<Key>dir/b.txt</Key>"), "{body}");
+    // Geloeschte Keys weg, uebriggebliebener da.
+    let res = s3_req(
+        &client,
+        reqwest::Method::GET,
+        s3,
+        "/acc-bucket/a.txt",
+        "",
+        &ak,
+        &secret,
+        None,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 404);
+    let res = s3_req(
+        &client,
+        reqwest::Method::GET,
+        s3,
+        "/acc-bucket/dir/c.txt",
+        "",
+        &ak,
+        &secret,
+        None,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+
+    // Alter Mount (/v1/s3) fuer den letzten Key + Quiet-Variante.
+    let res = s3_req(
+        &client,
+        reqwest::Method::POST,
+        s3,
+        "/v1/s3/acc-bucket",
+        "delete",
+        &ak,
+        &secret,
+        Some(b"<Delete><Quiet>true</Quiet><Object><Key>dir/c.txt</Key></Object></Delete>"),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+    let body = res.text().await.unwrap();
+    assert!(
+        !body.contains("<Deleted>"),
+        "Quiet laesst die Liste leer: {body}"
+    );
+    let res = s3_req(
+        &client,
+        reqwest::Method::GET,
+        s3,
+        "/acc-bucket/dir/c.txt",
+        "",
+        &ak,
+        &secret,
+        None,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 404);
+
+    // Fehlendes Bucket -> 404 NoSuchBucket; Muell-XML -> 400 MalformedXML.
+    let res = s3_req(
+        &client,
+        reqwest::Method::POST,
+        s3,
+        "/fehlend",
+        "delete",
+        &ak,
+        &secret,
+        Some(xml),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 404);
+    assert!(res
+        .text()
+        .await
+        .unwrap()
+        .contains("<Code>NoSuchBucket</Code>"));
+    let res = s3_req(
+        &client,
+        reqwest::Method::POST,
+        s3,
+        "/acc-bucket",
+        "delete",
+        &ak,
+        &secret,
+        Some(b"<Delete></Delete>"),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 400);
+    assert!(res
+        .text()
+        .await
+        .unwrap()
+        .contains("<Code>MalformedXML</Code>"));
+
+    for h in handles {
+        h.shutdown().await;
+    }
+    drop(dir);
+}
+
+/// aws-chunked-Dekodierung: PUT mit Chunk-Framing + STREAMING-deklariertem
+/// Payload-Hash landet als dekodierte Bytes; der Multipart-Flow nimmt
+/// chunked UploadParts an.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aws_chunked_put_decodes() {
+    let (dir, handles) = boot_3().await;
+    let l = config_leader_idx(&handles).await;
+    let (ak, secret) = create_s3_user(&handles[l]).await;
+    let client = reqwest::Client::new();
+    let s3 = handles[meta_leader_idx(&handles).await].s3_addr.unwrap();
+    create_bucket(&client, s3, &ak, &secret, "medien").await;
+
+    // Einzel-PUT: Inhalt > Chunk-Groessen 4/7 -> echtes Mehrfeld-Framing.
+    let content: Vec<u8> = (0..300u32).map(|i| (i % 251) as u8).collect();
+    let framed = aws_chunk_framing(&content);
+    let res = s3_req_declared(
+        &client,
+        reqwest::Method::PUT,
+        s3,
+        "/v1/s3/medien/chunked.bin",
+        "",
+        &ak,
+        &secret,
+        "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+        &[("content-encoding", "aws-chunked")],
+        Some(&framed),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+    let res = s3_req(
+        &client,
+        reqwest::Method::GET,
+        s3,
+        "/v1/s3/medien/chunked.bin",
+        "",
+        &ak,
+        &secret,
+        None,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(
+        res.bytes().await.unwrap().as_ref(),
+        content.as_slice(),
+        "dekodierte Bytes == Ursprung (Framing nie als Inhalt)"
+    );
+
+    // Multipart-Flow mit chunked UploadPart (aws-cli-Multipart-Sendeverhalten).
+    let res = s3_req_declared(
+        &client,
+        reqwest::Method::POST,
+        s3,
+        "/v1/s3/medien/mp.bin",
+        "uploads",
+        &ak,
+        &secret,
+        EMPTY_SHA256,
+        &[],
+        None,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+    let init = res.text().await.unwrap();
+    let upload_id = init
+        .split("<UploadId>")
+        .nth(1)
+        .and_then(|s| s.split("</UploadId>").next())
+        .expect("Initiate liefert UploadId")
+        .to_string();
+    let part_content: Vec<u8> = (0..100u32).map(|i| (i % 97) as u8).collect();
+    let framed_part = aws_chunk_framing(&part_content);
+    let query = format!("partNumber=1&uploadId={upload_id}");
+    let res = s3_req_declared(
+        &client,
+        reqwest::Method::PUT,
+        s3,
+        "/v1/s3/medien/mp.bin",
+        &query,
+        &ak,
+        &secret,
+        "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+        &[("content-encoding", "aws-chunked")],
+        Some(&framed_part),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+    let part_etag = res
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .expect("UploadPart liefert ETag")
+        .trim_matches('"')
+        .to_string();
+    let complete = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"{part_etag}\"</ETag></Part></CompleteMultipartUpload>"
+    );
+    let res = s3_req(
+        &client,
+        reqwest::Method::POST,
+        s3,
+        "/v1/s3/medien/mp.bin",
+        &format!("uploadId={upload_id}"),
+        &ak,
+        &secret,
+        Some(complete.as_bytes()),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+    let res = s3_req(
+        &client,
+        reqwest::Method::GET,
+        s3,
+        "/v1/s3/medien/mp.bin",
+        "",
+        &ak,
+        &secret,
+        None,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.bytes().await.unwrap().as_ref(), part_content.as_slice());
+
+    for h in handles {
+        h.shutdown().await;
+    }
+    drop(dir);
+}
+
+/// Read-Forwarding (Task-11-Entscheidung): GET/HEAD/Range + ListBuckets auf
+/// einem Meta-Follower funktionieren — die Register-Zeilen-Lesung forwardet
+/// einmal an den Meta-Shard-Leader (G1), Manifest/Fragmente bleiben lokal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_on_follower_forwards() {
+    let (dir, handles) = boot_3().await;
+    let l = config_leader_idx(&handles).await;
+    let (ak, secret) = create_s3_user(&handles[l]).await;
+    let client = reqwest::Client::new();
+    let leader_idx = meta_leader_idx(&handles).await;
+    let leader_s3 = handles[leader_idx].s3_addr.unwrap();
+    let follower_idx = [0, 1, 2].into_iter().find(|i| *i != leader_idx).unwrap();
+    let follower_s3 = handles[follower_idx].s3_addr.unwrap();
+    create_bucket(&client, leader_s3, &ak, &secret, "medien").await;
+    let content: Vec<u8> = (0..40u32).map(|i| (i % 23) as u8 + b'A').collect();
+    let (status, _) = put_object(
+        &client, leader_s3, &ak, &secret, "medien", "f.txt", &content,
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    // Bucket-Sicht zum Follower absichern (Config-Apply-Lag ms — sonst ist
+    // der erste Read ein 404 NoSuchBucket vom lokalen Map-Read).
+    wait_until(Duration::from_secs(10), || async {
+        let res = s3_req(
+            &client,
+            reqwest::Method::GET,
+            follower_s3,
+            "/v1/s3/medien",
+            "list-type=2",
+            &ak,
+            &secret,
+            None,
+        )
+        .send()
+        .await;
+        matches!(res, Ok(r) if r.status().is_success())
+    })
+    .await;
+
+    // GET ueber den Follower: 200 + identische Bytes (benoetigt den
+    // Forward — vor Task 13 war das ein wiederholbarer 503).
+    let res = s3_req(
+        &client,
+        reqwest::Method::GET,
+        follower_s3,
+        "/v1/s3/medien/f.txt",
+        "",
+        &ak,
+        &secret,
+        None,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(
+        res.status(),
+        200,
+        "GET ueber Meta-Follower (Read-Forwarding)"
+    );
+    assert_eq!(res.bytes().await.unwrap().as_ref(), content.as_slice());
+
+    // HEAD ueber den Follower: Metadata-Header.
+    let res = s3_req(
+        &client,
+        reqwest::Method::HEAD,
+        follower_s3,
+        "/v1/s3/medien/f.txt",
+        "",
+        &ak,
+        &secret,
+        None,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(
+        res.headers()
+            .get("content-length")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap(),
+        content.len() as u64
+    );
+
+    // Range-GET ueber den Follower: 206 + exakter Slice.
+    let res = s3_req(
+        &client,
+        reqwest::Method::GET,
+        follower_s3,
+        "/v1/s3/medien/f.txt",
+        "",
+        &ak,
+        &secret,
+        None,
+    )
+    .header("range", "bytes=10-19")
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 206);
+    assert_eq!(res.bytes().await.unwrap().as_ref(), &content[10..20]);
+
+    // Fehlender Key ueber den Follower: 404 NoSuchKey (forwardierte Zeile
+    // fehlt — kein 503).
+    let res = s3_req(
+        &client,
+        reqwest::Method::GET,
+        follower_s3,
+        "/v1/s3/medien/fehlend.txt",
+        "",
+        &ak,
+        &secret,
+        None,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 404);
+    assert!(res.text().await.unwrap().contains("<Code>NoSuchKey</Code>"));
+
+    // ListBuckets + ListObjectsV2 ueber den Follower (lokale Pfaeude).
+    let res = s3_req(
+        &client,
+        reqwest::Method::GET,
+        follower_s3,
+        "/v1/s3/",
+        "",
+        &ak,
+        &secret,
+        None,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+    let res = s3_req(
+        &client,
+        reqwest::Method::GET,
+        follower_s3,
+        "/v1/s3/medien",
+        "list-type=2",
+        &ak,
+        &secret,
+        None,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+    assert!(res.text().await.unwrap().contains("<Key>f.txt</Key>"));
+
+    for h in handles {
+        h.shutdown().await;
+    }
+    drop(dir);
+}
+
+/// Directory-Marker: Key "dir/" (0 Bytes) ist ein vollwertiges Objekt —
+/// PUT/HEAD/GET funktionieren; LIST ohne Delimiter zeigt ihn als Key, mit
+/// Delimiter gruppiert die Merge-Engine ihn als Common-Prefix (Clients
+/// sehen das Verzeichnis — dokumentiert im task-13-report).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn directory_marker_roundtrip() {
+    let (dir, handles) = boot_3().await;
+    let l = config_leader_idx(&handles).await;
+    let (ak, secret) = create_s3_user(&handles[l]).await;
+    let client = reqwest::Client::new();
+    let s3 = handles[meta_leader_idx(&handles).await].s3_addr.unwrap();
+    create_bucket(&client, s3, &ak, &secret, "medien").await;
+
+    // PUT "dir/" mit leerem Koerper (s3fs-mkdir-Semantik).
+    let res = s3_req(
+        &client,
+        reqwest::Method::PUT,
+        s3,
+        "/v1/s3/medien/dir/",
+        "",
+        &ak,
+        &secret,
+        Some(b""),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200, "PUT Directory-Marker");
+
+    // HEAD: Content-Length 0.
+    let res = s3_req(
+        &client,
+        reqwest::Method::HEAD,
+        s3,
+        "/v1/s3/medien/dir/",
+        "",
+        &ak,
+        &secret,
+        None,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(
+        res.headers()
+            .get("content-length")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap(),
+        0
+    );
+
+    // GET: leerer Inhalt.
+    let res = s3_req(
+        &client,
+        reqwest::Method::GET,
+        s3,
+        "/v1/s3/medien/dir/",
+        "",
+        &ak,
+        &secret,
+        None,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+    assert!(res.bytes().await.unwrap().is_empty());
+
+    // LIST ohne Delimiter: Marker als Contents-Key.
+    let res = s3_req(
+        &client,
+        reqwest::Method::GET,
+        s3,
+        "/v1/s3/medien",
+        "list-type=2",
+        &ak,
+        &secret,
+        None,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+    let body = res.text().await.unwrap();
+    assert!(body.contains("<Key>dir/</Key>"), "{body}");
+
+    // LIST mit Delimiter: der Marker wird zur Prefix-Gruppe (Verzeichnis-
+    // Sicht der Clients).
+    let res = s3_req(
+        &client,
+        reqwest::Method::GET,
+        s3,
+        "/v1/s3/medien",
+        "delimiter=%2F&list-type=2",
+        &ak,
+        &secret,
+        None,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+    let body = res.text().await.unwrap();
+    assert!(body.contains("<CommonPrefixes>"), "{body}");
+    assert!(body.contains("<Prefix>dir/</Prefix>"), "{body}");
+
+    for h in handles {
+        h.shutdown().await;
+    }
+    drop(dir);
+}
+
+/// ListObjects V1 (Task 13 — rclone/s3fs-Default fuer GET-Bucket):
+/// marker-Pagination ueber Seiten, NextMarker nur bei Truncation,
+/// prefix/delimiter wie bei V2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_objects_v1_marker_pagination() {
+    let (dir, handles) = boot_3().await;
+    let l = config_leader_idx(&handles).await;
+    let (ak, secret) = create_s3_user(&handles[l]).await;
+    let client = reqwest::Client::new();
+    let s3 = handles[meta_leader_idx(&handles).await].s3_addr.unwrap();
+    create_bucket(&client, s3, &ak, &secret, "v1list").await;
+    for k in ["a", "b", "c", "d", "e"] {
+        let (status, _) = put_object(&client, s3, &ak, &secret, "v1list", k, b"x").await;
+        assert_eq!(status, 200, "Vorbereitung {k}");
+    }
+
+    /// Keys + Truncation + NextMarker + Body einer V1-Seite.
+    async fn v1_page(
+        client: &reqwest::Client,
+        s3: std::net::SocketAddr,
+        ak: &str,
+        secret: &str,
+        query: &str,
+    ) -> (Vec<String>, bool, Option<String>, String) {
+        let res = s3_req(
+            client,
+            reqwest::Method::GET,
+            s3,
+            "/v1/s3/v1list",
+            query,
+            ak,
+            secret,
+            None,
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(res.status(), 200, "V1-List {query}");
+        let body = res.text().await.unwrap();
+        let keys: Vec<String> = body
+            .split("<Key>")
+            .skip(1)
+            .map(|s| s.split("</Key>").next().unwrap_or_default().to_string())
+            .collect();
+        let truncated = body.contains("<IsTruncated>true</IsTruncated>");
+        let next = body
+            .split("<NextMarker>")
+            .nth(1)
+            .and_then(|s| s.split("</NextMarker>").next())
+            .map(String::from);
+        (keys, truncated, next, body)
+    }
+
+    // Seite 1: max-keys=2, ohne Marker.
+    let (keys, trunc, next, body) = v1_page(&client, s3, &ak, &secret, "max-keys=2").await;
+    assert_eq!(keys, vec!["a".to_string(), "b".to_string()], "{body}");
+    assert!(trunc);
+    assert_eq!(next.as_deref(), Some("b"), "{body}");
+    assert!(body.contains("<Marker></Marker>"), "{body}");
+    assert!(!body.contains("<KeyCount>"), "V1 kennt kein KeyCount");
+
+    // Seite 2: Marker = NextMarker (exklusiv).
+    let (keys, trunc, next, body) = v1_page(&client, s3, &ak, &secret, "marker=b&max-keys=2").await;
+    assert_eq!(keys, vec!["c".to_string(), "d".to_string()], "{body}");
+    assert!(trunc);
+    assert_eq!(next.as_deref(), Some("d"), "{body}");
+
+    // Seite 3: letzter Key, keine Truncation, kein NextMarker.
+    let (keys, trunc, next, body) = v1_page(&client, s3, &ak, &secret, "marker=d&max-keys=2").await;
+    assert_eq!(keys, vec!["e".to_string()], "{body}");
+    assert!(!trunc);
+    assert_eq!(next, None, "{body}");
+
+    // prefix + delimiter: "dir/x" wird unter delimiter="/" als
+    // CommonPrefix-Gruppe "dir/" geschlossen (a..e bleiben Contents).
+    let (status, _) = put_object(&client, s3, &ak, &secret, "v1list", "dir/x", b"x").await;
+    assert_eq!(status, 200);
+    let (keys, _trunc, _next, body) = v1_page(&client, s3, &ak, &secret, "delimiter=%2F").await;
+    assert_eq!(
+        keys,
+        vec!["a", "b", "c", "d", "e"]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>(),
+        "{body}"
+    );
+    assert!(body.contains("<CommonPrefixes>"), "{body}");
+    assert!(body.contains("<Prefix>dir/</Prefix>"), "{body}");
 
     for h in handles {
         h.shutdown().await;

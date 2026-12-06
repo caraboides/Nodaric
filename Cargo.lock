@@ -1306,6 +1306,7 @@ name = "nodaric-s3"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "futures",
  "getrandom 0.4.3",
  "percent-encoding",
  "serde",

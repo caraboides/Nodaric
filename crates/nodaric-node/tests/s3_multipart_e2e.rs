@@ -20,6 +20,8 @@
 //! - sweeper_collects_stale_sessions: Test-Seam upload_sweep_age=0 — verlassene
 //!   Session wird eingesammelt (Chunks + Zeile weg), eine LEBENDE Session
 //!   blockiert den Loesch-Teil NICHT mehr (GC-Freezer-Bedingung, Task-7-Review).
+//! - multipart_full_flow_on_follower (Task 13): der ganze Flow + Abort auf
+//!   einem Meta-Follower (Session-Zeilen-Lesung forwardet an den Leader).
 
 mod support;
 
@@ -1374,6 +1376,244 @@ async fn sweeper_collects_stale_sessions() {
         scan_rows(&handles[li], "!uploads/").await.len(),
         1,
         "lebende zeile bleibt stehen"
+    );
+
+    for h in handles {
+        h.shutdown().await;
+    }
+    drop(dir);
+}
+
+/// Task 13 (Read-Forwarding): Multipart-Voll_flow auf einem Meta-FOLLOWER —
+/// die Session-Zeilen-Lesung forwardet an den Meta-Shard-Leader (G1),
+/// Parts/Commits folgen dem Follower-Schreib-Muster. Danach am Leader
+/// lesbar; Abort ebenfalls ueber den Follower.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multipart_full_flow_on_follower() {
+    let (dir, handles) = boot_3().await;
+    let l = config_leader_idx(&handles).await;
+    let (ak, secret) = create_s3_user(&handles[l]).await;
+    let client = reqwest::Client::new();
+    let leader_idx = meta_leader_idx(&handles).await;
+    let leader_s3 = handles[leader_idx].s3_addr.unwrap();
+    let follower_idx = [0, 1, 2].into_iter().find(|i| *i != leader_idx).unwrap();
+    let follower_s3 = handles[follower_idx].s3_addr.unwrap();
+    create_bucket(&client, leader_s3, &ak, &secret, "mp-follower").await;
+
+    // Bucket-Sicht zum Follower absichern (Config-Apply-Lag ms).
+    wait_until(Duration::from_secs(10), || async {
+        let res = s3_req(
+            &client,
+            reqwest::Method::GET,
+            follower_s3,
+            "/v1/s3/mp-follower",
+            "list-type=2",
+            &ak,
+            &secret,
+            None,
+        )
+        .send()
+        .await;
+        matches!(res, Ok(r) if r.status().is_success())
+    })
+    .await;
+
+    // Voll-Flow ueber den Follower: initiate + 2 Parts + ListParts + Complete.
+    let (status, upload_id) =
+        initiate(&client, follower_s3, &ak, &secret, "mp-follower", "f.bin").await;
+    assert_eq!(status, 200, "Initiate ueber Follower");
+    let part1 = content_of(16 * 1024 * 1024);
+    let part2 = content_of(5 * 1024 * 1024);
+    let mut full = part1.clone();
+    full.extend_from_slice(&part2);
+    let (st1, etag1) = upload_part(
+        &client,
+        follower_s3,
+        &ak,
+        &secret,
+        "mp-follower",
+        "f.bin",
+        &upload_id,
+        1,
+        &part1,
+    )
+    .await;
+    assert_eq!(st1, 200, "UploadPart 1 ueber Follower");
+    let (st2, etag2) = upload_part(
+        &client,
+        follower_s3,
+        &ak,
+        &secret,
+        "mp-follower",
+        "f.bin",
+        &upload_id,
+        2,
+        &part2,
+    )
+    .await;
+    assert_eq!(st2, 200, "UploadPart 2 ueber Follower");
+    let (lst, lbody) = list_parts(
+        &client,
+        follower_s3,
+        &ak,
+        &secret,
+        "mp-follower",
+        "f.bin",
+        &upload_id,
+    )
+    .await;
+    assert_eq!(lst, 200, "ListParts ueber Follower: {lbody}");
+    assert!(lbody.contains("<PartNumber>1</PartNumber>"), "{lbody}");
+    assert!(lbody.contains("<PartNumber>2</PartNumber>"), "{lbody}");
+    let etag1 = etag1.expect("ETag Part 1").trim_matches('"').to_string();
+    let etag2 = etag2.expect("ETag Part 2").trim_matches('"').to_string();
+    let (cst, cbody) = complete(
+        &client,
+        follower_s3,
+        &ak,
+        &secret,
+        "mp-follower",
+        "f.bin",
+        &upload_id,
+        &[(1, etag1.as_str()), (2, etag2.as_str())],
+    )
+    .await;
+    assert_eq!(cst, 200, "Complete ueber Follower: {cbody}");
+
+    // Das Objekt ist am Leader vollstaendig lesbar.
+    let res = s3_req(
+        &client,
+        reqwest::Method::GET,
+        leader_s3,
+        "/v1/s3/mp-follower/f.bin",
+        "",
+        &ak,
+        &secret,
+        None,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.bytes().await.unwrap().as_ref(), full.as_slice());
+
+    // Abort ueber den Follower: 204, danach ListParts -> 404 NoSuchUpload.
+    let (status2, upload_id2) =
+        initiate(&client, follower_s3, &ak, &secret, "mp-follower", "f2.bin").await;
+    assert_eq!(status2, 200);
+    assert_eq!(
+        abort(
+            &client,
+            follower_s3,
+            &ak,
+            &secret,
+            "mp-follower",
+            "f2.bin",
+            &upload_id2
+        )
+        .await,
+        204,
+        "Abort ueber Follower"
+    );
+    let (lst2, _) = list_parts(
+        &client,
+        follower_s3,
+        &ak,
+        &secret,
+        "mp-follower",
+        "f2.bin",
+        &upload_id2,
+    )
+    .await;
+    assert_eq!(lst2, 404, "Session nach Abort weg");
+
+    for h in handles {
+        h.shutdown().await;
+    }
+    drop(dir);
+}
+
+/// Task 13: PARALLELE UploadParts in dieselbe Session — aws-cli/s3transfer
+/// laedt Parts gleichzeitig hoch; der atomare Leader-seitige Merge
+/// (`/v1/object/session-part` unter Per-Session-Mutex) darf keine Updates
+/// verlieren. 4 parallele Parts -> Complete -> Objekt vollstaendig lesbar.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_parts_do_not_lose_updates() {
+    let (dir, handles) = boot_3().await;
+    let l = config_leader_idx(&handles).await;
+    let (ak, secret) = create_s3_user(&handles[l]).await;
+    let client = reqwest::Client::new();
+    let s3 = handles[meta_leader_idx(&handles).await].s3_addr.unwrap();
+    create_bucket(&client, s3, &ak, &secret, "parallel").await;
+
+    let (status, upload_id) = initiate(&client, s3, &ak, &secret, "parallel", "p.bin").await;
+    assert_eq!(status, 200, "Initiate");
+
+    // 4 Parts (5/6/7/8 MiB — alle >= 5-MiB-Regel fuer nicht-letzte Parts),
+    // gleichzeitig losschicken.
+    let sizes_mib = [5usize, 6, 7, 8];
+    let contents: Vec<Vec<u8>> = sizes_mib
+        .iter()
+        .map(|m| content_of(m * 1024 * 1024))
+        .collect();
+    let mut futs = Vec::new();
+    for (i, content) in contents.iter().enumerate() {
+        futs.push(upload_part(
+            &client,
+            s3,
+            &ak,
+            &secret,
+            "parallel",
+            "p.bin",
+            &upload_id,
+            (i + 1) as u32,
+            content,
+        ));
+    }
+    let results = futures::future::join_all(futs).await;
+
+    let mut full = Vec::new();
+    let mut declared: Vec<(u32, String)> = Vec::new();
+    for (i, ((st, etag), content)) in results.into_iter().zip(contents.iter()).enumerate() {
+        assert_eq!(st, 200, "paralleler UploadPart {}", i + 1);
+        declared.push((
+            (i + 1) as u32,
+            etag.expect("ETag-Header").trim_matches('"').to_string(),
+        ));
+        full.extend_from_slice(content);
+    }
+    let declared_refs: Vec<(u32, &str)> = declared.iter().map(|(n, e)| (*n, e.as_str())).collect();
+    let (cst, cbody) = complete(
+        &client,
+        s3,
+        &ak,
+        &secret,
+        "parallel",
+        "p.bin",
+        &upload_id,
+        &declared_refs,
+    )
+    .await;
+    assert_eq!(cst, 200, "Complete nach parallelen Parts: {cbody}");
+
+    let res = s3_req(
+        &client,
+        reqwest::Method::GET,
+        s3,
+        "/v1/s3/parallel/p.bin",
+        "",
+        &ak,
+        &secret,
+        None,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(
+        res.bytes().await.unwrap().as_ref(),
+        full.as_slice(),
+        "kein Part verloren gegangen"
     );
 
     for h in handles {

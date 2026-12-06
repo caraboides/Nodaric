@@ -349,12 +349,33 @@ fn xml_response(body: String) -> Response {
 // ---------------------------------------------------------------------------
 
 /// Ein `<Tag>Inhalt</Tag>`-Wert aus einem Textblock (erste Stelle).
-fn extract_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+/// pub(crate) seit Task 13 (DeleteObjects-Body-Parse in `objects`).
+pub(crate) fn extract_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
     let open = format!("<{tag}>");
     let start = text.find(&open)? + open.len();
     let close = format!("</{tag}>");
     let end = text[start..].find(&close)?;
     Some(&text[start..start + end])
+}
+
+/// Inhalt eines Root-Elements (Task 13): das Oeffnungs-Tag darf Attribute
+/// tragen — botocore sendet die S3-Namespace am Root-Element
+/// (`<Delete xmlns="...">`, `<CompleteMultipartUpload xmlns="...">`); das
+/// Schliess-Tag hat keine Attribute. Der Buchstabe nach dem Tag-Namen
+/// muessen '>' oder Whitespace sein — sonst ist es ein anderes Tag
+/// (z. B. `<DeleteFoo>` oder `<Deleted>`). `None` = Root fehlt/missgebildet.
+pub(crate) fn root_body<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}");
+    let start = text.find(&open)? + open.len();
+    let after = &text[start..];
+    let rest = match after.chars().next() {
+        Some('>') => &after[1..],
+        Some(c) if c.is_whitespace() => &after[after.find('>')? + 1..],
+        _ => return None,
+    };
+    let close = format!("</{tag}>");
+    let end = rest.find(&close)?;
+    Some(&rest[..end])
 }
 
 /// CompleteMultipartUpload-XML parsen: Wurzel + mindestens ein `<Part>`
@@ -364,14 +385,8 @@ fn extract_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
 /// Session (InvalidPart — dort fehlt der Session-Vergleich).
 pub(crate) fn parse_complete_body(bytes: &[u8]) -> Result<Vec<CompletePart>, ()> {
     let text = std::str::from_utf8(bytes).map_err(|_| ())?;
-    let root_open = "<CompleteMultipartUpload>";
-    let root_close = "</CompleteMultipartUpload>";
-    let start = text.find(root_open).ok_or(())?;
-    let end = text.find(root_close).ok_or(())?;
-    if end < start {
-        return Err(());
-    }
-    let body = &text[start + root_open.len()..end];
+    // Root toleriert das xmlns-Attribut von botocore (Task 13 — root_body).
+    let body = root_body(text, "CompleteMultipartUpload").ok_or(())?;
     let mut parts = Vec::new();
     let mut rest = body;
     while let Some(p_start) = rest.find("<Part>") {
@@ -562,5 +577,31 @@ mod tests {
         assert!(parse_complete_body(b"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag></ETag></Part></CompleteMultipartUpload>").is_err());
         // Nicht-UTF8.
         assert!(parse_complete_body(&[0xff, 0xfe]).is_err());
+    }
+
+    /// Root-Tag mit xmlns-Attribut (botocore-Sendeverhalten, Task 13):
+    /// parsed wie die kahle Form; ein fremdes Root-Tag geht nicht durch.
+    #[test]
+    fn complete_body_mit_namespace() {
+        let ns = b"<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Part><PartNumber>1</PartNumber><ETag>\"aa\"</ETag></Part></CompleteMultipartUpload>".to_vec();
+        let parts = parse_complete_body(&ns).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].part_number, 1);
+        // Ein Root, der nur wie der richtige beginnt, zaehlt nicht.
+        assert!(parse_complete_body(
+            b"<CompleteMultipartUploadResult><Part/></CompleteMultipartUploadResult>"
+        )
+        .is_err());
+    }
+
+    /// root_body: Attribute am Root-Tag tolerated; Schliess-Tag ohne
+    /// Attribute; ein Root, der nur wie der richtige beginnt, zaehlt nicht.
+    #[test]
+    fn root_body_attribute_tolerant() {
+        assert_eq!(root_body("<A x=\"1\">inhalt</A>", "A"), Some("inhalt"));
+        assert_eq!(root_body("<A>inhalt</A>", "A"), Some("inhalt"));
+        assert_eq!(root_body("<AB>inhalt</AB>", "A"), None);
+        assert_eq!(root_body("<A", "A"), None);
+        assert_eq!(root_body("<A>ohne Ende", "A"), None);
     }
 }

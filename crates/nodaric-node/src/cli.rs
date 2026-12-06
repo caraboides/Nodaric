@@ -589,7 +589,16 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
             }
             BucketAction::Delete { addr, secret, name } => {
                 let res = reqwest::Client::new()
-                    .delete(format!("http://{addr}/v1/config/buckets/{name}"))
+                    .delete(format!(
+                        "http://{addr}/v1/config/buckets/{}",
+                        // Name als percent-kodiertes Pfad-Segment (Review-
+                        // Klasse wie der Forward-Fix in http.rs): / ? # %
+                        // wuerden den Pfad umlenken; die G1-Route dekodiert.
+                        percent_encoding::utf8_percent_encode(
+                            &name,
+                            percent_encoding::NON_ALPHANUMERIC
+                        )
+                    ))
                     .header("x-nodar-raft", secret)
                     .send()
                     .await?;

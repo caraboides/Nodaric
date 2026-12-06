@@ -2,7 +2,9 @@
 //! Head/Delete/Copy + ListObjectsV2 — gegengecheckt an denselben Routen wie
 //! die Bucket-Operationen (task-10-report §2: dieselbe SigV4-Middleware,
 //! `Extension<AuthUser>`, der Body bleibt unangetastet fuer die Pipeline —
-//! der Body-Reader sitzt IM Handler, nicht in der Middleware).
+//! der Body-Reader sitzt IM Handler, nicht in der Middleware). Task 13 haengt
+//! das DeleteObjects-Batch (`POST /{bucket}?delete`) und ListObjects V1
+//! (rclone/s3fs-Default) daran.
 //!
 //! Backend-Naht: die Objekt-Methoden von [`crate::buckets::S3Backend`]
 //! implementiert der Knoten (nodaric-node) gegen die Task-5/6-Pipelines
@@ -11,11 +13,10 @@
 //! Knoten reicht den Bucket-FAKTOR aus dem Config-State in die Pipeline
 //! (Ledger H2 — `put_object`/`get_object`-Parameter `replication`).
 //!
-//! aws-chunked / `x-amz-checksum-*`: die Dekodierung ist Task 13 (Brief —
-//! Chunk-Framing + Trailer-Parse ist nicht trivial). Ein Request mit
-//! `Content-Encoding: aws-chunked` wird hier mit 501 abgelehnt statt das
-//! Chunk-Framing still als Inhalt zu speichern. Checksummen-Header werden
-//! ignoriert (Integritaet kommt aus BLAKE3/Manifest — Task-8-Regel).
+//! aws-chunked: Dekodiert seit Task 13 ([`crate::chunked`]) — Chunk-Framing
+//! und Trailer werden am Body-Strom abgeschaelrt, die Pipeline sieht die
+//! reinen Objekt-Bytes. Checksummen-Header werden ignoriert
+//! (Integritaet kommt aus BLAKE3/Manifest — Task-8-Regel).
 //!
 //! HEAD traegt die Metadata als HTTP-Header (ETag, Last-Modified,
 //! Content-Length, Content-Type — S3-Spec + s3fs-Attribut-Caching), NICHT
@@ -34,6 +35,8 @@ use axum::Extension;
 use percent_encoding::percent_decode;
 
 use crate::buckets::{http_date, iso8601, xml_escape, S3Backend};
+use crate::chunked;
+use crate::multipart::extract_tag;
 use crate::routes::{valid_bucket_name, valid_object_key, AuthUser, S3State};
 use crate::xml::S3Error;
 
@@ -139,6 +142,15 @@ pub(crate) async fn object_put(
     if !valid_bucket_name(&bucket) || !valid_object_key(&key) {
         return S3Error::InvalidRequest.to_response();
     }
+    // aws-chunked (Task 13): Chunk-Framing + Trailer dekodieren, damit die
+    // Pipeline (auch der UploadPart-Zweig) die reinen Objekt-Bytes sieht.
+    // Die SigV4-Verifikation bleibt heilig — sie signiert den angemeldeten
+    // STREAMING-Wert von x-amz-content-sha256 als deklarierten Payload-Hash.
+    let body = if chunked::is_aws_chunked(&headers) {
+        chunked::decode_aws_chunked(body)
+    } else {
+        body
+    };
     // ?uploadId= -> UploadPart (Task 12; partNumber Pflicht). Ohne
     // uploadId: normaler PUT (fremde Query-Paare ignoriert — S3-Regel).
     match strict_param(q.as_deref(), "uploadId") {
@@ -160,15 +172,6 @@ pub(crate) async fn object_put(
         }
         Ok(None) => {}
         Err(()) => return S3Error::InvalidRequest.to_response(),
-    }
-    // aws-chunked-Framing: Dekodierung ist Task 13 (Brief) — bis dahin
-    // explizit ablehnen statt das Chunk-Framing als Inhalt zu speichern.
-    if headers
-        .get(header::CONTENT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("aws-chunked"))
-    {
-        return S3Error::NotImplemented.to_response();
     }
     // CopyObject: Quelle linearisiert lesen -> Ziel-Pipeline.
     if let Some(src) = headers
@@ -309,6 +312,29 @@ pub(crate) async fn list_objects_v2(
     }
 }
 
+/// GET /{bucket} (ohne list-type) — ListObjects V1 (Task 13: rclone/s3fs
+/// listen mit V1). Gleiche Merge-Engine wie V2: `marker` ist der exklusive
+/// Cursor (wie `start-after`), `NextMarker` der Cursor fuer die naechste
+/// Seite. Parameter: prefix/delimiter/max-keys/marker — strenge Dekodierung
+/// wie bei V2.
+pub(crate) async fn list_objects_v1(
+    backend: &Arc<dyn S3Backend>,
+    bucket: &str,
+    raw_query: Option<&str>,
+) -> Response {
+    let params = match parse_list_params_v1(raw_query) {
+        Ok(p) => p,
+        Err(()) => return S3Error::InvalidRequest.to_response(),
+    };
+    match backend
+        .list_objects_v2(bucket.to_string(), params.clone())
+        .await
+    {
+        Ok(outcome) => xml_response(list_objects_v1_xml(bucket, &params, &outcome)),
+        Err(e) => e.to_response(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // CopyObject
 // ---------------------------------------------------------------------------
@@ -325,11 +351,14 @@ async fn copy_object(
     bucket: &str,
     key: &str,
 ) -> Response {
-    let decoded = match percent_decode(source.as_bytes()).decode_utf8() {
+    // ?versionId= wird am ROHEN Header verworfen (Task-11-Minor-1): ein Key
+    // darf ein kodiertes '?' (%3F) enthalten — ein Split NACH der Dekodierung
+    // wuerde ihn faelschlich abschneiden. Versioning ist kein Plan-3-Thema.
+    let raw = source.split('?').next().unwrap_or_default();
+    let decoded = match percent_decode(raw.as_bytes()).decode_utf8() {
         Ok(s) => s.into_owned(),
         Err(_) => return S3Error::InvalidRequest.to_response(),
     };
-    let decoded = decoded.split('?').next().unwrap_or_default().to_string();
     let Some((src_bucket, src_key)) = decoded.split_once('/') else {
         return S3Error::InvalidRequest.to_response();
     };
@@ -372,6 +401,137 @@ fn copy_result_xml(etag: &str, mtime_ms: u64) -> String {
         xml_escape(etag),
         iso8601(mtime_ms / 1000)
     )
+}
+
+// ---------------------------------------------------------------------------
+// DeleteObjects (Batch) — POST /{bucket}?delete (Task 13, rclone-Bulk-Delete)
+// ---------------------------------------------------------------------------
+
+/// Max. Keys pro Batch (S3-Spec; mehr ist MalformedXML).
+const DELETE_MAX_KEYS: usize = 1000;
+
+/// POST /{bucket}?delete — DeleteObjects: jeder Key geht durch die
+/// Task-6-Pipeline (delete_object, idempotent). Antwort: DeleteResult-XML
+/// mit der Deleted-Liste (oder leer bei `Quiet`). Fehlendes Bucket -> 404
+/// NoSuchBucket (gesamter Batch); ein 503 im Backend -> 503 (wiederholbar).
+pub(crate) async fn delete_objects(
+    backend: &Arc<dyn S3Backend>,
+    bucket: &str,
+    body: Body,
+) -> Response {
+    // Kappe wie beim Complete-XML (1000 Keys passen mit Kopf weit unter).
+    let bytes = match axum::body::to_bytes(body, 4 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(_) => return S3Error::InternalError.to_response(),
+    };
+    let (keys, quiet) = match parse_delete_body(&bytes) {
+        Ok(v) => v,
+        Err(()) => return S3Error::MalformedXML.to_response(),
+    };
+    if keys.len() > DELETE_MAX_KEYS {
+        return S3Error::MalformedXML.to_response();
+    }
+    let mut deleted = Vec::with_capacity(keys.len());
+    for key in keys {
+        match backend.delete_object(bucket.to_string(), key.clone()).await {
+            Ok(_) => deleted.push(key),
+            // Idempotenz: fehlende Keys sind kein Fehler (204-Semantik des
+            // Einzel-Deletes); nur Bucket-Ebene und Konsens schlagen durch.
+            Err(S3Error::NoSuchBucket) => return S3Error::NoSuchBucket.to_response(),
+            Err(S3Error::ServiceUnavailable) => {
+                return S3Error::ServiceUnavailable.to_response();
+            }
+            Err(_) => return S3Error::InternalError.to_response(),
+        }
+    }
+    xml_response(delete_result_xml(&deleted, quiet))
+}
+
+/// DeleteObjects-XML parsen (hand-gerastert wie das Complete-XML — kein
+/// XML-Crate im Workspace): Wurzel `<Delete>`, `<Quiet>` optional,
+/// `<Object><Key>`-Wiederholungen (XML-unescape). Muell/leere Liste ->
+/// `Err(())` (400 MalformedXML).
+pub(crate) fn parse_delete_body(bytes: &[u8]) -> Result<(Vec<String>, bool), ()> {
+    let text = std::str::from_utf8(bytes).map_err(|_| ())?;
+    // Root toleriert das xmlns-Attribut von Clients (Task 13 — root_body;
+    // dieselbe Form wie das Complete-XML).
+    let body = crate::multipart::root_body(text, "Delete").ok_or(())?;
+    let quiet = extract_tag(body, "Quiet")
+        .map(str::trim)
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let mut keys = Vec::new();
+    let mut rest = body;
+    while let Some(o_start) = rest.find("<Object>") {
+        let after = &rest[o_start + "<Object>".len()..];
+        let Some(o_end) = after.find("</Object>") else {
+            return Err(());
+        };
+        let block = &after[..o_end];
+        let key = extract_tag(block, "Key").ok_or(())?;
+        let key = xml_unescape(key);
+        if key.is_empty() {
+            return Err(());
+        }
+        keys.push(key);
+        rest = &after[o_end + "</Object>".len()..];
+    }
+    if keys.is_empty() {
+        return Err(());
+    }
+    Ok((keys, quiet))
+}
+
+/// XML-Entity-Unescape fuer Key-Werte (`&amp;` ZULETZT — sonst doppelte
+/// Dekodierung). Numerische Referenzen sind kein Client-Thema (Keys sind
+/// UTF-8-Text, botocore/rclone kodieren nur die fuenf Entitaets).
+fn xml_unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        if let Some(r) = after.strip_prefix("&lt;") {
+            out.push('<');
+            rest = r;
+        } else if let Some(r) = after.strip_prefix("&gt;") {
+            out.push('>');
+            rest = r;
+        } else if let Some(r) = after.strip_prefix("&quot;") {
+            out.push('"');
+            rest = r;
+        } else if let Some(r) = after.strip_prefix("&apos;") {
+            out.push('\'');
+            rest = r;
+        } else if let Some(r) = after.strip_prefix("&amp;") {
+            out.push('&');
+            rest = r;
+        } else {
+            // Einzel-& bleibt wie es ist (Keys sind UTF-8-Text, keine
+            // numerischen Referenzen — dokumentiert in der Doku).
+            out.push('&');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// DeleteResult-XML (S3-Spec): `<Deleted><Key>` je Loeschung — bei `Quiet`
+/// bleibt die Liste leer (Erfolg ist dann implizit).
+pub fn delete_result_xml(deleted: &[String], quiet: bool) -> String {
+    let mut s = String::new();
+    s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    s.push_str("<DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\n");
+    if !quiet {
+        for k in deleted {
+            s.push_str(&format!(
+                "  <Deleted>\n    <Key>{}</Key>\n  </Deleted>\n",
+                xml_escape(k)
+            ));
+        }
+    }
+    s.push_str("</DeleteResult>\n");
+    s
 }
 
 // ---------------------------------------------------------------------------
@@ -506,6 +666,52 @@ pub fn list_objects_v2_xml(bucket: &str, params: &ListParams, out: &ListOutcome)
     s
 }
 
+/// ListObjects-V1-XML (S3-Spec-Form; Task 13 — rclone/s3fs-Default).
+/// V1-Unterschiede zu V2: kein KeyCount/ContinuationToken, statt dessen
+/// `Marker` (echo) + `NextMarker` (nur bei Truncation — der Cursor fuer
+/// die naechste Seite). Contents/CommonPrefixes identisch zu V2.
+pub fn list_objects_v1_xml(bucket: &str, params: &ListParams, out: &ListOutcome) -> String {
+    let mut s = String::new();
+    s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    s.push_str("<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\n");
+    s.push_str(&format!("  <Name>{}</Name>\n", xml_escape(bucket)));
+    s.push_str(&format!(
+        "  <Prefix>{}</Prefix>\n",
+        xml_escape(&params.prefix)
+    ));
+    s.push_str(&format!(
+        "  <Marker>{}</Marker>\n",
+        xml_escape(params.start_after.as_deref().unwrap_or(""))
+    ));
+    s.push_str(&format!("  <MaxKeys>{}</MaxKeys>\n", params.max_keys));
+    if let Some(d) = &params.delimiter {
+        s.push_str(&format!("  <Delimiter>{}</Delimiter>\n", xml_escape(d)));
+    }
+    s.push_str(&format!("  <IsTruncated>{}</IsTruncated>\n", out.truncated));
+    if out.truncated {
+        if let Some(t) = &out.next_token {
+            s.push_str(&format!("  <NextMarker>{}</NextMarker>\n", xml_escape(t)));
+        }
+    }
+    for c in &out.contents {
+        s.push_str(&format!(
+            "  <Contents>\n    <Key>{}</Key>\n    <LastModified>{}</LastModified>\n    <ETag>\"{}\"</ETag>\n    <Size>{}</Size>\n    <StorageClass>STANDARD</StorageClass>\n  </Contents>\n",
+            xml_escape(&c.key),
+            iso8601(c.mtime_ms / 1000),
+            xml_escape(&c.etag),
+            c.size
+        ));
+    }
+    for p in &out.common_prefixes {
+        s.push_str(&format!(
+            "  <CommonPrefixes>\n    <Prefix>{}</Prefix>\n  </CommonPrefixes>\n",
+            xml_escape(p)
+        ));
+    }
+    s.push_str("</ListBucketResult>\n");
+    s
+}
+
 // ---------------------------------------------------------------------------
 // Wire-Parsing (Range, List-Parameter)
 // ---------------------------------------------------------------------------
@@ -608,6 +814,43 @@ fn parse_list_params(raw_query: Option<&str>) -> Result<ListParams, ()> {
     })
 }
 
+/// ListObjects-V1-Parameter (Task 13): wie V2, aber `marker` statt
+/// continuation-token/start-after — V1 hat nur den excluriven Marker-Cursor
+/// (er landet als `start_after` im gemeinsamen Backend-Vertrag).
+fn parse_list_params_v1(raw_query: Option<&str>) -> Result<ListParams, ()> {
+    let prefix = strict_param(raw_query, "prefix")?.unwrap_or_default();
+    if prefix.contains('\0') {
+        return Err(());
+    }
+    let delimiter = strict_param(raw_query, "delimiter")?.unwrap_or_default();
+    let delimiter = match delimiter.as_str() {
+        "" => None,
+        "/" => Some("/".to_string()),
+        _ => return Err(()),
+    };
+    let marker = strict_param(raw_query, "marker")?;
+    if marker.as_deref().is_some_and(|s| s.contains('\0')) {
+        return Err(());
+    }
+    let max_keys = match strict_param(raw_query, "max-keys")?.as_deref() {
+        None | Some("") | Some("0") => 1000,
+        Some(s) => {
+            let n: usize = s.parse().map_err(|_| ())?;
+            if !(1..=1000).contains(&n) {
+                return Err(());
+            }
+            n
+        }
+    };
+    Ok(ListParams {
+        prefix,
+        delimiter,
+        max_keys,
+        start_after: marker,
+        continuation_token: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -661,6 +904,85 @@ mod tests {
         assert_eq!(p.continuation_token.as_deref(), Some("t/x"));
         assert_eq!(p.start_after.as_deref(), Some("s"));
         assert!(parse_list_params(Some("continuation-token=%00")).is_err());
+    }
+
+    /// ListObjects-V1-Parameter (Task 13): marker = exklusiver Cursor
+    /// (-> start_after), strenge Dekodierung/NUL-Grenzen wie V2.
+    #[test]
+    fn list_parameter_v1_grenzen() {
+        let p = parse_list_params_v1(Some("prefix=dir%2F&delimiter=%2F&max-keys=3&marker=m%2Fx"))
+            .unwrap();
+        assert_eq!(p.prefix, "dir/");
+        assert_eq!(p.delimiter.as_deref(), Some("/"));
+        assert_eq!(p.max_keys, 3);
+        assert_eq!(p.start_after.as_deref(), Some("m/x"));
+        assert_eq!(p.continuation_token, None);
+        // Defaults: alles fehlend.
+        let p = parse_list_params_v1(None).unwrap();
+        assert_eq!(p.prefix, "");
+        assert_eq!(p.max_keys, 1000);
+        assert_eq!(p.start_after, None);
+        // NUL im marker / Muell-max-keys / delimiter -> 400-Material.
+        assert!(parse_list_params_v1(Some("marker=a%00b")).is_err());
+        assert!(parse_list_params_v1(Some("max-keys=1001")).is_err());
+        assert!(parse_list_params_v1(Some("delimiter=\\")).is_err());
+        // prefix=...&delimiter=... kombiniert (rclone-Form).
+        let p = parse_list_params_v1(Some("prefix=a&delimiter=%2F")).unwrap();
+        assert_eq!(p.prefix, "a");
+        assert_eq!(p.delimiter.as_deref(), Some("/"));
+    }
+
+    /// ListObjects-V1-XML: Marker/MaxKeys/IsTruncated + NextMarker nur bei
+    /// Truncation; Contents/CommonPrefixes wie V2; kein KeyCount.
+    #[test]
+    fn list_objects_v1_xml_form() {
+        let params = ListParams {
+            prefix: "dir/".into(),
+            delimiter: Some("/".into()),
+            max_keys: 2,
+            start_after: Some("vorher".into()),
+            continuation_token: None,
+        };
+        let out = ListOutcome {
+            contents: vec![ListedObject {
+                key: "dir/a".into(),
+                size: 7,
+                etag: "ab".repeat(16),
+                mtime_ms: 1_796_428_800_000,
+            }],
+            common_prefixes: vec!["dir/sub/".into()],
+            truncated: true,
+            next_token: Some("dir/a".into()),
+        };
+        let xml = list_objects_v1_xml("medien", &params, &out);
+        assert!(
+            xml.contains("<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"),
+            "{xml}"
+        );
+        assert!(xml.contains("<Prefix>dir/</Prefix>"), "{xml}");
+        assert!(xml.contains("<Marker>vorher</Marker>"), "{xml}");
+        assert!(xml.contains("<MaxKeys>2</MaxKeys>"), "{xml}");
+        assert!(xml.contains("<Delimiter>/</Delimiter>"), "{xml}");
+        assert!(xml.contains("<IsTruncated>true</IsTruncated>"), "{xml}");
+        assert!(xml.contains("<NextMarker>dir/a</NextMarker>"), "{xml}");
+        assert!(xml.contains("<Key>dir/a</Key>"), "{xml}");
+        assert!(xml.contains("<CommonPrefixes>"), "{xml}");
+        assert!(!xml.contains("<KeyCount>"), "V1 kennt kein KeyCount");
+        assert!(!xml.contains("ContinuationToken"), "{xml}");
+        // Ohne Truncation: kein NextMarker; marker leer bei Start.
+        let params0 = ListParams {
+            start_after: None,
+            ..params
+        };
+        let out0 = ListOutcome {
+            truncated: false,
+            next_token: None,
+            ..out
+        };
+        let xml0 = list_objects_v1_xml("medien", &params0, &out0);
+        assert!(xml0.contains("<Marker></Marker>"), "{xml0}");
+        assert!(!xml0.contains("<NextMarker>"), "{xml0}");
+        assert!(xml0.contains("<IsTruncated>false</IsTruncated>"), "{xml0}");
     }
 
     /// ListObjectsV2-XML: Wurzel + Namespace + Name/Prefix/Delimiter/
@@ -748,5 +1070,63 @@ mod tests {
             xml.contains("<LastModified>2026-12-05T00:00:00Z</LastModified>"),
             "{xml}"
         );
+    }
+
+    /// DeleteObjects-Body-Parse: Keys + Quiet; XML-Escape in Keys wird
+    /// unescaped; Muell-Formen -> Err (leere Liste, fehlende Wurzel, offener
+    /// Object-Block, leerer Key).
+    #[test]
+    fn delete_body_parse() {
+        let ok = b"<Delete><Object><Key>a.txt</Key></Object><Object><Key>dir/b&amp;c</Key></Object></Delete>".to_vec();
+        let (keys, quiet) = parse_delete_body(&ok).unwrap();
+        assert_eq!(keys, vec!["a.txt".to_string(), "dir/b&c".to_string()]);
+        assert!(!quiet);
+        // Quiet-Variante (rclone/Batch-Form).
+        let quiet_body =
+            b"<Delete><Quiet>true</Quiet><Object><Key>x</Key></Object></Delete>".to_vec();
+        let (keys, quiet) = parse_delete_body(&quiet_body).unwrap();
+        assert_eq!(keys, vec!["x".to_string()]);
+        assert!(quiet);
+        // Leere Liste / fehlende Wurzel / offener Block / leerer Key -> Err.
+        assert!(parse_delete_body(b"<Delete></Delete>").is_err());
+        assert!(parse_delete_body(b"<Object><Key>x</Key></Object>").is_err());
+        assert!(parse_delete_body(b"<Delete><Object><Key>x</Key></Delete>").is_err());
+        assert!(parse_delete_body(b"<Delete><Object><Key></Key></Object></Delete>").is_err());
+        assert!(parse_delete_body(&[0xff, 0xfe]).is_err());
+    }
+
+    /// Delete-Root mit xmlns-Attribut (Client-Sendeverhalten, Task 13):
+    /// parsed wie die kahle Form; "<Deleted>" ist kein Delete-Root.
+    #[test]
+    fn delete_body_mit_namespace() {
+        let ns = b"<Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Object><Key>a.txt</Key></Object></Delete>".to_vec();
+        let (keys, quiet) = parse_delete_body(&ns).unwrap();
+        assert_eq!(keys, vec!["a.txt".to_string()]);
+        assert!(!quiet);
+        assert!(parse_delete_body(b"<Deleted><Key>a</Key></Deleted>").is_err());
+    }
+
+    /// xml_unescape: die fuenf Entitaets, Einzel-& bleibt, gemischt.
+    #[test]
+    fn xml_unescape_entitaets() {
+        assert_eq!(xml_unescape("&lt;&gt;&amp;&quot;&apos;"), "<>&\"'");
+        assert_eq!(xml_unescape("a &amp; b & c"), "a & b & c");
+        assert_eq!(xml_unescape("plain"), "plain");
+    }
+
+    /// DeleteResult-XML: Deleted-Liste mit escaped Keys; Quiet -> leer.
+    #[test]
+    fn delete_result_xml_form() {
+        let keys = vec!["a.txt".to_string(), "dir/<b>".to_string()];
+        let xml = delete_result_xml(&keys, false);
+        assert!(
+            xml.contains("<DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"),
+            "{xml}"
+        );
+        assert!(xml.contains("<Key>a.txt</Key>"), "{xml}");
+        assert!(xml.contains("<Key>dir/&lt;b&gt;</Key>"), "{xml}");
+        assert_eq!(xml.matches("<Deleted>").count(), 2, "{xml}");
+        let quiet = delete_result_xml(&keys, true);
+        assert!(!quiet.contains("<Deleted>"), "{quiet}");
     }
 }

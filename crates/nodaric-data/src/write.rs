@@ -603,7 +603,20 @@ pub async fn get_object(
     replication: usize,
 ) -> Result<ObjectData, ReadError> {
     let register = head_object(deps, bucket, key).await?;
+    get_object_with_register(deps, register, range, replication).await
+}
 
+/// Wie `get_object`, aber mit bereits gelesener Register-Zeile — Manifest-
+/// Fetch, Range-Aufloesung und Fragment-Montage laufen identisch. Task 13:
+/// Read-Forwarding liest die Zeile auf einem Meta-Follower ueber den Leader
+/// (G1-Route) und montiert dann hier lokal (der Daten-Ring ist
+/// knotenuebergreifend — nur die Register-Lesung braucht den Leader).
+pub async fn get_object_with_register(
+    deps: &WriteDeps,
+    register: ObjectRegister,
+    range: Option<ByteRange>,
+    replication: usize,
+) -> Result<ObjectData, ReadError> {
     // Manifest-Chunk: Platzierungs-Key ist inhaltsabgeleitet (s. Doku) —
     // aus dem manifest_hash allein nachrechenbar.
     let mkey = manifest_chunk_key(&register.manifest_hash);
@@ -621,8 +634,8 @@ pub async fn get_object(
     )
     .await
     .map_err(ReadError::ChunkUnavailable)?;
-    let manifest = parse_manifest(&mbytes)
-        .map_err(|e| ReadError::Corrupt(format!("manifest: {e}")))?;
+    let manifest =
+        parse_manifest(&mbytes).map_err(|e| ReadError::Corrupt(format!("manifest: {e}")))?;
 
     // Range gegen die Register-Groesse aufloesen (416 = unerfuellbar).
     let (start, end) = resolve_range(range, register.size)?;
@@ -938,6 +951,61 @@ pub(crate) fn md5_hex(md5: Md5) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// resolve_range-Tabelle (Task-11-Minor-3): die drei Einzelformen gegen
+    /// die Objektgroesse — Klemmung, 416-Faelle und Suffix-Semantik.
+    #[test]
+    fn resolve_range_tabelle() {
+        // Ohne Range: ganzer Inhalt.
+        assert_eq!(resolve_range(None, 100).unwrap(), (0, 100));
+        // FromTo: beide Enden inklusiv; Ende hinter dem Objekt wird geklemmt.
+        assert_eq!(
+            resolve_range(Some(ByteRange::FromTo(10, 19)), 100).unwrap(),
+            (10, 20)
+        );
+        assert_eq!(
+            resolve_range(Some(ByteRange::FromTo(10, 500)), 100).unwrap(),
+            (10, 100)
+        );
+        // FromTo: Start hinter dem Objekt-Ende oder gedreht -> 416.
+        assert!(matches!(
+            resolve_range(Some(ByteRange::FromTo(100, 110)), 100),
+            Err(ReadError::InvalidRange)
+        ));
+        assert!(matches!(
+            resolve_range(Some(ByteRange::FromTo(20, 10)), 100),
+            Err(ReadError::InvalidRange)
+        ));
+        // From: bis zum Ende; Start == Groesse -> 416 (leeres Slice).
+        assert_eq!(
+            resolve_range(Some(ByteRange::From(10)), 100).unwrap(),
+            (10, 100)
+        );
+        assert!(matches!(
+            resolve_range(Some(ByteRange::From(100)), 100),
+            Err(ReadError::InvalidRange)
+        ));
+        // Suffix: die letzten n Bytes; n > Groesse deckt das ganze Objekt ab.
+        assert_eq!(
+            resolve_range(Some(ByteRange::Suffix(10)), 100).unwrap(),
+            (90, 100)
+        );
+        assert_eq!(
+            resolve_range(Some(ByteRange::Suffix(500)), 100).unwrap(),
+            (0, 100)
+        );
+        // Suffix(0) und leeres Objekt -> 416.
+        assert!(matches!(
+            resolve_range(Some(ByteRange::Suffix(0)), 100),
+            Err(ReadError::InvalidRange)
+        ));
+        assert!(matches!(
+            resolve_range(Some(ByteRange::Suffix(4)), 0),
+            Err(ReadError::InvalidRange)
+        ));
+        // Leeres Objekt ohne Range: leerer Slice.
+        assert_eq!(resolve_range(None, 0).unwrap(), (0, 0));
+    }
 
     /// Manifest-Chunk-Key: kanonisch (gleicher Hash -> gleiche Bytes),
     /// hash-sensitiv, 32 Bytes (BLAKE3-Digest).

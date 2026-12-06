@@ -44,37 +44,77 @@ pub struct AuthUser {
     pub access_key: String,
 }
 
-/// Der S3-Router: `/v1/s3/` (ListBuckets) + `/v1/s3/{bucket}`
-/// (GET/HEAD/PUT/DELETE) + `/v1/s3/{bucket}/{*key}` (Objekt-Operationen,
-/// Task 11 — Put/Get/Head/Delete/Copy + ListObjectsV2 am Bucket-Pfad;
-/// Task 12 — Multipart: POST ?uploads/?uploadId=, PUT/GET/DELETE mit
-/// ?uploadId=). Root-Mount/Path-Style-Wire-Entscheidung ist Task 13
-/// (Mount-Form bleibt hier: gleicher Router, dieselbe Middleware).
+/// Der S3-Router (Task 13 — Wire-Form): Root-Mount (`/` = ListBuckets,
+/// `/{bucket}` = Bucket-Operationen inkl. POST `?delete` = DeleteObjects,
+/// `/{bucket}/{*key}` = Objekt-Operationen + Multipart) ist die Form, die
+/// echte Clients (aws-cli/rclone/s3fs) senden — path-style, SigV4 signiert
+/// den REALLEN Request-Pfad. Der fruehere `/v1/s3`-Praefix bleibt als flache
+/// zweite Route-Tabelle erhalten (Task-10/11/12-e2e-Vertrag): gleiche
+/// Handler, dieselbe Middleware — die Verifikation prueft die Wire-Pfad des
+/// Requests, beide Mounts signen daher fuer Clients identisch.
 pub fn s3_router(backend: Option<Arc<dyn S3Backend>>) -> Router {
     let state = S3State { backend };
     Router::new()
-        .route("/v1/s3/", get(list_buckets))
-        .route(
-            "/v1/s3/{bucket}",
-            get(bucket_get)
-                .head(bucket_head)
-                .put(bucket_create)
-                .delete(bucket_delete),
-        )
-        .route(
-            "/v1/s3/{bucket}/{*key}",
-            get(crate::objects::object_get)
-                .head(crate::objects::object_head)
-                .put(crate::objects::object_put)
-                .delete(crate::objects::object_delete)
-                // Task 12: POST = Multipart (Create ?uploads / Complete
-                // ?uploadId=); der Handler dispatcht selbst.
-                .post(crate::multipart::object_post),
-        )
+        .merge(s3_routes())
+        // Der alte Pfad-Praefix als FLACHE Route-Tabelle (nicht `nest` —
+        // matchit normalisiert den nest-Pfad, und "/v1/s3/" mit
+        // Trailingslash fiel sonst durchs Root-Catch-All). Statische
+        // Segmente gewinnen gegen "{bucket}" — Task-10/11/12-e2e-Vertrag
+        // bleibt 1:1 erhalten.
+        .merge(s3_prefixed_routes())
         // Reihenfolge laut axum-Doku: Routen zuerst, dann Layer (wirkt nur
         // auf bestehende Routen).
         .layer(middleware::from_fn_with_state(state.clone(), sigv4_auth))
         .with_state(state)
+}
+
+/// Das Root-Route-Set (Task 13): ListBuckets auf `/`, Bucket-Operationen auf
+/// `/{bucket}` (inkl. POST `?delete` = DeleteObjects), Objekt-Operationen +
+/// Multipart auf `/{bucket}/{*key}`.
+///
+/// Trailingslash-Form `/{bucket}/`: s3fs sendet CheckBucket/List als
+/// `GET /{bucket}/?list-type=2` — matchit behandelt "/{bucket}" und
+/// "/{bucket}/" als verschiedene Patterns, deshalb explizit gemappt
+/// (gleiche Handler).
+fn s3_routes() -> Router<S3State> {
+    Router::new()
+        .route("/", get(list_buckets))
+        .route("/{bucket}", bucket_methods())
+        .route("/{bucket}/", bucket_methods())
+        .route("/{bucket}/{*key}", object_methods())
+}
+
+/// Der fruehere `/v1/s3`-Praefix — dieselben Handler, flach gemappt
+/// (Task-10/11/12-e2e-Vertrag).
+fn s3_prefixed_routes() -> Router<S3State> {
+    Router::new()
+        .route("/v1/s3/", get(list_buckets))
+        .route("/v1/s3/{bucket}", bucket_methods())
+        .route("/v1/s3/{bucket}/", bucket_methods())
+        .route("/v1/s3/{bucket}/{*key}", object_methods())
+}
+
+/// Bucket-Method-Set (GET/HEAD/PUT/DELETE/POST) — von den drei
+/// Bucket-Pfad-Formen geteilt.
+fn bucket_methods() -> axum::routing::MethodRouter<S3State> {
+    get(bucket_get)
+        .head(bucket_head)
+        .put(bucket_create)
+        .delete(bucket_delete)
+        // Task 13: POST = DeleteObjects (?delete); sonst 400.
+        .post(bucket_post)
+}
+
+/// Objekt-Method-Set (GET/HEAD/PUT/DELETE/POST=Multipart) — geteilt von
+/// Root- und Praefix-Mount.
+fn object_methods() -> axum::routing::MethodRouter<S3State> {
+    get(crate::objects::object_get)
+        .head(crate::objects::object_head)
+        .put(crate::objects::object_put)
+        .delete(crate::objects::object_delete)
+        // Task 12: POST = Multipart (Create ?uploads / Complete
+        // ?uploadId=); der Handler dispatcht selbst.
+        .post(crate::multipart::object_post)
 }
 
 /// SigV4-Middleware: Authorization + x-amz-date/x-amz-content-sha256 + host
@@ -142,7 +182,8 @@ fn sigv4_error_response(e: &SigV4Error) -> Response {
     }
 }
 
-/// GET /v1/s3/ — ListBuckets-XML (Owner = aufrufender Access-Key).
+/// GET / (Root-Mount; alt: GET /v1/s3/) — ListBuckets-XML (Owner =
+/// aufrufender Access-Key).
 async fn list_buckets(
     State(state): State<S3State>,
     Extension(auth): Extension<AuthUser>,
@@ -154,9 +195,11 @@ async fn list_buckets(
     xml_response(list_buckets_xml(&buckets, &auth.access_key))
 }
 
-/// GET /v1/s3/{bucket} — `?location` (GetBucketLocation) oder
-/// `?list-type=2` (ListObjectsV2, Task 11); sonst 501 NotImplemented
-/// (ListObjects V1 ist kein Plan-3-Thema — dokumentiert).
+/// GET /{bucket} — `?location` (GetBucketLocation) oder
+/// `?list-type=2` (ListObjectsV2, Task 11); OHNE list-type: ListObjects V1
+/// (Task 13 — S3-Default fuer GET-Bucket; rclone/s3fs listen standard-
+/// maessig mit V1). Der fruehere 501-Zweig entfaellt damit: GET-Bucket ist
+/// immer eine der zwei List-Formen (oder location).
 async fn bucket_get(
     State(state): State<S3State>,
     Extension(_auth): Extension<AuthUser>,
@@ -178,10 +221,11 @@ async fn bucket_get(
     if is_list_type_2(uri.query()) {
         return crate::objects::list_objects_v2(&backend, &bucket, uri.query()).await;
     }
-    S3Error::NotImplemented.to_response()
+    // ListObjects V1 (S3-Default fuer GET-Bucket ohne list-type; Task 13).
+    crate::objects::list_objects_v1(&backend, &bucket, uri.query()).await
 }
 
-/// HEAD /v1/s3/{bucket} — 200 oder 404 (HEAD-Body ist fuer Clients blind;
+/// HEAD /{bucket} — 200 oder 404 (HEAD-Body ist fuer Clients blind;
 /// die XML-Form taugt trotzdem als Dokumentation).
 async fn bucket_head(
     State(state): State<S3State>,
@@ -198,7 +242,7 @@ async fn bucket_head(
     }
 }
 
-/// PUT /v1/s3/{bucket} — CreateBucket (Faktor Default 3, Owner = aufrufender
+/// PUT /{bucket} — CreateBucket (Faktor Default 3, Owner = aufrufender
 /// Access-Key — Ledger H-b).
 async fn bucket_create(
     State(state): State<S3State>,
@@ -217,7 +261,7 @@ async fn bucket_create(
     }
 }
 
-/// DELETE /v1/s3/{bucket} — Leere-Check + RemoveBucket im Backend (H-a).
+/// DELETE /{bucket} — Leere-Check + RemoveBucket im Backend (H-a).
 async fn bucket_delete(
     State(state): State<S3State>,
     Extension(_auth): Extension<AuthUser>,
@@ -233,6 +277,28 @@ async fn bucket_delete(
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => e.to_response(),
     }
+}
+
+/// POST /{bucket}?delete — DeleteObjects-Batch (Task 13, rclone-Bulk-Delete):
+/// jeder Key geht durch die Task-6-Pipeline. POST ohne `?delete` ist keine
+/// S3-Operation -> 400 InvalidRequest.
+async fn bucket_post(
+    State(state): State<S3State>,
+    Extension(_auth): Extension<AuthUser>,
+    axum::extract::Path(bucket): axum::extract::Path<String>,
+    uri: axum::http::Uri,
+    body: axum::body::Body,
+) -> Response {
+    let Some(backend) = state.backend() else {
+        return S3Error::ServiceUnavailable.to_response();
+    };
+    if !valid_bucket_name(&bucket) {
+        return S3Error::InvalidRequest.to_response();
+    }
+    if has_param(uri.query(), "delete") {
+        return crate::objects::delete_objects(&backend, &bucket, body).await;
+    }
+    S3Error::InvalidRequest.to_response()
 }
 
 /// XML-Antwort mit application/xml (ListBuckets und Location).
