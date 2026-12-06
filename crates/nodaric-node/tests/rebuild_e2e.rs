@@ -11,6 +11,18 @@
 //!   Idempotenz — zwei direkte Erkennungspaesse gegen die persistierte
 //!   Queue liefern 0 neue Jobs und denselben Job-Satz.
 //!
+//! Plan 3, Task 15: Worker + Owner-Wechsel (Manifest V2).
+//!
+//! - `rebuild_restores_replication`: wie oben, aber der Hintergrund-Worker
+//!   laeuft den Job aus: Kopie auf das Ziel, Migration auf Manifest V2
+//!   (prev = V1-Hash), Objekt voll servierbar (Chunk bei jedem Owner,
+//!   inkl. des neuen), Ziel-Inventory haelt den Chunk.
+//! - `rebuild_survives_coordinator_restart`: Crash-Fenster (Worker hat
+//!   geclamt, Koordinator abgestuerzt) -> running-Job wird re-admittiert
+//!   und von einem frischen Worker-Pass fertiggestellt.
+//! - `bandwidth_cap_respected`: max_parallel=1 (Seam) bei zwei Jobs — ein
+//!   Pass issued nie mehr als die Kappe; beide Jobs fertig.
+//!
 //! Muster: data_e2e.rs (boot + manueller Shard-Seed ueber den Config-Leader)
 //! und der Task-7-e2e (der Sweep wird direkt aufgerufen; hier zusaetzlich
 //! der Hintergrund-Takt des Koordinators).
@@ -24,7 +36,10 @@ use std::time::Duration;
 use nodaric_config::{ConfigCmd, ShardWire};
 use nodaric_core::identity::ClusterKey;
 use nodaric_data::placement;
-use nodaric_data::rebuild::{detect_and_enqueue, RebuildDeps, RebuildQueue};
+use nodaric_data::rebuild::{
+    detect_and_enqueue, run_rebuild_pass, JobState, RebuildDeps, RebuildJob, RebuildQueue,
+    RebuildWorkerDeps,
+};
 use nodaric_data::write::{get_object, put_object, RingInfo, RingMember, WriteDeps};
 use nodaric_meta::object_key;
 use nodaric_node::runtime::{start, NodeHandle};
@@ -243,6 +258,32 @@ fn find_queue_file(dir: &std::path::Path) -> Option<std::path::PathBuf> {
     None
 }
 
+/// Scannt alle data_dirs nach einem Job (chunk, missing_owner) — nach einem
+/// Fuehrungswechsel kann die Queue-Datei gewandert sein (der neue Leader
+/// leitet sie aus seinem eigenen data_dir neu ab).
+fn find_job(dir: &std::path::Path, chunk_hex: &str, missing_hex: &str) -> Option<Value> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return None;
+    };
+    for entry in entries.flatten() {
+        let candidate = entry.path().join("rebuild-queue.json");
+        let Ok(bytes) = std::fs::read(&candidate) else {
+            continue;
+        };
+        let Ok(file) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if let Some(jobs) = file["jobs"].as_array() {
+            if let Some(job) = jobs.iter().find(|j| {
+                j["chunk"] == json!(chunk_hex) && j["missing_owner"] == json!(missing_hex)
+            }) {
+                return Some(job.clone());
+            }
+        }
+    }
+    None
+}
+
 // ---------------------------------------------------------------------------
 // Step 2: e2e rebuild_detects_killed_node.
 // ---------------------------------------------------------------------------
@@ -343,7 +384,15 @@ async fn rebuild_detects_killed_node() {
         "genau ein Job (ein Fragment, ein fehlender Owner)"
     );
     let job = &jobs[0];
-    assert_eq!(job["state"], json!("queued"), "neu eingereiht");
+    // Der Worker (Task 15) clampt den Job im selben Takt — zur Lesezeit ist
+    // er daher queued (noch nicht uebernommen), running (Worker laeuft) oder
+    // done (Worker fertig). Die Job-FORM (unten) ist state-unabhaengig und
+    // der eigentliche Nachweis der Erkennung; der State-Uebergang selbst ist
+    // Task-15-Verhalten (siehe rebuild_restores_replication).
+    assert!(
+        ["queued", "running", "done"].contains(&job["state"].as_str().unwrap_or("")),
+        "Job in einem gueltigen Lifecycle-State (Worker clampt im selben Takt)"
+    );
     assert_eq!(job["chunk"], json!(chunk_hex), "chunk = Fragment-Hash");
     assert_eq!(job["missing_owner"], json!(node1.to_string()));
     assert_eq!(job["bytes_total"], json!(content.len() as u64));
@@ -401,6 +450,17 @@ async fn rebuild_detects_killed_node() {
     // Queue — 0 neue Jobs, gleicher Job-Satz (Dedupe ueber
     // (chunk, missing_owner); der Hintergrund-Koordinator laeuft weiter und
     // dedupiert gegen dieselbe persistierte Queue).
+    //
+    // Der Worker (Task 15) laeuft den Job im Hintergrund zu Ende; der
+    // Vergleich unten verlangt eine STabile Queue. Erst wenn der Job `done`
+    // ist, aendert die Queue nicht weiter (zwei Lademomente um einen Scan
+    // herum koensten sonst einen Uebergang einfangen).
+    wait_until(Duration::from_secs(60), || async {
+        find_job(dir.path(), &chunk_hex, &node1.to_string())
+            .map(|j| j["state"] == json!("done"))
+            .unwrap_or(false)
+    })
+    .await;
     let leader_role = leader.config_role().expect("config-Rolle");
     let leader_meta = leader.meta_arc().expect("meta-service");
     let node1_hex = node1.to_string();
@@ -427,6 +487,416 @@ async fn rebuild_detects_killed_node() {
     assert_eq!(n1, 0, "Job existiert bereits — Dedupe");
     assert_eq!(n2, 0, "Job existiert bereits — Dedupe");
     assert_eq!(jobs1, q2.jobs(), "zwei Paesse -> gleicher Job-Satz");
+
+    for h in handles {
+        h.shutdown().await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Task 15: Worker + Owner-Wechsel (Manifest V2).
+// ---------------------------------------------------------------------------
+
+/// Brief Step 1 (Task 15): `rebuild_restores_replication` — 3-Knoten-
+/// Cluster, Objekt (r=2 wie Task 14s e2e), node1 gestoppt -> der
+/// Hintergrund-Koordinator erkennt den Job, der Worker kopiert auf das Ziel
+/// und migriert ALLE referenzierenden Manifeste auf V2 (prev = V1-Hash);
+/// das Objekt ist voll servierbar (der Chunk ist bei JEDEM Owner holbar,
+/// inkl. des neuen), das Ziel-Inventory haelt den Chunk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rebuild_restores_replication() {
+    let (dir, mut handles) = cluster_with_shard().await;
+    let ring = ring_of(&handles).await;
+
+    // (1) Key, bei dem node1 (handles[0]) Owner des Fragments ist (r=2).
+    let candidates = ring.candidates();
+    let node1 = RaftNodeId::from(&handles[0].node_id);
+    let mut key = None;
+    for i in 0..20u32 {
+        let k = format!("rebuild-v2-{i}.bin");
+        let fkey = [object_key("medien", &k), 0u64.to_be_bytes().to_vec()].concat();
+        let owners: Vec<RaftNodeId> = placement::place(&fkey, &candidates, 2)
+            .expect("drei Knoten reichen fuer r=2")
+            .into_iter()
+            .map(|o| RaftNodeId(o.0))
+            .collect();
+        if owners.contains(&node1) {
+            key = Some(k);
+            break;
+        }
+    }
+    let key = key.expect("nach 20 Keys ist node1 Owner eines Fragments");
+
+    // (2) Put r=2 ueber die Pipeline auf dem Meta-Leader.
+    let li = meta_leader_idx(&handles).await;
+    let deps = deps_of(&handles[li], ring.clone());
+    let content: Vec<u8> = (0..100 * 1024).map(|i| (i % 251) as u8).collect();
+    put_object(&deps, "medien", &key, content.as_slice(), None, 2)
+        .await
+        .expect("put r=2 auf dem Leader");
+    let obj = get_object(&deps, "medien", &key, None, 2)
+        .await
+        .expect("read-back");
+    let v1_hash = obj.register.manifest_hash;
+    let entry = &obj.manifest.entries[0];
+    assert!(entry.owners.contains(&node1), "node1 ist Owner (Vorbedingung)");
+    let chunk_hash = *blake3::hash(&content).as_bytes();
+    let chunk_hex = blake3_hex(&content);
+    let node1_hex = node1.to_string();
+
+    // (3) node1 stoppen (SIGKILL-Aequivalent).
+    let n1 = handles.remove(0);
+    n1.shutdown().await;
+
+    // (4) Auf den Hintergrund-Koordinator warten: Erkennung + Worker im
+    //     selben Takt (Dead-Markierung ~3-4 s + Takt <= 10 s + Kopie).
+    wait_until(Duration::from_secs(90), || async {
+        find_job(dir.path(), &chunk_hex, &node1_hex)
+            .map(|j| j["state"] == json!("done"))
+            .unwrap_or(false)
+    })
+    .await;
+
+    // (5) Job-Form + Buchhaltung (Task-16-Grundlage).
+    let job = find_job(dir.path(), &chunk_hex, &node1_hex).expect("Job");
+    assert_eq!(job["state"], json!("done"));
+    assert_eq!(job["bytes_done"], json!(content.len() as u64), "bytes_done = alles kopiert");
+    assert!(job["attempts"].as_u64().expect("attempts") >= 1, "Versuch gezaehlt");
+    assert!(job["started_ms"].as_u64().is_some(), "started_ms gesetzt");
+    assert!(job["finished_ms"].as_u64().is_some(), "finished_ms gesetzt");
+    let target_hex = job["target"].as_str().expect("target").to_string();
+    let target_id = target_hex.parse::<RaftNodeId>().expect("target hex");
+    assert_ne!(target_id, node1, "Ziel != toter Owner");
+
+    // (6) Manifest V2: Register zeigt auf den Nachfolger, prev = V1-Hash,
+    //     Owner-Set migriert (toter Owner ersetzt durch das Ziel). Reads sind
+    //     linearisierbar — sie laufen auf dem META-Leader (ein Follower
+    //     antwortet mit 503, Task 11).
+    let mi = meta_leader_idx(&handles).await;
+    let ldeps = deps_of(&handles[mi], ring_of(&handles).await);
+    let obj2 = get_object(&ldeps, "medien", &key, None, 2)
+        .await
+        .expect("Objekt voll servierbar nach Rebuild");
+    assert_eq!(obj2.bytes, content, "Inhalt unveraendert");
+    assert_ne!(obj2.register.manifest_hash, v1_hash, "Register zeigt auf Nachfolger");
+    assert_eq!(obj2.manifest.version, 2, "Manifest V2");
+    assert_eq!(obj2.manifest.prev, Some(v1_hash), "prev = V1-Hash (Kette)");
+    let entry2 = &obj2.manifest.entries[0];
+    assert!(!entry2.owners.contains(&node1), "toter Owner ersetzt");
+    assert!(entry2.owners.contains(&target_id), "neuer Owner = Ziel");
+    assert_eq!(entry2.owners.len(), 2, "r=2 erhalten");
+
+    // (7) Der Chunk ist bei JEDEM Owner holbar (GET mit G1-Header — inkl.
+    //     des neuen Owners).
+    let ring2 = ring_of(&handles).await;
+    let client = reqwest::Client::new();
+    for owner in &entry2.owners {
+        let addr = ring2.addr_of(*owner).expect("adresse im Ring");
+        let res = client
+            .get(format!("http://{addr}/v1/data/chunk/{chunk_hex}"))
+            .header(nodaric_data::http::AUTH_HEADER, support::SECRET)
+            .send()
+            .await
+            .expect("node antwortet");
+        assert_eq!(res.status(), reqwest::StatusCode::OK, "Owner {owner} liefert");
+        let bytes = res.bytes().await.unwrap();
+        assert_eq!(bytes, content.as_slice(), "Inhalt am Owner {owner}");
+    }
+
+    // (8) Ziel-Inventory haelt den Chunk.
+    let target_handle = handles
+        .iter()
+        .find(|h| RaftNodeId::from(&h.node_id) == target_id)
+        .expect("Ziel-Knoten unter den Handles");
+    let inv = target_handle.chunks().expect("chunk-store").inventory().unwrap();
+    assert!(inv.contains(&chunk_hash), "Ziel-Inventory haelt den Chunk");
+
+    for h in handles {
+        h.shutdown().await;
+    }
+}
+
+/// Brief Step 2 (Task 15): `rebuild_survives_coordinator_restart` — das
+/// Crash-Fenster (der Worker hat den Job geclamt, dann stuerzt der
+/// Koordinator ab) wird direkt an der Queue gesetzt: running-Job -> Queue
+/// neu geladen (Re-Admission: queued UND running ueberleben, Task 14) ->
+/// frischer Worker-Pass (direkter Aufruf, wie Task 14s e2e — der
+/// Hintergrund-Koordinator laeuft parallel mit EIGENER Queue; alle
+/// Operationen sind idempotent) -> der Job wird fortgesetzt und fertig.
+/// Ein.literaliter Node-Neustart folgt demselben Weg (der Neustart laedt
+/// die Queue; Task 14s `queue_persisted_across_restart` pinnt queued +
+/// running; hier wird der Worker-Teil gepinnt).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rebuild_survives_coordinator_restart() {
+    let (dir, mut handles) = cluster_with_shard().await;
+    let ring = ring_of(&handles).await;
+
+    // Key + Put r=2 + Read-Back (node1 Owner) — wie rebuild_restores_replication.
+    let candidates = ring.candidates();
+    let node1 = RaftNodeId::from(&handles[0].node_id);
+    let mut key = None;
+    for i in 0..20u32 {
+        let k = format!("rebuild-restart-{i}.bin");
+        let fkey = [object_key("medien", &k), 0u64.to_be_bytes().to_vec()].concat();
+        let owners: Vec<RaftNodeId> = placement::place(&fkey, &candidates, 2)
+            .expect("drei Knoten reichen fuer r=2")
+            .into_iter()
+            .map(|o| RaftNodeId(o.0))
+            .collect();
+        if owners.contains(&node1) {
+            key = Some(k);
+            break;
+        }
+    }
+    let key = key.expect("nach 20 Keys ist node1 Owner eines Fragments");
+    let li = meta_leader_idx(&handles).await;
+    let deps = deps_of(&handles[li], ring.clone());
+    let content: Vec<u8> = (0..100 * 1024).map(|i| (i % 251) as u8).collect();
+    put_object(&deps, "medien", &key, content.as_slice(), None, 2)
+        .await
+        .expect("put r=2 auf dem Leader");
+    let obj = get_object(&deps, "medien", &key, None, 2)
+        .await
+        .expect("read-back");
+    let v1_hash = obj.register.manifest_hash;
+    let entry = &obj.manifest.entries[0];
+    assert!(entry.owners.contains(&node1), "node1 ist Owner (Vorbedingung)");
+    let chunk_hash = *blake3::hash(&content).as_bytes();
+    let other_owner = entry.owners.iter().find(|o| **o != node1).expect("zweiter Owner");
+    let third = ring
+        .members
+        .iter()
+        .map(|m| m.node_id)
+        .find(|id| *id != node1 && *id != *other_owner)
+        .expect("dritter Knoten");
+
+    // node1 stoppen.
+    let n1 = handles.remove(0);
+    n1.shutdown().await;
+
+    // Job manuell aufbauen (deterministisch — keine Erkennungs-Race mit dem
+    // Hintergrund-Koordinator): die Felder, wie die Erkennung sie bilden
+    // wuerde.
+    let queue_path = dir.path().join("restart-queue.json");
+    let mut q = RebuildQueue::load(&queue_path);
+    q.push(RebuildJob {
+        id: 0,
+        chunk: chunk_hash,
+        object_key: object_key("medien", &key),
+        missing_owner: node1,
+        sources: vec![ring.addr_of(*other_owner).expect("adresse").to_string()],
+        target: third,
+        state: JobState::Queued,
+        bytes_total: content.len() as u64,
+        attempts: 0,
+        last_error: None,
+        last_attempt_ms: None,
+        bytes_done: 0,
+        started_ms: None,
+        finished_ms: None,
+    });
+
+    // Crash-Fenster: der Worker hat den Job geclamt (queued -> running),
+    // dann ist der Koordinator abgestuerzt.
+    assert!(q.set_state(1, JobState::Running).unwrap());
+
+    // Koordinator-Neustart: die Queue wird neu geladen — running wird
+    // re-admittiert (Task 14: queued UND running ueberleben).
+    let reloaded = RebuildQueue::load(&queue_path);
+    assert_eq!(
+        reloaded.get(1).expect("Job").state,
+        JobState::Running,
+        "running-Job wird re-admittiert"
+    );
+
+    // Frischer Worker-Pass auf der re-geladenen Queue: der Job wird
+    // fortgesetzt (resumed) und fertig (done). Der Pass laeuft auf dem
+    // META-Leader (Scan + Register-Commit lokal; ein Follower wuerde
+    // forwarden).
+    let leader_idx = meta_leader_idx(&handles).await;
+    let leader = &handles[leader_idx];
+    let meta = leader.meta_arc().expect("meta-service");
+    let node1_hex = node1.to_string();
+    let queue = Arc::new(tokio::sync::Mutex::new(reloaded));
+    let report = run_rebuild_pass(&RebuildWorkerDeps {
+        role: leader.config_role().expect("config-Rolle"),
+        meta: &meta,
+        cluster_id: "test",
+        dead: &|hex: &str| hex == node1_hex,
+        queue,
+        max_parallel: 2,
+        cap_mib_per_s: 0, // kein Pacing — Testschnell.
+        max_attempts: 3,
+        retry_backoff: Duration::from_secs(10),
+    })
+    .await;
+    assert_eq!(report.resumed, 1, "running-Job wurde fortgesetzt (Re-Admission)");
+    assert_eq!(report.done, 1, "Job fertig nach Neustart");
+
+    // Endzustand wie in rebuild_restores_replication: V2 + servierbar.
+    let ldeps = deps_of(leader, ring_of(&handles).await);
+    let obj2 = get_object(&ldeps, "medien", &key, None, 2)
+        .await
+        .expect("Objekt servierbar nach Neustart-Rebuild");
+    assert_eq!(obj2.bytes, content);
+    assert_ne!(obj2.register.manifest_hash, v1_hash);
+    assert_eq!(obj2.manifest.version, 2);
+    assert_eq!(obj2.manifest.prev, Some(v1_hash));
+    assert!(!obj2.manifest.entries[0].owners.contains(&node1));
+    assert!(obj2.manifest.entries[0].owners.contains(&third));
+
+    for h in handles {
+        h.shutdown().await;
+    }
+}
+
+/// Brief Step 3 (Task 15): `bandwidth_cap_respected` — die Scheduling-
+/// Kappe: ein Pass issued nie mehr als max_parallel Jobs (messbar ueber
+/// den Pass-Report; die Erzwingungsstelle `plan_claims` ist unit-getestet).
+/// Zwei Jobs (32-MiB-Objekt, node1 besitzt BEIDE Fragmente), Kappe 1: jeder
+/// Pass clampt exakt einen Job; beide werden fertig.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bandwidth_cap_respected() {
+    let (dir, mut handles) = cluster_with_shard().await;
+    let ring = ring_of(&handles).await;
+    let candidates = ring.candidates();
+    let node1 = RaftNodeId::from(&handles[0].node_id);
+
+    // Key, bei dem node1 BEIDE Fragmente des 32-MiB-Objekts besitzt.
+    let mut key = None;
+    for i in 0..30u32 {
+        let k = format!("rebuild-cap-{i}.bin");
+        let both = [0u64, 1u64].iter().all(|&idx| {
+            let fkey = [object_key("medien", &k), idx.to_be_bytes().to_vec()].concat();
+            placement::place(&fkey, &candidates, 2)
+                .map(|o| o.into_iter().any(|x| RaftNodeId(x.0) == node1))
+                .unwrap_or(false)
+        });
+        if both {
+            key = Some(k);
+            break;
+        }
+    }
+    let key = key.expect("nach 30 Keys besitzt node1 beide Fragmente");
+
+    // 32-MiB-Objekt -> 2 Fragmente (je 16 MiB), r=2.
+    let li = meta_leader_idx(&handles).await;
+    let deps = deps_of(&handles[li], ring.clone());
+    let content: Vec<u8> = (0..32 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+    put_object(&deps, "medien", &key, content.as_slice(), None, 2)
+        .await
+        .expect("put r=2 auf dem Leader");
+    let obj = get_object(&deps, "medien", &key, None, 2)
+        .await
+        .expect("read-back");
+    assert_eq!(obj.manifest.entries.len(), 2, "2 Fragmente");
+    let frag_hashes: Vec<[u8; 32]> = obj.manifest.entries.iter().map(|e| e.hash).collect();
+    let frag_owners: Vec<Vec<RaftNodeId>> = obj.manifest.entries.iter().map(|e| e.owners.clone()).collect();
+    for owners in &frag_owners {
+        assert!(owners.contains(&node1), "node1 ist Owner beider Fragmente (Vorbedingung)");
+    }
+
+    // node1 stoppen.
+    let n1 = handles.remove(0);
+    n1.shutdown().await;
+
+    // Zwei Jobs manuell (deterministisch): je Fragment ein Job
+    // (missing=node1), Ziel = der Knoten disjunkt zu Owner + node1.
+    let queue_path = dir.path().join("cap-queue.json");
+    let mut q = RebuildQueue::load(&queue_path);
+    let mut targets: Vec<RaftNodeId> = Vec::new();
+    for (hash, owners) in frag_hashes.iter().zip(frag_owners.iter()) {
+        let target = ring
+            .members
+            .iter()
+            .map(|m| m.node_id)
+            .find(|id| *id != node1 && !owners.contains(id))
+            .expect("dritter Knoten frei");
+        targets.push(target);
+        let source = owners.iter().find(|o| **o != node1).expect("zweiter Owner");
+        q.push(RebuildJob {
+            id: 0,
+            chunk: *hash,
+            object_key: object_key("medien", &key),
+            missing_owner: node1,
+            sources: vec![ring.addr_of(*source).expect("adresse").to_string()],
+            target,
+            state: JobState::Queued,
+            bytes_total: 16 * 1024 * 1024,
+            attempts: 0,
+            last_error: None,
+            last_attempt_ms: None,
+            bytes_done: 0,
+            started_ms: None,
+            finished_ms: None,
+        });
+    }
+
+    // Zwei Passes mit Kappe 1: jeder clampt exakt einen Job (Kappe), beide
+    // werden fertig. Die Passes laufen auf dem META-Leader (Commit lokal).
+    let leader_idx = meta_leader_idx(&handles).await;
+    let leader = &handles[leader_idx];
+    let meta = leader.meta_arc().expect("meta-service");
+    let node1_hex = node1.to_string();
+    let queue = Arc::new(tokio::sync::Mutex::new(q));
+    let report1 = run_rebuild_pass(&RebuildWorkerDeps {
+        role: leader.config_role().expect("config-Rolle"),
+        meta: &meta,
+        cluster_id: "test",
+        dead: &|hex: &str| hex == node1_hex,
+        queue: queue.clone(),
+        max_parallel: 1, // Kappe!
+        cap_mib_per_s: 0,
+        max_attempts: 3,
+        retry_backoff: Duration::from_secs(10),
+    })
+    .await;
+    assert_eq!(
+        report1.claimed + report1.resumed,
+        1,
+        "Kappe 1: exakt ein Job in-flight"
+    );
+    assert_eq!(report1.done, 1);
+    let report2 = run_rebuild_pass(&RebuildWorkerDeps {
+        role: leader.config_role().expect("config-Rolle"),
+        meta: &meta,
+        cluster_id: "test",
+        dead: &|hex: &str| hex == node1_hex,
+        queue: queue.clone(),
+        max_parallel: 1,
+        cap_mib_per_s: 0,
+        max_attempts: 3,
+        retry_backoff: Duration::from_secs(10),
+    })
+    .await;
+    assert_eq!(report2.claimed + report2.resumed, 1, "zweiter Pass: ein Job");
+    assert_eq!(report2.done, 1);
+
+    // Endzustand: beide Jobs done, beide Chunks auf ihren Zielen, Objekt
+    // servierbar.
+    let file: Value = serde_json::from_slice(&std::fs::read(&queue_path).unwrap()).unwrap();
+    let jobs = file["jobs"].as_array().expect("jobs");
+    assert_eq!(
+        jobs.iter().filter(|j| j["state"] == json!("done")).count(),
+        2,
+        "beide Jobs done"
+    );
+    for (hash, target) in frag_hashes.iter().zip(targets.iter()) {
+        let handle = handles
+            .iter()
+            .find(|h| RaftNodeId::from(&h.node_id) == *target)
+            .expect("Ziel-Knoten");
+        let inv = handle.chunks().expect("chunk-store").inventory().unwrap();
+        assert!(inv.contains(hash), "Ziel-Inventory haelt den Chunk");
+    }
+    let ldeps = deps_of(leader, ring_of(&handles).await);
+    let obj2 = get_object(&ldeps, "medien", &key, None, 2)
+        .await
+        .expect("Objekt servierbar nach Rebuild");
+    assert_eq!(obj2.bytes, content);
+    for entry in &obj2.manifest.entries {
+        assert!(!entry.owners.contains(&node1), "toter Owner ersetzt");
+    }
 
     for h in handles {
         h.shutdown().await;

@@ -19,6 +19,11 @@
 //!   nichts abgelegt.
 //! - `GET /v1/data/chunk/{hash}`: 200 + rohe Bytes + Header
 //!   `X-Nodar-Chunk-Size`; fehlt der Chunk -> 404.
+//! - `POST /v1/data/chunk/{hash}/complete` (Task 15 — Ziel-Bestaetigung):
+//!   Read-Back am Ziel-Knoten — der Rebuild-Worker bestaetert nach dem
+//!   Chunk-POST, dass der Knoten den Chunk haelt. 200 + `{"size": n}` wenn
+//!   er haelt; 404 wenn nicht. Die Ownership-Migration zeigt Leser nie auf
+//!   einen Knoten ohne Chunk.
 //! - `DELETE /v1/data/chunk/{hash}`: idempotent — IMMER 200 (nie 404),
 //!   JSON `{"existed": <war der Chunk da>, "deleted": <ist er jetzt weg>}`.
 //!   Optional `?max_age_ms=<u64>` (Task 7 GC): die Grace wird AM ORT der
@@ -105,6 +110,7 @@ pub fn data_router(store: Arc<ChunkStore>, secret: String) -> Router {
             "/v1/data/chunk/{hash}",
             post(put_chunk).get(get_chunk).delete(delete_chunk),
         )
+        .route("/v1/data/chunk/{hash}/complete", post(chunk_complete))
         .route("/v1/data/inventory", get(inventory))
         .route("/v1/data/inventory/stats", get(inventory_stats))
         .with_state(state)
@@ -169,6 +175,35 @@ async fn get_chunk(
             let size = bytes.len();
             ([(CHUNK_SIZE_HEADER, size.to_string())], bytes).into_response()
         }
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+/// POST /v1/data/chunk/{hash}/complete (Task 15 — Ziel-Bestaetigung):
+/// Read-Back am Ziel-Knoten. Der Rebuild-Worker bestaetert nach dem
+/// Chunk-POST, dass dieser Knoten den Chunk haelt (fsync-Ack des POST plus
+/// die Existenzpruefung hier), bevor die Ownership-Migration Leser auf ihn
+/// zeigt. G1 wie alle T2-Routen (401 vor jedem Store-Kontakt). 200 +
+/// `{"size": n}` wenn der Chunk da ist; 404 wenn nicht.
+async fn chunk_complete(
+    State(state): State<DataState>,
+    Path(hash): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if g1_denied(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let hash = match parse_hash(&hash) {
+        Ok(h) => h,
+        Err(e) => return bad_request(e),
+    };
+    match state.store.get(&hash) {
+        Ok(Some(bytes)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "size": bytes.len() })),
+        )
+            .into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => internal(e),
     }
@@ -465,6 +500,70 @@ mod tests {
             .post(format!("{base}/v1/data/chunk/nicht-ein-hash"))
             .header(AUTH_HEADER, TEST_SECRET)
             .body(b"x".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// Task 15: `POST /v1/data/chunk/{hash}/complete` — Ziel-Bestaetigung
+    /// (Read-Back): G1 zuerst (401 vor jedem Store-Kontakt), dann 200 +
+    /// size wenn der Chunk da ist, 404 wenn nicht; Muell-Hash -> 400.
+    #[tokio::test]
+    async fn chunk_complete_route() {
+        let (_dir, store, base) = serve("complete").await;
+        let client = reqwest::Client::new();
+        let url = format!("{base}/v1/data/chunk/{}/complete", "ab".repeat(32));
+
+        // G1: ohne/falsches Secret -> 401 (der Store wird nie angefasst).
+        for secret in [None, Some(WRONG_SECRET)] {
+            let mut req = client.post(&url);
+            if let Some(s) = secret {
+                req = req.header(AUTH_HEADER, s);
+            }
+            let res = req.send().await.unwrap();
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        // Chunk fehlt -> 404.
+        let hash = hash_of(b"nodaric chunk inhalt");
+        let res = client
+            .post(format!("{base}/v1/data/chunk/{}/complete", hex(&hash)))
+            .header(AUTH_HEADER, TEST_SECRET)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+        // Chunk da -> 200 + size-Echo.
+        let content = b"nodaric chunk inhalt".to_vec();
+        client
+            .post(format!(
+                "{}/v1/data/chunk/{}?size={}",
+                base,
+                hex(&hash),
+                content.len()
+            ))
+            .header(AUTH_HEADER, TEST_SECRET)
+            .body(content.clone())
+            .send()
+            .await
+            .unwrap();
+        let res = client
+            .post(format!("{base}/v1/data/chunk/{}/complete", hex(&hash)))
+            .header(AUTH_HEADER, TEST_SECRET)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = res.json().await.unwrap();
+        assert_eq!(body["size"], content.len() as u64);
+        assert_eq!(store.inventory().unwrap().len(), 1, "complete legt nichts ab");
+
+        // Muelliges Hash-Segment + korrektes Secret -> 400.
+        let res = client
+            .post(format!("{base}/v1/data/chunk/nicht-ein-hash/complete"))
+            .header(AUTH_HEADER, TEST_SECRET)
             .send()
             .await
             .unwrap();

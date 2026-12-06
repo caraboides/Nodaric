@@ -20,7 +20,10 @@ use nodaric_config::{
 };
 use nodaric_core::config::{NodeConfig, RaftSection};
 use nodaric_core::identity::NodeIdentity;
-use nodaric_data::rebuild::{detect_and_enqueue, RebuildDeps, RebuildQueue};
+use nodaric_data::rebuild::{
+    detect_and_enqueue, run_rebuild_pass, RebuildDeps, RebuildQueue, RebuildWorkerDeps,
+    REBUILD_MAX_ATTEMPTS, REBUILD_MAX_MIB_PER_S, REBUILD_MAX_PARALLEL, REBUILD_RETRY_BACKOFF,
+};
 use nodaric_data::ChunkStore;
 use nodaric_membership::failure::PeerState;
 use nodaric_membership::view::{PeerEntry, ShuffleRequest, ShuffleResponse};
@@ -1065,20 +1068,22 @@ fn spawn_chunk_gc(plane: Arc<RaftPlane>) -> JoinHandle<()> {
     })
 }
 
-/// Rebuild-Erkennung (Task 14): der Koordinator-Scan der Datenbene — NUR
-/// auf dem Config-Leader (Leader-Guard wie Planner/Chunk-GC). Der Task
-/// besitzt die persistierte Queue (einziger Writer; der Neustart laedt
-/// `data_dir/rebuild-queue.json` — Re-Admission von queued UND running,
-/// running-Jobs fuehrt der Worker (Task 15) idempotent erneut aus).
-/// Dead-Check-Naht: der Plan-1-Dead-Node-Cache aus der Gossip-Sicht
+/// Rebuild-Erkennung (Task 14) + Worker (Task 15): der Koordinator-Scan der
+/// Datenbene — NUR auf dem Config-Leader (Leader-Guard wie Planner/Chunk-GC).
+/// Ein Takt = Erkennung + Worker-Pass (Retry-Policy, Claim, Ausfuehrung,
+/// Owner-Migration). Der Task besitzt die persistierte Queue (einziger
+/// Writer; der Neustart laedt `data_dir/rebuild-queue.json` — Re-Admission
+/// von queued UND running, running-Jobs fuehrt der Worker idempotent erneut
+/// aus). Dead-Check-Naht: der Plan-1-Dead-Node-Cache aus der Gossip-Sicht
 /// (SharedView) — nur `PeerState::Dead` zaehlt (Suspect ist ein einzelner
 /// Ping-Fehlschlag, zu aggressiv fuer einen Rebuild); die committete
 /// Mitgliedschaft bleibt die Autoritaet fuer Mitglieder/Adressen.
 /// Fuehrungswechsel: der neue Leader leitet die Jobs aus seinem eigenen
 /// data_dir neu ab (die Erkennung ist re-ableitbar; das Dedupe haelt
 /// doppelte Einreihungen fern). Fehler (Fuehrungswechsel, unerreichbare
-/// Knoten) faengt die Erkennung selbst ab (warn, naechster Takt retryt);
-/// Shutdown: wie beim Watcher — `NodeHandle::shutdown` bricht den Task ab.
+/// Knoten) faengt Erkennung und Worker selbst ab (warn, naechster Takt
+/// retryt); Shutdown: wie beim Watcher — `NodeHandle::shutdown` bricht den
+/// Task ab.
 fn spawn_rebuild(
     plane: Arc<RaftPlane>,
     view: Arc<SharedView>,
@@ -1089,7 +1094,10 @@ fn spawn_rebuild(
         let mut tick = tokio::time::interval(REBUILD_INTERVAL);
         // Nach einem langen Takt nicht sofort nachholen (Muster Planner).
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut queue = RebuildQueue::load(&queue_path);
+        // Geteilte Queue: Erkennung und Worker-Pass desselben Tasks; der
+        // Worker aktualisiert `bytes_done` live (Task-16-Telemetrie) — alle
+        // Writes laufen ueber das Lock (Single-Writer-Invariant, Task 14).
+        let queue = Arc::new(tokio::sync::Mutex::new(RebuildQueue::load(&queue_path)));
         let dead = move |hex: &str| -> bool {
             hex.parse::<nodaric_core::identity::NodeId>()
                 .map(|id| view.state_of(&id) == PeerState::Dead)
@@ -1100,16 +1108,44 @@ fn spawn_rebuild(
             if !plane.role.is_leader().await {
                 continue;
             }
-            let n = detect_and_enqueue(&mut RebuildDeps {
+            // (1) Erkennung (Task 14).
+            {
+                let mut q = queue.lock().await;
+                let n = detect_and_enqueue(&mut RebuildDeps {
+                    role: &plane.role,
+                    meta: &plane.meta,
+                    cluster_id: &cluster_id,
+                    dead: &dead,
+                    queue: &mut q,
+                })
+                .await;
+                if n > 0 {
+                    tracing::info!("rebuild: {n} Jobs eingereiht");
+                }
+            }
+            // (2) Worker-Pass (Task 15): Retry + Claim + Kopie + Migration.
+            let report = run_rebuild_pass(&RebuildWorkerDeps {
                 role: &plane.role,
                 meta: &plane.meta,
                 cluster_id: &cluster_id,
                 dead: &dead,
-                queue: &mut queue,
+                queue: queue.clone(),
+                max_parallel: REBUILD_MAX_PARALLEL,
+                cap_mib_per_s: REBUILD_MAX_MIB_PER_S,
+                max_attempts: REBUILD_MAX_ATTEMPTS,
+                retry_backoff: REBUILD_RETRY_BACKOFF,
             })
             .await;
-            if n > 0 {
-                tracing::info!("rebuild: {n} Jobs eingereiht");
+            if report.requeued + report.claimed + report.resumed + report.done + report.failed > 0
+            {
+                tracing::info!(
+                    "rebuild-worker: {} geclampt, {} fortgesetzt, {} done, {} failed, {} requeued",
+                    report.claimed,
+                    report.resumed,
+                    report.done,
+                    report.failed,
+                    report.requeued
+                );
             }
         }
     })

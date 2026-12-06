@@ -75,22 +75,143 @@
 //!   Report vermerkt.
 //! - `failed`-Jobs blockieren die erneute Einreihung (Dedupe beliebiger
 //!   State); ein Retry-Policy (failed -> queued) waere Worker-Politik.
+//!
+//! ---
+//!
+//! # Task 15 — Worker + Owner-Wechsel (Manifest V2)
+//!
+//! **Worker-Form (Entscheidung, im Report dokumentiert):** Der Worker ist
+//! koordinator-dispatcht — er laeuft im selben Task wie die Erkennung auf
+//! dem Config-Leader ([`run_rebuild_pass`], ein Takt = Erkennung + Worker-
+//! Pass). Gruende: (1) die Queue hat einen Einzigen Writer (Task 14) — ein
+//! Worker auf den Ziel-Knoten brauchte Claim-/Dispatch-Routen + Polling
+//! (neue Maschinery, zweiter Writer); (2) die Re-Admission schliesst den
+//! Kreis nur koordinator-seitig ("running-Jobs wird der Worker idempotent
+//! erneut ausfuehrt" — der Neustart laedt die Queue, der Worker-Pass
+//! setzt running-Jobs fort); (3) Haus-Muster: alle Hintergrund-Koordinatoren
+//! laufen auf dem Config-Leader. Der Chunk landet dabei ueber die
+//! Daten-Route des Ziel-Knotens (`POST /v1/data/chunk/{hash}` —
+//! `ChunkStore::put` + fsync + Ack): der Ziel-Knoten writes den Chunk in
+//! seinen Store, der Koordinator initiiert. Die Bestätigung dreht damit
+//! die Richtung: der Worker bestaetert am Ziel
+//! (`POST .../chunk/{hash}/complete`, Read-Back), statt dass das Ziel dem
+//! Koordinator meldet.
+//!
+//! **Ablauf pro Job** ([`run_rebuild_pass`]): Retry-Pass (failed -> queued
+//! nach Backoff) -> Claim (queued -> running, insgesamt höchstens
+//! [`REBUILD_MAX_PARALLEL`] in-flight; verwaiste running-Jobs aus der
+//! Re-Admission werden fortgesetzt) -> [`execute_job`]:
+//!
+//! 1. **Scan (fail-closed):** ALLE Register aller Shard-Gruppen scannen
+//!    (Maschinery [`scan_group_rows`]), jedes Manifest content-addressed
+//!    laden (wie Task 14) — betroffen ist jedes Manifest, das den Chunk
+//!    mit dem fehlenden Owner als Entry-Owner listet. Die Obligation aus
+//!    Task 14 (content-geteilte Chunks: ALLE referenzierenden Manifeste
+//!    updaten) ist damit erfuellt: der Scan findet jedes Manifest, egal
+//!    welches Objekt es traegt. Unerreichbare Gruppe/Manifest -> Err: ein
+//!    Teilerfolg duerfte nie `done` setzen, weil das Dedupe (beliebiger
+//!    State) die Re-Einreihung blockiert — ein halb migrierter Job liesse
+//!    Objekte still unterrepliziert zurueck.
+//! 2. **Ziel revalidieren:** `job.target` muss zu Ausfuehrungszeit noch
+//!    committet + lebend + disjunkt zu den gesunden Ownern sein (Mit-
+//!    gliedschaft kann sich zwischen Einreihung und Ausfuehrung geaendert
+//!    haben); sonst Neuberechnung ueber die Ring-Ordnung (Task-14-Muster).
+//! 3. **Kopie:** gestreamtes GET vom ersten gesunden Source, gedeckelt auf
+//!    [`REBUILD_MAX_MIB_PER_S`] (Pacing ueber den Lesestrom), BLAKE3-
+//!    verifiziert; dann POST an das Ziel (fsync-Ack, [`replicate_to_owners`]
+//!    mit einem Owner) + Ziel-Bestaetigung (`.../complete`, Read-Back).
+//! 4. **Migration:** pro betroffenem Manifest ein Nachfolger
+//!    (`version = alt + 1`, `prev = Some(alt-Hash)`, Entry-Owner des Chunks
+//!    per Mengen-Ersatz `missing -> target` — deterministische Bytes,
+//!    idempotente Wiederholung), repliziert auf dem gesunden Teil seiner
+//!    Platzierung (Leser rechnen dieselbe Platzierung nach; tote Owner
+//!    toleriert der Fetch), dann EIN Register-Commit pro Zeile
+//!    (`commit_register`, T9-Muster; Follower -> einmaliger Forward an die
+//!    G1-Register-Route des Leaders). Vor jedem Commit ein linearisierbarer
+//!    Re-Check (Zeile weg oder `manifest_hash` geaendert -> Zeile
+//!    uebersprungen): kein Wiederbeleben geloeschter Objekte, kein
+//!    Ueberschreiben frischerer Manifeste, Serialisierung paralleler
+//!    Migrationen derselben Zeile.
+//! 5. **Ergebnis:** `done` (Buchhaltung: `bytes_done`, `finished_ms`) oder
+//!    `failed` (`last_error`, `last_attempt_ms` — Retry-Policy).
+//!
+//! **Retry-Policy (Worker, da `failed` die Einreihung blockiert):**
+//! [`REBUILD_MAX_ATTEMPTS`] Versuche; nach einem Fehlschlag wird der Job
+//! fruehestens nach exponentiellem Backoff
+//! ([`REBUILD_RETRY_BACKOFF`] * 2^(Versuche-1), saettigend) wieder
+//! eingereiht; Erschoepfung -> bleibt `failed` + warn (Operator-Sicht,
+//! Task-16-Telemetrie).
+//!
+//! **Scheduling/Prioritaet:** Writes > Reads > Rebuild heisst: der Rebuild-
+//! Scheduler issued nie mehr als [`REBUILD_MAX_PARALLEL`] Jobs (Erzwingung
+//! ueber die Parallel-Grenze — in-flight = claimed + resumed ist durch
+//! [`plan_claims`] gedeckelt); die Vordergrund-Pipelines (put/get) laufen ueber
+//! eigene Pfade und werden vom Rebuild nie gebremst.
+//!
+//! **Stale-Chunks bei Rueckkehr (Ledger-Klasse 4):** kein Sonderpfad. Ein
+//! rueckkehrender Knoten haelt Kopien von Chunks, die er frueher besass —
+//! nach der Migration listet kein lebendes Manifest ihn mehr als Owner des
+//! migrierten Chunks; seine Kopie bleibt aber REFERENZIERT (der Chunk ist
+//! content-addressed und im Nachfolger-Manifest gelistet — die GC zaehlt
+//! Hashes, keine Ownership). Sie ist redundant, aber harmlos (Reads nutzen
+//! die Manifest-Owner) und wird von der Task-7-GC nicht gefordert — eine
+//! Ownership-bewusste GC waere ein spaeterer Task. Was die GC bei Rueckkehr
+//! deckt: Chunks geloeschter/ueberschriebener Objekte (bestehendes
+//! Waisen-Modell). Begruendung im Report.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nodaric_config::{ConfigRole, PeerWire, ShardMap};
 use nodaric_meta::gc_chunks::{data_node_addrs, fetch_manifest, scan_group_rows};
-use nodaric_meta::{parse_register, Manifest, MetaService, NodeId, ObjectRegister, UPLOADS_PREFIX};
+use nodaric_meta::{
+    manifest_bytes, parse_register, register_bytes, Manifest, ManifestEntry, MetaCmd, MetaService,
+    NodeId, ObjectRegister, UPLOADS_PREFIX,
+};
+use tokio::sync::Mutex;
 
 use crate::placement;
-use crate::write::{RingInfo, RingMember};
+use crate::write::{
+    commit_register_quorum, manifest_chunk_key, replicate_to_owners, RingInfo, RingMember,
+    WriteError, FRAGMENT_SIZE,
+};
 use serde::{Deserialize, Serialize};
 
 /// Schema-Version der Queue-Datei (Migrationsschutz fuer Task 15/16):
-/// unbekannte Version -> warn + leer (Jobs sind re-ableitbar).
+/// unbekannte Version -> warn + leer (Jobs sind re-ableitbar). Task 15
+/// braucht keinen Sprung: die neuen Felder sind additiv mit serde-Defaults
+/// (alte Dateien laden weiter).
 const QUEUE_VERSION: u32 = 1;
+
+// ---------------------------------------------------------------------------
+// Task 15: Worker-Konstanten (Ledger-Ruling 2: Consts + Test-Seams; die
+// TOML-[data]-Sektion zieht sie in Task 18).
+// ---------------------------------------------------------------------------
+
+/// Maximal gleichzeitige Rebuild-Jobs (Scheduling-Kappe). Prioritaetsregel
+/// Writes > Reads > Rebuild: der Scheduler issued nie mehr als diese Zahl —
+/// erzwingen ueber die Parallel-Grenze (in-flight = claimed + resumed ist
+/// durch [`plan_claims`] gedeckelt); die Vordergrund-Pipelines laufen ueber
+/// eigene Pfade und werden nie gebremst.
+pub const REBUILD_MAX_PARALLEL: usize = 2;
+
+/// Rebuild-Bandbreiten-Budget in MiB/s: der Kopie-Strom wird auf diese Rate
+/// gedeckelt (Pacing ueber den GET-Stream). `0` = kein Pacing (Test-Seam
+/// fuer schnelle Kopien).
+pub const REBUILD_MAX_MIB_PER_S: u64 = 200;
+
+/// Maximale Versuche pro Job. Danach bleibt der Job `failed` + warn
+/// (Operator-Sicht; Task-16-Telemetrie zeigt ihn). Retry-Policy liegt beim
+/// Worker, weil das Dedupe (beliebiger State) die Re-Einreihung blockiert.
+pub const REBUILD_MAX_ATTEMPTS: u32 = 3;
+
+/// Basis fuer den Retry-Backoff (exponentiell: Basis * 2^(Versuche-1),
+/// saettigend). Ein failed-Job wird fruehestens nach Ablauf des Backoffs
+/// wieder eingereiht.
+pub const REBUILD_RETRY_BACKOFF: Duration = Duration::from_secs(10);
 
 // ---------------------------------------------------------------------------
 // Job + Lebenszyklus
@@ -138,6 +259,30 @@ pub struct RebuildJob {
     pub state: JobState,
     /// Fragment-Groesse in Bytes (ETA-Basis fuer Task 15/16).
     pub bytes_total: u64,
+    // --- Task 15: Worker-Buchhaltung (additiv mit serde-Defaults: alte
+    // Queue-Dateien (Version 1, ohne diese Felder) laden weiter — die
+    // Version schuetzt nur vor BREAKING changes, additive Felder mit
+    // Default sind waertskompabilitaet).
+    /// Versuche bisher (Claim-Zaehler; Retry-Policy — bei jedem neuen Claim
+    /// hochgezaehlt, fortgesetzte running-Jobs zaehlen nicht erneut).
+    #[serde(default)]
+    pub attempts: u32,
+    /// Fehlermeldung des letzten Fehlschlags (Operator-Sicht + Task 16).
+    #[serde(default)]
+    pub last_error: Option<String>,
+    /// Zeitstempel des letzten Fehlschlags (ms seit Epoch) — Backoff-Basis.
+    #[serde(default)]
+    pub last_attempt_ms: Option<u64>,
+    /// Bytes, die der Worker bisher kopiert hat (Fortschritt — live
+    /// aktualisiert, mindestens sekoentlich persistiert; Task 16).
+    #[serde(default)]
+    pub bytes_done: u64,
+    /// Startzeit des aktuellen Laufs (ETA-Basis, Task 16).
+    #[serde(default)]
+    pub started_ms: Option<u64>,
+    /// Abschlusszeit (done-Jobs; Rate-Berechnung, Task 16).
+    #[serde(default)]
+    pub finished_ms: Option<u64>,
 }
 
 /// Wire-Codec `chunk`: 32 Bytes <-> 64-stelliges Hex (Dekodierung mit der
@@ -306,6 +451,14 @@ impl RebuildQueue {
         Ok(true)
     }
 
+    /// Job mutieren (Worker-Naht, Task 15): State + Buchhaltungsfelder in
+    /// einem Griff. KEIN automatisches Persistieren — der Aufrufer sichert
+    /// (Batch-Persistenz: ein Save je Phase, nicht je Feld). Rueckgabe:
+    /// `None` = unbekannte ID.
+    pub fn job_mut(&mut self, id: u64) -> Option<&mut RebuildJob> {
+        self.jobs.iter_mut().find(|j| j.id == id)
+    }
+
     /// Atomares Schreiben (tmp + fsync + rename + Verzeichnis-fsync —
     /// Haus-Muster `ChunkStore`/identity): die Queue-Datei ist nie halb
     /// beschaedigt, auch nicht bei SIGKILL mitten im Save.
@@ -452,6 +605,12 @@ pub async fn detect_and_enqueue(deps: &mut RebuildDeps<'_>) -> usize {
             target: draft.target,
             state: JobState::Queued,
             bytes_total: draft.bytes_total,
+            attempts: 0,
+            last_error: None,
+            last_attempt_ms: None,
+            bytes_done: 0,
+            started_ms: None,
+            finished_ms: None,
         });
         enqueued += 1;
     }
@@ -618,6 +777,885 @@ fn plan_rebuild_jobs(
     (drafts, no_target)
 }
 
+// ---------------------------------------------------------------------------
+// Task 15: Worker + Owner-Wechsel (Manifest V2)
+// ---------------------------------------------------------------------------
+
+/// Frist je Kopie-Request (GET-Stream inkl. Body — reqwest deckt die
+/// Laufzeit des kompletten Responses ab): ein haengender Source darf den
+/// Pass nicht aufhalten (naechster Source, dann Retry-Policy).
+const REBUILD_COPY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Abhaengigkeiten eines Worker-Passes (Muster `RebuildDeps`, Task 14).
+/// `queue` ist geteilt (`Arc<Mutex<..>>`): der Worker aktualisiert
+/// `bytes_done` waehrend der Kopie (Live-Telemetrie, Task 16) und
+/// persistiert mindestens sekoentlich — das Single-Writer-Invariant von
+/// Task 14 bleibt (alle Writes laufen ueber das Lock; nur der
+/// Koordinator-Task orchestriert die Paesse).
+pub struct RebuildWorkerDeps<'a> {
+    /// Committete Config-Rolle: Map (Mitglieder + Shards) — Autoritaet fuer
+    /// Mitgliedschaft + Adressen (wie Task 14).
+    pub role: &'a ConfigRole,
+    /// MetaService: Register-Scan, Register-Commits, raft_client (G1).
+    pub meta: &'a MetaService,
+    /// [cluster]-id fuer die Ring-Tokens.
+    pub cluster_id: &'a str,
+    /// Dead-Check-Naht (wie Task 14): nur `PeerState::Dead` zaehlt.
+    pub dead: &'a (dyn Fn(&str) -> bool + Sync + 'a),
+    /// Die persistierte Queue (geteilt mit der Erkennungsphase desselben
+    /// Tasks).
+    pub queue: Arc<Mutex<RebuildQueue>>,
+    /// Scheduling-Kappe (Seam: [`REBUILD_MAX_PARALLEL`]).
+    pub max_parallel: usize,
+    /// Bandbreiten-Budget in MiB/s (Seam: [`REBUILD_MAX_MIB_PER_S`];
+    /// 0 = kein Pacing).
+    pub cap_mib_per_s: u64,
+    /// Maximale Versuche (Seam: [`REBUILD_MAX_ATTEMPTS`]).
+    pub max_attempts: u32,
+    /// Backoff-Basis (Seam: [`REBUILD_RETRY_BACKOFF`]).
+    pub retry_backoff: Duration,
+}
+
+/// Ergebnis eines Worker-Passes (Telemetrie-Grundlage, Task 16).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RebuildPassReport {
+    /// failed -> queued (Retry nach abgelaufenem Backoff).
+    pub requeued: usize,
+    /// queued -> running (neue Claims).
+    pub claimed: usize,
+    /// verwaiste running-Jobs fortgesetzt (Re-Admission nach Crash).
+    pub resumed: usize,
+    /// done (Kopie + Migration committet).
+    pub done: usize,
+    /// failed (Fehler erfasst; Retry-Policy oder Erschoepfung).
+    pub failed: usize,
+}
+
+/// Jetzt als ms seit der Epoch (Uhr vor der Epoch saettigt auf u64::MAX —
+/// wie `gc_chunks::epoch_now_ms`).
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(u64::MAX)
+}
+
+/// Kleinbuchstaben-Hex beliebiger Laenge (Wire-Form der G1-Register-Route:
+/// key_hex/value_hex).
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Gegenstueck zu [`hex_encode`] (Haus-Nibble-Disziplin, wie `key_hex`).
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    if !b.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(b.len() / 2);
+    for pair in b.chunks(2) {
+        out.push(crate::nibble(pair[0])? * 16 + crate::nibble(pair[1])?);
+    }
+    Some(out)
+}
+
+/// Backoff fuer einen Versuchs-Zaehler (exponentiell, saettigend):
+/// Versuche=1 -> Basis, 2 -> 2*Basis, und so weiter.
+fn retry_backoff_for(attempts: u32, base: Duration) -> Duration {
+    let exp = attempts.saturating_sub(1).min(20);
+    base.saturating_mul(2u32.pow(exp))
+}
+
+/// Re-Einreihe-Entscheidung (rein — Unit-Test-Fundament): ein failed-Job
+/// ist retryfaehig, wenn der Versuchs-Zaehler unter dem Maximum ist und der
+/// Backoff (exponentiell ab Basis) seit dem letzten Fehlschlag abgelaufen.
+/// Erschoepfte Jobs bleiben `failed` (warn — Operator-Sicht, Task 16).
+fn plan_retries(
+    jobs: &[RebuildJob],
+    now_ms: u64,
+    max_attempts: u32,
+    backoff_base: Duration,
+) -> Vec<u64> {
+    jobs.iter()
+        .filter(|j| j.state == JobState::Failed)
+        .filter(|j| j.attempts < max_attempts)
+        .filter(|j| {
+            let last = j.last_attempt_ms.unwrap_or(0);
+            let backoff_ms = retry_backoff_for(j.attempts.max(1), backoff_base)
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
+            now_ms.saturating_sub(last) >= backoff_ms
+        })
+        .map(|j| j.id)
+        .collect()
+}
+
+/// Claim-Entscheidung (rein): queued-Jobs in ID-Reihenfolge bis
+/// max_parallel; verwaiste running-Jobs (Re-Admission nach Crash — Task
+/// 14: "running-Jobs wird der Worker idempotent erneut ausfuehrt") werden
+/// fortgesetzt. Am Pass-Anfang gibt es keine in-flight-Jobs (einziger
+/// Koordinator-Task, sequentielle Paesse) — alle running-Jobs sind verwaist.
+/// In-flight gesamt (claims + resumes) <= max_parallel: die
+/// Scheduling-Kappe (Prioritaetsregel Writes > Reads > Rebuild).
+fn plan_claims(jobs: &[RebuildJob], max_parallel: usize) -> (Vec<u64>, Vec<u64>) {
+    let resumes: Vec<u64> = jobs
+        .iter()
+        .filter(|j| j.state == JobState::Running)
+        .map(|j| j.id)
+        .take(max_parallel)
+        .collect();
+    let mut claims = Vec::new();
+    for j in jobs.iter().filter(|j| j.state == JobState::Queued) {
+        if resumes.len() + claims.len() >= max_parallel {
+            break;
+        }
+        claims.push(j.id);
+    }
+    (claims, resumes)
+}
+
+/// Nachfolger-Manifest einer Owner-Migration: jeder Entry des Chunks, der
+/// `missing` als Owner listet, ersetzt `missing` durch `target` (Mengen-
+/// Semantik, an Ort — deterministische Bytes: eine Wiederholung ergibt
+/// dasselbe Manifest). `version` = Vorgaenger + 1, `prev` = Hash der
+/// Vorgaenger-Bytes (V1 -> V2; eine zweite Migration auf demselben
+/// Manifest -> V3, Kette via prev). `None` = kein Entry braucht Migration
+/// (bereits migriert oder `missing` nie gelistet — idempotente Wiederholung).
+fn build_v2_manifest(
+    old: &Manifest,
+    old_hash: &[u8; 32],
+    chunk: &[u8; 32],
+    missing: NodeId,
+    target: NodeId,
+) -> Option<Manifest> {
+    let mut entries = Vec::with_capacity(old.entries.len());
+    let mut touched = false;
+    for e in &old.entries {
+        if e.hash == *chunk && e.owners.contains(&missing) {
+            let mut owners: Vec<NodeId> = Vec::with_capacity(e.owners.len());
+            for o in &e.owners {
+                let n = if *o == missing { target } else { *o };
+                if !owners.contains(&n) {
+                    owners.push(n);
+                }
+            }
+            entries.push(ManifestEntry {
+                offset: e.offset,
+                len: e.len,
+                hash: e.hash,
+                owners,
+            });
+            touched = true;
+        } else {
+            entries.push(e.clone());
+        }
+    }
+    if !touched {
+        return None;
+    }
+    Some(Manifest {
+        version: old.version.saturating_add(1),
+        prev: Some(*old_hash),
+        entries,
+    })
+}
+
+/// Gebuchte Rate je Job: Bytes je verstrichener Zeit in MiB/s (Task-16-
+/// Telemetrie). elapsed=0 -> 0 (Divisionsschutz).
+pub fn rate_mib_per_s(bytes: u64, elapsed_ms: u64) -> u64 {
+    if elapsed_ms == 0 {
+        return 0;
+    }
+    let rate = (bytes as u128) * 1000 / ((elapsed_ms as u128) * 1024 * 1024);
+    rate.min(u64::MAX as u128) as u64
+}
+
+/// ETA in Sekunden: Rest-Bytes / Rate (Task 16). Rate=0 -> 0 (unbekannt).
+pub fn eta_seconds(remaining_bytes: u64, rate_mib_per_s: u64) -> u64 {
+    if rate_mib_per_s == 0 {
+        return 0;
+    }
+    let secs = (remaining_bytes as u128) / ((rate_mib_per_s as u128) * 1024 * 1024);
+    secs.min(u64::MAX as u128) as u64
+}
+
+/// Ein von der Migration betroffenes Manifest + die Register-Zeilen, die es
+/// zeigen (dedupliziert je manifest_hash — mehrere Register koennen
+/// dasselbe Manifest teilen).
+struct AffectedManifest {
+    old_hash: [u8; 32],
+    manifest: Manifest,
+    registers: Vec<(Vec<u8>, ObjectRegister)>,
+}
+
+/// Scannt ALLE Register aller Shard-Gruppen (Maschinery `scan_group_rows`,
+/// wie Task 14/7) und findet jedes Manifest, das den Chunk mit `missing`
+/// als Owner listet — Obligation Task 14: ALLE referenzierenden Manifeste
+/// ( egal welches Objekt sie tragen), nicht nur das des Jobs. Fail-closed:
+/// eine unerreichbare Gruppe oder ein unerreichbares Manifest -> Err — ein
+/// Teilerfolg duerfte nie `done` setzen, weil das Dedupe (beliebiger State)
+/// die Re-Einreihung blockiert; ein halb migrierter Job liesse Objekte
+/// still unterrepliziert zurueck.
+async fn scan_affected_manifests(
+    meta: &MetaService,
+    map: &ShardMap,
+    data_addrs: &[String],
+    chunk: &[u8; 32],
+    missing: NodeId,
+) -> Result<Vec<AffectedManifest>, String> {
+    // Alle Register-Zeilen + ihre Manifeste sammeln (Manifest je Hash einmal
+    // geladen — identische Inhalte teilen das Manifest), dann Gruppierung.
+    let mut triples: Vec<(Vec<u8>, ObjectRegister, Manifest)> = Vec::new();
+    let mut manifests: HashMap<[u8; 32], Manifest> = HashMap::new();
+    for shard in map.shards.values() {
+        let rows = scan_group_rows(meta, shard)
+            .await
+            .map_err(|e| format!("register-scan Gruppe {:?}: {e}", shard.id))?;
+        for (key, value) in rows {
+            if key.starts_with(UPLOADS_PREFIX) {
+                continue; // Session-Zeilen: kein Objekt-Manifest (Task 12/7).
+            }
+            let Ok(register) = parse_register(&value) else {
+                continue; // Fremde Zeilen-Formen referenzieren keine Manifeste.
+            };
+            let mh = register.manifest_hash;
+            let manifest = match manifests.entry(mh) {
+                std::collections::hash_map::Entry::Occupied(o) => o.get().clone(),
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    match fetch_manifest(meta.raft_client(), data_addrs, slot.key()).await {
+                        Ok(m) => {
+                            slot.insert(m.clone());
+                            m
+                        }
+                        Err(e) => return Err(format!("{e} — Migration fail-closed")),
+                    }
+                }
+            };
+            triples.push((key, register, manifest));
+        }
+    }
+    Ok(group_affected(&triples, chunk, missing))
+}
+
+/// Rein (Unit-Test-Fundament): gruppiert die betroffenen (Zeilen-Key,
+/// Register, Manifest)-Tripel je `manifest_hash`. Betroffen ist ein Tripel,
+/// wenn sein Manifest einen Entry mit `hash == chunk` hat, der `missing` als
+/// Owner listet — die Obligation aus Task 14: ALLE Manifeste, die den Chunk
+/// referenzieren (egal welches Objekt sie tragen), nicht nur das des Jobs.
+/// Mehrere Register duerfen EIN Manifest teilen (ein AffectedManifest mit
+/// mehreren Zeilen); verschiedene Manifeste ergeben getrennte Eintraege.
+fn group_affected(
+    triples: &[(Vec<u8>, ObjectRegister, Manifest)],
+    chunk: &[u8; 32],
+    missing: NodeId,
+) -> Vec<AffectedManifest> {
+    let mut by_hash: HashMap<[u8; 32], AffectedManifest> = HashMap::new();
+    for (key, register, manifest) in triples {
+        if !manifest
+            .entries
+            .iter()
+            .any(|e| e.hash == *chunk && e.owners.contains(&missing))
+        {
+            continue;
+        }
+        by_hash
+            .entry(register.manifest_hash)
+            .or_insert_with(|| AffectedManifest {
+                old_hash: register.manifest_hash,
+                manifest: manifest.clone(),
+                registers: Vec::new(),
+            })
+            .registers
+            .push((key.clone(), register.clone()));
+    }
+    by_hash.into_values().collect()
+}
+
+/// Gesunde Owner des Chunks aus den betroffenen Manifesten (aktuelle
+/// Adressen aus der committeten Map; dedupliziert, Manifest-Reihenfolge).
+/// Liefert (Owner-IDs, Adressen) — die IDs bilden das blockierte Zielset
+/// (Revalidierung), die Adressen sind die Kopie-Quellen.
+fn healthy_sources(
+    deps: &RebuildWorkerDeps<'_>,
+    ring: &RingInfo,
+    map: &ShardMap,
+    affected: &[AffectedManifest],
+    chunk: &[u8; 32],
+) -> (HashSet<NodeId>, Vec<String>) {
+    let mut ids: Vec<NodeId> = Vec::new();
+    for aff in affected {
+        for e in &aff.manifest.entries {
+            if e.hash == *chunk {
+                for o in &e.owners {
+                    if !ids.contains(o) {
+                        ids.push(*o);
+                    }
+                }
+            }
+        }
+    }
+    // Gesunde Owner in Manifest-Reihenfolge (deterministische Quellen-Ordnung
+    // fuer fetch_chunk_paced — der HashSet dient nur der Blockade-Pruefung).
+    let healthy_ids: Vec<NodeId> = ids
+        .iter()
+        .copied()
+        .filter(|o| map.members.contains_key(&o.to_string()) && !(deps.dead)(&o.to_string()))
+        .collect();
+    let healthy: HashSet<NodeId> = healthy_ids.iter().copied().collect();
+    let addrs: Vec<String> = healthy_ids
+        .iter()
+        .filter_map(|o| ring.addr_of(*o).map(str::to_string))
+        .collect();
+    (healthy, addrs)
+}
+
+/// Revalidiert das Ziel zur Ausfuehrungszeit (Brief: Mitgliedschaft kann
+/// sich zwischen Einreihung und Ausfuehrung geaendert haben): committet +
+/// lebend + Adresse im Ring + disjunkt zu fehlendem Owner, gesunden Ownern
+/// und anderen Queue-Zielen. Sonst Neuberechnung ueber die Ring-Ordnung
+/// (Task-14-Muster). Kein freies Ziel -> Err (Retry; ein naechster Takt
+/// kann einen freien Knoten haben).
+fn revalidate_target(
+    deps: &RebuildWorkerDeps<'_>,
+    job: &RebuildJob,
+    ring: &RingInfo,
+    map: &ShardMap,
+    healthy: &HashSet<NodeId>,
+    queue_targets: &[NodeId],
+) -> Result<NodeId, String> {
+    // `queue_targets` sind die Ziele DER ANDEREN Jobs fuer den Chunk (das
+    // eigene Ziel ist herausgefiltert — es ist der Kandidat, nicht die
+    // Blockade).
+    let blocked = |id: NodeId| -> bool {
+        id == job.missing_owner || healthy.contains(&id) || queue_targets.contains(&id)
+    };
+    let hex = job.target.to_string();
+    if map.members.contains_key(&hex)
+        && !(deps.dead)(&hex)
+        && ring.addr_of(job.target).is_some()
+        && !blocked(job.target)
+    {
+        return Ok(job.target);
+    }
+    // Neuberechnung: das eigene (ungueltige) Ziel wird ebenfalls
+    // ausgeschlossen — es soll nicht erneut gewaehlt werden.
+    ring_order(&job.chunk, ring)
+        .into_iter()
+        .find(|id| !blocked(*id) && *id != job.target)
+        .ok_or_else(|| {
+            format!(
+                "chunk {}: kein disjunktes Ziel (Mitgliedschaft geaendert?)",
+                crate::hash_hex(&job.chunk)
+            )
+        })
+}
+
+/// Kopie vom ersten gesunden Source: GET gestreamt, gedeckelt auf das
+/// Bandbreiten-Budget (`cap_mib_per_s`; 0 = kein Pacing), BLAKE3-verifiziert
+/// gegen den Chunk-Hash, Fortschritts-Callback je Leseschnitt
+/// (`bytes_done`, Task 16). Speichergrenze: Fragmente sind <= 16 MiB
+/// (FRAGMENT_SIZE); ein groesserer Strom ist Korruption/Protokoll-Drift.
+async fn fetch_chunk_paced<F, Fut>(
+    client: &reqwest::Client,
+    sources: &[String],
+    hash: &[u8; 32],
+    cap_mib_per_s: u64,
+    mut progress: F,
+) -> Result<Vec<u8>, String>
+where
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    use futures::StreamExt;
+    let hex = crate::hash_hex(hash);
+    let mut errors = Vec::new();
+    for addr in sources {
+        let res = match client
+            .get(format!("http://{addr}/v1/data/chunk/{hex}"))
+            .timeout(REBUILD_COPY_TIMEOUT)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                errors.push(format!("{addr}: {e}"));
+                continue;
+            }
+        };
+        if !res.status().is_success() {
+            errors.push(format!("{addr}: HTTP {}", res.status()));
+            continue;
+        }
+        let mut stream = res.bytes_stream();
+        let mut buf: Vec<u8> = Vec::new();
+        let mut hasher = blake3::Hasher::new();
+        let cap_bps = cap_mib_per_s.saturating_mul(1024 * 1024);
+        let started = Instant::now();
+        let mut ok = false;
+        loop {
+            match stream.next().await {
+                Some(Ok(chunk)) => {
+                    buf.extend_from_slice(&chunk);
+                    if buf.len() > FRAGMENT_SIZE {
+                        errors.push(format!("{addr}: Chunk groesser als die Fragment-Groesse — verworfen"));
+                        break;
+                    }
+                    hasher.update(&chunk);
+                    progress(buf.len() as u64).await;
+                    if cap_bps > 0 {
+                        // Pacing: seit Start mindestens bytes/Rate vergangen.
+                        let want_ns = (buf.len() as u128) * 1_000_000_000 / (cap_bps as u128);
+                        let want = Duration::from_nanos(want_ns.min(u64::MAX as u128) as u64);
+                        let elapsed = started.elapsed();
+                        if elapsed < want {
+                            tokio::time::sleep(want - elapsed).await;
+                        }
+                    }
+                }
+                Some(Err(e)) => {
+                    errors.push(format!("{addr}: stream: {e}"));
+                    break;
+                }
+                None => {
+                    if *hasher.finalize().as_bytes() == *hash {
+                        ok = true;
+                        break;
+                    }
+                    errors.push(format!("{addr}: BLAKE3-Abweichung beim Chunk {hex}"));
+                    break;
+                }
+            }
+        }
+        if ok {
+            return Ok(buf);
+        }
+    }
+    Err(format!(
+        "chunk {hex} bei keinem Source erreichbar: {}",
+        errors.join("; ")
+    ))
+}
+
+/// Ziel-Bestaetigung (Brief): der Worker bestaetert am Ziel-Knoten, dass er
+/// den Chunk haelt (Read-Back ueber die G1-Route
+/// `POST /v1/data/chunk/{hash}/complete`). Die Ownership-Migration zeigt
+/// Leser nie auf einen Knoten ohne Chunk.
+async fn confirm_complete(
+    client: &reqwest::Client,
+    addr: &str,
+    hash: &[u8; 32],
+    size: u64,
+) -> Result<(), String> {
+    let res = client
+        .post(format!(
+            "http://{addr}/v1/data/chunk/{}/complete",
+            crate::hash_hex(hash)
+        ))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|e| format!("{addr}: {e}"))?;
+    if !res.status().is_success() {
+        return Err(format!("{addr}: HTTP {}", res.status()));
+    }
+    let body: serde_json::Value = res
+        .json()
+        .await
+        .map_err(|e| format!("{addr}: antwort unlesbar: {e}"))?;
+    if body["size"].as_u64() != Some(size) {
+        return Err(format!("{addr}: size-echo weicht ab"));
+    }
+    Ok(())
+}
+
+/// Einmaliger Forward einer Register-Zeile an die G1-Register-Route des
+/// Leaders (`POST /v1/object/register`) — Haus-Muster Task 11/13 (ein
+/// Versuch, kein Retry-Loop; die Retry-Policy besitzt die Wiederholung).
+async fn forward_register_put(
+    client: &reqwest::Client,
+    addr: &str,
+    key: &[u8],
+    value: &[u8],
+) -> Result<(), String> {
+    let res = client
+        .post(format!("http://{addr}/v1/object/register"))
+        .json(&serde_json::json!({
+            "key_hex": hex_encode(key),
+            "value_hex": hex_encode(value),
+        }))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|e| format!("{addr}: {e}"))?;
+    if res.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!("{addr}: HTTP {}", res.status()))
+    }
+}
+
+/// Linearisierbarer Re-Check einer Register-Zeile am Leaders: `Ok(None)` =
+/// Zeile weg; `Ok(Some(hash))` = aktuelle `manifest_hash`; `Err` = Re-Check
+/// misslungen. G1-Route (`GET /v1/object/register?key_hex=`) via raft_client
+/// (traegt den G1-Header).
+async fn current_register_hash(
+    deps: &RebuildWorkerDeps<'_>,
+    key: &[u8],
+) -> Result<Option<[u8; 32]>, String> {
+    let addr = deps
+        .meta
+        .group_leader_addr(key)
+        .await
+        .ok_or_else(|| "re-check: kein Leader fuer die Register-Gruppe".to_string())?;
+    let res = deps
+        .meta
+        .raft_client()
+        .get(format!("http://{addr}/v1/object/register"))
+        .query(&[("key_hex", hex_encode(key))])
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|e| format!("re-check {addr}: {e}"))?;
+    if !res.status().is_success() {
+        return Err(format!("re-check {addr}: HTTP {}", res.status()));
+    }
+    let body: serde_json::Value = res
+        .json()
+        .await
+        .map_err(|e| format!("re-check {addr}: antwort unlesbar: {e}"))?;
+    if !body["found"].as_bool().unwrap_or(false) {
+        return Ok(None);
+    }
+    let vh = body["value_hex"]
+        .as_str()
+        .ok_or_else(|| "re-check: value_hex fehlt".to_string())?;
+    let bytes = hex_decode(vh).ok_or_else(|| "re-check: value_hex ungueltig".to_string())?;
+    let reg = parse_register(&bytes).map_err(|e| format!("re-check: register unlesbar: {e}"))?;
+    Ok(Some(reg.manifest_hash))
+}
+
+/// Commit einer migrierten Register-Zeile: linearisierbarer Re-Check am
+/// Leaders (Zeile weg -> ueberspringen: kein Wiederbeleben geloeschter
+/// Objekte; `manifest_hash` geaendert -> ueberspringen: frischeres Manifest
+/// oder parallele Migration — der V2-Nachfolger ist fuer diese Zeile
+/// veraltet; das serialisiert parallele Migrationen derselben Zeile), dann
+/// `commit_register_quorum` (OHNE all-applied-Ack — ein totes Replikat darf
+/// einen committeten Commit nicht scheitern lassen); Follower -> einmaliger
+/// Forward an die G1-Register-Route des Leaders. Ein 503 des Forwards kann
+/// ein False Negative sein (client_write hat im Quorum committet, der
+/// all-applied-Ack der Route lief aber gegen das tote Replikat): im
+/// Fehlerfall wird die Zeile nachgeprueft — zeigt sie auf den Nachfolger,
+/// ist der Commit durch. Rest-TOCTOU (Re-Check -> Commit, ~ms): ein
+/// Delete/Rewrite in diesem Fenster korrigiert der naechste Pass (Re-Check)
+/// oder der Operator.
+async fn commit_migrated_register(
+    deps: &RebuildWorkerDeps<'_>,
+    key: &[u8],
+    register: &ObjectRegister,
+    old_hash: &[u8; 32],
+    new_hash: &[u8; 32],
+) -> Result<(), String> {
+    // Re-Check am Leaders (fail-closed: ohne Leader-Antwort kein Commit).
+    match current_register_hash(deps, key).await {
+        Ok(None) => return Ok(()), // Zeile geloescht — nicht wiederbeleben.
+        Ok(Some(h)) if h != *old_hash => return Ok(()), // Zeile ueberschrieben/migriert.
+        Ok(Some(_)) => {} // Zeile zeigt noch auf das alte Manifest — Nachfolger committen.
+        Err(e) => return Err(e),
+    }
+    // Commit (lokal, ohne all-applied-Ack; Follower -> Forward an den Leader).
+    let new_register = ObjectRegister {
+        manifest_hash: *new_hash,
+        ..register.clone()
+    };
+    let value = register_bytes(&new_register);
+    match commit_register_quorum(
+        deps.meta,
+        MetaCmd::Put {
+            key: key.to_vec(),
+            value: value.clone(),
+        },
+    )
+    .await
+    {
+        Ok(_) => Ok(()),
+        Err(WriteError::Follower { leader, .. }) => {
+            let faddr = match leader {
+                Some(id) => deps.meta.member_addr(id),
+                None => deps.meta.group_leader_addr(key).await,
+            }
+            .ok_or_else(|| "follower: kein Leader vorhanden".to_string())?;
+            match forward_register_put(deps.meta.raft_client(), &faddr, key, &value).await {
+                Ok(()) => Ok(()),
+                Err(fe) => {
+                    // False Negative abfangen: Zeile nachpruefen — zeigt sie
+                    // auf den Nachfolger, hat der Forward committet.
+                    match current_register_hash(deps, key).await {
+                        Ok(Some(h)) if h == *new_hash => Ok(()),
+                        _ => Err(fe),
+                    }
+                }
+            }
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Migriert EIN betroffenes Manifest: Nachfolger bauen (V2+, Mengen-Ersatz
+/// missing -> target), auf dem gesunden Teil seiner Platzierung replizieren
+/// (Leser rechnen dieselbe Platzierung nach — tote Owner toleriert der
+/// Fetch; waehlt die Platzierung nur tote Owner, ist das Manifest vorueber
+/// unfindbar -> Err), dann pro referenzierender Register-Zeile Re-Check +
+/// Commit.
+async fn migrate_manifest(
+    deps: &RebuildWorkerDeps<'_>,
+    ring: &RingInfo,
+    aff: &AffectedManifest,
+    chunk: &[u8; 32],
+    missing: NodeId,
+    target: NodeId,
+) -> Result<(), String> {
+    let Some(v2) = build_v2_manifest(&aff.manifest, &aff.old_hash, chunk, missing, target) else {
+        return Ok(()); // Nicht mehr betroffen (parallel migriert) — No-op.
+    };
+    let content = manifest_bytes(&v2);
+    let new_hash = *blake3::hash(&content).as_bytes();
+    // r aus der Owner-Zahl des migrierten Entries: die Platzierung beim
+    // Write nutzte denselben Faktor fuer Fragment und Manifest (Task 5).
+    let r = aff
+        .manifest
+        .entries
+        .iter()
+        .find(|e| e.hash == *chunk)
+        .map(|e| e.owners.len().max(1))
+        .unwrap_or(1);
+    let mkey = manifest_chunk_key(&new_hash);
+    let order = placement::place(&mkey, &ring.candidates(), r)
+        .map_err(|e| format!("manifest-platzierung: {e}"))?;
+    let mowners: Vec<NodeId> = order
+        .into_iter()
+        .map(|o| NodeId(o.0))
+        .filter(|o| !(deps.dead)(&o.to_string()))
+        .collect();
+    if mowners.is_empty() {
+        return Err(format!(
+            "manifest-chunk {}: kein gesunder Platzierungs-Owner",
+            crate::hash_hex(&new_hash)
+        ));
+    }
+    if mowners.len() < r {
+        tracing::warn!(
+            "rebuild: manifest-chunk {} nur {}-fach repliziert (Platzierung waehlt tote Owner) — unterrepliziert, aber lesbar",
+            crate::hash_hex(&new_hash),
+            mowners.len()
+        );
+    }
+    replicate_to_owners(deps.meta.raft_client(), ring, &new_hash, &content, &mowners)
+        .await
+        .map_err(|e| format!("manifest-replikation: {e}"))?;
+    for (key, register) in &aff.registers {
+        commit_migrated_register(deps, key, register, &aff.old_hash, &new_hash).await?;
+    }
+    Ok(())
+}
+
+/// Ein beanspruchter Job (Brief-Ablauf): Scan -> Ziel revalidieren -> Kopie
+/// (paced GET + POST + Ziel-Bestaetigung) -> Migration. `Ok` = done; `Err` =
+/// failed (Retry-Policy). Idempotent: eine Wiederholung nach Crash
+/// konvergiert (Chunk-Put idempotent, Migration Mengen-Semantik + Re-Check
+/// vor jedem Commit).
+async fn execute_job<F, Fut>(
+    deps: &RebuildWorkerDeps<'_>,
+    job: &RebuildJob,
+    ring: &RingInfo,
+    map: &ShardMap,
+    progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let data_addrs = data_node_addrs(map);
+    // (1) Scan: ALLE Manifeste, die den Chunk mit fehlendem Owner listen
+    // (Obligation Task 14 — fail-closed).
+    let affected =
+        scan_affected_manifests(deps.meta, map, &data_addrs, &job.chunk, job.missing_owner).await?;
+    if affected.is_empty() {
+        // Schon migriert (Re-Admission) oder Objekt geloescht — No-op.
+        return Ok(());
+    }
+    // (2) Gesunde Owner + Ziel revalidieren (Mitgliedschaft koennte sich
+    // geaendert haben) + Queue-Ziele fuer die Neuberechnung.
+    let (healthy, sources) = healthy_sources(deps, ring, map, &affected, &job.chunk);
+    if sources.is_empty() {
+        return Err(format!(
+            "chunk {}: kein gesunder Source (stranded? Wiederherstellung aus Backup — ledger-Notiz Task 14)",
+            crate::hash_hex(&job.chunk)
+        ));
+    }
+    let queue_targets: Vec<NodeId> = {
+        let q = deps.queue.lock().await;
+        q.targets_for_chunk(&job.chunk)
+            .into_iter()
+            .filter(|t| *t != job.target)
+            .collect()
+    };
+    let target = revalidate_target(deps, job, ring, map, &healthy, &queue_targets)?;
+    // (3) Kopie: paced GET vom ersten gesunden Source -> POST ans Ziel
+    // (fsync-Ack) -> Ziel-Bestaetigung (Read-Back).
+    let bytes =
+        fetch_chunk_paced(deps.meta.raft_client(), &sources, &job.chunk, deps.cap_mib_per_s, progress)
+            .await?;
+    if bytes.len() as u64 != job.bytes_total {
+        return Err(format!(
+            "chunk {}: Laenge {} != bytes_total {}",
+            crate::hash_hex(&job.chunk),
+            bytes.len(),
+            job.bytes_total
+        ));
+    }
+    let target_addr = ring
+        .addr_of(target)
+        .ok_or_else(|| format!("knoten {target}: keine adresse im ring"))?
+        .to_string();
+    replicate_to_owners(deps.meta.raft_client(), ring, &job.chunk, &bytes, &[target])
+        .await
+        .map_err(|e| format!("ziel-write {target_addr}: {e}"))?;
+    confirm_complete(deps.meta.raft_client(), &target_addr, &job.chunk, bytes.len() as u64).await?;
+    // (4) Migration: pro betroffenem Manifest (V2 + Register-Commits).
+    for aff in &affected {
+        migrate_manifest(deps, ring, aff, &job.chunk, job.missing_owner, target).await?;
+    }
+    Ok(())
+}
+
+/// Ein Worker-Pass auf dem Config-Leader (Muster [`detect_and_enqueue`]):
+/// Retry-Pass -> Claim/Fortsetzung -> Ausfuehrung (parallel bis
+/// max_parallel — Scheduling-Kappe) -> Ergebnis. Fehler sind warn, nie
+/// panic; jeder Job ist idempotent (Wiederholung konvergiert).
+pub async fn run_rebuild_pass(deps: &RebuildWorkerDeps<'_>) -> RebuildPassReport {
+    let map = deps.role.local_shard_map().await;
+    let ring = ring_from_map(&map, deps.cluster_id);
+    let mut report = RebuildPassReport::default();
+
+    // (A) Retry-Policy: failed-Jobs mit abgelaufenem Backoff -> queued.
+    let requeue = {
+        let q = deps.queue.lock().await;
+        plan_retries(&q.jobs(), now_ms(), deps.max_attempts, deps.retry_backoff)
+    };
+    report.requeued = requeue.len();
+    for id in requeue {
+        let mut q = deps.queue.lock().await;
+        if let Some(job) = q.job_mut(id) {
+            job.state = JobState::Queued;
+        }
+        if let Err(e) = q.save() {
+            tracing::warn!("rebuild-queue: Save fehlgeschlagen: {e} — naechster Takt retryt");
+        }
+    }
+
+    // (B) Claim/Fortsetzung: queued -> running (attempts + started_ms),
+    //     verwaiste running-Jobs werden fortgesetzt (Re-Admission).
+    //     In-flight gesamt <= max_parallel (Scheduling-Kappe).
+    let (claims, resumes) = {
+        let q = deps.queue.lock().await;
+        plan_claims(&q.jobs(), deps.max_parallel)
+    };
+    for &id in claims.iter().chain(resumes.iter()) {
+        let mut q = deps.queue.lock().await;
+        if let Some(job) = q.job_mut(id) {
+            if job.state == JobState::Queued {
+                job.state = JobState::Running;
+                job.attempts = job.attempts.saturating_add(1);
+                job.started_ms = Some(now_ms());
+                job.bytes_done = 0;
+                job.last_error = None;
+            }
+            // resumed: State bleibt running, attempts unveraendert
+            // (derselbe Versuch faehrt fort).
+        }
+        if let Err(e) = q.save() {
+            tracing::warn!("rebuild-queue: Save fehlgeschlagen: {e} — naechster Takt retryt");
+        }
+    }
+    report.claimed = claims.len();
+    report.resumed = resumes.len();
+    if claims.is_empty() && resumes.is_empty() {
+        return report;
+    }
+
+    // (C) Ausfuehrung: parallel bis max_parallel (join_all ueber den
+    //     geclamten Batch — in-flight = claimed + resumed <= max_parallel).
+    let specs: Vec<RebuildJob> = {
+        let q = deps.queue.lock().await;
+        claims
+            .iter()
+            .chain(resumes.iter())
+            .filter_map(|id| q.get(*id))
+            .collect()
+    };
+    let outcomes = futures::future::join_all(specs.into_iter().map(|job| {
+        let queue_for_progress = deps.queue.clone();
+        let ring = &ring;
+        let map = &map;
+        async move {
+            let job_id = job.id;
+            let mut last_persist_ms = 0u64;
+            let progress = move |done: u64| {
+                let now = now_ms();
+                let persist = now.saturating_sub(last_persist_ms) >= 1000;
+                if persist {
+                    last_persist_ms = now;
+                }
+                let queue = queue_for_progress.clone();
+                async move {
+                    let mut q = queue.lock().await;
+                    if let Some(j) = q.job_mut(job_id) {
+                        j.bytes_done = done;
+                    }
+                    if persist {
+                        if let Err(e) = q.save() {
+                            tracing::debug!("rebuild-queue: Fortschritt-Save: {e}");
+                        }
+                    }
+                }
+            };
+            let result = execute_job(deps, &job, ring, map, progress).await;
+            (job_id, result)
+        }
+    }))
+    .await;
+
+    // (D) Ergebnis: done/failed + Buchhaltung (finished_ms / last_error).
+    for (id, result) in outcomes {
+        let ok = result.is_ok();
+        let mut q = deps.queue.lock().await;
+        if let Some(job) = q.job_mut(id) {
+            match result {
+                Ok(()) => {
+                    job.state = JobState::Done;
+                    job.bytes_done = job.bytes_total;
+                    job.finished_ms = Some(now_ms());
+                }
+                Err(e) => {
+                    tracing::warn!("rebuild: Job {id} fehlgeschlagen: {e}");
+                    job.state = JobState::Failed;
+                    job.last_error = Some(e);
+                    job.last_attempt_ms = Some(now_ms());
+                }
+            }
+        }
+        if let Err(e) = q.save() {
+            tracing::warn!("rebuild-queue: Save fehlgeschlagen: {e} — naechster Takt retryt");
+        }
+        if ok {
+            report.done += 1;
+        } else {
+            report.failed += 1;
+        }
+    }
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -730,6 +1768,12 @@ mod tests {
             target: d.target,
             state: JobState::Queued,
             bytes_total: d.bytes_total,
+            attempts: 0,
+            last_error: None,
+            last_attempt_ms: None,
+            bytes_done: 0,
+            started_ms: None,
+            finished_ms: None,
         });
         let (drafts2, _) = plan_rebuild_jobs(&registers, &manifests, &committed, &ring, &dead, &q2);
         assert!(drafts2.is_empty(), "Dedupe: Job existiert bereits");
@@ -852,6 +1896,12 @@ mod tests {
             target: node(4),
             state: JobState::Queued,
             bytes_total: 10,
+            attempts: 0,
+            last_error: None,
+            last_attempt_ms: None,
+            bytes_done: 0,
+            started_ms: None,
+            finished_ms: None,
         });
         q.push(RebuildJob {
             id: 0,
@@ -862,6 +1912,12 @@ mod tests {
             target: node(3),
             state: JobState::Running,
             bytes_total: 20,
+            attempts: 0,
+            last_error: None,
+            last_attempt_ms: None,
+            bytes_done: 0,
+            started_ms: None,
+            finished_ms: None,
         });
         assert_eq!(q.get(1).expect("job 1").state, JobState::Queued);
         assert!(q.set_state(1, JobState::Done).unwrap(), "Uebergang bekannt");
@@ -892,6 +1948,12 @@ mod tests {
             target: node(4),
             state: JobState::Queued,
             bytes_total: 30,
+            attempts: 0,
+            last_error: None,
+            last_attempt_ms: None,
+            bytes_done: 0,
+            started_ms: None,
+            finished_ms: None,
         });
         let jobs3 = q2.jobs();
         let last = jobs3.last().expect("dritter Job");
@@ -902,5 +1964,346 @@ mod tests {
         std::fs::write(&path, b"{kept kaputt").unwrap();
         let q3 = RebuildQueue::load(&path);
         assert!(q3.jobs().is_empty(), "beschaedigte Datei = leere Queue");
+    }
+
+    // --- Task 15: Worker-Politik (pure) -------------------------------------
+
+    fn job(id: u64, state: JobState) -> RebuildJob {
+        RebuildJob {
+            id,
+            chunk: [id as u8; 32],
+            object_key: b"b\0p".to_vec(),
+            missing_owner: node(1),
+            sources: vec!["127.0.0.1:9002".into()],
+            target: node(4),
+            state,
+            bytes_total: 100,
+            attempts: 0,
+            last_error: None,
+            last_attempt_ms: None,
+            bytes_done: 0,
+            started_ms: None,
+            finished_ms: None,
+        }
+    }
+
+    /// Brief Step 3: die Scheduling-Kappe — ein Pass issued nie mehr als
+    /// max_parallel Jobs; verwaiste running-Jobs (Re-Admission) werden
+    /// fortgesetzt; in-flight gesamt (claims + resumes) <= Kappe.
+    #[test]
+    fn plan_claims_kappe_und_fortsetzung() {
+        let jobs = vec![
+            job(1, JobState::Queued),
+            job(2, JobState::Queued),
+            job(3, JobState::Queued),
+            job(4, JobState::Running), // verwaist (Crash) — wird fortgesetzt.
+            job(5, JobState::Done),
+            job(6, JobState::Failed),
+        ];
+        // Kappe 2: 1 resume + 1 claim (in-flight <= 2), der dritte queued
+        // bleibt.
+        let (claims, resumes) = plan_claims(&jobs, 2);
+        assert_eq!(resumes, vec![4], "verwaister running-Job wird fortgesetzt");
+        assert_eq!(claims, vec![1], "queued bis Kappe gefüllt (1+1 <= 2)");
+        // Kappe 0: nichts.
+        let (claims, resumes) = plan_claims(&jobs, 0);
+        assert!(claims.is_empty() && resumes.is_empty());
+        // Ohne running: nur queued bis Kappe.
+        let jobs2 = vec![job(1, JobState::Queued), job(2, JobState::Queued), job(3, JobState::Queued)];
+        let (claims, resumes) = plan_claims(&jobs2, 2);
+        assert_eq!(claims, vec![1, 2], "ID-Reihenfolge bis Kappe");
+        assert!(resumes.is_empty());
+        // Done/Failed werden nie geclampt.
+        let jobs3 = vec![job(1, JobState::Done), job(2, JobState::Failed)];
+        let (claims, resumes) = plan_claims(&jobs3, 5);
+        assert!(claims.is_empty() && resumes.is_empty());
+    }
+
+    /// Retry-Policy: failed -> queued erst nach abgelaufenem (exponentiellem)
+    /// Backoff und nur bis max_attempts; Erschöpfung bleibt failed.
+    #[test]
+    fn plan_retries_backoff_und_erschoepfung() {
+        let base = Duration::from_secs(10);
+        let mut f = job(1, JobState::Failed);
+        f.attempts = 1;
+        f.last_attempt_ms = Some(1_000);
+        // Backoff (10 s) noch nicht abgelaufen (1_000 + 9_999 < 11_000).
+        assert!(plan_retries(&[f.clone()], 10_999, 3, base).is_empty());
+        // Abgelaufen (genau 10 s): retryfaehig.
+        assert_eq!(plan_retries(&[f.clone()], 11_000, 3, base), vec![1]);
+        // Versuche = Maximum: Erschoepfung — bleibt failed.
+        let mut g = job(2, JobState::Failed);
+        g.attempts = 3;
+        g.last_attempt_ms = Some(0);
+        assert!(plan_retries(&[g], u64::MAX, 3, base).is_empty());
+        // Versuche 2: Backoff verdoppelt (20 s).
+        let mut h = job(3, JobState::Failed);
+        h.attempts = 2;
+        h.last_attempt_ms = Some(0);
+        assert!(plan_retries(&[h.clone()], 19_999, 3, base).is_empty());
+        assert_eq!(plan_retries(&[h], 20_000, 3, base), vec![3]);
+        // Seam 0: sofort retryfaehig (e2e-Testnaht).
+        assert_eq!(plan_retries(&[f], u64::MAX, 3, Duration::ZERO), vec![1]);
+    }
+
+    /// Backoff-Wachstum (exponentiell, saettigend — kein Ueberlauf-Panic).
+    #[test]
+    fn retry_backoff_wachstum() {
+        let base = Duration::from_secs(10);
+        assert_eq!(retry_backoff_for(1, base), base);
+        assert_eq!(retry_backoff_for(2, base), Duration::from_secs(20));
+        assert_eq!(retry_backoff_for(3, base), Duration::from_secs(40));
+        // Groesser Zaehler: saettigt (kein Panic).
+        let _ = retry_backoff_for(u32::MAX, base);
+    }
+
+    /// Manifest-Nachfolger: Mengen-Ersatz missing -> target (an Ort),
+    /// version/prev-Kette, Determinismus (Wiederholung = gleiche Bytes),
+    /// Unbetroffenheit = None (idempotente Wiederholung).
+    #[test]
+    fn build_v2_manifest_ersatz_kette_determinismus() {
+        let m = Manifest {
+            version: 1,
+            prev: None,
+            entries: vec![
+                ManifestEntry {
+                    offset: 0,
+                    len: 1024,
+                    hash: [0xAA; 32],
+                    owners: vec![node(1), node(2), node(3)],
+                },
+                ManifestEntry {
+                    offset: 1024,
+                    len: 2048,
+                    hash: [0xAA; 32], // gleicher Chunk — beide Entries wandern.
+                    owners: vec![node(1), node(2)],
+                },
+                ManifestEntry {
+                    offset: 3072,
+                    len: 10,
+                    hash: [0xBB; 32], // anderer Chunk — unberuehrt.
+                    owners: vec![node(1), node(9)],
+                },
+            ],
+        };
+        let old_hash = *blake3::hash(&manifest_bytes(&m)).as_bytes();
+        let v2 = build_v2_manifest(&m, &old_hash, &[0xAA; 32], node(1), node(4))
+            .expect("betroffen: node(1) listete den Chunk");
+        assert_eq!(v2.version, 2, "version = Vorgaenger + 1");
+        assert_eq!(v2.prev, Some(old_hash), "prev = Hash der Vorgaenger-Bytes");
+        assert_eq!(v2.entries[0].owners, vec![node(4), node(2), node(3)], "an Ort ersetzt");
+        assert_eq!(v2.entries[1].owners, vec![node(4), node(2)], "zweiter Entry desselben Chunks");
+        assert_eq!(v2.entries[2].owners, vec![node(1), node(9)], "fremder Chunk unberuehrt");
+        // Determinismus: gleicher Input -> gleiche Bytes (idempotente Wiederholung).
+        let v2b = build_v2_manifest(&m, &old_hash, &[0xAA; 32], node(1), node(4)).unwrap();
+        assert_eq!(manifest_bytes(&v2), manifest_bytes(&v2b));
+        // Idempotenz der Mengen-Semantik: target war schon Owner -> kein
+        // Doppel-Eintrag (Mengen-Semantik).
+        let m2 = Manifest {
+            version: 2,
+            prev: Some(old_hash),
+            entries: vec![ManifestEntry {
+                offset: 0,
+                len: 1024,
+                hash: [0xAA; 32],
+                owners: vec![node(4), node(2), node(3)],
+            }],
+        };
+        assert!(
+            build_v2_manifest(&m2, &old_hash, &[0xAA; 32], node(1), node(4)).is_none(),
+            "missing nicht mehr Owner -> None (bereits migriert)"
+        );
+        // Kette: zweite Migration auf dem V2 -> version 3, prev = V2-Hash.
+        let v2_hash = *blake3::hash(&manifest_bytes(&v2)).as_bytes();
+        let v3 = build_v2_manifest(&v2, &v2_hash, &[0xAA; 32], node(2), node(5)).unwrap();
+        assert_eq!(v3.version, 3);
+        assert_eq!(v3.prev, Some(v2_hash));
+    }
+
+    /// Buchhaltungs-Helfer fuer Task 16: Rate (Bytes/Zeit in MiB/s) + ETA —
+    /// inkl. Divisionsschutz.
+    #[test]
+    fn rate_und_eta_berechnung() {
+        // 10 MiB in 5 s = 2 MiB/s.
+        assert_eq!(rate_mib_per_s(10 * 1024 * 1024, 5_000), 2);
+        // elapsed=0 -> 0 (Divisionsschutz); rate=0 -> ETA 0 (unbekannt).
+        assert_eq!(rate_mib_per_s(100, 0), 0);
+        assert_eq!(eta_seconds(100, 0), 0);
+        // 20 MiB Rest bei 2 MiB/s = 10 s.
+        assert_eq!(eta_seconds(20 * 1024 * 1024, 2), 10);
+        // Saettigung statt Ueberlauf.
+        let _ = rate_mib_per_s(u64::MAX, 1);
+        let _ = eta_seconds(u64::MAX, 1);
+    }
+
+    /// Hex-Codec der G1-Register-Route (Roundtrip + Ablehnung).
+    #[test]
+    fn hex_codec_roundtrip() {
+        let bytes = vec![0x00, 0xAB, 0xFF, 0x7f];
+        let encoded = hex_encode(&bytes);
+        assert_eq!(encoded, "00abff7f");
+        assert_eq!(hex_decode(&encoded), Some(bytes));
+        assert_eq!(hex_decode("abc"), None, "ungerade Laenge");
+        assert_eq!(hex_decode("zz"), None, "ungueltige Nibbles");
+    }
+
+    /// Abwaertskompatibilitaet der Queue-Datei: ein Job im alten Format
+    /// (ohne die Task-15-Felder) laedt — die neuen Felder bekommen ihre
+    /// Defaults (additive Schema-Erweiterung ohne Versions-Sprung).
+    #[test]
+    fn queue_altformat_ladet_mit_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rebuild-queue.json");
+        // Altes Format: nur die Task-14-Felder (chunk = 64 Hex, NodeId = 32
+        // Hex — Laengen sicher gebaut).
+        let chunk_hex = "aa".to_string() + &"0".repeat(62);
+        let node_hex = |b: u8| format!("{b:02x}") + &"0".repeat(30);
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"version":1,"next_id":2,"jobs":[{{"id":1,"chunk":"{chunk_hex}","object_key":"620070","missing_owner":"{}","sources":["127.0.0.1:9002"],"target":"{}","state":"queued","bytes_total":10}}]}}"#,
+                node_hex(1),
+                node_hex(4)
+            ),
+        )
+        .unwrap();
+        let q = RebuildQueue::load(&path);
+        let jobs = q.jobs();
+        assert_eq!(jobs.len(), 1, "Altformat laedt (additive Felder)");
+        assert_eq!(jobs[0].attempts, 0);
+        assert_eq!(jobs[0].bytes_done, 0);
+        assert!(jobs[0].last_error.is_none());
+        assert!(jobs[0].started_ms.is_none());
+        // Neu geschriebene Datei traegt die neuen Felder.
+        q.save().unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains("\"attempts\""), "neues Feld beim Save geschrieben");
+    }
+
+    /// Obligation Task 14 (ALLE Manifeste): `group_affected` sammelt JEDES
+    /// Manifest, das den Chunk mit `missing` als Owner listet — ueber
+    /// mehrere VERSCHIEDENE Manifeste und mehrere Register, die EIN Manifest
+    /// teilen. Nicht betroffene Manifeste (chunk fehlt / `missing` nicht
+    /// Owner) fallen raus; jeder Treffer laesst sich unabhaengig migrieren
+    /// (build_v2 ersetzt missing -> target).
+    #[test]
+    fn group_affected_sammelt_alle_manifeste() {
+        let chunk = [0xAA; 32];
+        let missing = node(1);
+        let target = node(4);
+
+        // M1 (Objekt A): Entry(chunk, [n1, n2]) — betroffen.
+        let m1 = Manifest {
+            version: 1,
+            prev: None,
+            entries: vec![ManifestEntry {
+                offset: 0,
+                len: 100,
+                hash: chunk,
+                owners: vec![node(1), node(2)],
+            }],
+        };
+        // M2 (Objekt B, anderer Inhalt): Entry(chunk, [n1, n3]) — betroffen
+        // (verschiedenes Manifest, gleicher Chunk + missing); zweiter Entry
+        // (anderer Chunk) bleibt unangetastet.
+        let m2 = Manifest {
+            version: 1,
+            prev: None,
+            entries: vec![
+                ManifestEntry {
+                    offset: 0,
+                    len: 50,
+                    hash: [0xBB; 32],
+                    owners: vec![node(2), node(3)],
+                },
+                ManifestEntry {
+                    offset: 50,
+                    len: 100,
+                    hash: chunk,
+                    owners: vec![node(1), node(3)],
+                },
+            ],
+        };
+        // M3 (Objekt C): anderer Chunk — nicht betroffen.
+        let m3 = Manifest {
+            version: 1,
+            prev: None,
+            entries: vec![ManifestEntry {
+                offset: 0,
+                len: 10,
+                hash: [0xCC; 32],
+                owners: vec![node(1), node(2)],
+            }],
+        };
+        // M4 (Objekt D): chunk, aber `missing` (n1) NICHT Owner — nicht betroffen.
+        let m4 = Manifest {
+            version: 1,
+            prev: None,
+            entries: vec![ManifestEntry {
+                offset: 0,
+                len: 100,
+                hash: chunk,
+                owners: vec![node(2), node(3)],
+            }],
+        };
+
+        let hash_of = |m: &Manifest| *blake3::hash(&manifest_bytes(m)).as_bytes();
+        let reg = |mh: [u8; 32]| ObjectRegister {
+            size: 100,
+            etag: "x".into(),
+            manifest_hash: mh,
+            mtime_ms: 1,
+            content_type: None,
+        };
+
+        // Register: A1->M1, A2->M1 (teilen M1), B1->M2, C1->M3, D1->M4.
+        let triples = vec![
+            (nodaric_meta::object_key("b", "a1"), reg(hash_of(&m1)), m1.clone()),
+            (nodaric_meta::object_key("b", "a2"), reg(hash_of(&m1)), m1.clone()),
+            (nodaric_meta::object_key("b", "b1"), reg(hash_of(&m2)), m2.clone()),
+            (nodaric_meta::object_key("b", "c1"), reg(hash_of(&m3)), m3.clone()),
+            (nodaric_meta::object_key("b", "d1"), reg(hash_of(&m4)), m4.clone()),
+        ];
+
+        let affected = group_affected(&triples, &chunk, missing);
+        assert_eq!(affected.len(), 2, "zwei betroffene Manifeste (M1, M2)");
+        let m1_group = affected
+            .iter()
+            .find(|a| a.old_hash == hash_of(&m1))
+            .expect("M1 betroffen");
+        assert_eq!(
+            m1_group.registers.len(),
+            2,
+            "M1 von zwei Registern geteilt (A1, A2) — ein Nachfolger, zwei Commits"
+        );
+        let m2_group = affected
+            .iter()
+            .find(|a| a.old_hash == hash_of(&m2))
+            .expect("M2 betroffen");
+        assert_eq!(m2_group.registers.len(), 1, "M2 von einem Register (B1)");
+        assert!(
+            affected.iter().all(|a| a.old_hash != hash_of(&m3)),
+            "M3 (anderer Chunk) nicht betroffen"
+        );
+        assert!(
+            affected.iter().all(|a| a.old_hash != hash_of(&m4)),
+            "M4 (missing nicht Owner) nicht betroffen"
+        );
+
+        // Jeder Treffer laesst sich unabhaengig migrieren: Nachfolger V2,
+        // prev = alt, chunk-Owner ohne `missing`.
+        for aff in &affected {
+            let v2 = build_v2_manifest(&aff.manifest, &aff.old_hash, &chunk, missing, target)
+                .expect("betroffen -> Nachfolger");
+            assert_eq!(v2.version, 2);
+            assert_eq!(v2.prev, Some(aff.old_hash));
+            assert!(
+                !v2.entries
+                    .iter()
+                    .any(|e| e.hash == chunk && e.owners.contains(&missing)),
+                "missing nach Migration kein Owner mehr"
+            );
+        }
     }
 }

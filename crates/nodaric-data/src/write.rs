@@ -494,6 +494,58 @@ pub async fn commit_register(meta: &MetaService, cmd: MetaCmd) -> Result<Registe
     })
 }
 
+/// Register-Commit OHNE all-applied-Ack (Task 15 — Rebuild): identisch zu
+/// [`commit_register`] bis zum `client_write`, aber es wird NICHT auf den
+/// all-applied-Ack aller Replikate gewartet. Grund: ein Rebuild committet
+/// genau waehrend ein Replikat TOt ist (der Grund fuer den Job) — ein
+/// all-applied-Ack wuerde auf das tote Replikat bis zum Timeout warten und
+/// den (bereits committeten) Commit als Err melden. Ein committeter Commit
+/// (Quorum + Leader applied) wird linearisierbaren Reads (ReadIndex) nie
+/// verborgen; Apply-Lag auf Followern verzoegert nur den naechsten Retry um
+/// einen Takt (Prazedenz: `gc_chunks::delete_sm_row`). Fehler: wie
+/// `commit_register` (`WriteError::Meta` / `WriteError::Follower`).
+pub async fn commit_register_quorum(
+    meta: &MetaService,
+    cmd: MetaCmd,
+) -> Result<RegisterCommit, WriteError> {
+    let (key, value) = match &cmd {
+        MetaCmd::Put { key, value } => (key.clone(), value.clone()),
+        MetaCmd::Delete { key } => (key.clone(), Vec::new()),
+    };
+    let retry_note = if matches!(cmd, MetaCmd::Delete { .. }) {
+        DELETE_RETRY_NOTE
+    } else {
+        RETRY_NOTE
+    };
+    let gid = meta
+        .route(&key)
+        .ok_or_else(|| WriteError::Meta("kein shard fuer den objektschluessel (map leer?)".into()))?;
+    let raft = meta
+        .pinned_group(gid)
+        .await
+        .ok_or_else(|| WriteError::Meta(format!("meta-gruppe {gid:?} wird nicht lokal repliziert")))?;
+    let resp = match tokio::time::timeout(META_WRITE_TIMEOUT, raft.client_write(cmd)).await {
+        Err(_) => return Err(WriteError::Meta(format!("write ack timeout: {retry_note}"))),
+        Ok(Ok(resp)) => resp,
+        Ok(Err(e)) => {
+            return match e.forward_to_leader() {
+                Some(fwd) => Err(WriteError::Follower {
+                    key,
+                    value,
+                    leader: fwd.leader_id,
+                }),
+                None => Err(WriteError::Meta(format!(
+                    "meta-gruppe {gid:?}: {e}; {retry_note}"
+                ))),
+            };
+        }
+    };
+    Ok(RegisterCommit {
+        version: resp.data.version,
+        existed: resp.data.existed,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Lese-Pipeline (Task 5 minimal, Task 11 formalisiert: head_object,
 // Range-Lesung, Bucket-Faktor).
