@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { CContainer, CProgressBar, CRow, CCol } from "@coreui/react";
 import { StatusTable } from "./StatusTable";
+import { RebuildPanel } from "./RebuildPanel";
 import type { StatusResponse } from "./types";
 
 export function App() {
@@ -43,6 +44,8 @@ export function App() {
         </CCol>
       </CRow>
       <StatusTable status={status} />
+      <h2 className="mt-4">Rebuild</h2>
+      <RebuildPanel members={status.members} />
       <p className="text-medium-emphasis mt-3">
         Buckets und Objekte: folgen mit Metadaten-Plan · Kein Docker, keine Schreibaktion
       </p>
