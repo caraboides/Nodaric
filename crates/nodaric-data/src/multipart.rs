@@ -35,7 +35,9 @@
 //! statt S3-Fehler — freundlicher fuer Clients, die den Commit-ACK verloren
 //! haben). Ein Replay einer open-Session (Zeile noch da, z. B. weil der
 //! Zeilen-Loescher nach dem Register-Commit fehlschlug) laeuft erneut durch
-//! und committet dieselbe Zeile erneut (identische Bytes — idempotent).
+//! und committet das Register erneut — idempotent im RESULTAT (gleicher
+//! Register-Inhalt/ETag), NICHT in den Bytes: `register_bytes` traegt
+//! `mtime_ms = jetzt`, das weicht bei jedem Replay vom ersten Commit ab.
 //!
 //! **Follower:** wie `put_object` (Task 11) bleibt die Library lokal —
 //! Linearisierbare Reads (ReadIndex) funktionieren auch am Follower; ein
@@ -43,17 +45,21 @@
 //! bereits berechnetes Resultat liegen bereit) und die oeffentliche Schicht
 //! forwardet die Zeile(n) genau einmal an die G1-Register-Route des Leaders.
 //!
-//! **Abort:** loescht die Part-Chunks ueber ihre Owner (T2-Route, gezielte
-//! Loeschung — der Part wurde gerade hochgeladen, keine Grace) und die
-//! Zeile. Ein fehlgeschlagener Chunk-Loescher ist kein Abbruch-Fehler: der
-//! Chunk wird Waise und die Waisen-GC (Task 7) holt ihn nach der Grace ein
-//! (Backstop). Bekannte Grenze (Ledger H1-Klasse): ein Part-Chunk, den ein
-//! ANDERES lebendes Objekt referenziert (identischer Inhalt), wird hier
-//! mitgeloescht — der Brief verlangt die sofortige Loeschung; ein
-//! referenzgepruefter Aufschub waere der Sweep-Pfad (gc_chunks), der hier
-//! bewusst nicht duplicated wird.
+//! **Abort:** loescht NUR die Session-Zeile — die Part-Chunks werden als
+//! Waisen liegen gelassen und von der Waisen-GC (Task 7) eingesammelt
+//! (Referenz-Scan + Grace + `max_age_ms`). Grund (Ledger H1, wie beim
+//! `delete_object` in `write`): der Store ist content-addressed — identischer
+//! Inhalt unterschiedlicher Objekte teilt dieselbe Chunk-Datei, der einzige
+//! sichere Chunk-Loescher ist der referenzgepruefte GC. Nach dem Zeilen-
+//! Loescher zaehlt die Session nicht mehr als Referenz (der Scan sieht nur
+//! lebende Zeilen), die Parts fallen als Waisen in Phase 2. Das schliesst
+//! auch die Race des alten Pfads (Chunk-DELETE VOR dem Zeilen-Loescher: ein
+//! gleichzeitiges Complete, das die Zeile als open las, haette ein Register
+//! auf geloeschte Chunks committet). Die Spec-Form ("gibt Part-Chunks frei"
+//! und 24h-Sweeper) ist damit erfuellt: die GC-Wiedergewinnung ist die
+//! Freigabe, das Anti-Goal verbietet nur PERMANENTES Residuum.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::{AsyncRead, AsyncReadExt};
 use md5::{Digest, Md5};
@@ -82,10 +88,6 @@ pub const PART_MIN_SIZE: u64 = 5 * 1024 * 1024;
 pub const PART_NUMBER_MIN: u32 = 1;
 pub const PART_NUMBER_MAX: u32 = 10000;
 
-/// Einzel-Request-Frist je HTTP-Aufruf (Chunk-DELETE beim Abort): wie in
-/// der Schreib-Pipeline.
-const REPLICA_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// Eine Part-Angabe aus dem Complete-Request (S3-Wire: PartNumber + ETag;
 /// die S3-Schicht parst das XML und strip't die Quotes).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,7 +112,9 @@ pub struct CompleteResult {
 /// Ergebnis eines `abort_upload`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AbortOutcome {
-    /// Zeile war open: Part-Chunks geloescht (best effort), Zeile weg.
+    /// Zeile war open: Zeile geloescht (Part-Chunks werden als Waisen
+    /// liegen gelassen — die Waisen-GC holt sie referenzgeprueft ein,
+    /// Ledger H1).
     Aborted,
     /// Zeile fehlte oder war completed/aborted-Residuum: nichts zu
     /// abbrechen (S3-Schicht: 404 NoSuchUpload).
@@ -667,8 +671,10 @@ pub async fn complete_upload(
 
     // (6) Session-Zeile loeschen — das Register ist die Wahrheit. Schlaegt
     // der Loescher fehl (Meta), bleibt die Zeile open: ein Replay laeuft
-    // erneut durch und committet dieselbe Zeile erneut (idempotent) — der
-    // Residuen-Pfad ist der Sweeper (gc_chunks, completed-Residuen).
+    // erneut durch und committet das Register erneut — idempotent im
+    // RESULTAT (gleicher Inhalt/ETag; mtime_ms weicht auf die Replay-Zeit —
+    // register_bytes traegt `mtime_ms = jetzt`) — der Residuen-Pfad ist der
+    // Sweeper (gc_chunks, completed-Residuen).
     let del = MetaCmd::Delete {
         key: session_key(bucket, key, upload_id),
     };
@@ -691,8 +697,13 @@ pub async fn complete_upload(
     }
 }
 
-/// AbortMultipartUpload: offene Session -> Part-Chunks ueber ihre Owner
-/// loeschen (best effort — Waisen-GC ist der Backstop) + Zeile loeschen.
+/// AbortMultipartUpload: offene Session -> NUR die Zeile loeschen. Die
+/// Part-Chunks werden NICHT hier getilgt (Ledger H1 — der Store ist
+/// content-addressed, ein Chunk identischen Inhalts kann von einem anderen
+/// lebenden Objekt referenziert werden; der einzige sichere Chunk-Loescher
+/// ist die referenzgepruefte Waisen-GC, Task 7): nach dem Zeilen-Loescher
+/// zaehlt die Session nicht mehr als Referenz, die Parts fallen als Waisen
+/// und der GC holt sie nach der Grace ein.
 /// Fehlende/completed/aborted-Zeile -> `Gone` (S3-Schicht: 404
 /// NoSuchUpload — dokumentierte Wahl statt 409: die Session ist nicht
 /// mehr abortierbar).
@@ -714,31 +725,8 @@ pub async fn abort_upload(
         return Ok(AbortOutcome::Gone);
     }
 
-    // (1) Part-Chunks gezielt loeschen (T2-Route, ohne Grace — der Part
-    // wurde gerade hochgeladen; ein 0-Bytes-Part hat keinen Chunk).
-    let client = deps.meta.raft_client();
-    for p in &row.parts {
-        if p.len == 0 {
-            continue;
-        }
-        let hex = part_hash_hex(&p.hash);
-        for owner in &p.owners {
-            let Some(addr) = deps.ring.addr_of(*owner) else {
-                continue;
-            };
-            match delete_part_chunk(client, addr, &hex).await {
-                Ok(_) => {}
-                // Fehler ist kein Abbruch-Fehler: der Chunk wird Waise und
-                // die Waisen-GC holt ihn nach der Grace ein (Backstop).
-                Err(e) => tracing::warn!(
-                    "multipart: part-chunk {hex} an {addr} nicht geloescht ({e}) — waisen-gc faengt ihn auf"
-                ),
-            }
-        }
-    }
-
-    // (2) Zeile loeschen (das Ende der Session). Follower wird
-    // PROPAGIERT: auf einem Follow muss die oeffentliche Schicht die
+    // Zeile loeschen (das Ende der Session) — die einzige Aktion. Follower
+    // wird PROPAGIERT: auf einem Follow muss die oeffentliche Schicht die
     // Zeile an den Leader forwarden — ein bloes Best-Effort liesse die
     // Session dort open ueberleben (und wuerde sie wiedererstehen).
     let del = MetaCmd::Delete {
@@ -761,35 +749,6 @@ pub async fn abort_upload(
             Ok(AbortOutcome::Aborted)
         }
     }
-}
-
-/// 64-stelliges Kleinbuchstaben-Hex eines Part-Hashes (T2-Route-Form).
-fn part_hash_hex(hash: &[u8; 32]) -> String {
-    hash.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// DELETE /v1/data/chunk/{hex} — gezielte Loesung eines Part-Chunks (kein
-/// `max_age_ms`: der Chunk wurde gerade hochgeladen). Rueckgabe: `deleted`
-/// aus der Antwort (idempotent — fehlt er, ist `false` kein Fehler).
-async fn delete_part_chunk(
-    client: &reqwest::Client,
-    addr: &str,
-    hex: &str,
-) -> Result<bool, String> {
-    let res = client
-        .delete(format!("http://{addr}/v1/data/chunk/{hex}"))
-        .timeout(REPLICA_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| format!("{addr}: {e}"))?;
-    if !res.status().is_success() {
-        return Err(format!("{addr}: HTTP {}", res.status()));
-    }
-    let body: serde_json::Value = res
-        .json()
-        .await
-        .map_err(|e| format!("{addr}: antwort unlesbar: {e}"))?;
-    Ok(body["deleted"].as_bool().unwrap_or(false))
 }
 
 /// Zeilen-Loescher fuer Abort/Residuen: Follower -> strukturiert (die

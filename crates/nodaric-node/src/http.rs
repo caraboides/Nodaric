@@ -1862,7 +1862,8 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                     result,
                 }) => {
                     // Der Abort-Forward ist immer ein Zeilen-Loescher (die
-                    // Part-Chunks sind bereites data-plane-seitig weg).
+                    // Part-Chunks bleiben als Waisen liegen — die
+                    // Waisen-GC holt sie referenzgeprueft ein, Ledger H1).
                     match forward_target(&role, leader).await {
                         Some(addr) => {
                             forward_register_delete(&secret_hex, &addr, &key).await?;

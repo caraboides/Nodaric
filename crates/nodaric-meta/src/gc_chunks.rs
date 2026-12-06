@@ -285,7 +285,11 @@ pub async fn orphan_sweep(deps: &SweepDeps<'_>) -> SweepReport {
     // wiederholt den naechsten Takt; ueberlebende Chunks holt die
     // Waisen-GC (Phase 2) nach der Grace ein. Ein Part-Chunk, den ein
     // lebendes Register referenziert (content-addressed, Ledger H1), bleibt
-    // stehen — er gehoert dem Objekt.
+    // stehen — er gehoert dem Objekt. Die Chunk-Loeschung traegt die Grace
+    // (`?max_age_ms=` — wie Phase 2): ein zwischen Scan und DELETE neu
+    // geschriebener Chunk (Re-Put desselben Inhalts, TOCTOU s. Modul-Doku)
+    // ueberlebt; als zu frisch abgelehnte Parts holt die Waisen-GC in einem
+    // spaeteren Takt ein (die Zeile ist dann schon weg).
     for (row_key, row) in &expired {
         for part in &row.parts {
             if part.len == 0 {
@@ -299,12 +303,16 @@ pub async fn orphan_sweep(deps: &SweepDeps<'_>) -> SweepReport {
                 let Some(addr) = member_addr(&map, *owner) else {
                     continue;
                 };
-                match delete_chunk(deps.meta.raft_client(), addr, &hex, Duration::ZERO).await {
+                match delete_chunk(deps.meta.raft_client(), addr, &hex, deps.grace).await {
                     Ok(true) => {
                         rep.session_chunks_deleted += 1;
                         rep.bytes_freed += part.len;
                     }
-                    Ok(false) => {}
+                    // Die Grace am Ort hat abgelehnt: zu frisch (Re-Put?) —
+                    // bleibt stehen, die Waisen-GC holt ihn spaeter ein.
+                    Ok(false) => tracing::debug!(
+                        "chunk-gc: Session-Part-Chunk {hex} an {addr}: zu frisch fuer die Grace — bleibt stehen"
+                    ),
                     Err(e) => {
                         tracing::warn!("chunk-gc: Session-Part-Chunk {hex} an {addr}: {e}")
                     }

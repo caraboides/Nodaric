@@ -29,8 +29,9 @@
 //! Part ist EIN Fragment <= 16 MiB — beide Felder bleiben der Brief-Schema
 //! treu). `md5` (16 Bytes) ist zusaetzlich zum BLAKE3-`hash` noetig fuer die
 //! Multipart-ETag-Regel `md5(concat der Part-MD5s)-N`. `owners` sind die
-//! bei der Platzierung festgehaltenen Knoten (E13) — Abort und Sweeper
-//! loeschen die Part-Chunks ueber diese Owner.
+//! bei der Platzierung festgehaltenen Knoten (E13) — der Sweeper (Waisen-
+//! GC) loescht die Part-Chunks ueber diese Owner; Abort loescht nur die
+//! Zeile (Ledger H1 — die Parts werden als Waisen eingesammelt).
 
 use nodaric_raftbase::NodeId;
 use serde::{Deserialize, Serialize};
@@ -38,17 +39,27 @@ use serde::{Deserialize, Serialize};
 use crate::object::UPLOADS_PREFIX;
 
 /// Phase einer Upload-Session (S3: open -> completed | aborted).
+///
+/// Schreibpfad-Realitaet (Task-12-Fix): nur `Open` wird geschrieben —
+/// Complete UND Abort loeschen die Zeile direkt (Register ist die Wahrheit
+/// bzw. Waisen-GC fuer die Parts). `Aborted`/`Completed` sind daher
+/// DEFENSIV: der Codec parst sie (Residuum-Abwehr), aber kein eigener Weg
+/// schreibt sie.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SessionPhase {
-    /// Laeuft: Parts werden hochgeladen.
+    /// Laeuft: Parts werden hochgeladen. Die einzige Phase, die die
+    /// Schreibpfade erzeugen (Create/UploadPart).
     Open,
-    /// Abgebrochen: Part-Chunks geloescht, Zeile folgt (Sweeper faengt
-    /// Residuen auf).
+    /// DEFENSIV-ONLY: kein Schreibpfad erzeugt diese Phase — Abort loescht
+    /// die Zeile direkt (Zeilen-Only-Loeschung, Ledger H1; die Parts gehen
+    /// an die Waisen-GC). Geparst wird sie trotzdem (eine von Hand gesetzte
+    /// oder zukuendftige Zeile darf den Lesern nicht brechen).
     Aborted,
-    /// Abgeschlossen: Register committet, Zeile wird geloescht (Register ist
-    /// die Wahrheit); eine ueberlebende Zeile ist ein Residuum, das der
-    /// Sweeper nach `upload_sweep_age` entfernt.
+    /// DEFENSIV-ONLY: kein Schreibpfad erzeugt diese Phase — Complete
+    /// loescht die Zeile nach dem Register-Commit (das Register ist die
+    /// Wahrheit). Geparst wird sie trotzdem (Residuum-Abwehr: ueberlebende
+    /// Zeilen muessen lesbar bleiben, Phase egal).
     Completed,
 }
 
@@ -73,8 +84,9 @@ pub struct PartMeta {
     /// Fragment, daher keine Abweichung moeglich).
     pub size: u64,
     /// Besitzer-Knoten der Platzierung (dieselbe Form wie
-    /// `ManifestEntry::owners`) — Abort/Sweeper loeschen die Part-Chunks
-    /// ueber diese Owner (T2-Route).
+    /// `ManifestEntry::owners`) — der Sweeper (Waisen-GC) loescht die
+    /// Part-Chunks ueber diese Owner (T2-Route); Abort loescht nur die
+    /// Zeile (Ledger H1 — die Parts werden als Waisen eingesammelt).
     pub owners: Vec<NodeId>,
 }
 

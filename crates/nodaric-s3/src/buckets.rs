@@ -158,8 +158,10 @@ pub trait S3Backend: Send + Sync + 'static {
         parts: Vec<crate::multipart::CompletePart>,
     ) -> BoxFuture<'static, Result<crate::multipart::CompleteOut, S3Error>>;
 
-    /// AbortMultipartUpload: Part-Chunks loeschen (T2-Route) + Session-Zeile
-    /// loeschen. `Ok(false)` = Zeile fehlte/tot (S3-Schicht: 404
+    /// AbortMultipartUpload: Session-Zeile loeschen (einzige Aktion — die
+    /// Part-Chunks werden als Waisen liegen gelassen und von der
+    /// Waisen-GC eingesammelt, Ledger H1: content-addressed Store).
+    /// `Ok(false)` = Zeile fehlte/tot (S3-Schicht: 404
     /// NoSuchUpload — dokumentierte Wahl statt 409).
     fn abort_multipart_upload(
         &self,

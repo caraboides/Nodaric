@@ -7,8 +7,10 @@
 //! Abgedeckt (Brief Steps + Ledger-PFlicht):
 //! - multipart_full_flow: 2 Parts à 16 MiB -> complete -> GET identische
 //!   Bytes -> ETag endet auf "-2" -> HEAD-Groesse 32 MiB.
-//! - multipart_abort_removes_part_chunks: Inventory-Zeugen (Part-Chunks weg)
-//!   + Session-Zeile weg + Objekt 404.
+//! - multipart_abort_removes_part_chunks: Abort loescht NUR die Zeile
+//!   (Zeilen-Only, Ledger H1 — die Part-Chunks werden als Waisen liegen
+//!   gelassen); der Waisen-Sweep (Grace 0, Test-Seam) holt sie ein —
+//!   Inventory-Zeugen (Part-Chunks weg) + Session-Zeile weg + Objekt 404.
 //! - complete_idempotent_same_result: gleicher Complete-Call nach Erfolg ->
 //!   gleiches Resultat (Register ist die Wahrheit).
 //! - listparts_sorted: Parts 3/1/2 -> Liste sortiert; unbekannt/completed ->
@@ -721,9 +723,14 @@ async fn multipart_full_flow() {
     drop(dir);
 }
 
-/// Brief Step 2: Abort entfernt die Part-Chunks (Inventory-Zeugen auf allen
-/// Knoten — r=3 heisst jeder Chunk liegt ueberall), die Session-Zeile ist
-/// weg und das Objekt existiert nicht.
+/// Brief Step 2: Abort loescht NUR die Session-Zeile (Zeilen-Only, Ledger
+/// H1 — der content-addressed Store teilt Chunks identischen Inhalts; der
+/// einzige sichere Chunk-Loescher ist die referenzgepruefte Waisen-GC).
+/// Nach dem Zeilen-Loescher sind die Part-Chunks Waisen: der Waisen-Sweep
+/// hier (Grace 0, Test-Seam — Muster sweeper_collects_stale_sessions)
+/// holt sie ein, damit das Inventory-Zeugnis "Parts weg" bleibt (r=3
+/// heisst jeder Chunk liegt ueberall). Die Session-Zeile ist weg und das
+/// Objekt existiert nicht.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multipart_abort_removes_part_chunks() {
     let (dir, handles) = boot_3().await;
@@ -784,6 +791,25 @@ async fn multipart_abort_removes_part_chunks() {
         .await,
         204,
         "Abort"
+    );
+
+    // Waisen-Wiedergewinnung (Task 7 GC): nach dem Zeilen-Loescher
+    // referenzieren die Part-Chunks nichts mehr (Zeile weg, kein
+    // Objekt-Register) — der Sweep mit Grace 0 (Test-Seam, Muster
+    // sweeper_collects_stale_sessions) holt sie als Waisen ein.
+    // upload_sweep_age ist hier irrelevant (die Zeile ist schon weg —
+    // reiner Phase-2-Waisen-Pfad).
+    let meta = handles[leader_idx].meta_arc().expect("meta-service");
+    let rep = orphan_sweep(&SweepDeps {
+        role: handles[leader_idx].config_role().expect("config-Rolle"),
+        meta: &meta,
+        grace: Duration::ZERO,
+        upload_sweep_age: UPLOAD_SWEEP_AGE,
+    })
+    .await;
+    assert_eq!(
+        rep.deleted, 3,
+        "part-chunk auf 3 ownern als Waise eingesammelt"
     );
 
     // Datei-Wahrheit: Part-Chunk ueberall weg.
