@@ -37,6 +37,7 @@ use nodaric_s3::{
 };
 
 use crate::composition::{SharedView, ViewStore};
+use crate::ui::auth::{UiLoginRates, UiSessionStore};
 
 pub struct AppState {
     pub config: NodeConfig,
@@ -50,6 +51,13 @@ pub struct AppState {
     /// Endpunkt `/api/v1/rebuild` liest den Live-Stand als Snapshot). Nur mit
     /// `[raft]` gesetzt: die Queue lebt auf dem Config-Leader.
     pub rebuild_queue: Option<Arc<tokio::sync::Mutex<nodaric_data::rebuild::RebuildQueue>>>,
+    /// RAM-Session-Store der UI (Plan 4, Task 3): Session-ID -> Token-id +
+    /// Ablauf. Revocation tötet Sessions sofort — die Middleware liest den
+    /// Token-Status bei jedem Request neu gegen die lokale Register-Sicht.
+    pub ui_sessions: UiSessionStore,
+    /// Pro-IP-Zaehler fuer fehlgeschlagene UI-Logins (Plan 4, Task 3):
+    /// 10 Fehlschläge je 60 s -> 60 s Sperre (RAM, nie Token-Material).
+    pub ui_login_rates: UiLoginRates,
 }
 
 /// Read-only view of the raft plane on the HTTP side: the shared
@@ -2725,12 +2733,13 @@ async fn shuffle(
         .into_response()
 }
 
-/// UI-Port: API-Endpunkte plus ausgelieferte SPA; ohne Build-Ordner 503-Hinweis.
+/// UI-Port: API-Endpunkte plus die /v1/ui/*-Flaeche (Plan 4, Task 3) plus
+/// ausgelieferte SPA; ohne Build-Ordner 503-Hinweis.
 pub fn ui_app(state: Arc<AppState>) -> Router {
     use tower_http::services::{ServeDir, ServeFile};
     let ui_dir = state.config.node.ui_dir.clone();
     let index = ui_dir.join("index.html");
-    let api = router(state);
+    let api = router(state.clone()).merge(crate::ui::ui_router(state));
     if index.is_file() {
         api.fallback_service(ServeDir::new(ui_dir).fallback(ServeFile::new(index)))
     } else {
@@ -2800,6 +2809,8 @@ mod tests {
             started: Instant::now(),
             raft: None,
             rebuild_queue: None,
+            ui_sessions: UiSessionStore::default(),
+            ui_login_rates: UiLoginRates::default(),
         })
     }
 
@@ -2977,6 +2988,8 @@ mod tests {
             started: Instant::now(),
             raft: None,
             rebuild_queue: None,
+            ui_sessions: UiSessionStore::default(),
+            ui_login_rates: UiLoginRates::default(),
         });
         let res = app(state.clone())
             .oneshot(
