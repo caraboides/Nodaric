@@ -110,3 +110,33 @@ export interface UiDeleteJob {
   /** Epoch-ms bei Job-Anlage. */
   started_ms: number;
 }
+
+// ---------------------------------------------------------------------------
+// Plan 4, Task 8: UI-Objekt-Listing (Task-5-Vertrag — GET
+// /v1/ui/buckets/{name}/objects). Feld fuer Feld gegen objects.rs verifiziert.
+// ---------------------------------------------------------------------------
+
+/**
+ * Eine Objekt-Zeile des Listings. Keys kommen OHNE `bucket\0`-Praefix (Rueck-
+ * mapping der Merge-Engine). `last_modified_ms` ist bereits Millisekunden
+ * (das Objektregister schreibt ms — KEINE x1000-Konversion wie das Bucket-
+ * `created_at`, Task-5-Entscheidung).
+ */
+export interface UiObjectEntry {
+  key: string;
+  size: number;
+  last_modified_ms: number;
+  etag: string;
+}
+
+/**
+ * Seiten-Antwort des Listings. `truncated` + `next_start_after` sind der
+ * Pagination-Cursor (`start_after` des naechsten Aufrufs); null wenn nicht
+ * trunciert.
+ */
+export interface UiObjectList {
+  entries: UiObjectEntry[];
+  common_prefixes: string[];
+  truncated: boolean;
+  next_start_after: string | null;
+}

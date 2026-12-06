@@ -73,3 +73,55 @@ export async function uiJson<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await uiFetch(path, init);
   return (await res.json()) as T;
 }
+
+/**
+ * Upload mit Fortschritts-Events (Plan 4, Task 8): PUT mit Stream-Body
+ * (File/Blob — XHR streamt den Body, kein Puffern im JS-Heap; die Server-
+ * Pipeline fragmentiert intern, Task-5-Vertrag). fetch kann Upload-
+ * fortschritt nicht melden, darum lebt dieser Pfad neben uiFetch — mit
+ * identischem Vertrag: Session-Cookie (`withCredentials`), `X-Nodar-UI: 1`
+ * (Write/CSRF), 401 feuert den registrierten Handler, nicht-ok wirft
+ * `UiError` (gleiche Fehlerform). Der Body geht unveraendert an `xhr.send`
+ * (Stream, nicht Buffer).
+ */
+export function uiUpload<T = void>(
+  path: string,
+  // XMLHttpRequestBodyInit (Blob/File/Buffer) — XHR kennt keinen
+  // ReadableStream-Body; der Blob-Stream geht unveraendert an xhr.send.
+  body: XMLHttpRequestBodyInit,
+  onProgress?: (loaded: number, total: number) => void,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("PUT", path);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader("X-Nodar-UI", "1");
+    if (onProgress) {
+      xhr.upload.onprogress = (event) => {
+        if (event.lengthComputable) onProgress(event.loaded, event.total);
+      };
+    }
+    xhr.onload = () => {
+      if (xhr.status === 401) {
+        unauthorizedHandler?.();
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          resolve(JSON.parse(xhr.responseText) as T);
+        } catch {
+          resolve(undefined as unknown as T); // 204/leerer Body
+        }
+      } else {
+        let parsed: UiErrorBody | null = null;
+        try {
+          parsed = JSON.parse(xhr.responseText) as UiErrorBody;
+        } catch {
+          // leerer oder nicht-JSON-Body — der Status bleibt die ehrliche Quelle
+        }
+        reject(new UiError(xhr.status, parsed?.error ?? `HTTP ${xhr.status}`, parsed?.code ?? null));
+      }
+    };
+    xhr.onerror = () => reject(new Error("Upload fehlgeschlagen (Netzwerkfehler)"));
+    xhr.send(body);
+  });
+}

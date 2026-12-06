@@ -3,9 +3,10 @@ import { CButton, CContainer, CProgressBar, CRow, CCol } from "@coreui/react";
 import { StatusTable } from "./StatusTable";
 import { RebuildPanel } from "./RebuildPanel";
 import { BucketsPanel } from "./BucketsPanel";
+import { FileBrowser } from "./FileBrowser";
 import { LoginPanel } from "./LoginPanel";
 import { setUnauthorizedHandler } from "./ui-api";
-import type { StatusResponse } from "./types";
+import type { StatusResponse, UiBucket } from "./types";
 
 /** Navigation (Plan 4, Task 7): Status und Rebuild laufen ohne UI-Session;
  *  Buckets geht hinter das Login-Gate (401 aus ui-api flippt aufs Panel). */
@@ -16,6 +17,7 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>("status");
   const [showLogin, setShowLogin] = useState(false);
+  const [browserBucket, setBrowserBucket] = useState<UiBucket | null>(null);
 
   // 401-Event aus ui-api (Session abgelaufen oder Token revoked — Task 3:
   // sofortiger Tod) flippt die App aufs LoginPanel.
@@ -97,15 +99,16 @@ export function App() {
           <RebuildPanel members={status.members} />
         </>
       )}
-      {tab === "buckets" && (
-        <>
-          <h2 className="mt-2">Buckets</h2>
-          <BucketsPanel />
-        </>
-      )}
-      <p className="text-medium-emphasis mt-3">
-        Objekte/Datei-Browser: folgen mit Metadaten-Plan · Kein Docker
-      </p>
+      {tab === "buckets" &&
+        (browserBucket ? (
+          <FileBrowser bucket={browserBucket.name} onBack={() => setBrowserBucket(null)} />
+        ) : (
+          <>
+            <h2 className="mt-2">Buckets</h2>
+            <BucketsPanel onOpenBrowser={setBrowserBucket} />
+          </>
+        ))}
+      <p className="text-medium-emphasis mt-3">Kein Docker</p>
     </CContainer>
   );
 }

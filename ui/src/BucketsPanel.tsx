@@ -296,7 +296,12 @@ type BucketDialog =
  * House-Muster: ein Container mit Fetch + reine Darstellung inline; kein
  * State-Kit, Dialoge sind Inline-Karten (keine Portale).
  */
-export function BucketsPanel() {
+export function BucketsPanel({
+  onOpenBrowser,
+}: {
+  /** Task 8: oeffnet den Datei-Browser fuer ein Bucket (App verdrahtet). */
+  onOpenBrowser?: (bucket: UiBucket) => void;
+} = {}) {
   const [buckets, setBuckets] = useState<UiBucket[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [dialog, setDialog] = useState<BucketDialog | null>(null);
@@ -427,6 +432,16 @@ export function BucketsPanel() {
                   >
                     Bearbeiten
                   </CButton>
+                  {onOpenBrowser && (
+                    <CButton
+                      color="secondary"
+                      size="sm"
+                      className="ms-1"
+                      onClick={() => onOpenBrowser(b)}
+                    >
+                      Browser
+                    </CButton>
+                  )}
                   <CButton
                     color="danger"
                     size="sm"
