@@ -37,8 +37,8 @@ use md5::{Digest, Md5};
 use nodaric_config::{ConfigCmd, ShardWire};
 use nodaric_core::identity::ClusterKey;
 use nodaric_data::write::{
-    delete_object, get_object, put_object, DeleteError, ReadError, RingInfo, RingMember,
-    WriteDeps, WriteError, DEFAULT_REPLICATION, FRAGMENT_SIZE,
+    delete_object, get_object, put_object, DeleteError, ReadError, RingInfo, RingMember, WriteDeps,
+    WriteError, DEFAULT_REPLICATION, FRAGMENT_SIZE,
 };
 use nodaric_meta::gc_chunks::{orphan_sweep, SweepDeps, UPLOAD_SWEEP_AGE};
 use nodaric_meta::{manifest_bytes, meta_group_key, parse_register};
@@ -340,7 +340,12 @@ async fn put_object_small_and_get_over_owners() {
         .send()
         .await
         .expect("leader-list antwortet");
-    assert_eq!(res.status(), 200, "Leader-Scan am Leader {}", handles[li].rpc_addr);
+    assert_eq!(
+        res.status(),
+        200,
+        "Leader-Scan am Leader {}",
+        handles[li].rpc_addr
+    );
     let body: Value = res.json().await.unwrap();
     let hits = body["entries"].as_array().expect("entries");
     assert_eq!(hits.len(), 1, "genau eine Zeile unter dem Praefix");
@@ -515,10 +520,7 @@ async fn scan_rows(h: &NodeHandle, prefix: &str) -> Vec<Value> {
     let res = reqwest::Client::new()
         .get(format!("http://{}/raft/{gkey}/list", h.rpc_addr))
         .header("x-nodar-raft", support::SECRET)
-        .query(&[
-            ("prefix", prefix.to_string()),
-            ("limit", "10".to_string()),
-        ])
+        .query(&[("prefix", prefix.to_string()), ("limit", "10".to_string())])
         .send()
         .await
         .expect("leader-list antwortet");
@@ -794,7 +796,10 @@ async fn orphan_chunk_gc_collects_unreferenced() {
     assert!(rep.bytes_freed > 0, "bytes_freed aus den Stats");
     assert_eq!(rep.kept_referenced, 6, "2 referierte Chunks x 3 Knoten");
     assert_eq!(rep.kept_fresh, 0, "Grace 0: nichts bleibt frisch");
-    assert_eq!(rep.registers_scanned, 1, "nur das echte Objekt hat ein Register");
+    assert_eq!(
+        rep.registers_scanned, 1,
+        "nur das echte Objekt hat ein Register"
+    );
     assert_eq!(rep.session_rows, 0, "keine Upload-Sessions");
     assert_eq!(rep.unparsed_rows, 0, "keine fremden Zeilen-Formen");
 
@@ -803,7 +808,11 @@ async fn orphan_chunk_gc_collects_unreferenced() {
     for h in &handles {
         let inv = inventory_of(h).await;
         assert!(!inv.contains(&orphan_hex), "waise weg von {}", h.rpc_addr);
-        assert!(!inv.contains(&freed_frag_hex), "freed-Fragment weg von {}", h.rpc_addr);
+        assert!(
+            !inv.contains(&freed_frag_hex),
+            "freed-Fragment weg von {}",
+            h.rpc_addr
+        );
         assert!(
             !inv.contains(&freed_manifest_hex),
             "freed-Manifest weg von {}",

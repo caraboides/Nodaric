@@ -486,7 +486,11 @@ pub async fn stage_part(
 /// Pipeline (`upload_part`) und der Leader-Route `/v1/object/session-part`
 /// (Task 13 — atomarer Merge paralleler Parts).
 pub fn apply_part_to_session(row: &mut SessionRow, part: &PartMeta) {
-    match row.parts.iter_mut().find(|p| p.part_number == part.part_number) {
+    match row
+        .parts
+        .iter_mut()
+        .find(|p| p.part_number == part.part_number)
+    {
         Some(slot) => *slot = part.clone(),
         None => row.parts.push(part.clone()),
     }

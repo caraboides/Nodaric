@@ -195,11 +195,11 @@ async fn list_buckets(
     xml_response(list_buckets_xml(&buckets, &auth.access_key))
 }
 
-/// GET /{bucket} — `?location` (GetBucketLocation) oder
-/// `?list-type=2` (ListObjectsV2, Task 11); OHNE list-type: ListObjects V1
-/// (Task 13 — S3-Default fuer GET-Bucket; rclone/s3fs listen standard-
-/// maessig mit V1). Der fruehere 501-Zweig entfaellt damit: GET-Bucket ist
-/// immer eine der zwei List-Formen (oder location).
+/// GET /{bucket} — `?location` (GetBucketLocation), `?uploads`
+/// (ListMultipartUploads — nicht implementiert: explizites 501, Fixwave C1)
+/// oder `?list-type=2` (ListObjectsV2, Task 11); OHNE list-type: ListObjects
+/// V1 (Task 13 — S3-Default fuer GET-Bucket; rclone/s3fs listen standard-
+/// maessig mit V1).
 async fn bucket_get(
     State(state): State<S3State>,
     Extension(_auth): Extension<AuthUser>,
@@ -217,6 +217,12 @@ async fn bucket_get(
             return S3Error::NoSuchBucket.to_response();
         }
         return xml_response(location_xml());
+    }
+    // Fixwave C1: GET /{bucket}?uploads = ListMultipartUploads (eine
+    // definierte S3-Operation): nicht implementiert — explizites 501 statt
+    // ListObjects V1 als Fall-Through (falsche Form; Runbook-Zusage).
+    if has_param(uri.query(), "uploads") {
+        return S3Error::NotImplemented.to_response();
     }
     if is_list_type_2(uri.query()) {
         return crate::objects::list_objects_v2(&backend, &bucket, uri.query()).await;

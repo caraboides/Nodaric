@@ -247,10 +247,7 @@ pub fn rpc_app(state: Arc<AppState>) -> Router {
                     .route("/v1/config/split", post(split_one_shot))
                     .route("/v1/config/replace-member", post(replace_member))
                     .route("/v1/config/gc", post(gc_once))
-                    .route(
-                        "/v1/config/s3-users",
-                        get(s3_user_list).post(s3_user_write),
-                    )
+                    .route("/v1/config/s3-users", get(s3_user_list).post(s3_user_write))
                     .route("/v1/config/buckets", get(bucket_list).post(bucket_create))
                     .route("/v1/config/buckets/{name}", delete(bucket_delete))
                     .with_state(state),
@@ -842,7 +839,8 @@ async fn s3_user_write(
             tracing::warn!("s3-user write fehlgeschlagen: {e}");
             let unavailable = matches!(
                 e,
-                nodaric_config::ConfigError::NoLeader | nodaric_config::ConfigError::ForwardToLeader(_)
+                nodaric_config::ConfigError::NoLeader
+                    | nodaric_config::ConfigError::ForwardToLeader(_)
             );
             (
                 if unavailable {
@@ -858,10 +856,7 @@ async fn s3_user_write(
 }
 
 /// Liste der S3-Benutzer: Access Key + konstant maskiertes Secret.
-async fn s3_user_list(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
+async fn s3_user_list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
     let (_meta, role) = match split_guard(&state, &headers) {
         Ok(v) => v,
         Err(r) => return r,
@@ -2764,7 +2759,11 @@ mod tests {
         // Daten-Routen (Plan 3, Task 2) folgen derselben Mount-Disziplin:
         // ohne [raft] existieren sie gar nicht erst.
         let res = rpc_app(test_state())
-            .oneshot(Request::get("/v1/data/inventory").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get("/v1/data/inventory")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);

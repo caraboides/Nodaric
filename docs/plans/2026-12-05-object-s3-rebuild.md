@@ -15,7 +15,7 @@
 - `cargo test --workspace` bleibt bei jedem Task grün (Basis: 169 Tests); keine bestehende Test-Assertion abgeschwächt oder gelöscht.
 - Gate G1: jede neue **interne** Route (Daten, Rebuild-Koordination) verlangt `X-Nodar-Raft`-Secret **vor** jedem Handle-/IO-Kontakt (401 sonst); nur `/v1/s3/**`-Public-Fläche nutzt SigV4.
 - Zahlen aus `design.md` sind verbindlich: 16-MiB-Chunk-Grösse, r ≥ 3 (kein r=2), `PutObject`-ACK erst wenn **alle** r Replikate fsync-bestätigt haben, sonst `503`; Disjunkte Replikate; keine Deduplizierung.
-- Deutsch + Schweiz (kein ß) in Doku/Kommentaren; Code-Identifikatoren englisch.
+- Deutsch + Schweiz (Schweizer Rechtschreibung, keine Eszett-Ligatur) in Doku/Kommentaren; Code-Identifikatoren englisch.
 - Wiederverwendung vor Neubau: `verify_secret`/`RaftHttpState`-Muster, `strict_query_string`, `client_write` + `wait_all_applied`, Watcher-Mapperneuerung (≤ 2 s), `split_guard`-Muster, Store-Tx-Muster (fsync vor Antwort).
 - Neue Secrets/Keys nie in Status-Outputs oder Logs serialisieren.
 - Kein TLS (Betreiber-Entscheid); LAN-Trust wie raft-secret.
@@ -254,7 +254,7 @@
 - Modify: `crates/nodaric-data/src/rebuild.rs`, `crates/nodaric-data/src/write.rs` (Worker-Teil), Route `POST /v1/data/chunk/:hash/complete` (G1) für Ziel-Bestätigung
 
 **Interfaces:**
-- Ablauf pro Job: Ziel-Node `GET` vom erstbesten gesunden Source → `ChunkStore::put` → fsync → `POST .../complete` an Koordinator → Koordinator: **neues Manifest V2** `{version: 2, prev: Some(old_manifest_hash), entries mit aktualisiertem Owner-Set}` als neuen Chunk r-fach auf das **neue** Owner-Set replizieren → Register-Commit (`client_write`, `manifest_hash` + `mtime_ms`? — Register-Metadaten äusserlich unverändert ausser manifest_hash) → alter Job `done`; Crash-Fenster: Queue bleibt `running` → Neustart des Koordinators nimmt running-Jobs erneut an (idempotent: Chunk-put ist idempotent)
+- Ablauf pro Job: Koordinator (Config-Leader, Amendement — umgesetzt als Push statt Ziel-Node-Pull) `GET` vom erstbesten gesunden Source (Pacing + BLAKE3-Verifikation) → `POST` des Chunks an den Ziel-Node (`ChunkStore::put` + fsync + Ack) → Ziel-Bestaetigung `POST .../complete` (Read-Back) → Koordinator: **neues Manifest V2** `{version: 2, prev: Some(old_manifest_hash), entries mit aktualisiertem Owner-Set}` als neuen Chunk r-fach auf das **neue** Owner-Set replizieren → Register-Commit (`client_write`, `manifest_hash` + `mtime_ms`? — Register-Metadaten äusserlich unverändert ausser manifest_hash) → alter Job `done`; Crash-Fenster: Queue bleibt `running` → Neustart des Koordinators nimmt running-Jobs erneut an (idempotent: Chunk-put ist idempotent)
 - **[data]-Config:** `rebuild_max_mib_per_s` (Default 200), `rebuild_max_parallel` (Default 2); Prioritätsregel Writes > Reads > Rebuild = Scheduler issuiert nie mehr als `max_parallel` Jobs; Bandbreiten-Messung pro Job (Bytes/Zeit) für ETA
 - **Stale-Chunks bei Rückkehr** (Ledger-Klasse 4): Knoten nach Rejoin meldet Inventory vs. seine Ownership → Chunks ohne lebende Ownership-Referenz → Task-7-Sweep deckt ab (kein Sonderpfad)
 

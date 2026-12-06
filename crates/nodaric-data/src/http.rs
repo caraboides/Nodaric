@@ -104,7 +104,10 @@ pub struct DeleteQuery {
 /// Routen pruefen den `x-nodar-raft`-Header in konstanter Zeit VOR jedem
 /// Store-Kontakt (401 sonst).
 pub fn data_router(store: Arc<ChunkStore>, secret: String) -> Router {
-    let state = DataState { store, secret_hex: secret };
+    let state = DataState {
+        store,
+        secret_hex: secret,
+    };
     Router::new()
         .route(
             "/v1/data/chunk/{hash}",
@@ -138,20 +141,13 @@ async fn put_chunk(
     // ablagefaehig — ein Luegen-Client soll keinen Durchlauf bekommen).
     if let Some(declared) = q.size {
         if declared != body.len() as u64 {
-            return bad_request(format!(
-                "size {declared} != reale Groesse {}",
-                body.len()
-            ));
+            return bad_request(format!("size {declared} != reale Groesse {}", body.len()));
         }
     }
     // Rohe Bytes in den Store: BLAKE3-Pruefung passiert inkrementell beim
     // Schreiben (Stream-Form wie beim Store-Test); Abweichung -> InvalidData.
     match state.store.put(&hash, &body[..]).await {
-        Ok(size) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "size": size })),
-        )
-            .into_response(),
+        Ok(size) => (StatusCode::OK, Json(serde_json::json!({ "size": size }))).into_response(),
         Err(e) if e.kind() == io::ErrorKind::InvalidData => bad_request(e),
         Err(e) => internal(e),
     }
@@ -404,7 +400,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
-        assert!(store.inventory().unwrap().is_empty(), "Muell legte nichts ab");
+        assert!(
+            store.inventory().unwrap().is_empty(),
+            "Muell legte nichts ab"
+        );
     }
 
     /// POST -> GET Identitaet, inklusive eines 17-MiB-Koerpers (Fragment-
@@ -558,7 +557,11 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let body: serde_json::Value = res.json().await.unwrap();
         assert_eq!(body["size"], content.len() as u64);
-        assert_eq!(store.inventory().unwrap().len(), 1, "complete legt nichts ab");
+        assert_eq!(
+            store.inventory().unwrap().len(),
+            1,
+            "complete legt nichts ab"
+        );
 
         // Muelliges Hash-Segment + korrektes Secret -> 400.
         let res = client
@@ -626,7 +629,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        assert_eq!(res.json::<serde_json::Value>().await.unwrap(), serde_json::json!([]));
+        assert_eq!(
+            res.json::<serde_json::Value>().await.unwrap(),
+            serde_json::json!([])
+        );
 
         // Absichtlich unsortiert ablegen.
         let mut hashes = Vec::new();
@@ -666,7 +672,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        assert_eq!(res.json::<serde_json::Value>().await.unwrap(), serde_json::json!([]));
+        assert_eq!(
+            res.json::<serde_json::Value>().await.unwrap(),
+            serde_json::json!([])
+        );
 
         // Absichtlich unsortiert ablegen.
         let mut expected = Vec::new();
@@ -701,13 +710,20 @@ mod tests {
             .iter()
             .map(|e| e["hash"].as_str().expect("hash").to_string())
             .collect();
-        assert_eq!(got_hashes, expected.iter().map(|(h, _)| h.clone()).collect::<Vec<_>>());
+        assert_eq!(
+            got_hashes,
+            expected.iter().map(|(h, _)| h.clone()).collect::<Vec<_>>()
+        );
         for (want_hash, want_size) in &expected {
             let e = entries
                 .iter()
                 .find(|e| e["hash"].as_str() == Some(want_hash.as_str()))
                 .expect("eintrag zum hash");
-            assert_eq!(e["size"].as_u64().expect("size"), *want_size, "groesse je hash");
+            assert_eq!(
+                e["size"].as_u64().expect("size"),
+                *want_size,
+                "groesse je hash"
+            );
             assert!(
                 e["mtime_ms"].as_u64().expect("mtime_ms") > 1_700_000_000_000,
                 "mtime_ms = Millisekunden seit der Epoch"
@@ -728,7 +744,10 @@ mod tests {
 
         // Chunk ablegen (er ist damit brandneu — genau der Grace-Fall).
         let res = client
-            .post(format!("{base}/v1/data/chunk/{hash}?size={}", content.len()))
+            .post(format!(
+                "{base}/v1/data/chunk/{hash}?size={}",
+                content.len()
+            ))
             .header(AUTH_HEADER, TEST_SECRET)
             .body(content.clone())
             .send()

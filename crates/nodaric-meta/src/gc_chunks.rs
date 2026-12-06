@@ -348,7 +348,9 @@ pub async fn orphan_sweep(deps: &SweepDeps<'_>) -> SweepReport {
             Err(e) => {
                 // Unerreichbarer Knoten: uebersprungen (sein Inventory ist
                 // nicht lesbar); die uebrigen werden weiterhin gefahren.
-                tracing::warn!("chunk-gc: Inventory von {addr} nicht erreichbar — Knoten uebersprungen: {e}");
+                tracing::warn!(
+                    "chunk-gc: Inventory von {addr} nicht erreichbar — Knoten uebersprungen: {e}"
+                );
                 continue;
             }
         };
@@ -713,8 +715,7 @@ mod tests {
         assert_eq!(doomed, vec![(hex.clone(), 7)], "reif nach Grace");
         assert_eq!((kept_ref, kept_fresh), (0, 0));
         // Alter 3599 s -> noch nicht reif.
-        let (doomed, _, kept_fresh) =
-            plan_deletions(&referenced, &stats, grace, 1_000 + 3_599_000);
+        let (doomed, _, kept_fresh) = plan_deletions(&referenced, &stats, grace, 1_000 + 3_599_000);
         assert!(doomed.is_empty(), "3599 s < 3600 s Grace");
         assert_eq!(kept_fresh, 1);
     }

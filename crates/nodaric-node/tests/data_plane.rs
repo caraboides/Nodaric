@@ -3,7 +3,9 @@
 //! Abgedeckt: G1 am Mount (401 vor jedem Store-Kontakt — Kontakt-Nachweis
 //! ueber die Reihenfolge 401-vs-400 plus leeres Chunk-Verzeichnis, Muster
 //! `meta_mount_requires_secret`) und der kleine End-to-End-Durchstoss
-//! POST/GET/DELETE/Inventory durch den echten `rpc_app`.
+//! POST/GET/DELETE/Inventory durch den echten `rpc_app`. Fixwave A2:
+//! dieselbe G1-Pinung fuer die Objekt-Register-Familie
+//! (`/v1/object/register`, `/v1/object/session-part`).
 
 mod support;
 
@@ -177,6 +179,114 @@ async fn data_routes_require_secret() {
         .await
         .unwrap();
     assert_eq!(res.status(), 404);
+
+    a.shutdown().await;
+}
+
+/// Fixwave A2: die Objekt-Register-Familie liegt hinter demselben G1 wie die
+/// Daten-Routen — Pin gegen kuenftige Regressionen (die Prologues sind
+/// korrekt, http.rs `object_g1_denied`): GET/POST/DELETE
+/// `/v1/object/register` und POST `/v1/object/session-part`. Ohne/falsches
+/// Secret -> 401 und der Handler wird nie erreicht; das korrekte Secret
+/// erreicht ihn (Muell-Body -> 400 — Reihenfolge-Beweis, Muster oben).
+#[tokio::test]
+async fn object_register_routes_require_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = ClusterKey::generate();
+    let nodes = [
+        plan_node(dir.path(), "n1"),
+        plan_node(dir.path(), "n2"),
+        plan_node(dir.path(), "n3"),
+    ];
+    let members = members_of(&nodes);
+    // Einzelknoten-Boot wie `data_routes_require_secret`: die Routen sind
+    // trotzdem gemountet (rpc_app mountet object_router bei [raft]).
+    let a = start(raft_node_config(
+        &nodes[0],
+        dir.path(),
+        &cluster,
+        &members,
+        vec![],
+    ))
+    .await
+    .unwrap();
+    let base = format!("http://{}", a.rpc_addr);
+    let client = reqwest::Client::new();
+
+    // POST /v1/object/register: Muell-Body. Ohne/falsches Secret -> 401;
+    // MIT korrektem Secret waere derselbe Body ein 400 (Hex-Dekodierung
+    // scheitert) — 401 beweist: der G1-Prolog laeuft VOR dem Handler.
+    for secret in [None, Some(WRONG_SECRET)] {
+        let mut req = client.post(format!("{base}/v1/object/register"));
+        if let Some(s) = secret {
+            req = req.header("x-nodar-raft", s);
+        }
+        let res = req
+            .body(r#"{"key_hex":"muell","value_hex":"muell"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 401, "POST register ohne/falsches Secret");
+    }
+
+    // GET + DELETE /v1/object/register (ohne key_hex): ebenfalls hinter G1.
+    for secret in [None, Some(WRONG_SECRET)] {
+        let mut req = client.get(format!("{base}/v1/object/register"));
+        if let Some(s) = secret {
+            req = req.header("x-nodar-raft", s);
+        }
+        assert_eq!(req.send().await.unwrap().status(), 401, "GET register");
+    }
+    for secret in [None, Some(WRONG_SECRET)] {
+        let mut req = client.delete(format!("{base}/v1/object/register"));
+        if let Some(s) = secret {
+            req = req.header("x-nodar-raft", s);
+        }
+        assert_eq!(req.send().await.unwrap().status(), 401, "DELETE register");
+    }
+
+    // POST /v1/object/session-part: Muell-Body ohne/falsches Secret -> 401.
+    for secret in [None, Some(WRONG_SECRET)] {
+        let mut req = client.post(format!("{base}/v1/object/session-part"));
+        if let Some(s) = secret {
+            req = req.header("x-nodar-raft", s);
+        }
+        let res = req.body("muell").send().await.unwrap();
+        assert_eq!(res.status(), 401, "session-part ohne/falsches Secret");
+    }
+
+    // Reihenfolge-Beweis (Kontakt): mit korrektem Secret erreicht der
+    // Handler — dieselben Muell-Requests werden dann 400 (nie 401).
+    let res = client
+        .post(format!("{base}/v1/object/register"))
+        .header("x-nodar-raft", SECRET)
+        .body(r#"{"key_hex":"muell","value_hex":"muell"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400, "POST register mit korrektem Secret");
+    let res = client
+        .get(format!("{base}/v1/object/register"))
+        .header("x-nodar-raft", SECRET)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400, "GET register ohne key_hex");
+    let res = client
+        .delete(format!("{base}/v1/object/register"))
+        .header("x-nodar-raft", SECRET)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400, "DELETE register ohne key_hex");
+    let res = client
+        .post(format!("{base}/v1/object/session-part"))
+        .header("x-nodar-raft", SECRET)
+        .body("muell")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400, "session-part mit korrektem Secret");
 
     a.shutdown().await;
 }

@@ -221,9 +221,10 @@ impl MetaService {
         let gid = self
             .route(key)
             .ok_or_else(|| "kein shard fuer den schluessel".to_string())?;
-        let handle = self.pinned_handle(gid).await.ok_or_else(|| {
-            format!("meta-gruppe {gid:?} wird nicht lokal repliziert")
-        })?;
+        let handle = self
+            .pinned_handle(gid)
+            .await
+            .ok_or_else(|| format!("meta-gruppe {gid:?} wird nicht lokal repliziert"))?;
         handle
             .raft
             .ensure_linearizable(LinearizerOption::from(ReadPolicy::ReadIndex))

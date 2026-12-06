@@ -78,7 +78,9 @@ rebuild_interval_s = 10      # Rebuild-Erkennungs-/Worker-Takt (Sekunden)
 Alle Schwellen muessen strikt > 0 sein — ein `0`-Wert lehnt der Node beim
 Start ab (Parse-Fehler, wie bei den `[raft]`-Split-Schwellen). NICHT
 konfigurierbar (Konstanten in `nodaric-data::rebuild`): Retry-Backoff
-(10 s × 2^Versuch, gesaettigt) und maximale Versuche (3).
+(`Basis × 2^(Versuch−1)`, saettigt bei `2^20`: erster Retry 10 s nach dem
+ersten Fehlschlag, pro weiterem Fehlschlag verdoppelt) und maximale Versuche
+(3).
 
 ### Meta-API direkt bedienen (AC6)
 
@@ -88,6 +90,11 @@ nodaric meta get   --addr 127.0.0.1:9101 --bucket demo --path a/b
 nodaric meta list  --addr 127.0.0.1:9101 --bucket demo [--prefix p/] [--delimiter] [--start-after CURSOR]
 nodaric meta delete --addr 127.0.0.1:9101 --bucket demo --path a/b
 ```
+
+Caveat (LAN-Trust): diese RPC-Port-API teilt den Keyspace des Objekt-Registers
+— Manipulation von Meta-Zeilen (z. B. Register-Clobber) kann GC-relevante
+Zustaende erzeugen (Chunks werden zu Waisen-Kandidaten). Code-Level-Separation
+von Meta-API und Objekt-Register ist ein Plan-4-Kandidat.
 
 ## Node starten/stoppen (Workaround, weil kein `stop-node`-Subcommand existiert)
 
@@ -411,6 +418,14 @@ Resultat: vom Node-Tod bis zum Job-Start typischerweise **~5–20 s** (Dead-
 Erkennung ~3–4 s + Erkennungs-Takt bis 10 s). Die UI pollt mit ~2 s und zeigt
 den Job direkt danach.
 
+**Grenze: Manifest ohne Carrier (Datenverlust-Klasse).** Verschwindet das
+Manifest auf ALLEN ueberlebenden Daten-Knoten (alle r Owner tot), ist das
+Objekt unlesbar (503) und kein Rebuild-Job bildebbar (kein Replikat als
+Quelle — task-14-report §2): Recovery nur ueber Backup/Restore. Der
+Read-Pfad ist seit Fixwave B1 drift-tolerant (Manifest-Fetch content-
+addressed von allen Daten-Knoten); offen bleibt allein dieser
+„Manifest ueberall weg"-Fall.
+
 **Grenze: 3 Knoten + Default-Faktor 3 (r=3).** Ein Chunk hat drei Owner;
 faellt einer aus, sind die uebrigen zwei die Quellen — es gibt keinen
 vierten, disjunkten Ziel-Knoten. Die Erkennung loggt dann
@@ -461,8 +476,9 @@ den Config-Leader. Tab **Rebuild**.
   auf einen anderen Source zurueck (Fallback), kann die Rate kurz einbrechen
   (bytes_done konvergiert — Ledger T15-M4), und die ETA springt mit. Die ETA
   ist Schaetzung, nicht Zusage.
-- **Retry-Verhalten:** ein failed-Job wird vom Worker retryt (Backoff 10 s ×
-  2^Versuch, gesaettigt; max. 3 Versuche). Die Erkennung reiht ihn waehrend
+- **Retry-Verhalten:** ein failed-Job wird vom Worker retryt (erster Retry
+  10 s nach dem ersten Fehlschlag, pro weiterem Fehlschlag verdoppelt,
+  saettigt bei 10 s × 2^20; max. 3 Versuche). Die Erkennung reiht ihn waehrend
   seines Daseins in der Queue NICHT erneut ein (Dedupe ueber alle States) —
   Retries sind Worker-Politik. Nach Erschoepfung bleibt der Job `failed` +
   warn im Leader-Log; der Fehler (`last_error`) steht dort, die UI zeigt nur

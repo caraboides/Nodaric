@@ -71,8 +71,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures::{future::join_all, AsyncRead, AsyncReadExt};
 use md5::{Digest, Md5};
 use nodaric_meta::{
-    manifest_bytes, meta_group_key, object_key, parse_manifest, parse_register, register_bytes,
-    Manifest, ManifestEntry, MetaCmd, MetaService, NodeId, ObjectRegister,
+    manifest_bytes, meta_group_key, object_key, parse_register, register_bytes, Manifest,
+    ManifestEntry, MetaCmd, MetaService, NodeId, ObjectRegister,
 };
 use openraft::async_runtime::WatchReceiver;
 use openraft::{LinearizerOption, ReadPolicy};
@@ -312,7 +312,10 @@ pub async fn put_object(
     loop {
         let mut fill = 0usize;
         while fill < FRAGMENT_SIZE {
-            let n = body.read(&mut buf[fill..]).await.map_err(WriteError::Body)?;
+            let n = body
+                .read(&mut buf[fill..])
+                .await
+                .map_err(WriteError::Body)?;
             if n == 0 {
                 break;
             }
@@ -374,8 +377,14 @@ pub async fn put_object(
         .into_iter()
         .map(|o| NodeId(o.0))
         .collect();
-    if let Err(e) =
-        replicate_to_owners(client, &deps.ring, &manifest_hash, &manifest_content, &mowners).await
+    if let Err(e) = replicate_to_owners(
+        client,
+        &deps.ring,
+        &manifest_hash,
+        &manifest_content,
+        &mowners,
+    )
+    .await
     {
         // Wie beim Fragment-Pfad: Abandon statt DELETE — die Waisen-GC
         // (Task 7) holt auch den Manifest-Chunk auf, wenn kein Register ihn
@@ -421,7 +430,10 @@ pub async fn put_object(
 /// Fehler: `WriteError::Meta` (inkl. Retry-Note — der Commit KANN
 /// committet sein) oder `WriteError::Follower` (ForwardToLeader: abgelehnt
 /// VOR dem Append, nichts committet; Key/Wert liegen bereit).
-pub async fn commit_register(meta: &MetaService, cmd: MetaCmd) -> Result<RegisterCommit, WriteError> {
+pub async fn commit_register(
+    meta: &MetaService,
+    cmd: MetaCmd,
+) -> Result<RegisterCommit, WriteError> {
     let (key, value) = match &cmd {
         MetaCmd::Put { key, value } => (key.clone(), value.clone()),
         MetaCmd::Delete { key } => (key.clone(), Vec::new()),
@@ -432,13 +444,12 @@ pub async fn commit_register(meta: &MetaService, cmd: MetaCmd) -> Result<Registe
     } else {
         RETRY_NOTE
     };
-    let gid = meta
-        .route(&key)
-        .ok_or_else(|| WriteError::Meta("kein shard fuer den objektschluessel (map leer?)".into()))?;
-    let raft = meta
-        .pinned_group(gid)
-        .await
-        .ok_or_else(|| WriteError::Meta(format!("meta-gruppe {gid:?} wird nicht lokal repliziert")))?;
+    let gid = meta.route(&key).ok_or_else(|| {
+        WriteError::Meta("kein shard fuer den objektschluessel (map leer?)".into())
+    })?;
+    let raft = meta.pinned_group(gid).await.ok_or_else(|| {
+        WriteError::Meta(format!("meta-gruppe {gid:?} wird nicht lokal repliziert"))
+    })?;
     let resp = match tokio::time::timeout(META_WRITE_TIMEOUT, raft.client_write(cmd)).await {
         Err(_) => return Err(WriteError::Meta(format!("write ack timeout: {retry_note}"))),
         Ok(Ok(resp)) => resp,
@@ -517,13 +528,12 @@ pub async fn commit_register_quorum(
     } else {
         RETRY_NOTE
     };
-    let gid = meta
-        .route(&key)
-        .ok_or_else(|| WriteError::Meta("kein shard fuer den objektschluessel (map leer?)".into()))?;
-    let raft = meta
-        .pinned_group(gid)
-        .await
-        .ok_or_else(|| WriteError::Meta(format!("meta-gruppe {gid:?} wird nicht lokal repliziert")))?;
+    let gid = meta.route(&key).ok_or_else(|| {
+        WriteError::Meta("kein shard fuer den objektschluessel (map leer?)".into())
+    })?;
+    let raft = meta.pinned_group(gid).await.ok_or_else(|| {
+        WriteError::Meta(format!("meta-gruppe {gid:?} wird nicht lokal repliziert"))
+    })?;
     let resp = match tokio::time::timeout(META_WRITE_TIMEOUT, raft.client_write(cmd)).await {
         Err(_) => return Err(WriteError::Meta(format!("write ack timeout: {retry_note}"))),
         Ok(Ok(resp)) => resp,
@@ -616,11 +626,9 @@ pub async fn head_object(
         .meta
         .route(&key_bytes)
         .ok_or_else(|| ReadError::Meta("kein shard fuer den objektschluessel".into()))?;
-    let handle = deps
-        .meta
-        .pinned_handle(gid)
-        .await
-        .ok_or_else(|| ReadError::Meta(format!("meta-gruppe {gid:?} wird nicht lokal repliziert")))?;
+    let handle = deps.meta.pinned_handle(gid).await.ok_or_else(|| {
+        ReadError::Meta(format!("meta-gruppe {gid:?} wird nicht lokal repliziert"))
+    })?;
     handle
         .raft
         .ensure_linearizable(LinearizerOption::from(ReadPolicy::ReadIndex))
@@ -639,14 +647,16 @@ pub async fn head_object(
 }
 
 /// Liest ein Objekt: Register-Zeile (linearisierbar, T9-GET-Muster —
-/// `head_object`) -> Manifest-Chunk (Platzierung aus `manifest_chunk_key`
-/// nachgerechnet) -> Fragmente ueber die im Manifest festgehaltenen Owner
-/// (BLAKE3-verifiziert).
+/// `head_object`) -> Manifest-Chunk (content-addressed von ALLEN Daten-
+/// Knoten — s. `fetch_manifest_for_read`) -> Fragmente ueber die im
+/// Manifest festgehaltenen Owner (BLAKE3-verifiziert).
 ///
 /// `range`: optional — nur die Fragmente, die [start, ende] schneiden,
 /// werden geholt und uber Chunk-Grenzen hinweg geslicet (Task 11);
-/// unerfuellbar -> `ReadError::InvalidRange` (416). `replication`: derselbe
-/// Bucket-Faktor wie beim Schreiben (Manifest-Platzierung).
+/// unerfuellbar -> `ReadError::InvalidRange` (416). `replication`: der
+/// Bucket-Faktor wie beim Schreiben — der Manifest-Fetch benoetigt ihn
+/// seit Fixwave B1 nicht mehr (all-nodes, content-addressed); der
+/// Parameter bleibt aus API-Stabilitaet bestehen.
 pub async fn get_object(
     deps: &WriteDeps,
     bucket: &str,
@@ -663,31 +673,26 @@ pub async fn get_object(
 /// Read-Forwarding liest die Zeile auf einem Meta-Follower ueber den Leader
 /// (G1-Route) und montiert dann hier lokal (der Daten-Ring ist
 /// knotenuebergreifend — nur die Register-Lesung braucht den Leader).
+///
+/// `_replication`: bewusst unbenutzt (Fixwave B1) — der Manifest-Fetch ist
+/// content-addressed und probeiert alle Daten-Knoten statt der nachgerechneten
+/// Platzierung (Drift-Toleranz, s. `fetch_manifest_for_read`); der Parameter
+/// bleibt aus API-Stabilitaet in der Signatur.
 pub async fn get_object_with_register(
     deps: &WriteDeps,
     register: ObjectRegister,
     range: Option<ByteRange>,
-    replication: usize,
+    _replication: usize,
 ) -> Result<ObjectData, ReadError> {
-    // Manifest-Chunk: Platzierungs-Key ist inhaltsabgeleitet (s. Doku) —
-    // aus dem manifest_hash allein nachrechenbar.
-    let mkey = manifest_chunk_key(&register.manifest_hash);
-    let mowners_read: Vec<NodeId> = placement::place(&mkey, &deps.ring.candidates(), replication)
-        .map_err(|e| ReadError::ChunkUnavailable(format!("manifest-platzierung: {e}")))?
-        .into_iter()
-        .map(|o| NodeId(o.0))
-        .collect();
-    let mbytes = fetch_chunk(
-        deps.meta.raft_client(),
-        &deps.ring,
-        &register.manifest_hash,
-        &register.manifest_hash,
-        &mowners_read,
-    )
-    .await
-    .map_err(ReadError::ChunkUnavailable)?;
+    // Manifest-Chunk: content-addressed fetch von ALLEN Daten-Knoten (Muster
+    // Task 14 §2 / gc_chunks) — bewusst NICHT ueber die nachgerechnete
+    // Platzierung: bei Mitgliedschafts-Drift (oder SetBucketFactor) kann die
+    // Platzierung vom echten Traeger streuen (Ledger H4) und das Manifest waere
+    // via S3 GET/HEAD unerreichbar, obwohl ein ueberlebender Knoten es traegt.
     let manifest =
-        parse_manifest(&mbytes).map_err(|e| ReadError::Corrupt(format!("manifest: {e}")))?;
+        fetch_manifest_for_read(deps.meta.raft_client(), &deps.ring, &register.manifest_hash)
+            .await
+            .map_err(ReadError::ChunkUnavailable)?;
 
     // Range gegen die Register-Groesse aufloesen (416 = unerfuellbar).
     let (start, end) = resolve_range(range, register.size)?;
@@ -725,7 +730,11 @@ pub async fn get_object_with_register(
         let to = (end.min(entry_end) - entry.offset) as usize;
         bytes.extend_from_slice(&frag[from..to]);
     }
-    let want = if range.is_none() { register.size } else { end - start };
+    let want = if range.is_none() {
+        register.size
+    } else {
+        end - start
+    };
     if bytes.len() as u64 != want {
         return Err(ReadError::Corrupt(format!(
             "gesamtgroesse {} != erwartet {}",
@@ -792,7 +801,10 @@ pub enum DeleteError {
     /// ForwardToLeader). Die oeffentliche HTTP-Schicht (Task 11) forwardet
     /// den Delete genau einmal an den Leader (G1-Register-Route).
     #[error("meta: follower (leader {leader:?})")]
-    Follower { key: Vec<u8>, leader: Option<NodeId> },
+    Follower {
+        key: Vec<u8>,
+        leader: Option<NodeId>,
+    },
 }
 
 /// Retry-Hinweis nach ack-Abbruch im Loeschen: der Delete KANN committet
@@ -823,30 +835,23 @@ const DELETE_RETRY_NOTE: &str = "delete may be committed - retry is idempotent";
 /// lokalen Gruppen-Handle — ein Follow liefert `DeleteError::Follower`
 /// (Vor-Lesen oder Commit); die oeffentliche S3-Schicht forwardet den
 /// Delete genau einmal an den Leader (G1-Register-Route).
-pub async fn delete_object(
-    deps: &WriteDeps,
-    bucket: &str,
-    key: &str,
-) -> Result<bool, DeleteError> {
+pub async fn delete_object(deps: &WriteDeps, bucket: &str, key: &str) -> Result<bool, DeleteError> {
     // NUL-Regel an der API-Grenze (T9), wie bei put/get.
     if bucket.contains('\0') || key.contains('\0') {
         return Err(DeleteError::InvalidKey);
     }
     let key_bytes = object_key(bucket, key);
-    let gid = deps
-        .meta
-        .route(&key_bytes)
-        .ok_or_else(|| DeleteError::Meta("kein shard fuer den objektschluessel (map leer?)".into()))?;
+    let gid = deps.meta.route(&key_bytes).ok_or_else(|| {
+        DeleteError::Meta("kein shard fuer den objektschluessel (map leer?)".into())
+    })?;
 
     // (1) Linearisierbar Existenz-Lesen (T9-GET-Muster: ReadIndex bestaetigt
     // die Fuehrung per Quorum-Rundflug am Leader). Der Wert selbst wird nicht
     // gebraucht — ob die Zeile da ist, entscheidet ueber `true`/`false`.
     // Follow (Task 11): strukturiert — die oeffentliche Schicht forwardet.
-    let handle = deps
-        .meta
-        .pinned_handle(gid)
-        .await
-        .ok_or_else(|| DeleteError::Meta(format!("meta-gruppe {gid:?} wird nicht lokal repliziert")))?;
+    let handle = deps.meta.pinned_handle(gid).await.ok_or_else(|| {
+        DeleteError::Meta(format!("meta-gruppe {gid:?} wird nicht lokal repliziert"))
+    })?;
     handle
         .raft
         .ensure_linearizable(LinearizerOption::from(ReadPolicy::ReadIndex))
@@ -994,6 +999,30 @@ pub(crate) async fn fetch_chunk(
     ))
 }
 
+/// Manifest-Fetch fuer den LESEPFAD (Fixwave B1, Muster Task 14 §2):
+/// content-addressed von ALLEN Daten-Knoten der committeten Mitgliedschaft —
+/// dieselbe Strategie wie [`nodaric_meta::gc_chunks::fetch_manifest`] (BLAKE3-
+/// verifiziert, erster Traeger liefert), bewusst NICHT ueber die nachgerechnete
+/// Platzierung (`manifest_chunk_key` -> `place()`): bei Mitgliedschafts-Drift
+/// zwischen Write und Read (oder SetBucketFactor) kann die Platzierung vom
+/// echten Traeger streuen (Ledger H4) und das Manifest bliebe blind — ein
+/// ueberlebender Traeger liefert es immer. Gewichts-0-Mitglieder bleiben in
+/// der Liste (wie `gc_chunks::data_node_addrs`: sie koennen Alt-Bestand
+/// halten). Kein Traeger -> `Err` (der Aufrufer mappt auf 503/retryable).
+pub(crate) async fn fetch_manifest_for_read(
+    client: &reqwest::Client,
+    ring: &RingInfo,
+    manifest_hash: &[u8; 32],
+) -> Result<Manifest, String> {
+    let mut addrs: Vec<String> = Vec::new();
+    for m in &ring.members {
+        if !m.addr.is_empty() && !addrs.contains(&m.addr) {
+            addrs.push(m.addr.clone());
+        }
+    }
+    nodaric_meta::gc_chunks::fetch_manifest(client, &addrs, manifest_hash).await
+}
+
 /// Hex des gestreamten MD5 (ETag — Kleinbuchstaben-Hex, S3-Form).
 pub(crate) fn md5_hex(md5: Md5) -> String {
     let out: [u8; 16] = md5.finalize().into();
@@ -1084,7 +1113,10 @@ mod tests {
         );
         assert!(k0.ends_with(&0u64.to_be_bytes()), "u64-be-Suffix");
         // Kodierung = object_key + index (T4-Codec).
-        assert_eq!(k0, [object_key("b", "p"), 0u64.to_be_bytes().to_vec()].concat());
+        assert_eq!(
+            k0,
+            [object_key("b", "p"), 0u64.to_be_bytes().to_vec()].concat()
+        );
     }
 
     /// RingInfo -> Kandidaten: Token via keyspace_token (Public Key
@@ -1118,7 +1150,10 @@ mod tests {
         assert_eq!(ring.addr_of(NodeId([9; 16])), None);
         // Ein Knoten ohne Gewicht: r=2 nicht erfuellbar.
         assert!(placement::place(b"x", &c, 2).is_err());
-        assert_eq!(placement::place(b"x", &c, 1).unwrap(), vec![placement::NodeId([1; 16])]);
+        assert_eq!(
+            placement::place(b"x", &c, 1).unwrap(),
+            vec![placement::NodeId([1; 16])]
+        );
     }
 
     /// MD5-Hex-Form (S3-Single-Part: Kleinschreibung, kein Quote).
@@ -1127,5 +1162,80 @@ mod tests {
         let mut h = Md5::new();
         h.update(b"");
         assert_eq!(md5_hex(h), "d41d8cd98f00b204e9800998ecf8427e");
+    }
+
+    /// Fixwave B1 (Drift-Toleranz des Manifest-Fetchs): der Read-Pfad holt
+    /// das Manifest content-addressed von ALLEN Daten-Knoten — nicht von den
+    /// nachgerechneten Platzierungs-Ownern. Der Traeger ist bewusst KEIN
+    /// Platzierungs-Owner (Gewicht 0 — place() filtert ihn heraus; die
+    /// Drift-Klasse: beim Write noch Traeger, jetzt nicht mehr waehlbar) und
+    /// steht ZULETZT in der Mitgliederliste — die ersten zwei Adressen sind
+    /// tode Ports, die Probe darf also nicht frueh abbrechen. Der alte
+    /// platzierungs-basierte Pfad haette hier ChunkUnavailable geliefert; der
+    /// neue Fetch findet das Manifest auf dem Traeger.
+    #[tokio::test]
+    async fn manifest_fetch_findet_nicht_owner_traeger() {
+        // Gueltiges Manifest + sein Hash (= register.manifest_hash).
+        let manifest = Manifest {
+            version: 1,
+            prev: None,
+            entries: vec![],
+        };
+        let bytes = manifest_bytes(&manifest);
+        let hash = *blake3::hash(&bytes).as_bytes();
+
+        // Mock-Knoten, der das Manifest traegt (echter Listener, echte Route).
+        let app = axum::Router::new().route(
+            "/v1/data/chunk/{hex}",
+            axum::routing::get(move || {
+                let bytes = bytes.clone();
+                async move { bytes }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let carrier_addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        // Ring: zwei gewichts-5-Mitglieder (Adressen 127.0.0.1:1/:2 = tode
+        // Ports — der Probe-Durchlauf bleibt kurz) + der Traeger mit Gewicht 0.
+        let ring = RingInfo {
+            cluster_id: "test".into(),
+            members: vec![
+                RingMember {
+                    node_id: NodeId([1; 16]),
+                    public_key: "a2V5".into(),
+                    addr: "127.0.0.1:1".into(),
+                    data_weight: 5,
+                },
+                RingMember {
+                    node_id: NodeId([2; 16]),
+                    public_key: "bXVlbGw=".into(),
+                    addr: "127.0.0.1:2".into(),
+                    data_weight: 5,
+                },
+                RingMember {
+                    node_id: NodeId([3; 16]),
+                    public_key: "ZHJpZnQ=".into(),
+                    addr: carrier_addr,
+                    data_weight: 0,
+                },
+            ],
+        };
+        // Praemisse: die nachgerechnete Platzierung (r=1) zeigt niemals auf den
+        // Traeger — sonst pinnte der Test nichts (kein Drift-Fall).
+        let owners = placement::place(&manifest_chunk_key(&hash), &ring.candidates(), 1).unwrap();
+        assert_ne!(
+            owners[0].0, [3u8; 16],
+            "Traeger ist kein Platzierungs-Owner"
+        );
+
+        // Der Fetch probeiert alle Mitglieder (auch Gewicht 0) und findet das
+        // Manifest auf dem Traeger — BLAKE3-verifiziert, strict geparst.
+        let m = fetch_manifest_for_read(&reqwest::Client::new(), &ring, &hash)
+            .await
+            .unwrap();
+        assert_eq!(m, manifest);
     }
 }

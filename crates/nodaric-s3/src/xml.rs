@@ -57,8 +57,9 @@ pub enum S3Error {
     ServiceUnavailable,
     /// 500 — innerer Fehler.
     InternalError,
-    /// 501 — Operation noch nicht implementiert (GET-Bucket ohne
-    /// `?list-type=2`; ListObjectsV2 landed Task 11 an derselben Route).
+    /// 501 — Operation noch nicht implementiert (GET-Bucket `?uploads` =
+    /// ListMultipartUploads; Fixwave C1 — vorhin fiel der Request durch zu
+    /// ListObjects V1).
     NotImplemented,
 }
 

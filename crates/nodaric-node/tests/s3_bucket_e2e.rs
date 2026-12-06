@@ -601,8 +601,7 @@ async fn delete_nonempty_bucket_after_split_409() {
     // Register-Keys (`streuer\0zeitung.txt` >= Split-Key) wandern rechts.
     let split_key = b"streuer\x00m".to_vec();
     let left_gkey = nodaric_meta::meta_group_key(nodaric_raftbase::group_id_for_range(b""));
-    let right_gkey =
-        nodaric_meta::meta_group_key(nodaric_raftbase::group_id_for_range(&split_key));
+    let right_gkey = nodaric_meta::meta_group_key(nodaric_raftbase::group_id_for_range(&split_key));
     let replicas_r: Vec<String> = handles
         .iter()
         .map(|h| RaftNodeId::from(&h.node_id).to_string())
@@ -865,6 +864,44 @@ async fn s3_auth_rejections() {
     .await
     .unwrap();
     assert_eq!(res.status(), 200);
+
+    for h in handles {
+        h.shutdown().await;
+    }
+    drop(dir);
+}
+
+/// Fixwave C1: GET /{bucket}?uploads = ListMultipartUploads (definierte
+/// S3-Operation) darf nicht zu ListObjects V1 durchfallen — explizites 501
+/// + NotImplemented-XML (Runbook-Zusage). Vor Fixwave C1 kam 200 +
+/// V1-List-XML (falsche Form) zurueck.
+#[tokio::test]
+async fn s3_bucket_uploads_501() {
+    let (dir, handles) = boot_3().await;
+    let l = config_leader_idx(&handles).await;
+    let (ak, secret) = create_s3_user(&handles[l]).await;
+    let client = reqwest::Client::new();
+    let s3 = handles[l].s3_addr.unwrap();
+
+    let res = s3_req(
+        &client,
+        reqwest::Method::GET,
+        s3,
+        "/medien",
+        "uploads",
+        &ak,
+        &secret,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(
+        res.status(),
+        501,
+        "?uploads muss 501 sein, kein V1-Fall-Through"
+    );
+    let body = res.text().await.unwrap();
+    assert!(body.contains("<Code>NotImplemented</Code>"), "XML: {body}");
 
     for h in handles {
         h.shutdown().await;

@@ -993,9 +993,16 @@ mod tests {
             &"07".repeat(32),
         ])
         .unwrap();
-        assert!(matches!(cli.command, Command::S3User { action: S3UserAction::List { .. } }));
-        assert!(Cli::try_parse_from(["nodaric", "s3-user", "list", "--addr", "127.0.0.1:9001"])
-            .is_err());
+        assert!(matches!(
+            cli.command,
+            Command::S3User {
+                action: S3UserAction::List { .. }
+            }
+        ));
+        assert!(
+            Cli::try_parse_from(["nodaric", "s3-user", "list", "--addr", "127.0.0.1:9001"])
+                .is_err()
+        );
         // Delete: access_key Pflicht.
         let cli = Cli::try_parse_from([
             "nodaric",

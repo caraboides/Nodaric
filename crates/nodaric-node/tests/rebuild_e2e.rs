@@ -549,7 +549,10 @@ async fn rebuild_restores_replication() {
         .expect("read-back");
     let v1_hash = obj.register.manifest_hash;
     let entry = &obj.manifest.entries[0];
-    assert!(entry.owners.contains(&node1), "node1 ist Owner (Vorbedingung)");
+    assert!(
+        entry.owners.contains(&node1),
+        "node1 ist Owner (Vorbedingung)"
+    );
     let chunk_hash = *blake3::hash(&content).as_bytes();
     let chunk_hex = blake3_hex(&content);
     let node1_hex = node1.to_string();
@@ -570,8 +573,15 @@ async fn rebuild_restores_replication() {
     // (5) Job-Form + Buchhaltung (Task-16-Grundlage).
     let job = find_job(dir.path(), &chunk_hex, &node1_hex).expect("Job");
     assert_eq!(job["state"], json!("done"));
-    assert_eq!(job["bytes_done"], json!(content.len() as u64), "bytes_done = alles kopiert");
-    assert!(job["attempts"].as_u64().expect("attempts") >= 1, "Versuch gezaehlt");
+    assert_eq!(
+        job["bytes_done"],
+        json!(content.len() as u64),
+        "bytes_done = alles kopiert"
+    );
+    assert!(
+        job["attempts"].as_u64().expect("attempts") >= 1,
+        "Versuch gezaehlt"
+    );
     assert!(job["started_ms"].as_u64().is_some(), "started_ms gesetzt");
     assert!(job["finished_ms"].as_u64().is_some(), "finished_ms gesetzt");
     let target_hex = job["target"].as_str().expect("target").to_string();
@@ -588,7 +598,10 @@ async fn rebuild_restores_replication() {
         .await
         .expect("Objekt voll servierbar nach Rebuild");
     assert_eq!(obj2.bytes, content, "Inhalt unveraendert");
-    assert_ne!(obj2.register.manifest_hash, v1_hash, "Register zeigt auf Nachfolger");
+    assert_ne!(
+        obj2.register.manifest_hash, v1_hash,
+        "Register zeigt auf Nachfolger"
+    );
     assert_eq!(obj2.manifest.version, 2, "Manifest V2");
     assert_eq!(obj2.manifest.prev, Some(v1_hash), "prev = V1-Hash (Kette)");
     let entry2 = &obj2.manifest.entries[0];
@@ -608,7 +621,11 @@ async fn rebuild_restores_replication() {
             .send()
             .await
             .expect("node antwortet");
-        assert_eq!(res.status(), reqwest::StatusCode::OK, "Owner {owner} liefert");
+        assert_eq!(
+            res.status(),
+            reqwest::StatusCode::OK,
+            "Owner {owner} liefert"
+        );
         let bytes = res.bytes().await.unwrap();
         assert_eq!(bytes, content.as_slice(), "Inhalt am Owner {owner}");
     }
@@ -618,7 +635,11 @@ async fn rebuild_restores_replication() {
         .iter()
         .find(|h| RaftNodeId::from(&h.node_id) == target_id)
         .expect("Ziel-Knoten unter den Handles");
-    let inv = target_handle.chunks().expect("chunk-store").inventory().unwrap();
+    let inv = target_handle
+        .chunks()
+        .expect("chunk-store")
+        .inventory()
+        .unwrap();
     assert!(inv.contains(&chunk_hash), "Ziel-Inventory haelt den Chunk");
 
     for h in handles {
@@ -670,9 +691,16 @@ async fn rebuild_survives_coordinator_restart() {
         .expect("read-back");
     let v1_hash = obj.register.manifest_hash;
     let entry = &obj.manifest.entries[0];
-    assert!(entry.owners.contains(&node1), "node1 ist Owner (Vorbedingung)");
+    assert!(
+        entry.owners.contains(&node1),
+        "node1 ist Owner (Vorbedingung)"
+    );
     let chunk_hash = *blake3::hash(&content).as_bytes();
-    let other_owner = entry.owners.iter().find(|o| **o != node1).expect("zweiter Owner");
+    let other_owner = entry
+        .owners
+        .iter()
+        .find(|o| **o != node1)
+        .expect("zweiter Owner");
     let third = ring
         .members
         .iter()
@@ -741,7 +769,10 @@ async fn rebuild_survives_coordinator_restart() {
         retry_backoff: Duration::from_secs(10),
     })
     .await;
-    assert_eq!(report.resumed, 1, "running-Job wurde fortgesetzt (Re-Admission)");
+    assert_eq!(
+        report.resumed, 1,
+        "running-Job wurde fortgesetzt (Re-Admission)"
+    );
     assert_eq!(report.done, 1, "Job fertig nach Neustart");
 
     // Endzustand wie in rebuild_restores_replication: V2 + servierbar.
@@ -802,9 +833,17 @@ async fn bandwidth_cap_respected() {
         .expect("read-back");
     assert_eq!(obj.manifest.entries.len(), 2, "2 Fragmente");
     let frag_hashes: Vec<[u8; 32]> = obj.manifest.entries.iter().map(|e| e.hash).collect();
-    let frag_owners: Vec<Vec<RaftNodeId>> = obj.manifest.entries.iter().map(|e| e.owners.clone()).collect();
+    let frag_owners: Vec<Vec<RaftNodeId>> = obj
+        .manifest
+        .entries
+        .iter()
+        .map(|e| e.owners.clone())
+        .collect();
     for owners in &frag_owners {
-        assert!(owners.contains(&node1), "node1 ist Owner beider Fragmente (Vorbedingung)");
+        assert!(
+            owners.contains(&node1),
+            "node1 ist Owner beider Fragmente (Vorbedingung)"
+        );
     }
 
     // node1 stoppen.
@@ -881,7 +920,11 @@ async fn bandwidth_cap_respected() {
         retry_backoff: Duration::from_secs(10),
     })
     .await;
-    assert_eq!(report2.claimed + report2.resumed, 1, "zweiter Pass: ein Job");
+    assert_eq!(
+        report2.claimed + report2.resumed,
+        1,
+        "zweiter Pass: ein Job"
+    );
     assert_eq!(report2.done, 1);
 
     // Endzustand: beide Jobs done, beide Chunks auf ihren Zielen, Objekt

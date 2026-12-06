@@ -1166,8 +1166,7 @@ fn spawn_rebuild(
                 retry_backoff: REBUILD_RETRY_BACKOFF,
             })
             .await;
-            if report.requeued + report.claimed + report.resumed + report.done + report.failed > 0
-            {
+            if report.requeued + report.claimed + report.resumed + report.done + report.failed > 0 {
                 tracing::info!(
                     "rebuild-worker: {} geclampt, {} fortgesetzt, {} done, {} failed, {} requeued",
                     report.claimed,

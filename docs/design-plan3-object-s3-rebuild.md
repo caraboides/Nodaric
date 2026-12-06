@@ -1,6 +1,6 @@
 # Nodaric Plan 3: Objektdatenebene, S3-Oberfläche und automatischer Rebuild
 
-- **Status:** Entwurf (Brainstorming mit Betreiber, 2026-12-05)
+- **Status:** Umgesetzt mit Amendement (Entwurf/Brainstorming mit Betreiber, 2026-12-05; Amendement s. Abschnitt D)
 - **Umfang:** Ein Plan, vier Abschnitte (A–D), implementiert als nummerierte Tasks im bestehenden Subagent-driven-Verfahren
 - **Grundlage:** `docs/design.md` (Systemspezifikation, Entscheidungen E1–E18), Plan-2-Ledger (`.superpowers/sdd/`, merged als PR #2)
 
@@ -47,7 +47,7 @@ ebenso wie ein Node-Ausfall, der *Lesen* stoppt. Zusätzlich gilt für Plan 3:
 - Jede bestehende Zusage bleibt: Plan-1- und Plan-2-Tests bleiben grün unverändert; Gate G1 (alle internen Cluster-Routen hinter Secret) gilt weiter und wird auf die neuen Daten-Routen erweitert.
 - Bestehende Primitive werden wiederverwendet statt neu gebaut: Meta-SM (`client_write`, Snapshot), raftbase-HTTP (`RaftHttpState`, `X-Nodar-Raft`), Store-Tabelle (`SM_TABLE`-Muster für neue Domänen), `strict_query_string`, applied-Poll (`wait_all_applied`), Watcher/Mapperneuerung (≤ 2 s), `split_guard`-Muster für Admin-Seams.
 - Zahlen aus `design.md` sind verbindlich: 16-MiB-Chunk, r ≥ 3 (kein r=2), ACK erst wenn alle r Replikate fsync-bestätigt haben (`PutObject` 200 danach), 503 statt unterrepliziertem Schreiben, Quorum = Mehrheit von r.
-- Deutsch/Schweiz in Doku/Kommentaren; englische Identifikatoren; keine ß-Zeichen.
+- Deutsch/Schweiz in Doku/Kommentaren; englische Identifikatoren; Schweizer Rechtschreibung ohne Eszett-Ligatur.
 
 ## Ansätze
 
@@ -154,7 +154,7 @@ Zusatz-Operation: `GetBucketLocation` (von aws cli und s3fs aufgerufen; fehlte i
 ### Daemon (Variante 2, Betreiber-Entscheid)
 
 - **Koordinator** auf dem Config-Leader (Muster planner): periodisch Scan „welche Manifest-Owners fehlen / sind tot?" anhand der Mitgliedschaft + Dead-Node-Cache (Plan 1). Output: Rebuild-Jobs `{chunk, missing_owner, quelle(alles gesunde Replikat), ziel(Ring-Hinweis, disjunkt)}`.
-- **Worker** auf jedem Daten-Node: zieht fehlende Replikate von der Quelle (existiert die Chunk-Route schon aus A), liefert Fortschritt + Bandbreite zurück.
+- ~~**Worker** auf jedem Daten-Node: zieht fehlende Replikate von der Quelle (existiert die Chunk-Route schon aus A), liefert Fortschritt + Bandbreite zurück.~~ **Amendement (Umsetzung):** der Worker-Pass laeuft auf dem Config-Leader wie die Erkennung — der Koordinator holt vom Source und schiebt zum Ziel-Node (Push), Fortschritt + Bandbreite zurueck (runbook-dev-cluster.md «Node-Tod»).
 - **Scheduler**: ein Job pro Ziel-Node gleichzeitig, Bandbreiten-Deckel konfigurierbar (`[data]`-Konfigurationsabschnitt, Default Vorschlag: 200 MiB/s Aggregate), Priorität Writes > Reads > Rebuild, Jobs überleben Node-Restarts als persistierte Queue.
 - Fertig = Ziel-fsync + Bestätigung + (falls nötig) Manifest/Owner-Update — Manifeste sind unveränderlich: neue Besitzerliste nur via neuem Manifest-Chunk + Register-Commit (**achtung**: Rebuild ändert Owner-Set ⇒ Manifest-Version 2; Alt-Manifest wird referenziert bis kein Replikat es mehr braucht — Builder Detailsolution nötig, Vorschlag: Append-new-manifest mit `prev`-Verweis).
 
@@ -174,7 +174,7 @@ Zusatz-Operation: `GetBucketLocation` (von aws cli und s3fs aufgerufen; fehlte i
 
 ## Was bleibt dem\Builder überlassen
 
-- Disk-Layout der Chunks, Segmentgröße, CRC/Checksummen-Strategie intern.
+- Disk-Layout der Chunks, Segmentgroesse, CRC/Checksummen-Strategie intern.
 - Exakte Signatur der Daten-Routen und Secret-Management-Details innerhalb der G1-Doktrin.
 - Manifest-Versionierung beim Owner-Wechsel (Vorschlag oben, muss crash-sicher sein).
 - Granularität der UI-Animation (sinnvoll: CSS/Pfad-Interpolation, keine Libraries neu einführen wenn CoreUI reicht).

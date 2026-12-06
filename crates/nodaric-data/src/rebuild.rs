@@ -1389,7 +1389,9 @@ where
                 Some(Ok(chunk)) => {
                     buf.extend_from_slice(&chunk);
                     if buf.len() > FRAGMENT_SIZE {
-                        errors.push(format!("{addr}: Chunk groesser als die Fragment-Groesse — verworfen"));
+                        errors.push(format!(
+                            "{addr}: Chunk groesser als die Fragment-Groesse — verworfen"
+                        ));
                         break;
                     }
                     hasher.update(&chunk);
@@ -1551,7 +1553,7 @@ async fn commit_migrated_register(
     match current_register_hash(deps, key).await {
         Ok(None) => return Ok(()), // Zeile geloescht — nicht wiederbeleben.
         Ok(Some(h)) if h != *old_hash => return Ok(()), // Zeile ueberschrieben/migriert.
-        Ok(Some(_)) => {} // Zeile zeigt noch auf das alte Manifest — Nachfolger committen.
+        Ok(Some(_)) => {}          // Zeile zeigt noch auf das alte Manifest — Nachfolger committen.
         Err(e) => return Err(e),
     }
     // Commit (lokal, ohne all-applied-Ack; Follower -> Forward an den Leader).
@@ -1704,9 +1706,14 @@ where
     let target = revalidate_target(deps, job, ring, map, &healthy, &queue_targets)?;
     // (3) Kopie: paced GET vom ersten gesunden Source -> POST ans Ziel
     // (fsync-Ack) -> Ziel-Bestaetigung (Read-Back).
-    let bytes =
-        fetch_chunk_paced(deps.meta.raft_client(), &sources, &job.chunk, deps.cap_mib_per_s, progress)
-            .await?;
+    let bytes = fetch_chunk_paced(
+        deps.meta.raft_client(),
+        &sources,
+        &job.chunk,
+        deps.cap_mib_per_s,
+        progress,
+    )
+    .await?;
     if bytes.len() as u64 != job.bytes_total {
         return Err(format!(
             "chunk {}: Laenge {} != bytes_total {}",
@@ -1722,7 +1729,13 @@ where
     replicate_to_owners(deps.meta.raft_client(), ring, &job.chunk, &bytes, &[target])
         .await
         .map_err(|e| format!("ziel-write {target_addr}: {e}"))?;
-    confirm_complete(deps.meta.raft_client(), &target_addr, &job.chunk, bytes.len() as u64).await?;
+    confirm_complete(
+        deps.meta.raft_client(),
+        &target_addr,
+        &job.chunk,
+        bytes.len() as u64,
+    )
+    .await?;
     // (4) Migration: pro betroffenem Manifest (V2 + Register-Commits).
     for aff in &affected {
         migrate_manifest(deps, ring, aff, &job.chunk, job.missing_owner, target).await?;
@@ -2244,7 +2257,11 @@ mod tests {
         let (claims, resumes) = plan_claims(&jobs, 0);
         assert!(claims.is_empty() && resumes.is_empty());
         // Ohne running: nur queued bis Kappe.
-        let jobs2 = vec![job(1, JobState::Queued), job(2, JobState::Queued), job(3, JobState::Queued)];
+        let jobs2 = vec![
+            job(1, JobState::Queued),
+            job(2, JobState::Queued),
+            job(3, JobState::Queued),
+        ];
         let (claims, resumes) = plan_claims(&jobs2, 2);
         assert_eq!(claims, vec![1, 2], "ID-Reihenfolge bis Kappe");
         assert!(resumes.is_empty());
@@ -2326,9 +2343,21 @@ mod tests {
             .expect("betroffen: node(1) listete den Chunk");
         assert_eq!(v2.version, 2, "version = Vorgaenger + 1");
         assert_eq!(v2.prev, Some(old_hash), "prev = Hash der Vorgaenger-Bytes");
-        assert_eq!(v2.entries[0].owners, vec![node(4), node(2), node(3)], "an Ort ersetzt");
-        assert_eq!(v2.entries[1].owners, vec![node(4), node(2)], "zweiter Entry desselben Chunks");
-        assert_eq!(v2.entries[2].owners, vec![node(1), node(9)], "fremder Chunk unberuehrt");
+        assert_eq!(
+            v2.entries[0].owners,
+            vec![node(4), node(2), node(3)],
+            "an Ort ersetzt"
+        );
+        assert_eq!(
+            v2.entries[1].owners,
+            vec![node(4), node(2)],
+            "zweiter Entry desselben Chunks"
+        );
+        assert_eq!(
+            v2.entries[2].owners,
+            vec![node(1), node(9)],
+            "fremder Chunk unberuehrt"
+        );
         // Determinismus: gleicher Input -> gleiche Bytes (idempotente Wiederholung).
         let v2b = build_v2_manifest(&m, &old_hash, &[0xAA; 32], node(1), node(4)).unwrap();
         assert_eq!(manifest_bytes(&v2), manifest_bytes(&v2b));
@@ -2413,7 +2442,10 @@ mod tests {
         q.save().unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let text = String::from_utf8(bytes).unwrap();
-        assert!(text.contains("\"attempts\""), "neues Feld beim Save geschrieben");
+        assert!(
+            text.contains("\"attempts\""),
+            "neues Feld beim Save geschrieben"
+        );
     }
 
     /// Obligation Task 14 (ALLE Manifeste): `group_affected` sammelt JEDES
@@ -2494,11 +2526,31 @@ mod tests {
 
         // Register: A1->M1, A2->M1 (teilen M1), B1->M2, C1->M3, D1->M4.
         let triples = vec![
-            (nodaric_meta::object_key("b", "a1"), reg(hash_of(&m1)), m1.clone()),
-            (nodaric_meta::object_key("b", "a2"), reg(hash_of(&m1)), m1.clone()),
-            (nodaric_meta::object_key("b", "b1"), reg(hash_of(&m2)), m2.clone()),
-            (nodaric_meta::object_key("b", "c1"), reg(hash_of(&m3)), m3.clone()),
-            (nodaric_meta::object_key("b", "d1"), reg(hash_of(&m4)), m4.clone()),
+            (
+                nodaric_meta::object_key("b", "a1"),
+                reg(hash_of(&m1)),
+                m1.clone(),
+            ),
+            (
+                nodaric_meta::object_key("b", "a2"),
+                reg(hash_of(&m1)),
+                m1.clone(),
+            ),
+            (
+                nodaric_meta::object_key("b", "b1"),
+                reg(hash_of(&m2)),
+                m2.clone(),
+            ),
+            (
+                nodaric_meta::object_key("b", "c1"),
+                reg(hash_of(&m3)),
+                m3.clone(),
+            ),
+            (
+                nodaric_meta::object_key("b", "d1"),
+                reg(hash_of(&m4)),
+                m4.clone(),
+            ),
         ];
 
         let affected = group_affected(&triples, &chunk, missing);

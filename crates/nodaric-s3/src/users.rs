@@ -83,7 +83,11 @@ mod tests {
                 "secret: {}",
                 u.secret
             );
-            assert!(keys.insert(u.access_key.clone()), "Kollision nach {} Nutzer", keys.len());
+            assert!(
+                keys.insert(u.access_key.clone()),
+                "Kollision nach {} Nutzer",
+                keys.len()
+            );
         }
     }
 

@@ -382,7 +382,9 @@ mod tests {
         let (_dir, store) = store_in_tempdir("chunks");
 
         // 0x00/0xFF im Wechsel.
-        let content: Vec<u8> = (0..4096).map(|i| if i % 2 == 0 { 0x00 } else { 0xFF }).collect();
+        let content: Vec<u8> = (0..4096)
+            .map(|i| if i % 2 == 0 { 0x00 } else { 0xFF })
+            .collect();
         let hash = hash_of(&content);
         let size = store.put(&hash, content.as_slice()).await.unwrap();
         assert_eq!(size, content.len() as u64);

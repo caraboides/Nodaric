@@ -93,7 +93,10 @@ for addr in 9101 9102 9103; do
   fi
 done
 [ -n "$USER_OUT" ] || fail "s3-user create fehlgeschlagen an allen Nodes"
-printf '%s\n' "$USER_OUT" | grep -q "^access_key:" || { echo "$USER_OUT"; fail "s3-user create ohne access_key/secret"; }
+# Nie die rohe Ausgabe loggen — sie traegt das Secret (CI-Leak). Nur die
+# Nicht-Secret-Zeilen als Diagnose durchreichen.
+printf '%s\n' "$USER_OUT" | grep -q "^access_key:" ||
+  fail "s3-user create ohne access_key/secret: $(printf '%s\n' "$USER_OUT" | grep -v '^secret:' | tr '\n' ' ')"
 AK=$(printf '%s\n' "$USER_OUT" | sed -n 's/^access_key: //p')
 SEC=$(printf '%s\n' "$USER_OUT" | sed -n 's/^secret: //p')
 echo "Benutzer $AK angelegt."
