@@ -274,6 +274,27 @@ async fn delete_register(h: &NodeHandle, bucket: &str, path: &str) {
     .await;
 }
 
+/// Base64 fuer den Split-Seam (split_key_b64) — wie meta_e2e `b64`.
+fn b64(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::prelude::BASE64_STANDARD.encode(bytes)
+}
+
+/// Liegt `key` in der Range der Meta-Gruppe `gkey`? (G1-/raft-Route, wie
+/// meta_e2e `owns_in_range`.) Zeuge fuer die Shard-Zugehoerigkeit einer
+/// Register-Zeile nach einem Split.
+async fn owns_in_range(h: &NodeHandle, gkey: &str, key: &[u8]) -> bool {
+    let res = reqwest::Client::new()
+        .get(format!("http://{}/raft/{gkey}/owns", h.rpc_addr))
+        .header("x-nodar-raft", SECRET)
+        .query(&[("key_b64", b64(key))])
+        .send()
+        .await
+        .unwrap();
+    let body: Value = res.json().await.unwrap();
+    body["in_range"].as_bool().unwrap_or(false)
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -305,6 +326,28 @@ async fn s3_bucket_lifecycle() {
     assert_eq!(res.status(), 200);
     let body = res.text().await.unwrap();
     assert!(body.is_empty(), "CreateBucket hat keinen Body");
+
+    // Review-Minor 3 (Ledger H-b): Owner-Readback ueber die G1-Liste — der
+    // Bucket muss den authentifizierten Access-Key als Owner tragen.
+    let res = reqwest::Client::new()
+        .get(format!("http://{}/v1/config/buckets", node.rpc_addr))
+        .header("x-nodar-raft", SECRET)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let list: Value = res.json().await.unwrap();
+    let entry = list["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["name"] == json!("medien"))
+        .expect("Bucket in der G1-Liste");
+    assert_eq!(
+        entry["owner"],
+        json!(ak),
+        "Owner = authentifizierter Access-Key (H-b)"
+    );
 
     // HeadBucket -> 200.
     let res = s3_req(
@@ -508,6 +551,142 @@ async fn delete_nonempty_bucket_409() {
         reqwest::Method::DELETE,
         s3,
         "/v1/s3/voll",
+        "",
+        &ak,
+        &secret,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 204);
+
+    for h in handles {
+        h.shutdown().await;
+    }
+    drop(dir);
+}
+
+/// Review-FAIL-Fall (Task 10): Auto-Split mitten in der Bucket-Range — die
+/// Register-Zeilen eines Buckets koennen danach auf MEHREREN Meta-Shards
+/// liegen. Der Leere-Check muss alle schneidenden Shards scannen, sonst
+/// 204 auf einem vollen Bucket (und der Orphan-GC loescht die Daten spaeter
+/// still). Seam: One-Shot-Split (G1) auf dem Init-Shard; Zeile per echtem
+/// /v1/meta/put auf dem RECHTEN Shard — shard_for(prefix) sieht nur den
+/// linken, der Single-Shard-Check haeelte also 204.
+#[tokio::test]
+async fn delete_nonempty_bucket_after_split_409() {
+    let (dir, handles) = boot_3().await;
+    let l = config_leader_idx(&handles).await;
+    let (ak, secret) = create_s3_user(&handles[l]).await;
+    let client = reqwest::Client::new();
+    let node = &handles[l];
+    let s3 = node.s3_addr.unwrap();
+
+    // Bucket anlegen — Register bleibt leer.
+    let res = s3_req(
+        &client,
+        reqwest::Method::PUT,
+        s3,
+        "/v1/s3/streuer",
+        "",
+        &ak,
+        &secret,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+
+    // Split mitten in die Bucket-Range: Split-Key `streuer\0m` — eigene
+    // Register-Keys (`streuer\0zeitung.txt` >= Split-Key) wandern rechts.
+    let split_key = b"streuer\x00m".to_vec();
+    let left_gkey = nodaric_meta::meta_group_key(nodaric_raftbase::group_id_for_range(b""));
+    let right_gkey =
+        nodaric_meta::meta_group_key(nodaric_raftbase::group_id_for_range(&split_key));
+    let replicas_r: Vec<String> = handles
+        .iter()
+        .map(|h| RaftNodeId::from(&h.node_id).to_string())
+        .collect();
+    let res = reqwest::Client::new()
+        .post(format!("http://{}/v1/config/split", node.rpc_addr))
+        .header("x-nodar-raft", SECRET)
+        .json(&json!({
+            "group": nodaric_raftbase::group_id_for_range(b"").0,
+            "split_key_b64": b64(&split_key),
+            "replicas_r": replicas_r,
+        }))
+        .send()
+        .await
+        .unwrap();
+    let split_status = res.status();
+    let text = res.text().await.unwrap();
+    assert_eq!(split_status.as_u16(), 200, "one-shot split: {text}");
+
+    // Frische Map ueberall abwarten (Watcher-Takt <= 2 s), damit der Put
+    // rechts landet — sonst pflaenzt die Zeile in den linken Shard.
+    wait_until(Duration::from_secs(30), || async {
+        for h in handles.iter() {
+            if status(h).await["shards"] != json!(2) {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+
+    // Zeile auf dem RECHTEN Shard pflanzen (echter /v1/meta/put) + Zeuge,
+    // dass sie ausserhalb der linken Range liegt.
+    put_register(node, "streuer", "zeitung.txt").await;
+    let key = nodaric_meta::object_key("streuer", "zeitung.txt");
+    assert!(
+        owns_in_range(node, &right_gkey, &key).await,
+        "Zeile muss im rechten Shard liegen"
+    );
+    assert!(
+        !owns_in_range(node, &left_gkey, &key).await,
+        "linker Shard darf die Zeile nicht mehr besitzen"
+    );
+
+    // S3 DELETE -> 409 BucketNotEmpty (Cross-Shard-Scan), Bucket ueberlebt.
+    let res = s3_req(
+        &client,
+        reqwest::Method::DELETE,
+        s3,
+        "/v1/s3/streuer",
+        "",
+        &ak,
+        &secret,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 409);
+    let body = res.text().await.unwrap();
+    assert!(
+        body.contains("<Code>BucketNotEmpty</Code>"),
+        "Fehler-XML: {body}"
+    );
+    let res = s3_req(
+        &client,
+        reqwest::Method::HEAD,
+        s3,
+        "/v1/s3/streuer",
+        "",
+        &ak,
+        &secret,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200, "Bucket ueberlebt die Ablehnung");
+
+    // Zeile weg -> DELETE 204: der Scan blockiert nicht dauerhaft.
+    delete_register(node, "streuer", "zeitung.txt").await;
+    let res = s3_req(
+        &client,
+        reqwest::Method::DELETE,
+        s3,
+        "/v1/s3/streuer",
         "",
         &ak,
         &secret,

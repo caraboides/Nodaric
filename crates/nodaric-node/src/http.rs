@@ -1148,18 +1148,34 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
         let secret_hex = self.secret_hex.clone();
         Box::pin(async move {
             // Ledger H-a: Leere-Check VOR RemoveBucket. Objektregister-Key-
-            // Praefix `bucket\0` (Kodierung wie object_key/MetaKey); der
-            // Shard kommt aus der committeten Map. Leere Karte (kein Shard
-            // anywhere) => koennt nirgends ein Objekt liegen => leer. Shard
-            // vorhanden aber nicht lokal repliziert: 503 — Leerheit laesst
-            // sich nicht belegen (fail-closed, nichts geloescht).
+            // Praefix `bucket\0` (Kodierung wie object_key/MetaKey). Nach
+            // einem Auto-Split kann die Bucket-Range MEHRERE Meta-Shards
+            // spannen — ein einzelner shard_for(prefix)-Shard uebersieht
+            // Zeilen im rechten Shard (stilles Loeschen eines vollen
+            // Buckets; Review-Befund Task 10). Darum Scan ueber alle
+            // Shards, deren Range [prefix, upper) schneidet; limit=1 pro
+            // Shard genuegt fuer die Leerheits-Frage. Leeres Ergebnis +
+            // Bucket in der Map => nirgends eine Zeile => leer (dokumentierter
+            // Fall); NoSuchBucket kommt weiter von RemoveBucket.
             let prefix = nodaric_meta::object_key(&name, "");
-            if let Some(shard) = meta.shard_for(&prefix) {
+            // Exklusive Obergrenze: letztes Byte ist NUL (valid_bucket_name
+            // an der Kante schliesst leere/NUL-haltige Namen aus), +1 => 0x01,
+            // kein Ueberlauf. (shortcut: prefix_upper der Meta-API deckt
+            // 0xFF-Ketten ab, ist aber privat — fuer einen \0-Praefix genuegt
+            // diese Zeile; kein pub noetig.)
+            let mut upper = prefix.clone();
+            *upper.last_mut().expect("prefix endet auf NUL") += 1;
+            for shard in meta.shards_intersecting(&prefix, Some(&upper)) {
+                // Shard nicht lokal repliziert: 503 — Leerheit laesst sich
+                // nicht belegen (fail-closed, nichts geloescht).
                 let Some(handle) = meta.pinned_handle(shard.id).await else {
                     return Err(S3Error::ServiceUnavailable);
                 };
-                // Begrenzte Liste (limit=1) genuegt fuer die Leerheits-
-                // Frage (Brief Task 10).
+                // Lokaler Read der replizierten SM: pinned_handle hat KEINE
+                // Leader-Semantik; Apply-Lag toleriert (die Zeile trifft per
+                // Replikation ein, der naechste Check sieht sie). Leader-
+                // Lesart wie list_h waere fuer diese Ja/Nein-Frage
+                // ueberdimensioniert.
                 match handle.sm.list(&prefix, None, 1) {
                     Ok(rows) if !rows.is_empty() => return Err(S3Error::BucketNotEmpty),
                     Ok(_) => {}
@@ -1182,7 +1198,17 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                                 &secret_hex,
                                 &addr,
                                 reqwest::Method::DELETE,
-                                format!("/v1/config/buckets/{name}"),
+                                // Review-Minor: Name als percent-kodiertes
+                                // Pfad-Segment — / ? # % wuerden den Forward
+                                // umleiten (Segment-/Fragment-Grenze). Die
+                                // G1-Route (axum Path) dekodiert zurueck.
+                                format!(
+                                    "/v1/config/buckets/{}",
+                                    percent_encoding::utf8_percent_encode(
+                                        &name,
+                                        percent_encoding::NON_ALPHANUMERIC
+                                    )
+                                ),
                                 None,
                             )
                             .await

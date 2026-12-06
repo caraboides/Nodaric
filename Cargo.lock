@@ -1263,6 +1263,7 @@ dependencies = [
  "nodaric-raftbase",
  "nodaric-s3",
  "nodaric-store",
+ "percent-encoding",
  "rand",
  "reqwest",
  "serde",
