@@ -1,0 +1,38 @@
+# Plan 4 — Backlog (Sammlung, vor Brainstorming)
+
+Stand: 2026-12-06. Diese Datei hält, was aus Plan 3 geledgert und vom Betreiber nachträglich gefordert wurde,
+bis das Plan-4-Brainstorming einen Spec daraus macht.
+
+## Aus Plan 4-Backlog (deferred minors + Explicit Verschiebungen)
+
+1. **restic-Kompatibilität** — explizit verschoben aus Plan 3 (Betreiber-Entscheid); Anti-Ziel-Milderung: rclone deckt Bulk-Deletes/Listing-Kanten.
+2. `/v1/meta`-Keyspace-Trennung von den Objekt-Registern (LAN-Trust-Modell; Meta-Tampering → GC-relevante Zustände, Runbook-Notiz).
+3. Ownership-aware GC (Klasse-4-Retention: Zeilen/Chunks entfernter Knoten lebender Gruppen — aktuell harmlose Redundanz).
+4. GC-Freezer-Eskalation bei dauerhaft verlorenen Manifesten (Warn-Loop statt Alert).
+5. Session-Lock-Eviction (Mutex-Map ohne Eviction, `shortcut:`-Kommentar in http.rs).
+6. Manifest-Probe-Optimierung (Owner-Hint fast path; aktuell sequenzieller Alle-Knoten-Probe).
+7. `_replication`-Param-Migration (unbenutzt in get_object nach Fix-Welle).
+8. reserve_port-Harness-Härtung (dokumentierte Parallel-Load-Flake-Klasse).
+9. LAN-Trust-Revalidierung vor Nicht-LAN-Exposure (SigV4 ohne Replay-Fenster; access_key '/'-Footgun).
+
+## Neue Betreiber-Anforderung: Admin-UI wird Schreib-Fläche (2026-12-06)
+
+**Entscheidung des Betreibers: Die „UI ist read-only"-Regel aus `design.md` (Betriebs-Oberfläche) wird
+explizit aufgehoben.** Plan 4 verlangt:
+
+- **Admin-Login** für die UI — **Modell: Admin-Token** (Betreiber-Entscheid 2026-12-06; kein SigV4-Keys-im-Browser,
+  kein eigenes Session-Konzept — Token-Verwaltung/Rotation im Brainstorming zu präzisieren, Vergleichspunkt:
+  `design.md` nennt bereits „optional mit Admin-Token geschützt" für die UI).
+- **Bucket-Liste** in der Web-UI.
+- **Buckets erzeugen und bearbeiten** — konkret (Betreiber-Entscheid): **anlegen, Replikationsfaktor ändern,
+  Owner ändern, löschen** (Faktor-Änderung nutzt `SetBucketFactor`, Owner-Änderung ein neues Config-Kommando;
+  Bucket-Löschung folgt der Leere-Regel — siehe Punkt „Ordner/Buckets löschen").
+- **Ordner und Dateien eines Buckets öffnen** (Browser-Listing, Ordner = S3-Directory-Marker).
+- **Upload, Download, Delete** von Dateien (bestätigt: KEIN Inhalts-Editing im Browser).
+- **Ordner anlegen und löschen** — **Löschen inkl. der darunterliegenden Keys** (Betreiber-Entscheid
+  2026-12-06: rekursiv über das Präfix, nicht nur Marker; UX-Sicherheit gegen versehentliches Wegklicken
+  im Brainstorming prüfen — z.B. Bestätigungsdialog mit Key-Anzahl).
+
+Bestätigte Grenzen: kein Editieren von Datei-Inhalten; Upload/Download/Delete; „Ordner" ist eine UI-Sicht
+auf Präfixe/Marker, keine echte S3-Entität. Rename von Dateien/Ordnern wurde nicht gefordert — nur
+anlegen/löschen (copy+delete bleibt API-Sache, keine UI-Pflicht).
