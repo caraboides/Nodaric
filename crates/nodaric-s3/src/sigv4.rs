@@ -375,9 +375,9 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 /// `x-amz-date` (YYYYMMDDTHHMMSSZ, UTC) -> Sekunden seit der Unix-Epoche.
 /// Format- oder Bereichsfehler -> `None` (Aufrufer: Malformed).
 /// shortcut: ungueltige Tageszahlen (z. B. 30.02.) werden von
-/// `days_from_civil` normalisiert rather than rejected — the request fails
-/// afterwards at the signature check; the skew epoch remains correct to
-/// within a few days. A request that gets this far already knows the secret.
+/// `days_from_civil` normalisiert statt abgelehnt — die Anfrage scheitert
+/// erst spaeter am Signatur-Check; das Skew-Datum bleibt um wenige Tage
+/// korrekt. Eine Anfrage, die so weit kommt, kennt das Secret bereits.
 fn amz_epoch_secs(stamp: &str) -> Option<u64> {
     let b = stamp.as_bytes();
     if b.len() != 16 || b[8] != b'T' || b[15] != b'Z' {
