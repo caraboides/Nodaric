@@ -24,10 +24,15 @@ pub struct ProcessCluster {
     nodes: Vec<NodeProc>,
 }
 
-/// Freien Port reservieren (binden, lesen, fallen lassen).
-fn free_port() -> u16 {
+/// Freien Port reservieren: der Listener wird vom Aufrufer bis kurz vor dem
+/// Spawn des Kind-Prozesses GHALTEN und dann fallen gelassen (Task 2 /
+/// Ledger E). Das fruehere bind-read-drop liess den Port zwischen
+/// Reservierung und Kind-Bind stehlen (paralleles Test-Binary oder
+/// Ephemeral-Allokator) -> AddrInUse. Gleiches Muster wie CrashCluster.
+fn reserve_port() -> (std::net::TcpListener, SocketAddr) {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
+    let a = l.local_addr().unwrap();
+    (l, a)
 }
 
 impl ProcessCluster {
@@ -39,13 +44,14 @@ impl ProcessCluster {
             let dir = root.path().join(format!("node-{i}"));
             std::fs::create_dir_all(&dir)?;
             NodeIdentity::load_or_create(&dir.join("identity.key"))?;
-            let rpc: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+            let (held, rpc) = reserve_port();
             let mut proc = NodeProc {
                 rpc,
                 dir,
                 child: None,
             };
             proc.write_config(&cluster, i > 0)?;
+            drop(held); // Port gerade vor dem Spawn freigeben (CrashCluster-Muster)
             proc.spawn()?;
             nodes.push(proc);
             if i + 1 < n {
@@ -138,7 +144,7 @@ impl NodeProc {
                 r#"[node]
 name = "{name}"
 listen = "{rpc}"
-ui_listen = "{ui}"
+ui_listen = "127.0.0.1:0"
 advertise_addr = "{rpc}"
 data_dir = "{dir}"
 ui_dir = "{dir}/ui"
@@ -156,7 +162,6 @@ data = 5000
 "#,
                 name = self.dir.file_name().unwrap().to_string_lossy(),
                 rpc = self.rpc,
-                ui = format!("127.0.0.1:{}", free_port()),
                 dir = self.dir.display(),
             ),
         )?;

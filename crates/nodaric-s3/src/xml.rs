@@ -32,6 +32,9 @@ pub enum S3Error {
     InvalidAccessKeyId,
     /// 403 — Signaturpruefung fehlgeschlagen (falsches Secret).
     SignatureDoesNotMatch,
+    /// 403 — x-amz-date ausserhalb des ±15-Minuten-Fensters (Plan 5,
+    /// Task 9: Skew-/Replay-Grenz der LAN-Oberflaeche).
+    RequestTimeTooSkewed,
     /// 400 — missgebildeter Request: missgebildete SigV4-Daten, leerer Name,
     /// Config-Code `invalid_factor`/`invalid`; Task 11: missgebildene
     /// List-Parameter (delimiter/max-keys/NUL im prefix/token); Task 12:
@@ -75,6 +78,7 @@ impl S3Error {
             S3Error::AccessDenied => "AccessDenied",
             S3Error::InvalidAccessKeyId => "InvalidAccessKeyId",
             S3Error::SignatureDoesNotMatch => "SignatureDoesNotMatch",
+            S3Error::RequestTimeTooSkewed => "RequestTimeTooSkewed",
             S3Error::InvalidRequest => "InvalidRequest",
             S3Error::InvalidArgument => "InvalidArgument",
             S3Error::InvalidPart => "InvalidPart",
@@ -97,7 +101,8 @@ impl S3Error {
             S3Error::BucketAlreadyExists | S3Error::BucketNotEmpty => StatusCode::CONFLICT,
             S3Error::AccessDenied
             | S3Error::InvalidAccessKeyId
-            | S3Error::SignatureDoesNotMatch => StatusCode::FORBIDDEN,
+            | S3Error::SignatureDoesNotMatch
+            | S3Error::RequestTimeTooSkewed => StatusCode::FORBIDDEN,
             S3Error::InvalidRequest
             | S3Error::InvalidArgument
             | S3Error::InvalidPart
@@ -130,6 +135,9 @@ impl S3Error {
             }
             S3Error::SignatureDoesNotMatch => {
                 "The request signature we calculated does not match the signature you provided. Check your key and signing method."
+            }
+            S3Error::RequestTimeTooSkewed => {
+                "The difference between the request time and the current time is too large."
             }
             S3Error::InvalidRequest => "Invalid Request",
             S3Error::InvalidArgument => "Invalid Argument",
@@ -198,6 +206,7 @@ mod tests {
             (S3Error::AccessDenied, 403, "AccessDenied"),
             (S3Error::InvalidAccessKeyId, 403, "InvalidAccessKeyId"),
             (S3Error::SignatureDoesNotMatch, 403, "SignatureDoesNotMatch"),
+            (S3Error::RequestTimeTooSkewed, 403, "RequestTimeTooSkewed"),
             (S3Error::InvalidRequest, 400, "InvalidRequest"),
             (S3Error::InvalidArgument, 400, "InvalidArgument"),
             (S3Error::InvalidPart, 400, "InvalidPart"),

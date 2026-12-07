@@ -31,5 +31,5 @@ pub use objects::{
 };
 pub use routes::s3_router;
 pub use sigv4::{parse_authorization, verify_sigv4, Credential, RequestParts, SigV4Error};
-pub use users::{generate_user, lookup, masked_secret, S3User};
+pub use users::{generate_user, lookup, masked_secret, valid_access_key, S3User};
 pub use xml::{request_id, S3Error};

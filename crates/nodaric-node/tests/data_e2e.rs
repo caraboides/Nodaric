@@ -27,6 +27,11 @@
 //! - die Chunks eines freed Objekts (T6-Delegation) werden zurueckgefordert;
 //! - ein zweiter Sweep ist idempotent.
 //!
+//! Plan 5, Task 5: die GC-Freezer-Eskalation — ein dauerhaft verlorenes
+//! Manifest bricht jeden Pass fail-closed ab (Ursache `manifest_missing`,
+//! keine Loeschung), und der Leader-Status zeigt den Zaehler als
+//! `gc_health`.
+//!
 //! Muster: T9/T10-e2e (boot + manueller Shard-Seed via Config-Leader).
 
 mod support;
@@ -40,7 +45,7 @@ use nodaric_data::write::{
     delete_object, get_object, put_object, DeleteError, ReadError, RingInfo, RingMember, WriteDeps,
     WriteError, DEFAULT_REPLICATION, FRAGMENT_SIZE,
 };
-use nodaric_meta::gc_chunks::{orphan_sweep, SweepDeps, UPLOAD_SWEEP_AGE};
+use nodaric_meta::gc_chunks::{orphan_sweep, GcAbortCause, SweepDeps, UPLOAD_SWEEP_AGE};
 use nodaric_meta::{manifest_bytes, meta_group_key, parse_register};
 use nodaric_node::runtime::{start, NodeHandle};
 use nodaric_raftbase::{group_id_for_range, NodeId as RaftNodeId};
@@ -294,7 +299,7 @@ async fn put_object_small_and_get_over_owners() {
     assert!(put.version >= 1, "version = Log-Index: {}", put.version);
 
     // Lesung zurueck: Manifest -> Fragmente ueber die Owner.
-    let obj = get_object(&deps, "medien", "dir/hallo.txt", None, DEFAULT_REPLICATION)
+    let obj = get_object(&deps, "medien", "dir/hallo.txt", None)
         .await
         .expect("read-back");
     assert_eq!(obj.bytes, content, "identische Bytes");
@@ -389,7 +394,7 @@ async fn put_object_multi_chunk_replicates_all_r() {
     assert_eq!(put.size, size as u64);
     assert_eq!(put.etag, md5_hex(&content), "ETag ueber den ganzen Strom");
 
-    let obj = get_object(&deps, "medien", "gross.bin", None, DEFAULT_REPLICATION)
+    let obj = get_object(&deps, "medien", "gross.bin", None)
         .await
         .expect("read-back");
     assert_eq!(obj.bytes, content, "vollstaendiger Roundtrip");
@@ -474,15 +479,9 @@ async fn put_object_503_when_replica_down() {
     // Library: ein Follow antwortet mit ReadError::Meta — Modul-Doku).
     let li = meta_leader_idx(&handles).await;
     let read_deps = deps_of(&handles[li], ring.clone());
-    let err = get_object(
-        &read_deps,
-        "medien",
-        "kaputt.bin",
-        None,
-        DEFAULT_REPLICATION,
-    )
-    .await
-    .expect_err("objekt fehlt nach fehlgeschlagenem put");
+    let err = get_object(&read_deps, "medien", "kaputt.bin", None)
+        .await
+        .expect_err("objekt fehlt nach fehlgeschlagenem put");
     assert!(
         matches!(err, ReadError::NotFound(_)),
         "Register-Zeile fehlt: {err:?}"
@@ -578,15 +577,9 @@ async fn delete_object_removes_register_keeps_chunks_for_gc() {
     .expect("put auf dem Leader");
 
     // Stand vor dem Delete: fuer die Delegations-Asserts (Manifest-Hash).
-    let before = get_object(
-        &deps,
-        "medien",
-        "dir/loesche-mich.txt",
-        None,
-        DEFAULT_REPLICATION,
-    )
-    .await
-    .expect("read vor dem delete");
+    let before = get_object(&deps, "medien", "dir/loesche-mich.txt", None)
+        .await
+        .expect("read vor dem delete");
     assert_eq!(before.bytes, content);
 
     // Delete: das Objekt existierte -> true.
@@ -598,15 +591,9 @@ async fn delete_object_removes_register_keeps_chunks_for_gc() {
     );
 
     // Read-after-delete: Register weg = Wahrheit (get -> NotFound).
-    let err = get_object(
-        &deps,
-        "medien",
-        "dir/loesche-mich.txt",
-        None,
-        DEFAULT_REPLICATION,
-    )
-    .await
-    .expect_err("objekt nach delete weg");
+    let err = get_object(&deps, "medien", "dir/loesche-mich.txt", None)
+        .await
+        .expect_err("objekt nach delete weg");
     assert!(matches!(err, ReadError::NotFound(_)), "{err:?}");
 
     // Register-Zeile liegt WAHR in der Meta-SM nicht mehr (raw Leader-Scan).
@@ -666,15 +653,9 @@ async fn delete_missing_returns_false() {
 
     // Keine Nebenwirkung: keine Zeile in der SM, get -> NotFound.
     assert!(scan_rows(&handles[li], "medien\u{0}").await.is_empty());
-    let err = get_object(
-        &deps,
-        "medien",
-        "gibt-es-nicht.txt",
-        None,
-        DEFAULT_REPLICATION,
-    )
-    .await
-    .expect_err("objekt fehlt weiter");
+    let err = get_object(&deps, "medien", "gibt-es-nicht.txt", None)
+        .await
+        .expect_err("objekt fehlt weiter");
     assert!(matches!(err, ReadError::NotFound(_)), "{err:?}");
 
     // Idempotent: zweiter delete ebenfalls false, kein Commit dazwischen.
@@ -728,7 +709,7 @@ async fn orphan_chunk_gc_collects_unreferenced() {
     )
     .await
     .expect("put");
-    let real_obj = get_object(&deps, "medien", "lebt.txt", None, DEFAULT_REPLICATION)
+    let real_obj = get_object(&deps, "medien", "lebt.txt", None)
         .await
         .expect("read des echten objekts");
     let real_frag_hex = blake3_hex(&real);
@@ -746,7 +727,7 @@ async fn orphan_chunk_gc_collects_unreferenced() {
     )
     .await
     .expect("put freed");
-    let freed_obj = get_object(&deps, "medien", "freed.txt", None, DEFAULT_REPLICATION)
+    let freed_obj = get_object(&deps, "medien", "freed.txt", None)
         .await
         .expect("read freed vor delete");
     let freed_frag_hex = blake3_hex(&freed);
@@ -785,6 +766,7 @@ async fn orphan_chunk_gc_collects_unreferenced() {
             meta: &handles[li].meta_arc().expect("meta-service"),
             grace: Duration::ZERO,
             upload_sweep_age: UPLOAD_SWEEP_AGE,
+            on_session_reaped: None,
         })
         .await
     };
@@ -831,7 +813,7 @@ async fn orphan_chunk_gc_collects_unreferenced() {
     }
 
     // (5) Das echte Objekt ist weiterhin vollstaendig lesbar.
-    let after = get_object(&deps, "medien", "lebt.txt", None, DEFAULT_REPLICATION)
+    let after = get_object(&deps, "medien", "lebt.txt", None)
         .await
         .expect("read nach dem Sweep");
     assert_eq!(after.bytes, real, "identische Bytes nach dem Sweep");
@@ -841,6 +823,221 @@ async fn orphan_chunk_gc_collects_unreferenced() {
     assert_eq!(rep2.deleted, 0, "idempotent: nichts Uebriges zu holen");
     assert_eq!(rep2.kept_referenced, 6);
     assert_eq!(rep2.registers_scanned, 1);
+
+    for h in handles {
+        h.shutdown().await;
+    }
+}
+
+/// Plan 5, Task 4 (Klasse 4): Ownership-Verwertung im Sweep. Eine Kopie
+/// eines REFERENZIerten Fragments auf einem Knoten, den der Eintrag nicht
+/// listet (simuliert: direkt per Route abgelegt — wie die Residuen eines
+/// ersetzten/entfernten Knotens, der weiter als committetes Mitglied
+/// gefahren wird), wird unter der Sicherheitsregel eingesammelt: der
+/// Owner traegt die Kopie im selben Pass (verifizierter Traeger), die
+/// Owner-Kopie bleibt, das owner-lose Manifest (LesePFAD probeiert alle
+/// Knoten) ueberlebt ebenfalls, das Objekt bleibt vollstaendig lesbar.
+/// Safety-Gegenstueck (Owner-Set nur tot -> kein Loeschen) ist der
+/// gc_chunks-Unit-Test `safety_ohne_verifizierten_traeger_kein_loeschen`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ownership_gc_reclaims_non_owner_copy() {
+    let (_dir, handles) = cluster_with_shard().await;
+    let ring = ring_of(&handles).await;
+    let li = meta_leader_idx(&handles).await;
+    let deps = deps_of(&handles[li], ring);
+
+    // (1) Objekt mit r=1: der Fragment-Eintrag listet genau EINEN Owner —
+    //     alle anderen Knoten sind Nicht-Owner-Kandidaten.
+    let content: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
+    put_object(&deps, "medien", "klasse4.txt", content.as_slice(), None, 1)
+        .await
+        .expect("put r=1");
+    let obj = get_object(&deps, "medien", "klasse4.txt", None)
+        .await
+        .expect("read vor dem Sweep");
+    let frag_hex = blake3_hex(&content);
+    let manifest_hex = blake3_hex(&manifest_bytes(&obj.manifest));
+    let frag_owner_id = obj.manifest.entries[0].owners[0];
+    let frag_owner = handle_of(&handles, frag_owner_id);
+    // Der simulierte "entfernte/ersetzte" Knoten: committetes Mitglied,
+    // aber kein Owner des Eintrags.
+    let stale = handles
+        .iter()
+        .find(|h| RaftNodeId::from(&h.node_id) != frag_owner_id)
+        .expect("zweiter Cluster-Knoten");
+
+    // (2) Residuen auf `stale`: Fragment- UND Manifest-Kopie direkt per
+    //     Route ablegen (der Eintrag listet `stale` nicht).
+    chunk_post(stale, &frag_hex, &content).await;
+    chunk_post(stale, &manifest_hex, &manifest_bytes(&obj.manifest)).await;
+    assert!(inventory_of(stale).await.contains(&frag_hex));
+
+    // (3) Sweep mit Grace=0 (Test-Seam wie der Task-7-e2e).
+    let sweep = || async {
+        orphan_sweep(&SweepDeps {
+            role: handles[li].config_role().expect("config-Rolle"),
+            meta: &handles[li].meta_arc().expect("meta-service"),
+            grace: Duration::ZERO,
+            upload_sweep_age: UPLOAD_SWEEP_AGE,
+            on_session_reaped: None,
+        })
+        .await
+    };
+    let rep = sweep().await;
+
+    // Buchhaltung: genau EINE Ownership-Verwertung (Fragment-Kopie auf
+    // stale); der Waisen-Pfad findet in diesem frischen Cluster nichts.
+    assert_eq!(
+        rep.ownership_reclaimed, 1,
+        "Nicht-Owner-Fragment-Kopie eingesammelt"
+    );
+    assert_eq!(rep.deleted, 1, "keine Waisen in diesem Cluster");
+
+    // Datei-Wahrheit: die Fragment-Kopie ist von `stale` weg; der Owner
+    // traegt sie weiter; das owner-lose Manifest ueberlebt auf `stale`.
+    let inv_stale = inventory_of(stale).await;
+    assert!(
+        !inv_stale.contains(&frag_hex),
+        "Nicht-Owner-Kopie eingesammelt von {}",
+        stale.rpc_addr
+    );
+    assert!(
+        inv_stale.contains(&manifest_hex),
+        "ownerloses Manifest ueberlebt auf {} (LesePFAD probeiert alle Knoten)",
+        stale.rpc_addr
+    );
+    assert!(
+        inventory_of(frag_owner).await.contains(&frag_hex),
+        "Owner-Kopie bleibt auf {}",
+        frag_owner.rpc_addr
+    );
+
+    // Das Objekt bleibt vollstaendig lesbar (Byte-identisch).
+    let after = get_object(&deps, "medien", "klasse4.txt", None)
+        .await
+        .expect("read nach dem Sweep");
+    assert_eq!(after.bytes, content, "identische Bytes nach dem Sweep");
+
+    // (4) Idempotent: ein zweiter Sweep findet nichts mehr.
+    let rep2 = sweep().await;
+    assert_eq!(rep2.ownership_reclaimed, 0, "idempotent");
+    assert_eq!(rep2.deleted, 0, "idempotent");
+
+    for h in handles {
+        h.shutdown().await;
+    }
+}
+
+/// Direkter Chunk-DELETE an einem Knoten (G1-Header; `?max_age_ms=0` =
+/// ohne Grace) — Freezer-Simulator fuer Task 5: tilgt das Manifest eines
+/// lebenden Registers von einem Carrier.
+async fn chunk_delete(h: &NodeHandle, hex: &str) {
+    let res = reqwest::Client::new()
+        .delete(format!(
+            "http://{}/v1/data/chunk/{hex}?max_age_ms=0",
+            h.rpc_addr
+        ))
+        .header("x-nodar-raft", support::SECRET)
+        .send()
+        .await
+        .expect("node antwortet");
+    assert_eq!(res.status(), 200, "chunk {hex} an {}", h.rpc_addr);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["deleted"], json!(true), "chunk {hex} geloescht");
+}
+
+/// Plan 5, Task 5: GC-Freezer-Eskalation. Ein Register, dessen Manifest
+/// bei ALLEN Daten-Knoten fehlt (Freezer), bricht jeden Pass fail-closed
+/// ab — Null-Loeschungen, Ursachen-Klasse `manifest_missing`. Der Sweep-
+/// Loop des Config-Leaders faltet die Abbrueche in den Health-Zustand,
+/// den `GET /v1/status` als `gc_health` zeigt (Operator-Sichtstelle fuer
+/// den frueheren stillen Warn-Loop, Plan-3-T7-M1; kein Alerting).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn freezer_escalation_im_statusfeld() {
+    let (_dir, handles) = cluster_with_shard().await;
+    let ring = ring_of(&handles).await;
+    let li = meta_leader_idx(&handles).await;
+    let deps = deps_of(&handles[li], ring);
+
+    // Config-Leader: der Sweep-Loop (und damit gc_health) lebt dort
+    // (Muster meta_leader_idx: AsyncFn-Sink).
+    let found = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+    let sink = found.clone();
+    wait_until(Duration::from_secs(30), || async {
+        for (i, h) in handles.iter().enumerate() {
+            if status(h).await["config_leader"] == json!(h.node_id.to_string()) {
+                sink.store(i, std::sync::atomic::Ordering::SeqCst);
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    let leader_idx = found.load(std::sync::atomic::Ordering::SeqCst);
+    assert_ne!(leader_idx, usize::MAX, "Config-Leader gefunden");
+    let leader = &handles[leader_idx];
+
+    // (1) Status-Form im gesunden Zustand: das Feld existiert, state
+    //     healthy und der Loop hat schon einen Pass erfolgreich beendet.
+    wait_until(Duration::from_secs(15), || async {
+        let s = status(leader).await;
+        s["gc_health"]["state"] == json!("healthy") && s["gc_health"]["last_success_ms"].is_u64()
+    })
+    .await;
+
+    // (2) Freezer: Objekt mit r=3, dann das Manifest-Chunk auf ALLEN
+    //     Knoten tilgen — das Register bleibt stehen (Fail-Closed-Fall).
+    let content: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
+    put_object(
+        &deps,
+        "medien",
+        "freezer.txt",
+        content.as_slice(),
+        None,
+        DEFAULT_REPLICATION,
+    )
+    .await
+    .expect("put");
+    let obj = get_object(&deps, "medien", "freezer.txt", None)
+        .await
+        .expect("read");
+    let manifest_hex = blake3_hex(&manifest_bytes(&obj.manifest));
+    for h in &handles {
+        chunk_delete(h, &manifest_hex).await;
+    }
+
+    // (3) Manueller Sweep: der Pass bricht mit der Ursachen-Klasse
+    //     manifest_missing ab — KEINE Loeschung (fail-closed), der
+    //     Fehler nennt den Hash.
+    let rep = orphan_sweep(&SweepDeps {
+        role: handles[li].config_role().expect("config-Rolle"),
+        meta: &handles[li].meta_arc().expect("meta-service"),
+        grace: Duration::ZERO,
+        upload_sweep_age: UPLOAD_SWEEP_AGE,
+        on_session_reaped: None,
+    })
+    .await;
+    assert_eq!(rep.deleted, 0, "fail-closed: kein Abbruch mit Loeschungen");
+    let abort = rep.aborted.expect("Pass abgebrochen (Freezer)");
+    assert_eq!(abort.cause, GcAbortCause::ManifestMissing);
+    assert!(
+        abort.error.contains(&manifest_hex),
+        "Fehler nennt den Hash: {}",
+        abort.error
+    );
+
+    // (4) Loop-Verdrahtung: der naechste Sweep-Takt des Leaders bricht
+    //     genauso ab und faltet ihn in gc_health — der Zaehler wird im
+    //     Status sichtbar. (Die frozen-Schwelle selbst ist der
+    //     gc_chunks-Unit-Test `gc_health_frozen_schwelle`.)
+    wait_until(Duration::from_secs(35), || async {
+        let s = status(leader).await;
+        s["gc_health"]["consecutive_failures"]["manifest_missing"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    })
+    .await;
 
     for h in handles {
         h.shutdown().await;

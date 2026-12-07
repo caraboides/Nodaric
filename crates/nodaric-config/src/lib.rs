@@ -177,7 +177,12 @@ pub enum ConfigCmd {
     /// (Duplikat -> Ablehnung), `removed=true` loescht ihn (fehlt ->
     /// Ablehnung). Das Secret ist ein Klartext-Feld der Config-SM
     /// (Vertrauensdomaene wie raft-secret); Display/Logs zeigen NIE das
-    /// Secret (Ledger-Regel).
+    /// Secret (Ledger-Regel). Charset-Regel (Plan 5, Task 9): angelegte
+    /// Keys muessen ASCII-alphanumerisch sein (`a-z A-Z 0-9`) — ein `/`
+    /// wuerde den Credential-Scope der SigV4-Verifizierung aufteilen und
+    /// den Key nie authentifizierbar machen. Geloescht wird OHNE
+    /// Charset-Pruefung: Alt-Keys (z. B. mit `/`) bleiben so loeschbar
+    /// (Rotations-Pfad: loeschen + neu anlegen).
     #[error("S3User({access_key}, removed={removed})")]
     S3User {
         access_key: String,
@@ -670,6 +675,14 @@ impl StateMachineData {
                 } else {
                     if access_key.is_empty() || secret.is_empty() {
                         return Err("s3-user braucht access_key und secret".into());
+                    }
+                    // Charset (Plan 5, Task 9): Defense in Depth — die Route
+                    // (http.rs) prueft dasselbe vor; hier faellt die zweite
+                    // Linie (jeder Apply-Pfad, nicht nur der Route-Pfad).
+                    if !nodaric_s3::valid_access_key(access_key) {
+                        return Err(
+                            "s3-user access_key nur mit a-z A-Z 0-9 (alphanumerisch)".into()
+                        );
                     }
                     if self.s3_users.contains_key(access_key) {
                         return Err(format!("s3-user {access_key} existiert bereits"));
@@ -1688,6 +1701,50 @@ mod tests {
                 removed: false,
             })
             .is_err());
+        // Charset (Plan 5, Task 9): '/' ist der Fail-Closed-Footgun
+        // (Credential-Scope-Zerlegung), auch Leerzeichen faellt durch;
+        // alphanumeric kleingeschrieben gilt (Akzeptanz-Anker).
+        assert!(sm
+            .apply(&ConfigCmd::S3User {
+                access_key: "AKID/SLASH".into(),
+                secret: "S".into(),
+                removed: false,
+            })
+            .is_err());
+        assert!(sm
+            .apply(&ConfigCmd::S3User {
+                access_key: "AK ID".into(),
+                secret: "S".into(),
+                removed: false,
+            })
+            .is_err());
+        sm.apply(&ConfigCmd::S3User {
+            access_key: "acceptance".into(),
+            secret: "S".into(),
+            removed: false,
+        })
+        .expect("alphanumeric (klein) gilt");
+        sm.apply(&ConfigCmd::S3User {
+            access_key: "acceptance".into(),
+            secret: String::new(),
+            removed: true,
+        })
+        .expect("Loeschung");
+        // Alt-Keys (praexistent, z. B. mit '/') werden NICHT migriert,
+        // bleiben aber loeschbar — Rotations-Pfad: loeschen + neu anlegen.
+        sm.s3_users.insert(
+            "ALT/KEY".into(),
+            nodaric_s3::S3User {
+                access_key: "ALT/KEY".into(),
+                secret: "S".into(),
+            },
+        );
+        sm.apply(&ConfigCmd::S3User {
+            access_key: "ALT/KEY".into(),
+            secret: String::new(),
+            removed: true,
+        })
+        .expect("Alt-Key mit '/' muss loeschbar bleiben");
         // Persistenz-/Snapshot-Form: StateMachineData traegt s3_users direkt.
         let json = serde_json::to_string(&sm).unwrap();
         let back: StateMachineData = serde_json::from_str(&json).unwrap();
@@ -2099,6 +2156,19 @@ mod tests {
                 &ConfigCmd::S3User {
                     access_key: String::new(),
                     secret: String::new(),
+                    removed: false,
+                }
+            ),
+            "invalid"
+        );
+        // Charset-Ablehnung (Plan 5, Task 9) muendet auf invalid — der
+        // Reason nennt die erlaubten Zeichen, nicht "fehlt"/"bereits".
+        assert_eq!(
+            reject(
+                &mut sm,
+                &ConfigCmd::S3User {
+                    access_key: "AKID/SLASH".into(),
+                    secret: "S".into(),
                     removed: false,
                 }
             ),

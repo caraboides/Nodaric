@@ -234,6 +234,9 @@ Knoten hostet weiter seine Log-/SM-Spueren, waehrend die Gruppe ohne ihn
 lauft). Die Map nennt die Gruppe, also ist der Scan blind — unschaedlich,
 aber physisch vorhanden. Erwartung im Betrieb: ein zurueckkehrender Knoten
 raeumt eigene Spuren erst, wenn die Map die Gruppe GAR nicht mehr nennt.
+Die Zeilen dieser Klasse bleiben geparkt; die CHUNK-Kopien derselben Klasse
+(Reststand auf retired Knoten) werden seit Plan 5 Task 4 vom Chunk-GC
+eingesammelt — siehe «Stale-Chunks» im Rebuild-Abschnitt unten.
 
 ## Crash-Matrix: Was ist auf echten Prozessen bewiesen
 
@@ -399,6 +402,112 @@ Close pruefen). Ohne `-o listobjectsv2` listet s3fs mit V1 — beide funktionier
 - **Multi-Range**: wird als ganzer Inhalt (200) serviert (dokumentierter
   Shortcut seit Task 11; keine der Zielsendern braucht Multi-Range).
 
+## restic als Backup-Client (Plan 5, Task 1)
+
+Die Akzeptanz-Suite `scripts/tests/restic_e2e.sh` faehrt echtes restic (apt
+0.18.1) gegen einen frisch booteten Dev-Cluster: Home-Baum (50.000 Dateien)
++ 300-MiB-Dump, backup/restore mit Byte-Vergleich (sha256-Listen),
+`restic check` und der Parallel-Lock-Versuch (Review Focus 1). Das Skript
+ist der Betriebsbeweis — bei S3-Flaechen-Aenderungen zusaetzlich zu
+`s3_clients.sh` hier lang laufen.
+
+### Repo-Setup (manuell)
+
+```bash
+# Cluster booten (Schnellstart), dann Bucket + Benutzer:
+nodaric bucket create --addr 127.0.0.1:9101 \
+  --secret "$(cat .dev-cluster/raft.secret)" --name restic
+nodaric s3-user create --addr 127.0.0.1:9101 \
+  --secret "$(cat .dev-cluster/raft.secret)" --access-key restic
+
+export RESTIC_REPOSITORY="s3:http://127.0.0.1:9001/restic/"
+export RESTIC_PASSWORD=<test-passwort>
+export AWS_ACCESS_KEY_ID=<ak> AWS_SECRET_ACCESS_KEY=<secret>
+export AWS_REGION=us-east-1 AWS_DEFAULT_REGION=us-east-1
+export AWS_EC2_METADATA_DISABLED=true
+
+restic init
+restic backup /pfad/zu/daten
+restic snapshots
+restic restore <snapshot-id> --target /tmp/restore
+restic check
+```
+
+Plain HTTP läuft ohne jedes TLS-Flag (das Projekt ist ueberall Kern-HTTP;
+restic/minio-go akzeptieren das `s3:http://`-Schema unveraendert). Path-Style
+ist fuer IP-Endpoints automatisch (minio-go `BucketLookupAuto`). Es ist
+keine Client-Flag noetig — dokumentierte Workarounds: keine
+(Plan-3-Task-13-Disziplin).
+
+### Fixtures fuer sinnvolle Läufe
+
+restic packt + komprimiert (auto/zstd): komprimierbare Testdaten (Nullen,
+Text, wiederholte Digeste) kollabieren auf Mini-Packs — der Datenpfad
+läuft dann nie wirklich. Hochentrophe Fixtures verwenden (`/dev/urandom`, gesester
+PRNG) — die Suite erzeugt seeded Fixtures (50.000 × 4-KiB-Home-Baum +
+300-MiB-Dump + 512-MiB-Lock-Quelle), Erzeugung in Sekunden.
+
+### Wire-Vertrag, den restic sieht (Plan 5, Task 1)
+
+- **aws-chunked, beide Formen**: die Header-Form (`Content-Encoding:
+  aws-chunked`, botocore) und die headerlose Streaming-Form (minio-go/
+  restic: `x-amz-content-sha256: STREAMING-AWS4-HMAC-SHA256-PAYLOAD[-
+  TRAILER]`, kein Content-Encoding auf der Wire — Go serialisiert sein
+  `TransferEncoding`-Feld nicht). Beide werden am Body-Strom dekodiert;
+  `chunk-signature`-Werte und Trailer werden NICHT verifiziert (Task-8-
+  Regel — Integritaet aus BLAKE3/Manifest).
+- **Kein Multipart von restic aus**: restic packt in 16-MiB-Packs
+  (`DefaultPackSize`), minio-go multipartet erst ueber seinem 200-MiB-
+  `PartSize` → alle restic-Objekte sind einfache PutObjects. Der
+  Multipart-Vertrag (md5-N-ETag, 5-MiB-Minimum, Session-Codec) bleibt via
+  `s3_clients.sh` (aws-cli 50-MiB-Multipart) + `s3_multipart_e2e` verankert.
+- **Lock-Semantik**: `restic backup` nimmt ein non-exclusives (append)
+  Lock — parallele Backups sind restic-Intention (`openWithAppendLock`,
+  exclusive=false). Exklusive Kommandos (`check`, `forget`, `prune`,
+  `repair`, …) werden abgewiesen, solange ein Lock existiert („repository
+  is already locked"); `restic unlock` entfernt veraltete Locks. Lock-
+  Objekte liegen unter `locks/<id>` und durchlaufen vollen PUT/GET/LIST/
+  DELETE-Zyklus.
+
+### Bekannte Beobachtungen (keine Gaps)
+
+- Der restic-Lock-Check wiederholt sich bei Load-Fehlschlägen
+  (Backend-Settle-Retry, `checkForOtherLocks`): ein gelisteter,
+  momentan nicht ladbarer Lock kann als `Load(<locks/…>) failed: …` im Log
+  tauchen — restics Retry-Logik faengt das ab; nach dem Retry gilt der
+  Stand der Liste.
+
+## SigV4: Skew-Fenster, Replay-Grenze und Legacy-Keys (Plan 5, Task 9)
+
+Seit Plan 5 Task 9 hat die SigV4-Flaeche die Betriebs-Grenzen unten (LAN-
+Trust bleibt: kein TLS, kein IAM — sie sind dokumentierte Wahlen, keine
+Bugs):
+
+- **Skew-Fenster ±15 min:** `x-amz-date` ausserhalb des Fensters zur
+  Server-Uhr wird mit 403 `RequestTimeTooSkewed` abgelehnt (die Grenze ist
+  INKLUSIV: genau ±15 min wird noch akzeptiert). Missgebildete Stempel
+  scheitern frueher mit 400 `Malformed`. Die Signatur-Logik selbst ist
+  unveraendert — aws/rclone/s3fs signieren mit aktueller Zeit und laufen
+  unveraendert (Anker: `s3_clients.sh`).
+- **NTP ist jetzt operationell relevant:** ein Knoten mit Uhr-Drift > 15 min
+  lehnt ALLE S3-Requests mit 403 `RequestTimeTooSkewed` ab — nicht einzelne.
+  Zeit-Sync auf den Cluster-Hosts sicherstellen (chrony/ntp); nach einer
+  Korrektur laufen S3-Clients ohne Gegenmassnahme weiter.
+- **Legacy-Keys mit `/` (nicht migriert):** ein bestehender Access-Key mit
+  `/` bleibt im Register, kann aber NIE authentifizieren —
+  `parse_authorization` zerlegt den Credential-Scope an `/` und verlangt
+  genau 5 Teile; ein solcher Key konnte schon vorher nicht authentifizieren
+  (fail-closed, wie immer). Der Loesch-Pfad hat keine Charset-Pruefung:
+  Alt-`/`-Keys bleiben loeschbar. Rotations-Pfad:
+  `nodaric s3-user delete` + `nodaric s3-user create` — neu angelegte Keys
+  muessen alphanumerisch sein (`a-z A-Z 0-9`, erzwungen an der Route und
+  beim Config-Apply).
+- **Replay-Schutz (ehrliche Grenze):** innerhalb ±15 min ist ein
+  abgefangener Request wiederverwendbar — es gibt keinen Nonce-/Replay-Cache.
+  Das Skew-Fenster begrenzt das Replay-Fenster auf 15 min; es ist KEIN
+  Replay-Schutz. Das ist die LAN-Trust-Grenze (dokumentierter Betreiber-
+  Entscheid; vor Exposure ausserhalb LAN revalidieren).
+
 ## Node-Tod: das Fenster bis zum Rebuild
 
 Ablauf (Konstanten in `crates/nodaric-node/src/runtime.rs`, Failure-Modell in
@@ -445,9 +554,106 @@ Was Admins NICHT tun:
 - `rebuild-queue.json` bei laufendem Koordinator nicht per Hand editieren:
   der Koordinator ist der einzige Writer und ueberschreibt beim naechsten
   Save.
-- Stale-Chunks eines rueckkehrenden Knotens nicht manuell aufraumen:
-  redundanten Kopien sind harmlos (Reads nutzen die Manifest-Owner); eine
-  Ownership-bewusste GC ist ein spaeterer Task.
+- Stale-Chunks rueckkehrender/ersetzter Knoten nicht manuell aufraumen:
+  die Ownership-Verwertung des Chunk-GC (Plan 5 Task 4, Klasse 4) sammelt
+  sie automatisch ein — siehe unten.
+
+### Ownership-Verwertung (Klasse 4, Plan 5 Task 4): was der Chunk-GC einsammelt
+
+Der Chunk-GC (`gc_chunks.rs`, Config-Leader, Planner-Takt) haelt nicht mehr
+blind alle Kopien referenzierter Chunks. Eine Kopie auf einem Daten-Knoten
+faellt (nach Grace + `?max_age_ms=` am Ort der Loeschung), wenn die
+Sicherheitsregel erfuellt ist:
+
+1. der Chunk ist von einem lebenden Register/Manifest referenziert
+   (Referenz-Scan bleibt Vorrang — Ledger H1; unreferenzierte Chunks laufen
+   weiter ueber den Waisen-Pfad),
+2. der Knoten ist kein Owner des Eintrags (seine Adresse steht nicht in der
+   Owner-Adressmenge der referenzierenden Manifest-Eintraege bzw.
+   Part-Owner lebender Upload-Sessions),
+3. mindestens ein Owner ist ein committetes Mitglied UND traegt den Chunk
+   im selben Sweep-Pass (verifizierter Traeger: sein Inventory hat den Hash
+   gemeldet — damit ist die Kopie bewiesen nicht die letzte erreichbare).
+
+Damit werden Residuen ersetzt/entfernter Knoten eingesammelt, sobald die
+Rebuild-Migration abgeschlossen ist: nach dem V2-Commit listet kein
+lebendes Manifest den Alt-Owner mehr, committete Owner tragen weiter — die
+Alt-Owner-Kopie faellt in einem spaeteren Takt. Laufende Rebuilds sind
+uber die Grace gedeckt (die Ziel-Kopie des Workers ist frisch) und ueber
+die Regel «Owner bis zum Commit» geschuetzt.
+
+**Bewusst NICHT eingesammelt (geparkt):**
+
+- **Owner-lose Manifest-Kopien** (geparkt, aus zwei unterschiedlichen
+  Gruenden): `manifest_hash` eines Registers — der LesePFAD laedt es
+  content-addressed ueber ALLE Daten-Knoten, jede Kopie ist ein lebender
+  Traeger, nie die letzte. `prev` einer V2-Kette — der LesePFAD laedt es
+  NIE (er laedt nur das aktuelle Manifest); der `prev`-Park ist eine
+  bewusste konservative Entscheidung (V2-Ketten-Invariante: ein V2-Commit
+  darf das Vorgaenger-Manifest nicht zerstoeren — es bleibt als Traeger
+  bestehen), kein LesePFAD-Fakt. Prev-Ketten akkumulieren dadurch.
+- **Kopien auf Knoten, die die committete Map nicht mehr nennt:** der Sweep
+  faehrt nur Mitglieder an — ein vollstaendig entfernter Knoten ist keine
+  Sweep-Route. Seine Chunk-Dateien sind Dekommisionierungs-Reststand
+  (Betriebs-Route: Knoten aus dem Cluster nehmen und dessen Daten-Verzeichnis
+  entfernen/loeschen ist Operatorsache — der GC erreicht den Knoten nicht).
+- **Zeilen-Residuen der Klasse 4** (Log/SM-Spueren auf retired Knoten an
+  lebenden Gruppen): group-GC-Parkstand, siehe oben.
+
+### Chunk-GC frozen: das `gc_health`-Watchfeld (Plan 5, Task 5)
+
+Der Chunk-GC bricht jeden Pass fail-closed ab, wenn er den Referenzsatz
+nicht vollstaendig aufbauen kann: entweder scheitert der Register-Scan
+einer Shard-Gruppe (kein erreichbarer Leader — Ursache `register_scan`)
+oder das Manifest eines Registers liegt bei KEINEM Daten-Knoten
+(Ursache `manifest_missing` — der FREEZER: alle Carrier tot). Abgebrochener
+Pass = Null-Loeschungen (fail-closed), die Objekte bleiben. Vor Plan 5
+Task 5 war das nur eine Warnung alle 10 s im Leader-Log sichtbar
+(Plan-3-T7-M1); seitdem zaehlt der Sweep-Loop auf dem Config-Leader die
+Abbrueche je Ursachen-Klasse und zeigt den Stand im Status — Feld
+`gc_health` (nur auf dem Config-Leader gefuellt, sonst null — gleiches
+Muster wie `meta_stats`; RAM-only: Node-Neustart oder Fuehrungswechsel
+setzt die Zaehler zurueck):
+
+| Feld | Bedeutung |
+| --- | --- |
+| `state` | `healthy` oder `frozen` — frozen = eine Ursachen-Klasse steht seit >= 3 aufeinanderfolgenden Abbruechen (beim 10-s-Takt: ~30 s Dauerfehlzustand). Ein einzelner transienter Ausreisser (Fuehrungswechsel) eskaliert nicht. |
+| `consecutive_failures` | Aufeinanderfolgende Abbruch-Passe je Ursache seit dem letzten erfolgreichen Pass: `register_scan` oder `manifest_missing`. Ein erfolgreicher Pass resetiert alle Zaehler. |
+| `last_error` | Fehlerstring des letzten Abbruchs (deutsch, wie im Log). Bleibt auch nach Erholung stehen — der Massstab ist `state` + Zaehler. |
+| `last_success_ms` | Epoch-ms des letzten erfolgreichen Passes (null = seit Start keiner). |
+
+**Watch-Pflicht statt Auto-Alerting** (Non-Goal des Plans): `gc_health`
+bei langsamem GC nachpruefen oder `state` pollen — es gibt keinen
+automatischen Alarm.
+
+**Hinweis nach Fuehrungswechsel:** die Zaehler sind RAM-only — ein neuer
+Config-Leader startet bei null, `state` liest also direkt nach dem
+Fuehrungswechsel kurzfristig `healthy`. Ein PERSISTENTER Freezer (z. B.
+dauerhaft verlore Carrier) friert auf dem neuen Leader in ~30 s erneut ein
+(3 × 10-s-Takt). Ein `healthy`-Bild unmittelbar nach dem Fuehrungswechsel
+ist deshalb keine Entwarnung: der Stand muss ~30 s lang `healthy` bleiben,
+bevor die Ursache als behoben gilt.
+
+**Operator-Aktion bei `state: frozen`:**
+
+1. `last_error` lesen: `manifest_missing` nennt den Hash des fehlenden
+   Manifests — dasselbe Datenverlust-Symptom wie «Grenze: Manifest ohne
+   Carrier» oben (das Objekt ist ohnehin unlesbar; der GC kann es nicht
+   ersetzen, er friert nur ein).
+2. `register_scan`: die genannte Gruppe pruefen — ein downgegangener /
+   unerreichbarer Replikat-Knoten ohne Leader ist die Ursache; Knoten
+   wieder hochbringen, bei Dauerverlust der Replace-Weg oben.
+3. `manifest_missing`, Carrier voruebergehend weg: den Knoten wieder
+   hochbringen — traegt seine Platte das Manifest noch, holt ihn der
+   naechste Sweep-Pass wieder ein und `state` faellt zurueck auf
+   `healthy`.
+4. `manifest_missing`, Carrier endgueltig verloren: betroffenen Member
+   ersetzen (`nodaric replace`, Abschnitt oben), wenn die Mitgliedschaft
+   repariert werden muss, und das Objekt aus dem Backup wiederherstellen —
+   ein verlorenes Manifest kann der GC nicht neu erzeugen.
+5. Nach Behebung: `state` muss auf `healthy` zurueckfallen und
+   `consecutive_failures` leer werden (ein erfolgreicher Pass resetiert).
+   Bleibt frozen: Leader-Log pruefen (`chunk-gc: ... Pass abgebrochen`).
 
 ## Admin-UI: Bedeutung des Rebuild-Rings
 
@@ -683,13 +889,27 @@ aws --endpoint-url http://127.0.0.1:9001 s3 cp /tmp/smoke.bin s3://smoke/x.bin
   weiterhin denselben Fehler. Unit-Test: `open_wartet_bounded_auf_lockfreigabe`.
   Fuer den Betrieb heisst das: Restart auf denselben Dateien ist konkurrenz-
   sicher, der Node-Boot blockiert hoechstens kurz am Open.
-- **Port-Race (Ledger E, praexistierend):** Bind-drop-rebind zwischen
-  Reservierung und Start. Gegenmassnahme in der Matrix: feste Portbloecke
+- **Port-Race (Ledger E, harnessseitig behoben — Plan 5 Task 2):** Das
+  fruehere bind-read-drop liess den reservierten Port zwischen Reservierung
+  und Node-Bind stehlen (paralleles Test-Binary oder Ephemeral-Allokator) →
+  AddrInUse. Die In-Process-Helfer halten den Listener jetzt bis kurz vor dem
+  Node-Start (`plan_node` haelt, `raft_node_config` gibt frei — der letzte
+  Helfer-Schritt vor `start()`); `ProcessCluster` folgt demselben Muster
+  (halten bis kurz vor dem Spawn), die UI-Ports werden nicht mehr reserviert
+  (`:0` im Kind). Neben dem gehaerteten In-Process-Pfad bleibt am
+  `ProcessCluster` ein minimales Restfenster der gleichen Klasse: zwischen
+  `drop(held)` und dem Bind im Kind liegen Spawn + Child-Boot (Zehntel-ms) —
+  dokumentierte Rest-Risiko-Klasse (Task-2-Report), kein offener Befund. In
+  der Crash-Matrix bleibt die Gegenmassnahme: feste Portbloecke
   19801+/19811+/19821+ (unter dem Ephemeral-Range 32768+, verschoben gegen
   die dev-cluster-Ports 9101–9103; bei Blockbelegung Sprung um 30 auf den
-  nächsten freien Block) und Sequenzierung der Szenarien. Die
-  In-Process-Suiten teilen sich weiterhin den Reservierungs-Allokator — dort
-  bei Bedarf erneut laufen lassen, nicht als Produktfehler buchen.
+  naechsten freien Block). Evidenz (Task 2): meta_e2e, data_e2e,
+  s3_bucket_e2e je 3× Volllauf, null AddrInUse; Workspace-Volllaufe seitdem
+  ohne AddrInUse-Treffer — die Suite waechst, massgeblich ist die Klasse,
+  nicht der Zaehlerstand (der einzige Ausreisser im Task-2-Lauf war der
+  Out-of-Scope-Leader-Timing-Flake `ui_deletes_e2e::vollkette`, solo gruen).
+  Ein AddrInUse-Fund ausserhalb der Crash-Matrix-Bloecke ist seitdem eine
+  NEUE Klasse, nicht mehr diese hier.
 - **Stats-Hunger:** `stats_flow_to_config_status` (meta_e2e) kann unter
   Volllast das Stats-Fenster verfehlen; solo dreimal gruen gemessen (Ledger
   T15). Die Crash-Matrix laeuft sequenziert und stoert diese Klasse nicht.
@@ -709,5 +929,8 @@ aws --endpoint-url http://127.0.0.1:9001 s3 cp /tmp/smoke.bin s3://smoke/x.bin
 `GET /v1/status` (offen) liefert ueber die Plan-1-Felder hinaus: `shards`,
 `shard_map_version` (STATE-Zaehler members+shards+buckets — KEIN Log-Index,
 Ledger M2), `config_leader` (Hex-Node-ID des fuehrenden Config-Knotens,
-ansonsten null) und `meta_stats` (nur auf dem Config-Leader gefuellt —
-Quelle des Planner-Auto-Splits, Groessen- und Schreibraten-Pins).
+ansonsten null), `meta_stats` (nur auf dem Config-Leader gefuellt —
+Quelle des Planner-Auto-Splits, Groessen- und Schreibraten-Pins) und
+`gc_health` (Chunk-GC-Health, ebenfalls nur auf dem Config-Leader:
+`state` healthy/frozen + Abbruch-Zaehler je Ursache — Watch-Eintrag
+«Chunk-GC frozen» oben).

@@ -84,7 +84,9 @@ pub fn register_bytes(r: &ObjectRegister) -> Vec<u8> {
 }
 
 /// Strenger Parser fuer `register_bytes` (gleiche Strictness wie
-/// `parse_manifest`).
+/// `parse_manifest`). Auch Discriminator der Keyspace-Sperre in api.rs
+/// (Plan 5 Task 3): was hier strict parst, gehoert dem Datenpfad — die
+/// oeffentliche Meta-API liest/schreibt/loescht/listet solche Zeilen nicht.
 pub fn parse_register(bytes: &[u8]) -> Result<ObjectRegister, serde_json::Error> {
     serde_json::from_slice(bytes)
 }

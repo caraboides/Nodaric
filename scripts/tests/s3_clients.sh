@@ -87,8 +87,10 @@ SECRET=$(cat .dev-cluster/raft.secret)
 # Die G1-Config-Route lehnt Followern mit 503 ab ("not config leader") —
 # den Config-Leader kennen wir nicht vorab: alle drei Adressen probieren.
 USER_OUT=""
+LEADER_ADDR=""
 for addr in 9101 9102 9103; do
   if USER_OUT=$("$BIN" s3-user create --addr "127.0.0.1:$addr" --secret "$SECRET" --access-key acceptance 2>&1); then
+    LEADER_ADDR="127.0.0.1:$addr"
     break
   fi
 done
@@ -100,6 +102,21 @@ printf '%s\n' "$USER_OUT" | grep -q "^access_key:" ||
 AK=$(printf '%s\n' "$USER_OUT" | sed -n 's/^access_key: //p')
 SEC=$(printf '%s\n' "$USER_OUT" | sed -n 's/^secret: //p')
 echo "Benutzer $AK angelegt."
+
+# ---------------------------------------------------------------------------
+# 2b. Zeichenvalidierung (Plan 5, Task 9): '/' im Access-Key ist ein
+# Fail-Closed-Footgun (zerlegt den Credential-Scope der SigV4-Verifizierung)
+# — die Create-Route lehnt mit 400 ab, bevor das Kommando committet.
+# Getestet am Config-Leader (Follower wuerden mit 503 ablehnen — fuer den
+# Nachweis zaehlt nur der Leader-Pfad).
+# ---------------------------------------------------------------------------
+step "s3-user: '/'-Access-Key wird abgelehnt"
+if BAD_OUT=$("$BIN" s3-user create --addr "$LEADER_ADDR" --secret "$SECRET" --access-key "bad/key" 2>&1); then
+  fail "s3-user create mit '/' wurde nicht abgelehnt"
+fi
+printf '%s\n' "$BAD_OUT" | grep -q "alphanumerisch" ||
+  fail "Ablehnung ohne Charset-Gruend: $BAD_OUT"
+echo "ok: '/'-Access-Key abgelehnt (400, Charset-Gruend)."
 
 # aws-cli: temporare Config (SigV4 explicit — die Surface verifiziert nur
 # SigV4) + Env-Credentials; nie das echte ~/.aws anfassen.

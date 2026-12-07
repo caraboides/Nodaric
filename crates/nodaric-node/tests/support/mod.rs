@@ -43,6 +43,42 @@ pub fn base_config(name: &str, dir: &std::path::Path, cluster: &ClusterKey) -> N
     }
 }
 
+/// Aktuelle Zeit als SigV4-Paar (Scope-Datum, x-amz-date-Stempel) in der
+/// Form `YYYYMMDD` + `YYYYMMDDTHHMMSSZ` (UTC).
+///
+/// Plan 5, Task 9: SigV4 hat ein ±15-Minuten-Skew-Fenster — fruehere Fix-
+/// Datumsvektoren (20200101) wurden mit RequestTimeTooSkewed abgelehnt.
+/// Die Signatur-Logik selbst bleibt unveraendert; nur das Datum wird
+/// dynamisch (jetzt-orientiert) berechnet. Ein Stempel pro Request (nicht
+/// pro Test-Start), damit auch lange Suiten im ±15-Minuten-Fenster bleiben.
+pub fn now_amz_stamp() -> (String, String) {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("Systemuhr vor Epoch?")
+        .as_secs();
+    let days = (secs / 86_400) as i64;
+    let rest = secs % 86_400;
+    // Civil-from-days (Howard Hinnant): Epoch-Tage -> (Jahr, Monat, Tag).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = if m <= 2 { y + 1 } else { y };
+    let date = format!("{y:04}{m:02}{d:02}");
+    let amz = format!(
+        "{date}T{:02}{:02}{:02}Z",
+        rest / 3600,
+        (rest % 3600) / 60,
+        rest % 60
+    );
+    (date, amz)
+}
+
 pub fn valid_token(cluster: &ClusterKey, identity: &NodeIdentity) -> String {
     use base64::Engine;
     let claims = JoinClaims {
@@ -96,8 +132,11 @@ use nodaric_core::config::RaftSection;
 /// Cluster-Raft-Secret (G1-Header) der In-Process-Tests.
 pub const SECRET: &str = "0707070707070707070707070707070707070707070707070707070707070707";
 
-/// Port reservieren (binden, lesen, fallen lassen) — Muster wie im
-/// Prozess-Helfer, damit die statischen [raft]-Member-Adressen feststehen.
+/// Port reservieren (binden, lesen, fallen lassen) — fuer Adressen, die ohne
+/// Listener unreachable bleiben muessen (z. B. das tote Ghost-Mitglied in
+/// `meta_e2e::split_prepare_and_abort`, das explizit KEINEN Listener haben
+/// darf). Nodes, die starten, nutzen `plan_node`: dessen Listener bleibt bis
+/// kurz vor dem Start gehalten (Task 2 / Ledger E, bind-read-drop TOCTOU).
 pub fn reserve_port() -> std::net::SocketAddr {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let a = l.local_addr().unwrap();
@@ -109,19 +148,31 @@ pub struct Planned {
     pub name: &'static str,
     pub id_hex: String,
     pub rpc: std::net::SocketAddr,
+    /// Reservierter RPC-Listener, gehalten bis `raft_node_config` ihn direkt
+    /// vor dem Node-Start fallen laesst (Task 2 / Ledger E). Das fruehere
+    /// bind-read-drop liess einen Port zwischen Reservierung und Node-Bind
+    /// stehlen (paralleles Test-Binary oder Ephemeral-Allokator) -> AddrInUse.
+    /// Solange der Listener haelt, kann kein anderer Binder den Port bekommen;
+    /// das Restfenster misst nur noch den Weg bis zum Bind im Node.
+    held: std::sync::Mutex<Option<std::net::TcpListener>>,
 }
 
 /// Identitaet vorab erzeugen (Identity-Datei im spaeteren data_dir) und RPC-Port
 /// reservieren, damit die Node-IDs der drei Mitglieder bekannt sind, bevor der
-/// erste Node mit statischer Member-Liste bootet.
+/// erste Node mit statischer Member-Liste bootet. Der Listener des Ports wird
+/// hier GEBUNDEN UND GHALTEN (nicht fallen gelassen) — `raft_node_config` gibt
+/// ihn wieder frei, der letzte Helfer-Schritt vor `start()`.
 pub fn plan_node(dir: &std::path::Path, name: &'static str) -> Planned {
     let data = dir.join(name);
     std::fs::create_dir_all(&data).unwrap();
     let identity = NodeIdentity::load_or_create(&data.join("identity.key")).unwrap();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let rpc = l.local_addr().unwrap();
     Planned {
         name,
         id_hex: identity.node_id().to_string(),
-        rpc: reserve_port(),
+        rpc,
+        held: std::sync::Mutex::new(Some(l)),
     }
 }
 
@@ -159,6 +210,10 @@ pub fn raft_node_config(
     let identity = NodeIdentity::load_or_create(&cfg.node.identity_path).unwrap();
     cfg.cluster.join_token = Some(valid_token(cluster, &identity));
     cfg.cluster.seed = seed;
+    // Port hier freigeben: dieser Aufruf ist der letzte Helfer-Schritt vor dem
+    // Node-Start — ab jetzt gehoert der Port dem Kernel-Bind in `start()`.
+    // Mehrfach-Aufrufe fuer denselben Planned sind harmlos (take -> None).
+    p.held.lock().unwrap().take();
     cfg
 }
 
