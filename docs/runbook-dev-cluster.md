@@ -758,13 +758,20 @@ aws --endpoint-url http://127.0.0.1:9001 s3 cp /tmp/smoke.bin s3://smoke/x.bin
   weiterhin denselben Fehler. Unit-Test: `open_wartet_bounded_auf_lockfreigabe`.
   Fuer den Betrieb heisst das: Restart auf denselben Dateien ist konkurrenz-
   sicher, der Node-Boot blockiert hoechstens kurz am Open.
-- **Port-Race (Ledger E, praexistierend):** Bind-drop-rebind zwischen
-  Reservierung und Start. Gegenmassnahme in der Matrix: feste Portbloecke
-  19801+/19811+/19821+ (unter dem Ephemeral-Range 32768+, verschoben gegen
-  die dev-cluster-Ports 9101–9103; bei Blockbelegung Sprung um 30 auf den
-  nächsten freien Block) und Sequenzierung der Szenarien. Die
-  In-Process-Suiten teilen sich weiterhin den Reservierungs-Allokator — dort
-  bei Bedarf erneut laufen lassen, nicht als Produktfehler buchen.
+- **Port-Race (Ledger E, harnessseitig behoben — Plan 5 Task 2):** Das
+  fruehere bind-read-drop liess den reservierten Port zwischen Reservierung
+  und Node-Bind stehlen (paralleles Test-Binary oder Ephemeral-Allokator) →
+  AddrInUse. Die In-Process-Helfer halten den Listener jetzt bis kurz vor dem
+  Node-Start (`plan_node` haelt, `raft_node_config` gibt frei — der letzte
+  Helfer-Schritt vor `start()`); `ProcessCluster` folgt demselben Muster
+  (halten bis kurz vor dem Spawn), die UI-Ports werden nicht mehr reserviert
+  (`:0` im Kind). In der Crash-Matrix bleibt die Gegenmassnahme: feste
+  Portbloecke 19801+/19811+/19821+ (unter dem Ephemeral-Range 32768+,
+  verschoben gegen die dev-cluster-Ports 9101–9103; bei Blockbelegung Sprung
+  um 30 auf den naechsten freien Block). Evidenz (Task 2): meta_e2e,
+  data_e2e, s3_bucket_e2e je 3× Volllauf, null AddrInUse; Workspace-Volllauf
+  380 passed. Ein AddrInUse-Fund ausserhalb der Crash-Matrix-Bloecke ist
+  seitdem eine NEUE Klasse, nicht mehr diese hier.
 - **Stats-Hunger:** `stats_flow_to_config_status` (meta_e2e) kann unter
   Volllast das Stats-Fenster verfehlen; solo dreimal gruen gemessen (Ledger
   T15). Die Crash-Matrix laeuft sequenziert und stoert diese Klasse nicht.

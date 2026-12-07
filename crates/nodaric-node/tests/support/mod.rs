@@ -96,8 +96,11 @@ use nodaric_core::config::RaftSection;
 /// Cluster-Raft-Secret (G1-Header) der In-Process-Tests.
 pub const SECRET: &str = "0707070707070707070707070707070707070707070707070707070707070707";
 
-/// Port reservieren (binden, lesen, fallen lassen) — Muster wie im
-/// Prozess-Helfer, damit die statischen [raft]-Member-Adressen feststehen.
+/// Port reservieren (binden, lesen, fallen lassen) — fuer Adressen, die ohne
+/// Listener unreachable bleiben muessen (z. B. das tote Ghost-Mitglied in
+/// `meta_e2e::split_prepare_and_abort`, das explizit KEINEN Listener haben
+/// darf). Nodes, die starten, nutzen `plan_node`: dessen Listener bleibt bis
+/// kurz vor dem Start gehalten (Task 2 / Ledger E, bind-read-drop TOCTOU).
 pub fn reserve_port() -> std::net::SocketAddr {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let a = l.local_addr().unwrap();
@@ -109,19 +112,31 @@ pub struct Planned {
     pub name: &'static str,
     pub id_hex: String,
     pub rpc: std::net::SocketAddr,
+    /// Reservierter RPC-Listener, gehalten bis `raft_node_config` ihn direkt
+    /// vor dem Node-Start fallen laesst (Task 2 / Ledger E). Das fruehere
+    /// bind-read-drop liess einen Port zwischen Reservierung und Node-Bind
+    /// stehlen (paralleles Test-Binary oder Ephemeral-Allokator) -> AddrInUse.
+    /// Solange der Listener haelt, kann kein anderer Binder den Port bekommen;
+    /// das Restfenster misst nur noch den Weg bis zum Bind im Node.
+    held: std::sync::Mutex<Option<std::net::TcpListener>>,
 }
 
 /// Identitaet vorab erzeugen (Identity-Datei im spaeteren data_dir) und RPC-Port
 /// reservieren, damit die Node-IDs der drei Mitglieder bekannt sind, bevor der
-/// erste Node mit statischer Member-Liste bootet.
+/// erste Node mit statischer Member-Liste bootet. Der Listener des Ports wird
+/// hier GEBUNDEN UND GHALTEN (nicht fallen gelassen) — `raft_node_config` gibt
+/// ihn wieder frei, der letzte Helfer-Schritt vor `start()`.
 pub fn plan_node(dir: &std::path::Path, name: &'static str) -> Planned {
     let data = dir.join(name);
     std::fs::create_dir_all(&data).unwrap();
     let identity = NodeIdentity::load_or_create(&data.join("identity.key")).unwrap();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let rpc = l.local_addr().unwrap();
     Planned {
         name,
         id_hex: identity.node_id().to_string(),
-        rpc: reserve_port(),
+        rpc,
+        held: std::sync::Mutex::new(Some(l)),
     }
 }
 
@@ -159,6 +174,10 @@ pub fn raft_node_config(
     let identity = NodeIdentity::load_or_create(&cfg.node.identity_path).unwrap();
     cfg.cluster.join_token = Some(valid_token(cluster, &identity));
     cfg.cluster.seed = seed;
+    // Port hier freigeben: dieser Aufruf ist der letzte Helfer-Schritt vor dem
+    // Node-Start — ab jetzt gehoert der Port dem Kernel-Bind in `start()`.
+    // Mehrfach-Aufrufe fuer denselben Planned sind harmlos (take -> None).
+    p.held.lock().unwrap().take();
     cfg
 }
 
