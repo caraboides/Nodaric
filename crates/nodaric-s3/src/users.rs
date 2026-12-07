@@ -47,6 +47,18 @@ pub fn generate_user() -> S3User {
     }
 }
 
+/// Zeichenregel fuer benutzer-gewaelte Access Keys (Plan 5, Task 9):
+/// ASCII-Alphanumerics (`a-z`, `A-Z`, `0-9`), nicht leer. Ein `/` waere
+/// ein Fail-Closed-Footgun: `parse_authorization` zerlegt den Credential-
+/// Scope an `/` und verlangt genau 5 Teile — ein Key mit `/` verschiebt
+/// die Scope-Teile, und dieser Key koennte NIE authentifizieren. Erzeugte
+/// Keys (Grossbuchstaben + Ziffern) liegen immer in diesem Set; Klein-
+/// buchstaben sind fuer benutzer-gewaelte Keys erlaubt (Akzeptanz-Anker
+/// `s3_clients.sh` nutzt z. B. "acceptance").
+pub fn valid_access_key(key: &str) -> bool {
+    !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
 /// Suche nach Access Key (Lesepfad der Verifizierung, Task 10).
 pub fn lookup<'a>(users: &'a BTreeMap<String, S3User>, access_key: &str) -> Option<&'a S3User> {
     users.get(access_key)
@@ -89,6 +101,23 @@ mod tests {
                 keys.len()
             );
         }
+    }
+
+    /// Plan 5 Task 9: charset-Grenze fuer benutzer-gewaelte Keys —
+    /// `/` ist der Footgun-Fall, Leerzeichen/Sonderzeichen/Non-ASCII
+    /// faelen ebenfalls durch; Kleinbuchstaben sind erlaubt.
+    #[test]
+    fn access_key_zeichen_charset() {
+        assert!(valid_access_key("AKIAIOSFODNN7EXAMPLE"));
+        assert!(valid_access_key("acceptance"));
+        assert!(valid_access_key("AK09"));
+        assert!(!valid_access_key(""));
+        assert!(!valid_access_key("AK/ID"));
+        assert!(!valid_access_key("AK ID"));
+        assert!(!valid_access_key("AK-ID"));
+        assert!(!valid_access_key("AK_ID"));
+        assert!(!valid_access_key("AK.ID"));
+        assert!(!valid_access_key("AKÉ"));
     }
 
     #[test]

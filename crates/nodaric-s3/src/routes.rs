@@ -171,7 +171,8 @@ async fn sigv4_auth(
 
 /// SigV4Error -> S3-Fehler (Tabelle im task-10-report): fehlender Header /
 /// fremdes Credential -> AccessDenied, missgebildete Daten -> InvalidRequest,
-/// Signatur -> SignatureDoesNotMatch.
+/// Signatur -> SignatureDoesNotMatch, Uhr-Drift -> RequestTimeTooSkewed
+/// (Plan 5, Task 9: ±15-Minuten-Fenster).
 fn sigv4_error_response(e: &SigV4Error) -> Response {
     match e {
         SigV4Error::MissingHeader(_) | SigV4Error::CredentialMismatch => {
@@ -179,6 +180,7 @@ fn sigv4_error_response(e: &SigV4Error) -> Response {
         }
         SigV4Error::Malformed(_) => S3Error::InvalidRequest.to_response(),
         SigV4Error::SignatureMismatch => S3Error::SignatureDoesNotMatch.to_response(),
+        SigV4Error::RequestTimeTooSkewed => S3Error::RequestTimeTooSkewed.to_response(),
     }
 }
 

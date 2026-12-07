@@ -894,6 +894,19 @@ async fn s3_user_write(
             serde_json::json!({"access_key": req.access_key, "removed": true}),
         )
     } else {
+        // Charset an der Route (Plan 5, Task 9): '/' im Access-Key ist ein
+        // Fail-Closed-Footgun (zerlegt den Credential-Scope der SigV4-
+        // Verifizierung) — 400 VOR dem Kommando. Der Config-Apply prueft
+        // dieselbe Regel noch einmal (Defense in Depth).
+        if !req.access_key.is_empty() && !nodaric_s3::valid_access_key(&req.access_key) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "access_key nur mit a-z A-Z 0-9 (alphanumerisch)"
+                })),
+            )
+                .into_response();
+        }
         let user = nodaric_s3::generate_user();
         let access_key = if req.access_key.is_empty() {
             user.access_key

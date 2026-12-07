@@ -8,6 +8,15 @@
 //! `UNSIGNED-PAYLOAD`; inhaltliche Integritaet kommt aus BLAKE3/Manifest,
 //! nicht aus dieser Pruefung. Fehlt der Header, gilt der Hash des leeren
 //! Koerpers (was ein AWS-konformer Client ohne Header selbst annimmt).
+//!
+//! Skew-Fenster (Plan 5, Task 9): `x-amz-date` muss innerhalb ±15 Minuten der
+//! Server-Uhr liegen — ausserhalb -> [`SigV4Error::RequestTimeTooSkewed`]
+//! (S3-Code `RequestTimeTooSkewed`, 403). Das ist die Replay-Grenze der
+//! LAN-Oberflaeche; die dokumentierte LAN-Trust-Grenze (kein TLS) bleibt
+//! Design-Entscheid. Randfall: genau ±15 Minuten wird noch akzeptiert
+//! (AWS-Semantik "too large" = strikt groesser).
+
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -39,7 +48,15 @@ pub enum SigV4Error {
     CredentialMismatch,
     #[error("Signatur stimmt nicht")]
     SignatureMismatch,
+    /// `x-amz-date` liegt ausserhalb des ±15-Minuten-Fensters (Plan 5,
+    /// Task 9) — die Replay-Grenze der LAN-Oberflaeche.
+    #[error("x-amz-date ausserhalb des Skew-Fensters (±15 Minuten)")]
+    RequestTimeTooSkewed,
 }
+
+/// Skew-Fenster: ±15 Minuten um die Server-Uhr (S3-Semantik: "too large" =
+/// strikt groesser — genau ±15 Minuten zaehlt noch als innen).
+const SKEW_WINDOW_SECS: u64 = 15 * 60;
 
 /// Credential-Scope aus dem Authorization-Header:
 /// `access_key/date/region/service/term`.
@@ -137,6 +154,18 @@ pub fn parse_authorization(
 /// (Sonst [`SigV4Error::CredentialMismatch`] — die Suche im
 /// Benutzerregister macht Task 10 ueber [`parse_authorization`]).
 pub fn verify_sigv4(req: &RequestParts<'_>, user: &S3User) -> Result<(), SigV4Error> {
+    verify_sigv4_at(req, user, SystemTime::now())
+}
+
+/// Wie [`verify_sigv4`], aber mit injizierbarer Uhr ([`SystemTime`]) — die
+/// Naht fuer die Skew-Fenster-Tests (Grenzfall genau ±15 Minuten waere
+/// sonst ein Wettrennen gegen die echte Uhr). Produkt-Pfad:
+/// [`verify_sigv4`] mit `SystemTime::now()`.
+pub(crate) fn verify_sigv4_at(
+    req: &RequestParts<'_>,
+    user: &S3User,
+    now: SystemTime,
+) -> Result<(), SigV4Error> {
     let auth = header(req, "authorization").ok_or(SigV4Error::MissingHeader("authorization"))?;
     let (cred, signed, given_sig) = parse_authorization(auth)?;
     if cred.access_key != user.access_key {
@@ -148,6 +177,21 @@ pub fn verify_sigv4(req: &RequestParts<'_>, user: &S3User) -> Result<(), SigV4Er
         return Err(SigV4Error::Malformed(
             "x-amz-date passt nicht zum Credential-Scope".into(),
         ));
+    }
+    // Skew-Fenster (Plan 5, Task 9): x-amz-date muss innerhalb ±15 Minuten
+    // der Server-Uhr liegen — ausserhalb -> RequestTimeTooSkewed (403).
+    // Rand inklusiv: genau ±15 Minuten zaehlt noch als innen (AWS-Semantik
+    // "too large" = strikt groesser). Missgebildete Stempel -> Malformed
+    // (Falschdiagnose vermeiden: kein Skew-Problem, sondern kaputtes Datum).
+    let req_secs = amz_epoch_secs(amz_date).ok_or_else(|| {
+        SigV4Error::Malformed("x-amz-date braucht die Form YYYYMMDDTHHMMSSZ".into())
+    })?;
+    let now_secs = now
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if now_secs.abs_diff(req_secs) > SKEW_WINDOW_SECS {
+        return Err(SigV4Error::RequestTimeTooSkewed);
     }
     // Angemeldeter Payload-Hash; fehlt der Header, gilt der Hash des leeren
     // Koerpers (Plan-Entscheid: UNSIGNED-PAYLOAD und echtes Hex werden
@@ -317,6 +361,47 @@ fn signing_key(secret: &str, date: &str, region: &str, service: &str, term: &str
     hmac_sha256(&k_service, term.as_bytes())
 }
 
+/// Tage seit der Unix-Epoche fuer ein buergerliches Datum (Howard Hinnants
+/// Algorithmus — ohne chrono-Abhaengigkeit; 1970-01-01 = 0).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// `x-amz-date` (YYYYMMDDTHHMMSSZ, UTC) -> Sekunden seit der Unix-Epoche.
+/// Format- oder Bereichsfehler -> `None` (Aufrufer: Malformed).
+/// shortcut: ungueltige Tageszahlen (z. B. 30.02.) werden von
+/// `days_from_civil` normalisiert rather than rejected — the request fails
+/// afterwards at the signature check; the skew epoch remains correct to
+/// within a few days. A request that gets this far already knows the secret.
+fn amz_epoch_secs(stamp: &str) -> Option<u64> {
+    let b = stamp.as_bytes();
+    if b.len() != 16 || b[8] != b'T' || b[15] != b'Z' {
+        return None;
+    }
+    if !b[..8].iter().all(u8::is_ascii_digit) || !b[9..15].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let y: i64 = stamp[..4].parse().ok()?;
+    let m: i64 = stamp[4..6].parse().ok()?;
+    let d: i64 = stamp[6..8].parse().ok()?;
+    let hh: u64 = stamp[9..11].parse().ok()?;
+    let mi: u64 = stamp[11..13].parse().ok()?;
+    let s: u64 = stamp[13..15].parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mi > 59 || s > 59 {
+        return None;
+    }
+    let epoch = days_from_civil(y, m, d);
+    if epoch < 0 {
+        return None;
+    }
+    Some(epoch as u64 * 86_400 + hh * 3600 + mi * 60 + s)
+}
+
 /// Vergleich ohne Early-Exit auf die erste Abweichung — Haus-Muster wie in
 /// `nodaric-raftbase::http` (dort privat, daher hier die gleiche Zeilensippe).
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -471,6 +556,89 @@ mod tests {
         h
     }
 
+    /// Epoch-Sekunden -> x-amz-date-Stempel (YYYYMMDDTHHMMSSZ, UTC) — die
+    /// Umkehrung des Produkt-Parsers, testseitig (kein chrono im Workspace).
+    fn t_epoch_to_amz(secs: u64) -> String {
+        let days = (secs / 86_400) as i64;
+        let rest = secs % 86_400;
+        // Civil-from-days (Howard Hinnant): Epoch-Tage -> (Jahr, Monat, Tag).
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+        let y = if m <= 2 { y + 1 } else { y };
+        format!(
+            "{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z",
+            rest / 3600,
+            (rest % 3600) / 60,
+            rest % 60
+        )
+    }
+
+    /// Geliehene Sicht fuer [`RequestParts`] (dessen Header-Feld
+    /// `&[(&str, &str)]` verlangt).
+    fn t_borrow(pairs: &[(String, String)]) -> Vec<(&str, &str)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect()
+    }
+
+    /// Der S3-Doku-Vektor, zur AKTUELLEN Zeit signiert (Plan-5-Task-9-
+    /// Adaption): das ±15-Minuten-Skew-Fenster lehnt das Fix-Datum des
+    /// Vektors (20130524) ab. Die Signatur-Logik ist unveraendert — `t_sign`
+    /// bleibt in `test_signer_stuetzt_sich_auf_aws_festvektoren` an den AWS-
+    /// Festvektor gepinnt; hier wird nur das Datum dynamisch. Liefert die
+    /// komplette Header-Liste inklusive Authorization (x-amz-date wird
+    /// vom Helfer selbst eingesetzt).
+    fn t_sign_at_now(
+        method: &str,
+        path: &str,
+        query_canonical: &str,
+        headers: &[(&str, &str)],
+        signed: &[&str],
+        payload_hash: &str,
+    ) -> Vec<(String, String)> {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("Uhr vor Epoch?")
+            .as_secs();
+        let amz = t_epoch_to_amz(secs);
+        let date: String = amz[..8].into();
+        let mut full: Vec<(&str, &str)> = headers.to_vec();
+        full.push(("x-amz-date", amz.as_str()));
+        let sig = t_sign(
+            S3_SECRET,
+            &date,
+            &amz,
+            "us-east-1",
+            "s3",
+            method,
+            path,
+            query_canonical,
+            &full,
+            signed,
+            payload_hash,
+        );
+        let mut out: Vec<(String, String)> = full
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        out.push((
+            "authorization".into(),
+            format!(
+                "AWS4-HMAC-SHA256 Credential={S3_AK}/{date}/us-east-1/s3/aws4_request, SignedHeaders={}, Signature={sig}",
+                signed.join(";")
+            ),
+        ));
+        out
+    }
+
     #[test]
     fn test_signer_stuetzt_sich_auf_aws_festvektoren() {
         // get-vanilla (Service `service`): GET /, host + x-amz-date.
@@ -510,9 +678,22 @@ mod tests {
 
     #[test]
     fn sigv4_valid_signature_ok() {
-        let auth = s3_authorization(S3_SIGNATURE);
-        let base = s3_headers();
-        let headers = with_auth(&base, &auth);
+        // Adaptiert (Plan 5 Task 9): dynamisches Datum — das Skew-Fenster
+        // lehnt das Fix-Datum des Vektors ab; Signatur-Logik unveraendert
+        // (t_sign am AWS-Festvektor gepinnt, s. Test oben).
+        let owned = t_sign_at_now(
+            "GET",
+            "/test.txt",
+            "",
+            &[
+                ("host", "examplebucket.s3.amazonaws.com"),
+                ("range", "bytes=0-9"),
+                ("x-amz-content-sha256", EMPTY_SHA256),
+            ],
+            &["host", "range", "x-amz-content-sha256", "x-amz-date"],
+            EMPTY_SHA256,
+        );
+        let headers = t_borrow(&owned);
         let req = RequestParts {
             method: "GET",
             path: "/test.txt",
@@ -545,9 +726,20 @@ mod tests {
 
     #[test]
     fn tampered_secret_rejected() {
-        let auth = s3_authorization(S3_SIGNATURE);
-        let base = s3_headers();
-        let headers = with_auth(&base, &auth);
+        // Adaptiert (Plan 5 Task 9): dynamisches Datum (s. t_sign_at_now).
+        let owned = t_sign_at_now(
+            "GET",
+            "/test.txt",
+            "",
+            &[
+                ("host", "examplebucket.s3.amazonaws.com"),
+                ("range", "bytes=0-9"),
+                ("x-amz-content-sha256", EMPTY_SHA256),
+            ],
+            &["host", "range", "x-amz-content-sha256", "x-amz-date"],
+            EMPTY_SHA256,
+        );
+        let headers = t_borrow(&owned);
         let req = RequestParts {
             method: "GET",
             path: "/test.txt",
@@ -602,34 +794,19 @@ mod tests {
     #[test]
     fn unsigned_payload_accepted() {
         // UNSIGNED-PAYLOAD als angemeldeter Payload-Hash (Plan-Entscheid).
-        let sig = t_sign(
-            S3_SECRET,
-            S3_DATE,
-            S3_AMZ_DATE,
-            "us-east-1",
-            "s3",
+        // Adaptiert (Plan 5 Task 9): dynamisches Datum (s. t_sign_at_now).
+        let owned = t_sign_at_now(
             "PUT",
             "/bucket/object",
             "",
             &[
                 ("host", "examplebucket.s3.amazonaws.com"),
                 ("x-amz-content-sha256", "UNSIGNED-PAYLOAD"),
-                ("x-amz-date", S3_AMZ_DATE),
             ],
             &["host", "x-amz-content-sha256", "x-amz-date"],
             "UNSIGNED-PAYLOAD",
         );
-        let auth = format!(
-            "AWS4-HMAC-SHA256 Credential={S3_AK}/{S3_DATE}/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={sig}"
-        );
-        let headers = with_auth(
-            &[
-                ("host", "examplebucket.s3.amazonaws.com"),
-                ("x-amz-content-sha256", "UNSIGNED-PAYLOAD"),
-                ("x-amz-date", S3_AMZ_DATE),
-            ],
-            &auth,
-        );
+        let headers = t_borrow(&owned);
         let req = RequestParts {
             method: "PUT",
             path: "/bucket/object",
@@ -641,58 +818,40 @@ mod tests {
 
     #[test]
     fn query_sortierung_kanonisch() {
-        let base_headers: Vec<(&str, &str)> = vec![
-            ("host", "examplebucket.s3.amazonaws.com"),
-            ("x-amz-date", S3_AMZ_DATE),
-        ];
+        // Adaptiert (Plan 5 Task 9): dynamisches Datum (s. t_sign_at_now).
+        let base: &[(&str, &str)] = &[("host", "examplebucket.s3.amazonaws.com")];
         // Rohe Query unsortiert, kanonisch signiert MIT Sortierung.
-        let sig_sorted = t_sign(
-            S3_SECRET,
-            S3_DATE,
-            S3_AMZ_DATE,
-            "us-east-1",
-            "s3",
+        let owned_sorted = t_sign_at_now(
             "GET",
             "/bucket",
             "a=1&b=2",
-            &base_headers,
+            base,
             &["host", "x-amz-date"],
             EMPTY_SHA256,
         );
-        let auth = format!(
-            "AWS4-HMAC-SHA256 Credential={S3_AK}/{S3_DATE}/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature={sig_sorted}"
-        );
-        let headers = with_auth(&base_headers, &auth);
+        let headers_sorted = t_borrow(&owned_sorted);
         let req = RequestParts {
             method: "GET",
             path: "/bucket",
             query: "b=2&a=1",
-            headers: &headers,
+            headers: &headers_sorted,
         };
         verify_sigv4(&req, &t_user(S3_AK, S3_SECRET)).expect("sortierte Kanonisierung");
         // Negativfall: wer unsortiert signiert, passt nicht.
-        let sig_unsorted = t_sign(
-            S3_SECRET,
-            S3_DATE,
-            S3_AMZ_DATE,
-            "us-east-1",
-            "s3",
+        let owned_unsorted = t_sign_at_now(
             "GET",
             "/bucket",
             "b=2&a=1",
-            &base_headers,
+            base,
             &["host", "x-amz-date"],
             EMPTY_SHA256,
         );
-        let auth = format!(
-            "AWS4-HMAC-SHA256 Credential={S3_AK}/{S3_DATE}/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature={sig_unsorted}"
-        );
-        let headers = with_auth(&base_headers, &auth);
+        let headers_unsorted = t_borrow(&owned_unsorted);
         let req = RequestParts {
             method: "GET",
             path: "/bucket",
             query: "b=2&a=1",
-            headers: &headers,
+            headers: &headers_unsorted,
         };
         assert!(matches!(
             verify_sigv4(&req, &t_user(S3_AK, S3_SECRET)),
@@ -771,5 +930,130 @@ mod tests {
             verify_sigv4(&req, &t_user(S3_AK, S3_SECRET)),
             Err(SigV4Error::Malformed(_))
         ));
+    }
+
+    /// Plan 5 Task 9: das ±15-Minuten-Skew-Fenster. Die Naht
+    /// (`verify_sigv4_at`) injiziert die Uhr, damit der Randfall
+    /// deterministisch pruefbar ist. Rand-Semantik: genau ±15 Minuten wird
+    /// noch akzeptiert (inklusiv); strikt groesser -> RequestTimeTooSkewed.
+    #[test]
+    fn skew_fenster_15_minuten() {
+        const R: u64 = 1_767_225_600; // 2026-01-01T00:00:00Z
+        let amz = t_epoch_to_amz(R);
+        let date: String = amz[..8].into();
+        let sig = t_sign(
+            S3_SECRET,
+            &date,
+            &amz,
+            "us-east-1",
+            "s3",
+            "GET",
+            "/test.txt",
+            "",
+            &[
+                ("host", "examplebucket.s3.amazonaws.com"),
+                ("x-amz-date", amz.as_str()),
+            ],
+            &["host", "x-amz-date"],
+            EMPTY_SHA256,
+        );
+        let auth = format!(
+            "AWS4-HMAC-SHA256 Credential={S3_AK}/{date}/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature={sig}"
+        );
+        let base = [
+            ("host", "examplebucket.s3.amazonaws.com"),
+            ("x-amz-date", amz.as_str()),
+        ];
+        let headers = with_auth(&base, &auth);
+        let req = RequestParts {
+            method: "GET",
+            path: "/test.txt",
+            query: "",
+            headers: &headers,
+        };
+        let user = t_user(S3_AK, S3_SECRET);
+        let at =
+            |secs: u64| std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        // Innen: jetzt, ±10 Minuten, Rand ±15 Minuten (inklusive).
+        assert!(verify_sigv4_at(&req, &user, at(R)).is_ok(), "Datum = jetzt");
+        assert!(verify_sigv4_at(&req, &user, at(R + 600)).is_ok(), "+10 min");
+        assert!(verify_sigv4_at(&req, &user, at(R - 600)).is_ok(), "-10 min");
+        assert!(
+            verify_sigv4_at(&req, &user, at(R + 900)).is_ok(),
+            "+15 min Rand (inklusiv)"
+        );
+        assert!(
+            verify_sigv4_at(&req, &user, at(R - 900)).is_ok(),
+            "-15 min Rand (inklusiv)"
+        );
+        // Aussen: ±15 min + 1 Sekunde und ±16 Minuten.
+        assert!(
+            matches!(
+                verify_sigv4_at(&req, &user, at(R + 901)),
+                Err(SigV4Error::RequestTimeTooSkewed)
+            ),
+            "+15 min + 1 s"
+        );
+        assert!(
+            matches!(
+                verify_sigv4_at(&req, &user, at(R - 901)),
+                Err(SigV4Error::RequestTimeTooSkewed)
+            ),
+            "-15 min - 1 s"
+        );
+        assert!(
+            matches!(
+                verify_sigv4_at(&req, &user, at(R + 960)),
+                Err(SigV4Error::RequestTimeTooSkewed)
+            ),
+            "+16 min"
+        );
+        assert!(
+            matches!(
+                verify_sigv4_at(&req, &user, at(R - 960)),
+                Err(SigV4Error::RequestTimeTooSkewed)
+            ),
+            "-16 min"
+        );
+    }
+
+    /// Missgebildetes x-amz-date (Zeit-Teil ungueltig) -> Malformed VOR der
+    /// Uhr: Scope-Datum bleibt konsistent zum Credential, der Stempel selbst
+    /// ist Muell. (Ohne diese Pruefung liefen solche Stempel bis zur
+    /// Signaturpruefung durch — dort faellig, aber mit falscher Diagnose.)
+    #[test]
+    fn x_amz_date_missgebildet_ablehnt() {
+        for bad in [
+            "20130524T250000Z", // Stunde 25
+            "20130524T006100Z", // Minute 61
+            "20130524T000060Z", // Sekunde 60 (x-amz-date kennt keine Schaltsekunde)
+            "20130524T0000Z",   // zu kurz
+            "20130524 000000Z", // Trenner ist kein 'T'
+            "20130524T000000z", // klein geschriebenes 'z'
+            "20131324T000000Z", // Monat 13
+        ] {
+            let auth = format!(
+                "AWS4-HMAC-SHA256 Credential={S3_AK}/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature={}",
+                "0".repeat(64)
+            );
+            let base = [
+                ("host", "examplebucket.s3.amazonaws.com"),
+                ("x-amz-date", bad),
+            ];
+            let headers = with_auth(&base, &auth);
+            let req = RequestParts {
+                method: "GET",
+                path: "/test.txt",
+                query: "",
+                headers: &headers,
+            };
+            assert!(
+                matches!(
+                    verify_sigv4(&req, &t_user(S3_AK, S3_SECRET)),
+                    Err(SigV4Error::Malformed(_))
+                ),
+                "{bad} muss Malformed sein"
+            );
+        }
     }
 }

@@ -2,7 +2,9 @@
 //! s3_object_e2e): CreateMultipartUpload/UploadPart/CompleteMultipartUpload/
 //! AbortMultipartUpload/ListParts durch den dedizierten [s3]-Port, signiert
 //! mit SigV4. Der Test-Signer ist absichtlich EIGENSTAENDIG (Task-10/11-
-//! Muster); fixiertes Datum 20200101, kein Replay-Fenster (Ledger H-d).
+//! Muster); dynamisches Datum (Plan 5, Task 9): das ±15-Minuten-Skew-
+//! Fenster lehnt fruehere Fix-Daten (20200101) ab — Stempel aus
+//! `support::now_amz_stamp`.
 //!
 //! Abgedeckt (Brief Steps + Ledger-PFlicht):
 //! - multipart_full_flow: 2 Parts à 16 MiB -> complete -> GET identische
@@ -40,7 +42,8 @@ use nodaric_raftbase::{group_id_for_range, NodeId as RaftNodeId};
 use serde_json::{json, Value};
 use sha2::Sha256;
 use support::{
-    config_version, members_of, plan_node, raft_node_config, status, wait_until, SECRET,
+    config_version, members_of, now_amz_stamp, plan_node, raft_node_config, status, wait_until,
+    SECRET,
 };
 
 // ---------------------------------------------------------------------------
@@ -48,8 +51,6 @@ use support::{
 // gleiche Wire-Regeln wie s3_object_e2e (rohe Query-Paare 1:1, sortiert).
 // ---------------------------------------------------------------------------
 
-const DATE: &str = "20200101";
-const AMZ_DATE: &str = "20200101T000000Z";
 const REGION: &str = "us-east-1";
 /// Hash des leeren Koerpers — Reads/Deletes/Aborts haben leeren Body.
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -81,6 +82,8 @@ fn t_hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
 
 /// Signiert `method path?query` gegen den Benutzer; `payload_sha256` ist der
 /// Wire-Wert von x-amz-content-sha256 (Hex des Koerpers oder leeren Body).
+/// Liefert Authorization + verwendeten x-amz-date-Stempel (Plan 5, Task 9:
+/// dynamisches Datum — das Skew-Fenster akzeptiert nur aktuelle Zeit).
 fn sign(
     method: &str,
     path: &str,
@@ -89,7 +92,8 @@ fn sign(
     access_key: &str,
     secret: &str,
     payload_sha256: &str,
-) -> String {
+) -> (String, String) {
+    let (date, amz_date) = now_amz_stamp();
     let mut pairs: Vec<(&str, &str)> = if query.is_empty() {
         vec![]
     } else {
@@ -106,14 +110,14 @@ fn sign(
         .collect::<Vec<_>>()
         .join("&");
     let canonical = format!(
-        "{method}\n{path}\n{canonical_query}\nhost:{host}\nx-amz-content-sha256:{payload_sha256}\nx-amz-date:{AMZ_DATE}\n\nhost;x-amz-content-sha256;x-amz-date\n{payload_sha256}"
+        "{method}\n{path}\n{canonical_query}\nhost:{host}\nx-amz-content-sha256:{payload_sha256}\nx-amz-date:{amz_date}\n\nhost;x-amz-content-sha256;x-amz-date\n{payload_sha256}"
     );
-    let scope = format!("{DATE}/{REGION}/s3/aws4_request");
+    let scope = format!("{date}/{REGION}/s3/aws4_request");
     let to_sign = format!(
-        "AWS4-HMAC-SHA256\n{AMZ_DATE}\n{scope}\n{}",
+        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
         t_sha256_hex(canonical.as_bytes())
     );
-    let mut key = t_hmac(format!("AWS4{secret}").as_bytes(), DATE.as_bytes());
+    let mut key = t_hmac(format!("AWS4{secret}").as_bytes(), date.as_bytes());
     key = t_hmac(&key, REGION.as_bytes());
     key = t_hmac(&key, b"s3");
     key = t_hmac(&key, b"aws4_request");
@@ -121,8 +125,11 @@ fn sign(
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    format!(
-        "AWS4-HMAC-SHA256 Credential={access_key}/{DATE}/{REGION}/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={sig_hex}"
+    (
+        format!(
+            "AWS4-HMAC-SHA256 Credential={access_key}/{date}/{REGION}/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={sig_hex}"
+        ),
+        amz_date,
     )
 }
 
@@ -152,7 +159,7 @@ fn s3_req(
         Some(b) => t_sha256_hex(b),
         None => EMPTY_SHA256.to_string(),
     };
-    let auth = sign(
+    let (auth, amz) = sign(
         method.as_str(),
         path,
         query,
@@ -164,7 +171,7 @@ fn s3_req(
     let mut req = client
         .request(method, url)
         .header("authorization", auth)
-        .header("x-amz-date", AMZ_DATE)
+        .header("x-amz-date", amz)
         .header("x-amz-content-sha256", payload);
     if let Some(b) = body {
         req = req.body(b.to_vec());

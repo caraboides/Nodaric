@@ -144,7 +144,10 @@ done
 [ -n "$BUCKET_OK" ] || fail "bucket create fehlgeschlagen an allen Nodes"
 USER_OUT=""
 for addr in 9101 9102 9103; do
-  if USER_OUT=$("$BIN" s3-user create --addr "127.0.0.1:$addr" --secret "$SECRET" --access-key restic-e2e 2>&1); then
+  # Access-Key-Charset (Plan 5, Task 9): nur a-z A-Z 0-9 — der fruehere
+  # Name "restic-e2e" (mit Bindestrich) faellt durch die neue Validierung.
+  # Der Key-Name ist fuer diese Suite zufaellig; geprueft wird restic.
+  if USER_OUT=$("$BIN" s3-user create --addr "127.0.0.1:$addr" --secret "$SECRET" --access-key restice2e 2>&1); then
     break
   fi
 done

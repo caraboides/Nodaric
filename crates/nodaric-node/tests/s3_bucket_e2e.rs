@@ -7,8 +7,9 @@
 //!
 //! Der Test-Signer unten ist absichtlich EIGENSTAENDIG (nutzt nicht die
 //! nodaric-s3-Internas) — die Verankerung bleibt wie bei Task 8 auf der
-//! Implementierungsseite. Fixiertes Datum (20200101): es gibt bewusst kein
-//! Replay-Fenster (Ledger H-d, LAN-Trust), daher keine Uhr noetig.
+//! Implementierungsseite. Dynamisches Datum (Plan 5, Task 9): das
+//! ±15-Minuten-Skew-Fenster lehnt fruehere Fix-Daten (20200101) ab; der
+//! Stempel stammt jetzt-orientiert aus `support::now_amz_stamp`.
 
 mod support;
 
@@ -21,15 +22,14 @@ use nodaric_raftbase::{group_id_for_range, NodeId as RaftNodeId};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use support::{
-    config_version, members_of, plan_node, raft_node_config, status, wait_until, SECRET,
+    config_version, members_of, now_amz_stamp, plan_node, raft_node_config, status, wait_until,
+    SECRET,
 };
 
 // ---------------------------------------------------------------------------
 // Eigenstaendiger SigV4-Test-Signer (AWS4-HMAC-SHA256, Service s3)
 // ---------------------------------------------------------------------------
 
-const DATE: &str = "20200101";
-const AMZ_DATE: &str = "20200101T000000Z";
 const REGION: &str = "us-east-1";
 /// Hash des leeren Koerpers — alle Bucket-Operationen hier haben leeren Body.
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -60,7 +60,9 @@ fn t_hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
 }
 
 /// Signiert `method path?query` gegen den Benutzer; `host` ist der Header-
-/// Wert, den reqwest aus der URL sendet. Liefert den Authorization-Wert.
+/// Wert, den reqwest aus der URL sendet. Liefert den Authorization-Wert +
+/// den verwendeten x-amz-date-Stempel (Plan 5, Task 9: dynamisches Datum —
+/// das Skew-Fenster akzeptiert nur aktuelle Zeit, Fix-Datum faellt durch).
 fn sign(
     method: &str,
     path: &str,
@@ -68,7 +70,8 @@ fn sign(
     host: &str,
     access_key: &str,
     secret: &str,
-) -> String {
+) -> (String, String) {
+    let (date, amz_date) = now_amz_stamp();
     // Kanonische Query: rohe Wire-Paare 1:1 (kein Re-Encode), sortiert —
     // Paar ohne '=' folgt botocore: Schluessel mit leerem Wert ("a" -> "a=").
     // Gleiche Regel wie die Verifikationsseite (Task-8-Wire-Fix).
@@ -89,14 +92,14 @@ fn sign(
         .join("&");
     // Signierte Header in kanonischer Reihenfolge: host;x-amz-content-sha256;x-amz-date.
     let canonical = format!(
-        "{method}\n{path}\n{canonical_query}\nhost:{host}\nx-amz-content-sha256:{EMPTY_SHA256}\nx-amz-date:{AMZ_DATE}\n\nhost;x-amz-content-sha256;x-amz-date\n{EMPTY_SHA256}"
+        "{method}\n{path}\n{canonical_query}\nhost:{host}\nx-amz-content-sha256:{EMPTY_SHA256}\nx-amz-date:{amz_date}\n\nhost;x-amz-content-sha256;x-amz-date\n{EMPTY_SHA256}"
     );
-    let scope = format!("{DATE}/{REGION}/s3/aws4_request");
+    let scope = format!("{date}/{REGION}/s3/aws4_request");
     let to_sign = format!(
-        "AWS4-HMAC-SHA256\n{AMZ_DATE}\n{scope}\n{}",
+        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
         t_sha256_hex(canonical.as_bytes())
     );
-    let mut key = t_hmac(format!("AWS4{secret}").as_bytes(), DATE.as_bytes());
+    let mut key = t_hmac(format!("AWS4{secret}").as_bytes(), date.as_bytes());
     key = t_hmac(&key, REGION.as_bytes());
     key = t_hmac(&key, b"s3");
     key = t_hmac(&key, b"aws4_request");
@@ -104,8 +107,11 @@ fn sign(
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    format!(
-        "AWS4-HMAC-SHA256 Credential={access_key}/{DATE}/{REGION}/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={sig_hex}"
+    (
+        format!(
+            "AWS4-HMAC-SHA256 Credential={access_key}/{date}/{REGION}/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={sig_hex}"
+        ),
+        amz_date,
     )
 }
 
@@ -125,11 +131,11 @@ fn s3_req(
     } else {
         format!("http://{host}{path}?{query}")
     };
-    let auth = sign(method.as_str(), path, query, &host, access_key, secret);
+    let (auth, amz) = sign(method.as_str(), path, query, &host, access_key, secret);
     client
         .request(method, url)
         .header("authorization", auth)
-        .header("x-amz-date", AMZ_DATE)
+        .header("x-amz-date", amz)
         .header("x-amz-content-sha256", EMPTY_SHA256)
 }
 
