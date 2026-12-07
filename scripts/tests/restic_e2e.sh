@@ -56,6 +56,12 @@ CLUSTER_PID=""
 cleanup() {
   trap '' EXIT INT TERM
   set +e
+  # Der Hintergrund-Backup aus dem Lock-Versuch darf einen roten Lauf nicht
+  # ueberleben (sonst laeuft er bis zum 300-s-Timeout weiter).
+  if [ -n "${LOCK_A:-}" ]; then
+    kill "$LOCK_A" 2>/dev/null
+    wait "$LOCK_A" 2>/dev/null
+  fi
   if [ -n "$CLUSTER_PID" ]; then
     kill "$CLUSTER_PID" 2>/dev/null
     wait "$CLUSTER_PID" 2>/dev/null
@@ -236,8 +242,11 @@ echo "dump-Backup in $((SECONDS - BK_T0)) s."
 # ---------------------------------------------------------------------------
 step "restic snapshots"
 timeout 60 restic snapshots || fail "restic snapshots fehlgeschlagen"
-SNAP_HOME=$(timeout 60 restic snapshots --json | jq -r '[.[] | select(.tags | index("home-fixture"))] | last | .id')
-SNAP_DUMP=$(timeout 60 restic snapshots --json | jq -r '[.[] | select(.tags | index("dump-fixture"))] | last | .id')
+# || fail statt stiller Exit unter set -e (Haus-Muster: Log-Dump bei Rot).
+SNAP_HOME=$(timeout 60 restic snapshots --json | jq -r '[.[] | select(.tags | index("home-fixture"))] | last | .id') \
+  || fail "restic snapshots --json (home-fixture) fehlgeschlagen"
+SNAP_DUMP=$(timeout 60 restic snapshots --json | jq -r '[.[] | select(.tags | index("dump-fixture"))] | last | .id') \
+  || fail "restic snapshots --json (dump-fixture) fehlgeschlagen"
 [ -n "$SNAP_HOME" ] && [ "$SNAP_HOME" != null ] || fail "Snapshot home-fixture nicht gefunden"
 [ -n "$SNAP_DUMP" ] && [ "$SNAP_DUMP" != null ] || fail "Snapshot dump-fixture nicht gefunden"
 echo "Snapshots: home=$SNAP_HOME dump=$SNAP_DUMP"
@@ -302,10 +311,14 @@ set +e
 ( cd "$WORK/src" && timeout 120 restic check ) >"$WORK/lock-b.log" 2>&1
 LOCK_B_RC=$?
 set -e
-if [ "$LOCK_B_RC" -eq 0 ]; then
+# Ablehnungs-Code festgepinnt: restic endet mit 11 bei IsAlreadyLocked
+# (Kontrolle gegen restic main.go: exitCode 11; Suite ist auf restic
+# 0.18.1/apt gepinnt — ein geaenderter Code in einem restic-Update soll
+# von diesem Abnahme-Lauf genau markiert werden).
+if [ "$LOCK_B_RC" -ne 11 ]; then
   echo "--- lock-a.log (letzte 10) ---"; tail -10 "$WORK/lock-a.log" || true
   echo "--- lock-b.log (letzte 10) ---"; tail -10 "$WORK/lock-b.log" || true
-  fail "restic check wurde NICHT abgewiesen (Lock des Backups nicht greifbar?)"
+  fail "restic check nicht mit Exit 11 (IsAlreadyLocked) abgewiesen, stattdessen: $LOCK_B_RC"
 fi
 grep -qi "lock" "$WORK/lock-b.log" \
   || { echo "--- lock-b.log ---"; cat "$WORK/lock-b.log"; \

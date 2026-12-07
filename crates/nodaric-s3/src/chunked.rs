@@ -63,8 +63,13 @@ pub(crate) fn is_streaming_payload(headers: &axum::http::HeaderMap) -> bool {
         return false;
     };
     let v = v.trim();
-    v.len() >= STREAMING_PAYLOAD_PREFIX.len()
-        && v[..STREAMING_PAYLOAD_PREFIX.len()].eq_ignore_ascii_case(STREAMING_PAYLOAD_PREFIX)
+    // .get(..) statt Fest-Index-Slice (Haus-Muster sigv4.rs: .get(..8)):
+    // ein Wert mit Multi-Byte-Zeichen ueber Index 34 panickte den Slice.
+    // Der to_str-Guard oben filtert Nicht-ASCII aktuell schon heraus
+    // (http 1.6), der Fix haelt die Funktion aber bedingungslos
+    // panikfrei — egal wie sich das crates-Verhalten aendert.
+    v.get(..STREAMING_PAYLOAD_PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(STREAMING_PAYLOAD_PREFIX))
 }
 
 // ---------------------------------------------------------------------------
@@ -252,13 +257,15 @@ mod tests {
     use super::*;
 
     /// Header-Map aus (Name, Wert)-Paaren bauen (Test-Helfer fuer die
-    /// Streaming-Erkennung).
+    /// Streaming-Erkennung). `from_bytes` statt `from_str`: die Wire-Form
+    /// darf auch opakte Oktette tragen (hyper baut HeaderValues aus
+    /// httparse-Bytes ohne Validierung) — `from_str` wuerde sie abweisen.
     fn headers_from(pairs: &[(&'static str, &'static str)]) -> axum::http::HeaderMap {
         let mut h = axum::http::HeaderMap::new();
         for (k, v) in pairs {
             h.insert(
                 axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
-                axum::http::HeaderValue::from_str(v).unwrap(),
+                axum::http::HeaderValue::from_bytes(v.as_bytes()).unwrap(),
             );
         }
         h
@@ -292,6 +299,13 @@ mod tests {
         assert!(no(&[("x-amz-content-sha256", "")]));
         assert!(no(&[("x-amz-content-sha256", "STREAMING")]));
         assert!(no(&[]));
+        // Regression (Review): Wire-Form mit Multi-Byte-Zeichen ueber Byte-
+        // Index 34 darf die Erkennung weder panicken noch fuer Streaming
+        // halten (Slice-Grenze mitten im Zeichen; to_str filtert den Wert).
+        assert!(no(&[(
+            "x-amz-content-sha256",
+            "STREAMING-AWS4-HMAC-SHA256-PAYLO\u{20AC}"
+        )]));
         // Ein anderer Header heisst nicht Streaming (Namen case-insensitiv).
         assert!(no(&[(
             "x-amz-decoded-content-length",
