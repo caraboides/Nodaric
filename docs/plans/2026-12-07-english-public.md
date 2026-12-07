@@ -34,7 +34,7 @@
 ### Task 1: Translation Batch 1 — core crates
 
 **Files:**
-- Modify: `crates/nodaric-core/src/**`, `crates/nodaric-membership/src/**`, `crates/nodaric-config/src/**` (comments, German test names, German error strings + their asserting tests)
+- Modify: `crates/nodaric-core/src/**` + `tests/**`, `crates/nodaric-membership/src/**` + `tests/**`, `crates/nodaric-config/src/**` + `tests/**` (comments, German test names, German error strings + their asserting tests; integration tests under tests/ are visitor-visible and IN SCOPE per spec)
 
 **Interfaces:**
 - Consumes: spec §1 mapping rules (`gruen`→`green`, `loescht`→`deletes`, `prueft`→`checks`, `erzeugt`→`creates`, `laeuft`→`runs`, `_ueber`→`_over`, `_mit`→`_with`, `_auf`→`_on`).
@@ -48,7 +48,7 @@
 ### Task 2: Translation Batch 2 — storage/raft crates
 
 **Files:**
-- Modify: `crates/nodaric-raftbase/src/**`, `crates/nodaric-store/src/**`, `crates/nodaric-data/src/**` (comments, test names, `shortcut:` comments keep the marker but become English)
+- Modify: `crates/nodaric-raftbase/src/**` + `tests/**`, `crates/nodaric-store/src/**` + `tests/**`, `crates/nodaric-data/src/**` + `tests/**` (comments, test names, `shortcut:` comments keep the marker but become English)
 
 **Interfaces:**
 - Consumes: Task 1's batch pattern + mapping table conventions.
@@ -62,7 +62,7 @@
 ### Task 3: Translation Batch 3 — meta + s3
 
 **Files:**
-- Modify: `crates/nodaric-meta/src/**`, `crates/nodaric-s3/src/**` (comments, test names; UI-facing `{"error","code"}` message strings → English, `code` VALUES stay; S3 wire format/code names are already English per spec — untouched)
+- Modify: `crates/nodaric-meta/src/**` + `tests/**`, `crates/nodaric-s3/src/**` + `tests/**` (comments, test names; UI-facing `{"error","code"}` message strings → English, `code` VALUES stay; S3 wire format/code names are already English per spec — untouched)
 
 **Interfaces:**
 - Consumes: Tasks 1–2 pattern.
@@ -76,7 +76,7 @@
 ### Task 4: Translation Batch 4 — node + UI + scripts
 
 **Files:**
-- Modify: `crates/nodaric-node/src/**` (comments, CLI messages, test names), `ui/src/**` (labels, comments, test assertions on labels), `scripts/dev-cluster.sh` (summary lines), `scripts/tests/*.sh` (asserted strings + echo messages), `.gitignore` (+ `session.json`)
+- Modify: `crates/nodaric-node/src/**` + `tests/**` (comments, CLI messages, test names), `ui/src/**` (labels, comments, test assertions on labels), `scripts/dev-cluster.sh` (summary lines), `scripts/tests/*.sh` (asserted strings + echo messages), `.gitignore` (+ `session.json`)
 
 **Interfaces:**
 - Consumes: Tasks 1–3 (string inventories).
