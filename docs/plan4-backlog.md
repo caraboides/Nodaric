@@ -54,4 +54,4 @@ anlegen/löschen (copy+delete bleibt API-Sache, keine UI-Pflicht).
 1. **UI-RAM-Wachstum** — Rate-Map pro IP, ungeswepte Sessions, Job-Registry ohne Eviction: im
    LAN-Trust getragen; bei Exposure ausserhalb LAN revalidieren (Plan-5/6-Kandidat).
 2. **Download-Buffering** — der S3Backend-Vertrag (`ObjectGet.bytes`) puffert das ganze Objekt;
-   echtes Streaming als Plan-5/6-Kandidat.
+   echtes Streaming als Plan-5/6-Kandidat.10. **FileBrowser stale-response-guard** (Plan-4-Final-Review-Residual,praexistierend): `fetchPage` hat keinen Request-Sequenz-Guard — ein langsamer Fetch des alten Prefix kann nach dem Prefix-Wechsel-Clear unter neuen Breadcrumbs landen (Fenster schmal, UX-Niff). Kandidat: Request-ID/AbortController im naechsten UI-Task.
