@@ -339,7 +339,7 @@ async fn rebuild_detects_killed_node() {
         .expect("put r=2 auf dem Leader");
 
     // Manifest-Verifikation: node1 ist Owner des Fragments.
-    let obj = get_object(&deps, "medien", &key, None, 2)
+    let obj = get_object(&deps, "medien", &key, None)
         .await
         .expect("read-back");
     let entry = &obj.manifest.entries[0];
@@ -544,7 +544,7 @@ async fn rebuild_restores_replication() {
     put_object(&deps, "medien", &key, content.as_slice(), None, 2)
         .await
         .expect("put r=2 auf dem Leader");
-    let obj = get_object(&deps, "medien", &key, None, 2)
+    let obj = get_object(&deps, "medien", &key, None)
         .await
         .expect("read-back");
     let v1_hash = obj.register.manifest_hash;
@@ -594,7 +594,7 @@ async fn rebuild_restores_replication() {
     //     antwortet mit 503, Task 11).
     let mi = meta_leader_idx(&handles).await;
     let ldeps = deps_of(&handles[mi], ring_of(&handles).await);
-    let obj2 = get_object(&ldeps, "medien", &key, None, 2)
+    let obj2 = get_object(&ldeps, "medien", &key, None)
         .await
         .expect("Objekt voll servierbar nach Rebuild");
     assert_eq!(obj2.bytes, content, "Inhalt unveraendert");
@@ -686,7 +686,7 @@ async fn rebuild_survives_coordinator_restart() {
     put_object(&deps, "medien", &key, content.as_slice(), None, 2)
         .await
         .expect("put r=2 auf dem Leader");
-    let obj = get_object(&deps, "medien", &key, None, 2)
+    let obj = get_object(&deps, "medien", &key, None)
         .await
         .expect("read-back");
     let v1_hash = obj.register.manifest_hash;
@@ -777,7 +777,7 @@ async fn rebuild_survives_coordinator_restart() {
 
     // Endzustand wie in rebuild_restores_replication: V2 + servierbar.
     let ldeps = deps_of(leader, ring_of(&handles).await);
-    let obj2 = get_object(&ldeps, "medien", &key, None, 2)
+    let obj2 = get_object(&ldeps, "medien", &key, None)
         .await
         .expect("Objekt servierbar nach Neustart-Rebuild");
     assert_eq!(obj2.bytes, content);
@@ -828,7 +828,7 @@ async fn bandwidth_cap_respected() {
     put_object(&deps, "medien", &key, content.as_slice(), None, 2)
         .await
         .expect("put r=2 auf dem Leader");
-    let obj = get_object(&deps, "medien", &key, None, 2)
+    let obj = get_object(&deps, "medien", &key, None)
         .await
         .expect("read-back");
     assert_eq!(obj.manifest.entries.len(), 2, "2 Fragmente");
@@ -945,7 +945,7 @@ async fn bandwidth_cap_respected() {
         assert!(inv.contains(hash), "Ziel-Inventory haelt den Chunk");
     }
     let ldeps = deps_of(leader, ring_of(&handles).await);
-    let obj2 = get_object(&ldeps, "medien", &key, None, 2)
+    let obj2 = get_object(&ldeps, "medien", &key, None)
         .await
         .expect("Objekt servierbar nach Rebuild");
     assert_eq!(obj2.bytes, content);
@@ -1004,7 +1004,7 @@ async fn telemetry_visible_during_rebuild() {
     put_object(&deps, "medien", &key, content.as_slice(), None, 2)
         .await
         .expect("put r=2 auf dem Leader");
-    let obj = get_object(&deps, "medien", &key, None, 2)
+    let obj = get_object(&deps, "medien", &key, None)
         .await
         .expect("read-back");
     assert!(

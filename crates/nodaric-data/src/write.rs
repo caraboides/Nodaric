@@ -26,12 +26,14 @@
 //! bauen damit ihre Clients"). Ein zweites Daten-Secret gibt es bewusst nicht.
 //!
 //! Replikationsfaktor (Ledger H2 — mit Task 11 geschlossen): `put_object`
-//! und `get_object` nehmen den Faktor als Parameter `replication` — die
-//! oeffentliche S3-Schicht reicht den `factor` aus dem Bucket-Register
-//! (`BucketInfo.factor`, Task 9) weiter; `DEFAULT_REPLICATION = 3` bleibt der
-//! dokumentierte Default (Tests, Admin-Route). Ein Cluster mit weniger als r
-//! Knoten ohne Daten-Gewicht lehnt via `PlacementError::NotEnoughDataNodes`
-//! ab (kein unterreplizierter Betrieb).
+//! nimmt den Faktor als Parameter `replication` — die oeffentliche S3-Schicht
+//! reicht den `factor` aus dem Bucket-Register (`BucketInfo.factor`, Task 9)
+//! weiter; `DEFAULT_REPLICATION = 3` bleibt der dokumentierte Default (Tests,
+//! Admin-Route). Der Lesepfad (`get_object`) braucht keinen Faktor: der
+//! Manifest-Fetch ist content-addressed (all-nodes), die Fragment-Owner
+//! stehen im Manifest (Fixwave B1; Task 8 hat den ungenutzten Param entfernt).
+//! Ein Cluster mit weniger als r Knoten ohne Daten-Gewicht lehnt via
+//! `PlacementError::NotEnoughDataNodes` ab (kein unterreplizierter Betrieb).
 //!
 //! Chunk-Keys (design.md:155: "pro Objekt gebildet, nicht global ueber den
 //! Content-Hash"): der Platzierungs-Key eines Fragments ist
@@ -85,7 +87,8 @@ pub const FRAGMENT_SIZE: usize = 16 * 1024 * 1024;
 
 /// Dokumentierter Default-Faktor (design.md:164): 3. Der echte Faktor pro
 /// Objekt-Operation kommt aus dem Bucket-Register (Ledger H2, Task 11:
-/// `put_object`/`get_object`-Parameter `replication`).
+/// `put_object`-Parameter `replication`; der Lesepfad ist faktor-frei,
+/// Task 8).
 pub const DEFAULT_REPLICATION: usize = 3;
 
 /// Einzel-Request-Frist gegen die Daten-Nodes (POST/GET): ein haengender
@@ -282,8 +285,9 @@ fn fragment_chunk_key(bucket: &str, key: &str, index: u64) -> Vec<u8> {
 /// Streamt `body` in ≤ 16-MiB-Fragmente und repliziert sie; liefert das
 /// Ergebnis von `put_object`. Siehe Modul-Doku fuer den Ablauf.
 /// `replication`: Faktor aus dem Bucket-Register (Ledger H2, Task 11) —
-/// Fragment- UND Manifest-Platzierung nutzen denselben Wert, damit der
-/// Leser (get_object) die Owner deterministisch nachrechnen kann.
+/// Fragment- UND Manifest-Platzierung nutzen denselben Wert; die Owner
+/// stehen im Manifest und werden beim Lesen direkt abgerufen (der
+/// Lesepfad braucht den Faktor nicht, Task 8).
 pub async fn put_object(
     deps: &WriteDeps,
     bucket: &str,
@@ -653,19 +657,18 @@ pub async fn head_object(
 ///
 /// `range`: optional — nur die Fragmente, die [start, ende] schneiden,
 /// werden geholt und uber Chunk-Grenzen hinweg geslicet (Task 11);
-/// unerfuellbar -> `ReadError::InvalidRange` (416). `replication`: der
-/// Bucket-Faktor wie beim Schreiben — der Manifest-Fetch benoetigt ihn
-/// seit Fixwave B1 nicht mehr (all-nodes, content-addressed); der
-/// Parameter bleibt aus API-Stabilitaet bestehen.
+/// unerfuellbar -> `ReadError::InvalidRange` (416). Kein
+/// Replikationsfaktor: der Manifest-Fetch ist content-addressed (all-nodes,
+/// Fixwave B1) und die Fragment-Owner stehen im Manifest — der Lesepfad
+/// braucht den Bucket-Faktor nicht (Task 8).
 pub async fn get_object(
     deps: &WriteDeps,
     bucket: &str,
     key: &str,
     range: Option<ByteRange>,
-    replication: usize,
 ) -> Result<ObjectData, ReadError> {
     let register = head_object(deps, bucket, key).await?;
-    get_object_with_register(deps, register, range, replication).await
+    get_object_with_register(deps, register, range).await
 }
 
 /// Wie `get_object`, aber mit bereits gelesener Register-Zeile — Manifest-
@@ -674,16 +677,14 @@ pub async fn get_object(
 /// (G1-Route) und montiert dann hier lokal (der Daten-Ring ist
 /// knotenuebergreifend — nur die Register-Lesung braucht den Leader).
 ///
-/// `_replication`: bewusst unbenutzt (Fixwave B1) — der Manifest-Fetch ist
-/// content-addressed; der Hint (Task 7) rechnet die Platzierung intern mit
-/// r=1 nach (nicht-authoritativ), der Fallback probeiert alle Daten-Knoten
-/// (Drift-Toleranz, s. `fetch_manifest_for_read`); der Parameter bleibt aus
-/// API-Stabilitaet in der Signatur.
+/// Kein Replikationsfaktor (Task 8): der Manifest-Fetch ist content-
+/// addressed; der Hint (Task 7) rechnet die Platzierung intern mit r=1 nach
+/// (nicht-authoritativ), der Fallback probeiert alle Daten-Knoten (Drift-
+/// Toleranz, s. `fetch_manifest_for_read`).
 pub async fn get_object_with_register(
     deps: &WriteDeps,
     register: ObjectRegister,
     range: Option<ByteRange>,
-    _replication: usize,
 ) -> Result<ObjectData, ReadError> {
     // Manifest-Chunk: HINT zuerst (Task 7: gegen den aktuellen Ring
     // nachgerechnete Platzierung, nicht-authoritativ), dann content-

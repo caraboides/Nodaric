@@ -299,7 +299,7 @@ async fn put_object_small_and_get_over_owners() {
     assert!(put.version >= 1, "version = Log-Index: {}", put.version);
 
     // Lesung zurueck: Manifest -> Fragmente ueber die Owner.
-    let obj = get_object(&deps, "medien", "dir/hallo.txt", None, DEFAULT_REPLICATION)
+    let obj = get_object(&deps, "medien", "dir/hallo.txt", None)
         .await
         .expect("read-back");
     assert_eq!(obj.bytes, content, "identische Bytes");
@@ -394,7 +394,7 @@ async fn put_object_multi_chunk_replicates_all_r() {
     assert_eq!(put.size, size as u64);
     assert_eq!(put.etag, md5_hex(&content), "ETag ueber den ganzen Strom");
 
-    let obj = get_object(&deps, "medien", "gross.bin", None, DEFAULT_REPLICATION)
+    let obj = get_object(&deps, "medien", "gross.bin", None)
         .await
         .expect("read-back");
     assert_eq!(obj.bytes, content, "vollstaendiger Roundtrip");
@@ -479,15 +479,9 @@ async fn put_object_503_when_replica_down() {
     // Library: ein Follow antwortet mit ReadError::Meta — Modul-Doku).
     let li = meta_leader_idx(&handles).await;
     let read_deps = deps_of(&handles[li], ring.clone());
-    let err = get_object(
-        &read_deps,
-        "medien",
-        "kaputt.bin",
-        None,
-        DEFAULT_REPLICATION,
-    )
-    .await
-    .expect_err("objekt fehlt nach fehlgeschlagenem put");
+    let err = get_object(&read_deps, "medien", "kaputt.bin", None)
+        .await
+        .expect_err("objekt fehlt nach fehlgeschlagenem put");
     assert!(
         matches!(err, ReadError::NotFound(_)),
         "Register-Zeile fehlt: {err:?}"
@@ -583,15 +577,9 @@ async fn delete_object_removes_register_keeps_chunks_for_gc() {
     .expect("put auf dem Leader");
 
     // Stand vor dem Delete: fuer die Delegations-Asserts (Manifest-Hash).
-    let before = get_object(
-        &deps,
-        "medien",
-        "dir/loesche-mich.txt",
-        None,
-        DEFAULT_REPLICATION,
-    )
-    .await
-    .expect("read vor dem delete");
+    let before = get_object(&deps, "medien", "dir/loesche-mich.txt", None)
+        .await
+        .expect("read vor dem delete");
     assert_eq!(before.bytes, content);
 
     // Delete: das Objekt existierte -> true.
@@ -603,15 +591,9 @@ async fn delete_object_removes_register_keeps_chunks_for_gc() {
     );
 
     // Read-after-delete: Register weg = Wahrheit (get -> NotFound).
-    let err = get_object(
-        &deps,
-        "medien",
-        "dir/loesche-mich.txt",
-        None,
-        DEFAULT_REPLICATION,
-    )
-    .await
-    .expect_err("objekt nach delete weg");
+    let err = get_object(&deps, "medien", "dir/loesche-mich.txt", None)
+        .await
+        .expect_err("objekt nach delete weg");
     assert!(matches!(err, ReadError::NotFound(_)), "{err:?}");
 
     // Register-Zeile liegt WAHR in der Meta-SM nicht mehr (raw Leader-Scan).
@@ -671,15 +653,9 @@ async fn delete_missing_returns_false() {
 
     // Keine Nebenwirkung: keine Zeile in der SM, get -> NotFound.
     assert!(scan_rows(&handles[li], "medien\u{0}").await.is_empty());
-    let err = get_object(
-        &deps,
-        "medien",
-        "gibt-es-nicht.txt",
-        None,
-        DEFAULT_REPLICATION,
-    )
-    .await
-    .expect_err("objekt fehlt weiter");
+    let err = get_object(&deps, "medien", "gibt-es-nicht.txt", None)
+        .await
+        .expect_err("objekt fehlt weiter");
     assert!(matches!(err, ReadError::NotFound(_)), "{err:?}");
 
     // Idempotent: zweiter delete ebenfalls false, kein Commit dazwischen.
@@ -733,7 +709,7 @@ async fn orphan_chunk_gc_collects_unreferenced() {
     )
     .await
     .expect("put");
-    let real_obj = get_object(&deps, "medien", "lebt.txt", None, DEFAULT_REPLICATION)
+    let real_obj = get_object(&deps, "medien", "lebt.txt", None)
         .await
         .expect("read des echten objekts");
     let real_frag_hex = blake3_hex(&real);
@@ -751,7 +727,7 @@ async fn orphan_chunk_gc_collects_unreferenced() {
     )
     .await
     .expect("put freed");
-    let freed_obj = get_object(&deps, "medien", "freed.txt", None, DEFAULT_REPLICATION)
+    let freed_obj = get_object(&deps, "medien", "freed.txt", None)
         .await
         .expect("read freed vor delete");
     let freed_frag_hex = blake3_hex(&freed);
@@ -837,7 +813,7 @@ async fn orphan_chunk_gc_collects_unreferenced() {
     }
 
     // (5) Das echte Objekt ist weiterhin vollstaendig lesbar.
-    let after = get_object(&deps, "medien", "lebt.txt", None, DEFAULT_REPLICATION)
+    let after = get_object(&deps, "medien", "lebt.txt", None)
         .await
         .expect("read nach dem Sweep");
     assert_eq!(after.bytes, real, "identische Bytes nach dem Sweep");
@@ -876,7 +852,7 @@ async fn ownership_gc_reclaims_non_owner_copy() {
     put_object(&deps, "medien", "klasse4.txt", content.as_slice(), None, 1)
         .await
         .expect("put r=1");
-    let obj = get_object(&deps, "medien", "klasse4.txt", None, 1)
+    let obj = get_object(&deps, "medien", "klasse4.txt", None)
         .await
         .expect("read vor dem Sweep");
     let frag_hex = blake3_hex(&content);
@@ -937,7 +913,7 @@ async fn ownership_gc_reclaims_non_owner_copy() {
     );
 
     // Das Objekt bleibt vollstaendig lesbar (Byte-identisch).
-    let after = get_object(&deps, "medien", "klasse4.txt", None, 1)
+    let after = get_object(&deps, "medien", "klasse4.txt", None)
         .await
         .expect("read nach dem Sweep");
     assert_eq!(after.bytes, content, "identische Bytes nach dem Sweep");
@@ -1022,7 +998,7 @@ async fn freezer_escalation_im_statusfeld() {
     )
     .await
     .expect("put");
-    let obj = get_object(&deps, "medien", "freezer.txt", None, DEFAULT_REPLICATION)
+    let obj = get_object(&deps, "medien", "freezer.txt", None)
         .await
         .expect("read");
     let manifest_hex = blake3_hex(&manifest_bytes(&obj.manifest));

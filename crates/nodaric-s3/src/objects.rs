@@ -11,7 +11,8 @@
 //! (Schreiben/Lesen/Loeschen) und gegen die geteilte Cross-Shard-Merge-
 //! Engine `nodaric_meta::api::merged_prefix_scan` (ListObjectsV2). Der
 //! Knoten reicht den Bucket-FAKTOR aus dem Config-State in die Pipeline
-//! (Ledger H2 — `put_object`/`get_object`-Parameter `replication`).
+//! (Ledger H2 — `put_object`-Parameter `replication`; der Lesepfad ist
+//! faktor-frei, Task 8).
 //!
 //! aws-chunked: Dekodiert seit Task 13 ([`crate::chunked`]) — Chunk-Framing
 //! und Trailer werden am Body-Strom abgeschaelrt, die Pipeline sieht die

@@ -1859,13 +1859,8 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                 Err(e) => Err(read_error_to_s3(&e)),
             };
             let register = register?;
-            match nodaric_data::write::get_object_with_register(
-                &deps,
-                register,
-                pipeline_range,
-                ctx.factor,
-            )
-            .await
+            match nodaric_data::write::get_object_with_register(&deps, register, pipeline_range)
+                .await
             {
                 Ok(data) => Ok(ObjectGet {
                     meta: ObjectMeta {
