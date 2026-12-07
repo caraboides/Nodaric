@@ -1265,7 +1265,7 @@ mod tests {
     fn rebuild_migration_v2_protects_until_commit() {
         let hex = "33".repeat(32);
         let referenced = HashSet::from([hex.clone()]);
-        let stats_alt = [stat(&hex, 9, 0)]; // old-owner copy: ancient.
+        let stats_old = [stat(&hex, 9, 0)]; // old-owner copy: ancient.
         let stats_fresh = [stat(&hex, 9, u64::MAX - 1_000)]; // worker copy: fresh.
         let grace = Duration::from_secs(3600);
         // Before the commit: owner = {a, b, c} (committed); target d
@@ -1274,7 +1274,7 @@ mod tests {
         let model = model_with(&[(&hex, &["a:1", "b:1", "c:1"])], &[], &[(&hex, &carriers)]);
         // Old owner a: owner copy until the commit -> stays.
         let (doomed, kept_ref, _) =
-            plan_deletions(&referenced, &model, "a:1", &stats_alt, grace, u64::MAX);
+            plan_deletions(&referenced, &model, "a:1", &stats_old, grace, u64::MAX);
         assert!(doomed.is_empty(), "owner until the commit");
         assert_eq!(kept_ref, 1);
         // Target d: non-owner, but fresh -> grace stays mandatory.
@@ -1287,7 +1287,7 @@ mod tests {
         // Old owner a: no owner anymore, verified carrier (b carries)
         // -> falls after grace (class 4 collected).
         let (doomed, kept_ref, _) =
-            plan_deletions(&referenced, &model_v2, "a:1", &stats_alt, grace, u64::MAX);
+            plan_deletions(&referenced, &model_v2, "a:1", &stats_old, grace, u64::MAX);
         assert_eq!(
             doomed,
             vec![(hex.clone(), 9)],
