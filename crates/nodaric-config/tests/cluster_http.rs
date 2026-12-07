@@ -1,19 +1,19 @@
-//! Task 5 / Gate G2: die Config-Gruppe über echte HTTP-Wege.
+//! Task 5 / Gate G2: the config group over real HTTP paths.
 //!
-//! Drei Rollen teilen sich kein Gedächtnis: je eigene redb-Datei, je eigener
-//! axum-Listener auf Loopback, Kommunikation nur über `HttpFactory` ->
-//! `/raft/config/...`. Abgedeckt sind die split-brain-sensitiven Drahtpfade:
+//! Three roles share no memory: each has its own redb file, its own
+//! axum listener on loopback, and talks only through `HttpFactory` ->
+//! `/raft/config/...`. Covered are the split-brain-sensitive wire paths:
 //!
-//! - `three_roles_form_group_and_survive_restart`: Join nach Commit auf allen
-//!   drei sichtbar; Router-Kill + Mehrheit-Commit + Catch-up; danach
-//!   Volllrestart auf denselben Dateien ohne erneuten Bootstrap (AC5).
-//! - `conflicting_log_is_truncated_on_catchup`: echtes Append-Conflict — der
-//!   getrennte Alt-Leader hat ein uncommittetes, divergierendes Entry; der
-//!   neue Leader schneidet es über HTTP weg (`truncate_after`) und rekapituliert.
-//! - `lagging_follower_receives_snapshot_over_http`: Rückstand hinter die
-//!   Leader-Purge-Marke -> `install_full_snapshot` über HTTP, Peer wendet an.
-//! - `non_leader_write_redirects_to_leader`: Redirect-Fehler (`ForwardToLeader`)
-//!   aus Follow-Sicht.
+//! - `three_roles_form_group_and_survive_restart`: join visible on all
+//!   three after commit; router kill + majority commit + catch-up; then
+//!   full restart on the same files without a new bootstrap (AC5).
+//! - `conflicting_log_is_truncated_on_catchup`: a real append conflict — the
+//!   split-off old leader has one uncommitted, diverging entry; the
+//!   new leader truncates it over HTTP (`truncate_after`) and the node resyncs.
+//! - `lagging_follower_receives_snapshot_over_http`: lag behind the
+//!   leader's purge mark -> `install_full_snapshot` over HTTP, peer applies.
+//! - `non_leader_write_redirects_to_leader`: redirect error (`ForwardToLeader`)
+//!   from the follower's view.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -24,7 +24,7 @@ use nodaric_raftbase::{group_id_for_range, NodeId, NodeInfo};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 
-/// Cluster-Secret dieser Testgruppe (G1-Header).
+/// Cluster secret for this test group (G1 header).
 const SECRET: [u8; 32] = [3u8; 32];
 
 fn nid(n: u8) -> NodeId {
@@ -50,15 +50,15 @@ struct Cluster {
     addrs: [SocketAddr; 3],
     members: BTreeMap<NodeId, NodeInfo>,
     roles: Vec<Option<ConfigRole>>,
-    /// Hält die Port-Reservierung, während eine Rolle tot ist (kein
-    /// Verfalls-Rennen bei :0 zwischen Shutdown und Rebind).
+    /// Holds the port reservation while a role is dead (no expiry race
+    /// on :0 between shutdown and rebind).
     keepers: Vec<Option<TcpListener>>,
 }
 
 impl Cluster {
-    /// Drei Rollen in EINER Runtime, je mit eigenem Store-Verzeichnis und
-    /// Router; Bootstrap-Regel von allen drei aufgerufen (nur die niedrigste
-    /// ID initiiert).
+    /// Three roles in ONE runtime, each with its own store directory and
+    /// router; all three call the bootstrap rule (only the lowest id
+    /// initializes).
     async fn start() -> Self {
         let ids = [nid(1), nid(2), nid(3)];
         let dirs = [
@@ -94,10 +94,10 @@ impl Cluster {
                 SECRET,
             )
             .await
-            .expect("Rolle startet");
-            // Alle drei rufen die Bring-up-Regel; exakt einer bootstrapped.
-            let bootstrapped = role.maybe_bootstrap(true).await.expect("Bootstrap-Regel");
-            assert_eq!(bootstrapped, i == 0, "nur die niedrigste ID initiiert");
+            .expect("role starts");
+            // All three call the bring-up rule; exactly one bootstraps.
+            let bootstrapped = role.maybe_bootstrap(true).await.expect("bootstrap rule");
+            assert_eq!(bootstrapped, i == 0, "only the lowest id initializes");
             roles.push(Some(role));
         }
         Self {
@@ -111,38 +111,38 @@ impl Cluster {
     }
 
     fn role(&self, i: usize) -> &ConfigRole {
-        self.roles[i].as_ref().expect("Rolle lebt")
+        self.roles[i].as_ref().expect("role alive")
     }
 
     async fn kill_router(&mut self, i: usize) {
-        self.roles[i].as_mut().expect("Rolle lebt").kill_router();
+        self.roles[i].as_mut().expect("role alive").kill_router();
     }
 
     async fn restart_router(&mut self, i: usize) {
         self.roles[i]
             .as_mut()
-            .expect("Rolle lebt")
+            .expect("role alive")
             .restart_router()
             .await
-            .expect("Router restartet");
+            .expect("router restarted");
     }
 
-    /// Rolle ganz beenden (Raft-Core + Router) und Port reservieren halten.
+    /// Stop a role completely (raft core + router) and keep the port reserved.
     async fn kill(&mut self, i: usize) {
-        let role = self.roles[i].take().expect("Rolle lebt");
-        role.shutdown().await.expect("sauberer Shutdown");
+        let role = self.roles[i].take().expect("role alive");
+        role.shutdown().await.expect("clean shutdown");
         self.keepers[i] = Some(
             TcpListener::bind(self.addrs[i])
                 .await
-                .expect("Port reserviert"),
+                .expect("port reserved"),
         );
     }
 
-    /// Frische Rolle auf derselben Store-Datei und Adresse; die
-    /// Bootstrap-Regel muss hier ins Leere laufen (already initialized).
+    /// Fresh role on the same store file and address; the bootstrap rule
+    /// must be a no-op here (already initialized).
     async fn revive(&mut self, i: usize) {
         self.keepers[i] = None;
-        let listener = TcpListener::bind(self.addrs[i]).await.expect("Rebind");
+        let listener = TcpListener::bind(self.addrs[i]).await.expect("rebind");
         let role = ConfigRole::start_with_listener(
             self.ids[i],
             listener,
@@ -151,13 +151,13 @@ impl Cluster {
             SECRET,
         )
         .await
-        .expect("Rolle revives");
-        let bootstrapped = role.maybe_bootstrap(true).await.expect("Bootstrap-Regel");
-        assert!(!bootstrapped, "Gruppe ist bereits initiiert");
+        .expect("role revives");
+        let bootstrapped = role.maybe_bootstrap(true).await.expect("bootstrap rule");
+        assert!(!bootstrapped, "group is already initialized");
         self.roles[i] = Some(role);
     }
 
-    /// Index des Rollen-Leaders (wartet, bis irgendein Knoten Leader ist).
+    /// Index of the group leader (waits until some node is leader).
     async fn wait_leader(&self) -> usize {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
@@ -168,18 +168,18 @@ impl Cluster {
                     }
                 }
             }
-            assert!(Instant::now() < deadline, "kein Leader in 15s");
+            assert!(Instant::now() < deadline, "no leader in 15s");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
-    /// Ein Index ungleich `l`.
+    /// An index different from `l`.
     fn follower_of(&self, l: usize) -> usize {
-        (0..3).find(|i| *i != l).expect("Follower existiert")
+        (0..3).find(|i| *i != l).expect("follower exists")
     }
 
-    /// Wartet, bis Rolle `i` Leader MIT committeter Leaderschaft ist
-    /// (current_leader gesetzt) — erst dann akzeptiert sie client_write.
+    /// Waits until role `i` is leader WITH committed leadership
+    /// (current_leader set) — only then does it accept client_write.
     async fn wait_self_leader(&self, i: usize, timeout: Duration) -> bool {
         let until = Instant::now() + timeout;
         while Instant::now() < until {
@@ -192,8 +192,8 @@ impl Cluster {
         false
     }
 
-    /// Join mit Klein-Retry für das kurze Fenster zwischen "state=Leader" und
-    /// committeter own-Leaderschaft (ForwardToLeader(None)).
+    /// Join with small retry for the short window between "state=Leader"
+    /// and committed own leadership (ForwardToLeader(None)).
     async fn join_ok(&self, i: usize, p: PeerWire) {
         let until = Instant::now() + Duration::from_secs(10);
         loop {
@@ -202,13 +202,13 @@ impl Cluster {
                 Err(ConfigError::ForwardToLeader(None)) if Instant::now() < until => {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-                Err(e) => panic!("join an Rolle {i} fehlgeschlagen: {e}"),
+                Err(e) => panic!("join on role {i} failed: {e}"),
             }
         }
     }
 
-    /// Wartet, bis `tag` auf Rolle `i` in der lokal angewandten Sicht
-    /// (vorhanden/abwesend) ist.
+    /// Waits until `tag` is present (or absent) in role `i`'s locally
+    /// applied view.
     async fn wait_tag(&self, i: usize, tag: &str, present: bool) {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
@@ -223,26 +223,26 @@ impl Cluster {
             }
             assert!(
                 Instant::now() < deadline,
-                "Rolle {i}: tag {tag} present={present} nie erreicht"
+                "role {i}: tag {tag} present={present} never reached"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
-    /// Wartet, bis die lokal angewandte Sicht von Rolle `i` dem Prädikat
-    /// genügt (für Shard-/Bucket-Einträge nach Commits).
+    /// Waits until role `i`'s locally applied view satisfies the predicate
+    /// (for shard/bucket entries after commits).
     async fn wait_map(&self, i: usize, msg: &str, pred: impl Fn(&ShardMap) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if pred(&self.role(i).local_shard_map().await) {
                 return;
             }
-            assert!(Instant::now() < deadline, "Rolle {i}: {msg} nie erreicht");
+            assert!(Instant::now() < deadline, "role {i}: {msg} never reached");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
-    /// Alle lokalen Shard-Maps gleich (und nicht leer).
+    /// All local shard maps equal (and not empty).
     async fn wait_equal(&self) {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
@@ -250,11 +250,11 @@ impl Cluster {
             for r in self.roles.iter().flatten() {
                 maps.push(r.local_shard_map().await);
             }
-            assert_eq!(maps.len(), 3, "wait_equal nur bei drei lebenden Rollen");
+            assert_eq!(maps.len(), 3, "wait_equal needs three live roles");
             if !maps[0].members.is_empty() && maps[0] == maps[1] && maps[1] == maps[2] {
                 return;
             }
-            assert!(Instant::now() < deadline, "Maps werden nie gleich");
+            assert!(Instant::now() < deadline, "maps never become equal");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
@@ -265,14 +265,14 @@ async fn three_roles_form_group_and_survive_restart() {
     let mut c = Cluster::start().await;
     let l = c.wait_leader().await;
 
-    // (a) join() kehrt nach Commit zurück und ist auf allen drei sichtbar.
+    // (a) join() returns after the commit and is visible on all three.
     assert!(!c
         .role(l)
         .local_shard_map()
         .await
         .members
         .contains_key("dddd"));
-    c.role(l).join(peer("dddd")).await.expect("join am Leader");
+    c.role(l).join(peer("dddd")).await.expect("join on leader");
     assert!(c
         .role(l)
         .local_shard_map()
@@ -283,21 +283,18 @@ async fn three_roles_form_group_and_survive_restart() {
         c.wait_tag(i, "dddd", true).await;
     }
 
-    // Router eines Followers killen, Mehrheit schreibt weiter, Rejoin holt auf.
+    // Kill a follower's router, the majority keeps writing, the rejoin catches up.
     let f = c.follower_of(l);
     c.kill_router(f).await;
     tokio::time::sleep(Duration::from_millis(400)).await;
-    c.role(l)
-        .join(peer("unten"))
-        .await
-        .expect("Mehrheit-commit");
+    c.role(l).join(peer("down")).await.expect("majority commit");
     c.restart_router(f).await;
     for i in 0..3 {
-        c.wait_tag(i, "unten", true).await;
+        c.wait_tag(i, "down", true).await;
     }
 
-    // AC5: alle Rollen weg, frische Objekte auf denselben Dateien — ohne
-    // Bootstrap-Aufruf, die Shard-Map bleibt inklusive aller Joins intakt.
+    // AC5: all roles gone, fresh objects on the same files — without a
+    // bootstrap call, the shard map stays intact including all joins.
     for i in 0..3 {
         c.kill(i).await;
     }
@@ -307,33 +304,33 @@ async fn three_roles_form_group_and_survive_restart() {
     let l2 = c.wait_leader().await;
     for i in 0..3 {
         c.wait_tag(i, "dddd", true).await;
-        c.wait_tag(i, "unten", true).await;
+        c.wait_tag(i, "down", true).await;
     }
-    // Und die Gruppe schreibt weiter.
+    // And the group keeps writing.
     c.role(l2)
-        .join(peer("nach-restart"))
+        .join(peer("after-restart"))
         .await
-        .expect("join nach restart");
+        .expect("join after restart");
     for i in 0..3 {
-        c.wait_tag(i, "nach-restart", true).await;
+        c.wait_tag(i, "after-restart", true).await;
     }
     c.wait_equal().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn conflicting_log_is_truncated_on_catchup() {
-    // G2(b): echtes Append-Conflict über den HTTP-Weg. Ein 3er-Quorum kann
-    // divergierende Entries nur erzeugen, wenn der Schreiber selbst eine
-    // (uncommittete) Leader-Phase hat: Alt-Leader A wird abgeschnitten, das
-    // verbleibende Paar {X,Y} wählt X, X schreibt uncommitted — nach dem
-    // Rejoin muss die Mehrheit (höherer Term) Xs Ghost weg-trunkieren.
+    // G2(b): a real append conflict over the HTTP path. A 3-node quorum can
+    // only create diverging entries if the writer itself had a (uncommitted)
+    // leader phase: old leader A is cut off, the remaining pair {X,Y} elects
+    // X, X writes uncommitted — after the rejoin the majority (higher term)
+    // must truncate X's ghost away.
     let mut c = Cluster::start().await;
     let a = c.wait_leader().await;
     c.role(a).join(peer("base")).await.expect("join base");
     c.wait_equal().await;
 
-    // A abgeschnitten; die restlichen zwei wählen sich selbst (normale
-    // Pre-Vote-Election, braucht As Stimme nicht — Mehrheit 2/3).
+    // A is cut off; the remaining two elect themselves (normal pre-vote
+    // election, does not need A's vote — majority 2/3).
     let b = c.follower_of(a);
     let cc = (0..3).find(|i| *i != a && *i != b).unwrap();
     c.kill(a).await;
@@ -345,48 +342,48 @@ async fn conflicting_log_is_truncated_on_catchup() {
         if c.wait_self_leader(cc, Duration::from_millis(200)).await {
             break cc;
         }
-        assert!(Instant::now() < deadline, "kein neuer Leader nach A-Kill");
+        assert!(Instant::now() < deadline, "no new leader after killing A");
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     let y = if x == b { cc } else { b };
-    // base2 committet auf {X, Y} — A hat es verpasst.
+    // base2 commits on {X, Y} — A missed it.
     c.join_ok(x, peer("base2")).await;
     c.wait_tag(y, "base2", true).await;
 
-    // Jetzt steht X allein (Y geht komplett weg): Xs Writes bleiben
-    // uncommitted in Xs persistiertem Log — Geister-Eintrag.
+    // Now X stands alone (Y is fully gone): X's writes stay uncommitted in
+    // X's persisted log — a ghost entry.
     c.kill(y).await;
     let before = c.role(x).last_log_index().await.expect("log-index");
     tokio::spawn({
         let raft = c.role(x).raft().clone();
         async move {
-            // Blockt (keine Mehrheit) — der Entry steht vorher im lokalen Log.
+            // Blocks (no majority) — the entry sits in the local log first.
             let _ = raft.client_write(ConfigCmd::Join(peer("ghost-777"))).await;
         }
     });
     let deadline = Instant::now() + Duration::from_secs(10);
     while c.role(x).last_log_index().await == Some(before) {
-        assert!(Instant::now() < deadline, "ghost landet nicht in Xs Log");
+        assert!(Instant::now() < deadline, "ghost does not land in X's log");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     c.kill(x).await;
 
-    // {A, Y} bilden wieder die Mehrheit: Y hat das längere (committete) Log
-    // und wird Leader; der neue Entry landet auf derselben Index-Stelle, die
-    // bei X der Ghost besetzt — mit höherem Term.
+    // {A, Y} form the majority again: Y has the longer (committed) log and
+    // becomes leader; the new entry lands at the same index position that
+    // X's ghost occupies — with a higher term.
     c.revive(a).await;
     c.revive(y).await;
     c.role(y).raft().trigger().elect(true).await.unwrap();
     let l2 = c.wait_leader().await;
-    assert_ne!(l2, x, "X ist tot und kann nicht Leader sein");
-    c.join_ok(l2, peer("neuer-term")).await;
+    assert_ne!(l2, x, "X is dead and cannot be leader");
+    c.join_ok(l2, peer("new-term")).await;
 
-    // X zurück: sein Log divergiert -> des Leaders Append scheitert am
-    // Conflict-Check, schneidet Xs Ghost per truncate_after über den echten
-    // HTTP-Weg weg und hängt seine Kette an.
+    // X is back: its log diverges -> the leader's append fails the
+    // conflict check, truncates X's ghost via truncate_after over the real
+    // HTTP path, and attaches its own chain.
     c.revive(x).await;
     for i in 0..3 {
-        c.wait_tag(i, "neuer-term", true).await;
+        c.wait_tag(i, "new-term", true).await;
         c.wait_tag(i, "ghost-777", false).await;
     }
     c.wait_equal().await;
@@ -394,9 +391,9 @@ async fn conflicting_log_is_truncated_on_catchup() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn lagging_follower_receives_snapshot_over_http() {
-    // G2(c): Rückstand JENSEITS der Purge-Marke des Leaders — die Lücke kann
-    // der Leader nicht mehr mit Appends schliessen; nur install_full_snapshot
-    // über HTTP bringt den Peer auf Stand.
+    // G2(c): lag BEYOND the leader's purge mark — the leader can no longer
+    // close the gap with appends; only install_full_snapshot over HTTP brings
+    // the peer up to date.
     let mut c = Cluster::start().await;
     let l = c.wait_leader().await;
     c.role(l).join(peer("base")).await.expect("join base");
@@ -406,19 +403,19 @@ async fn lagging_follower_receives_snapshot_over_http() {
     c.kill_router(v).await;
     tokio::time::sleep(Duration::from_millis(400)).await;
 
-    // 12 Joins, die der Victim verpasst (Commit jeweils 2/3).
+    // 12 joins the victim misses (each committed with 2/3).
     for k in 0..12 {
         c.role(l)
             .join(peer(&format!("bulk-{k}")))
             .await
             .expect("bulk-join");
     }
-    // Snapshot auf dem Leader bauen und das Log bis dorthin leeren.
+    // Build a snapshot on the leader and empty the log up to that point.
     let upto = c.role(l).last_log_index().await.expect("last index");
     c.role(l).raft().trigger().snapshot().await.unwrap();
     c.role(l).raft().trigger().purge_log(upto).await.unwrap();
-    // Purge abwarten: erst wenn die Leader-Log-Marke über dem Rückstand des
-    // Victim liegt, ist der Snapshot-Weg alternativlos.
+    // Wait for the purge: only when the leader's log mark is above the
+    // victim's lag is the snapshot path the only option.
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if c.role(l)
@@ -428,21 +425,18 @@ async fn lagging_follower_receives_snapshot_over_http() {
         {
             break;
         }
-        assert!(Instant::now() < deadline, "Leader purged sein Log nicht");
+        assert!(Instant::now() < deadline, "leader does not purge its log");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // Rejoin: der Peer wendet den gelieferten Snapshot an (alle 12 sichtbar)
-    // und schreibt weiter mit.
+    // Rejoin: the peer applies the delivered snapshot (all 12 visible) and
+    // keeps writing with the group.
     c.restart_router(v).await;
     c.wait_tag(v, "bulk-0", true).await;
     c.wait_tag(v, "bulk-11", true).await;
     c.wait_equal().await;
-    c.role(l)
-        .join(peer("danach"))
-        .await
-        .expect("weiterer Commit");
-    c.wait_tag(v, "danach", true).await;
+    c.role(l).join(peer("after")).await.expect("further commit");
+    c.wait_tag(v, "after", true).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -451,10 +445,13 @@ async fn non_leader_write_redirects_to_leader() {
     let l = c.wait_leader().await;
     let f = c.follower_of(l);
 
-    // Follow-Sicht: Leader bekannt?
+    // Follower view: does it know the leader?
     let deadline = Instant::now() + Duration::from_secs(10);
     while c.role(f).leader_id().await != Some(c.ids[l]) {
-        assert!(Instant::now() < deadline, "Follower erkennt Leader nicht");
+        assert!(
+            Instant::now() < deadline,
+            "follower does not recognize the leader"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
@@ -462,30 +459,29 @@ async fn non_leader_write_redirects_to_leader() {
         .role(f)
         .join(peer("x"))
         .await
-        .expect_err("Follow schreibt nicht");
+        .expect_err("follower does not write");
     assert!(
         matches!(&err, ConfigError::ForwardToLeader(Some(id)) if *id == c.ids[l]),
-        "erwarte ForwardToLeader({:?}), bekam {err:?}",
+        "expect ForwardToLeader({:?}), got {err:?}",
         c.ids[l]
     );
     let err = c
         .role(f)
         .shard_map()
         .await
-        .expect_err("Follow liest linearisierbar ab");
+        .expect_err("follower does not read linearizably");
     assert!(
         matches!(&err, ConfigError::ForwardToLeader(Some(id)) if *id == c.ids[l]),
         "shard_map: {err:?}"
     );
-    // Leader selbst: Ok.
+    // The leader itself: Ok.
     assert!(c.role(l).shard_map().await.is_ok());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn shard_and_bucket_writes_replicate_over_http() {
-    // Task 6: die neuen Kommandos und Typen uberleben den echten Draht
-    // (Serde in beide Richtungen) und sind nach Commit auf allen drei
-    // Rollen sichtbar.
+    // Task 6: the new commands and types survive the real wire (serde in
+    // both directions) and are visible on all three roles after commit.
     let c = Cluster::start().await;
     let l = c.wait_leader().await;
 
@@ -502,10 +498,10 @@ async fn shard_and_bucket_writes_replicate_over_http() {
             shard: whole.clone(),
         })
         .await
-        .expect("add shard am Leader");
-    assert!(resp.ok, "erster AddShard: {resp:?}");
+        .expect("add shard on leader");
+    assert!(resp.ok, "first AddShard: {resp:?}");
 
-    // Ueberlappende Range -> abgelehntes Flag, Map enthaelt nur den Ganzen.
+    // Overlapping range -> rejected flag, the map holds only the whole one.
     let resp = c
         .role(l)
         .execute(ConfigCmd::AddShard {
@@ -519,12 +515,12 @@ async fn shard_and_bucket_writes_replicate_over_http() {
         })
         .await
         .expect("overlap write");
-    assert!(!resp.ok, "overlap muss abgelehnt sein: {resp:?}");
+    assert!(!resp.ok, "overlap must be rejected: {resp:?}");
 
     let resp = c
         .role(l)
         .execute(ConfigCmd::AddBucket {
-            name: "medien".into(),
+            name: "media".into(),
             owner: "alice".into(),
             created_at: 7,
         })
@@ -534,30 +530,30 @@ async fn shard_and_bucket_writes_replicate_over_http() {
     let resp = c
         .role(l)
         .execute(ConfigCmd::AddBucket {
-            name: "medien".into(),
+            name: "media".into(),
             owner: "bob".into(),
             created_at: 9,
         })
         .await
         .expect("dup bucket");
-    assert!(!resp.ok, "Duplikat muss abgelehnt sein: {resp:?}");
+    assert!(!resp.ok, "duplicate must be rejected: {resp:?}");
 
     for i in 0..3 {
         let id = whole.id;
-        c.wait_map(i, "shard sichtbar", |m| {
+        c.wait_map(i, "shard visible", |m| {
             m.shards.len() == 1 && m.shards.contains_key(&id)
         })
         .await;
-        c.wait_map(i, "bucket sichtbar", |m| m.contains_bucket("medien"))
+        c.wait_map(i, "bucket visible", |m| m.contains_bucket("media"))
             .await;
     }
-    // Lokale Sicht auch auf Followers routingt nach Range.
+    // The local view on the follower also routes by range.
     let f = c.follower_of(l);
     let map = c.role(f).local_shard_map().await;
-    assert_eq!(map.shard_for(b"irgendein-key").unwrap().id, whole.id);
-    assert_eq!(map.buckets["medien"].owner, "alice");
+    assert_eq!(map.shard_for(b"any-key").unwrap().id, whole.id);
+    assert_eq!(map.buckets["media"].owner, "alice");
 
-    // Split durch den Leader: Mutter verengt, rechtes Kind mit neuer ID.
+    // Split by the leader: the mother narrows, the right child gets a new id.
     let resp = c
         .role(l)
         .execute(ConfigCmd::SplitShard {
@@ -566,11 +562,11 @@ async fn shard_and_bucket_writes_replicate_over_http() {
             right_replicas: [c.ids[2], c.ids[0], c.ids[1]],
         })
         .await
-        .expect("split am Leader");
+        .expect("split on leader");
     assert!(resp.ok, "Split: {resp:?}");
     let right_id = group_id_for_range(b"m");
     for i in 0..3 {
-        c.wait_map(i, "split angewandt", |m| {
+        c.wait_map(i, "split applied", |m| {
             m.shards.len() == 2
                 && m.shard_for(b"az")
                     .is_some_and(|s| s.id == whole.id && s.epoch == 2)
