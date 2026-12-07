@@ -399,6 +399,81 @@ Close pruefen). Ohne `-o listobjectsv2` listet s3fs mit V1 — beide funktionier
 - **Multi-Range**: wird als ganzer Inhalt (200) serviert (dokumentierter
   Shortcut seit Task 11; keine der Zielsendern braucht Multi-Range).
 
+## restic als Backup-Client (Plan 5, Task 1)
+
+Die Akzeptanz-Suite `scripts/tests/restic_e2e.sh` faehrt echtes restic (apt
+0.18.1) gegen einen frisch booteten Dev-Cluster: Home-Baum (50.000 Dateien)
++ 300-MiB-Dump, backup/restore mit Byte-Vergleich (sha256-Listen),
+`restic check` und der Parallel-Lock-Versuch (Review Focus 1). Das Skript
+ist der Betriebsbeweis — bei S3-Flaechen-Aenderungen zusaetzlich zu
+`s3_clients.sh` hier lang laufen.
+
+### Repo-Setup (manuell)
+
+```bash
+# Cluster booten (Schnellstart), dann Bucket + Benutzer:
+nodaric bucket create --addr 127.0.0.1:9101 \
+  --secret "$(cat .dev-cluster/raft.secret)" --name restic
+nodaric s3-user create --addr 127.0.0.1:9101 \
+  --secret "$(cat .dev-cluster/raft.secret)" --access-key restic
+
+export RESTIC_REPOSITORY="s3:http://127.0.0.1:9001/restic/"
+export RESTIC_PASSWORD=<test-passwort>
+export AWS_ACCESS_KEY_ID=<ak> AWS_SECRET_ACCESS_KEY=<secret>
+export AWS_REGION=us-east-1 AWS_DEFAULT_REGION=us-east-1
+export AWS_EC2_METADATA_DISABLED=true
+
+restic init
+restic backup /pfad/zu/daten
+restic snapshots
+restic restore <snapshot-id> --target /tmp/restore
+restic check
+```
+
+Plain HTTP läuft ohne jedes TLS-Flag (das Projekt ist ueberall Kern-HTTP;
+restic/minio-go akzeptieren das `s3:http://`-Schema unveraendert). Path-Style
+ist fuer IP-Endpoints automatisch (minio-go `BucketLookupAuto`). Es ist
+keine Client-Flag noetig — dokumentierte Workarounds: keine
+(Plan-3-Task-13-Disziplin).
+
+### Fixtures fuer sinnvolle Läufe
+
+restic packt + komprimiert (auto/zstd): komprimierbare Testdaten (Nullen,
+Text, wiederholte Digeste) kollabieren auf Mini-Packs — der Datenpfad
+läuft dann nie wirklich. Hochentrophe Fixtures verwenden (`/dev/urandom`, gesester
+PRNG) — die Suite erzeugt seeded Fixtures (50.000 × 4-KiB-Home-Baum +
+300-MiB-Dump + 512-MiB-Lock-Quelle), Erzeugung in Sekunden.
+
+### Wire-Vertrag, den restic sieht (Plan 5, Task 1)
+
+- **aws-chunked, beide Formen**: die Header-Form (`Content-Encoding:
+  aws-chunked`, botocore) und die headerlose Streaming-Form (minio-go/
+  restic: `x-amz-content-sha256: STREAMING-AWS4-HMAC-SHA256-PAYLOAD[-
+  TRAILER]`, kein Content-Encoding auf der Wire — Go serialisiert sein
+  `TransferEncoding`-Feld nicht). Beide werden am Body-Strom dekodiert;
+  `chunk-signature`-Werte und Trailer werden NICHT verifiziert (Task-8-
+  Regel — Integritaet aus BLAKE3/Manifest).
+- **Kein Multipart von restic aus**: restic packt in 16-MiB-Packs
+  (`DefaultPackSize`), minio-go multipartet erst ueber seinem 200-MiB-
+  `PartSize` → alle restic-Objekte sind einfache PutObjects. Der
+  Multipart-Vertrag (md5-N-ETag, 5-MiB-Minimum, Session-Codec) bleibt via
+  `s3_clients.sh` (aws-cli 50-MiB-Multipart) + `s3_multipart_e2e` verankert.
+- **Lock-Semantik**: `restic backup` nimmt ein non-exclusives (append)
+  Lock — parallele Backups sind restic-Intention (`openWithAppendLock`,
+  exclusive=false). Exklusive Kommandos (`check`, `forget`, `prune`,
+  `repair`, …) werden abgewiesen, solange ein Lock existiert („repository
+  is already locked"); `restic unlock` entfernt veraltete Locks. Lock-
+  Objekte liegen unter `locks/<id>` und durchlaufen vollen PUT/GET/LIST/
+  DELETE-Zyklus.
+
+### Bekannte Beobachtungen (keine Gaps)
+
+- Der restic-Lock-Check wiederholt sich bei Load-Fehlschlägen
+  (Backend-Settle-Retry, `checkForOtherLocks`): ein gelisteter,
+  momentan nicht ladbarer Lock kann als `Load(<locks/…>) failed: …` im Log
+  tauchen — restics Retry-Logik faengt das ab; nach dem Retry gilt der
+  Stand der Liste.
+
 ## Node-Tod: das Fenster bis zum Rebuild
 
 Ablauf (Konstanten in `crates/nodaric-node/src/runtime.rs`, Failure-Modell in
