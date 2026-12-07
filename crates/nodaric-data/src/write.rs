@@ -675,17 +675,20 @@ pub async fn get_object(
 /// knotenuebergreifend — nur die Register-Lesung braucht den Leader).
 ///
 /// `_replication`: bewusst unbenutzt (Fixwave B1) — der Manifest-Fetch ist
-/// content-addressed und probeiert alle Daten-Knoten statt der nachgerechneten
-/// Platzierung (Drift-Toleranz, s. `fetch_manifest_for_read`); der Parameter
-/// bleibt aus API-Stabilitaet in der Signatur.
+/// content-addressed; der Hint (Task 7) rechnet die Platzierung intern mit
+/// r=1 nach (nicht-authoritativ), der Fallback probeiert alle Daten-Knoten
+/// (Drift-Toleranz, s. `fetch_manifest_for_read`); der Parameter bleibt aus
+/// API-Stabilitaet in der Signatur.
 pub async fn get_object_with_register(
     deps: &WriteDeps,
     register: ObjectRegister,
     range: Option<ByteRange>,
     _replication: usize,
 ) -> Result<ObjectData, ReadError> {
-    // Manifest-Chunk: content-addressed fetch von ALLEN Daten-Knoten (Muster
-    // Task 14 §2 / gc_chunks) — bewusst NICHT ueber die nachgerechnete
+    // Manifest-Chunk: HINT zuerst (Task 7: gegen den aktuellen Ring
+    // nachgerechnete Platzierung, nicht-authoritativ), dann content-
+    // addressed Fetch von ALLEN Daten-Knoten (Muster Task 14 §2 /
+    // gc_chunks) — der Fallback ist bewusst NICHT nur die nachgerechnete
     // Platzierung: bei Mitgliedschafts-Drift (oder SetBucketFactor) kann die
     // Platzierung vom echten Traeger streuen (Ledger H4) und das Manifest waere
     // via S3 GET/HEAD unerreichbar, obwohl ein ueberlebender Knoten es traegt.
@@ -999,22 +1002,42 @@ pub(crate) async fn fetch_chunk(
     ))
 }
 
-/// Manifest-Fetch fuer den LESEPFAD (Fixwave B1, Muster Task 14 §2):
+/// Manifest-Fetch fuer den LESEPFAD (Fixwave B1, Muster Task 14 §2; Task 7:
+/// Hint vorangestellt): ZUERST ein nicht-authoritativer HINT — die Platzierung
+/// (`manifest_chunk_key` -> `place()`, r=1) gegen den AKTUELLEN Ring
+/// nachrechnen und deren Owner zuerst probeieren. Der Hint ist bewusst NICHT
+/// autoritativ: bei Mitgliedschafts-Drift zwischen Write und Read (oder
+/// SetBucketFactor) kann die Platzierung vom echten Traeger streuen (Ledger
+/// H4) — ein Hint-Fehlversuch faellt deshalb unveraendert in den vollen
+/// Probe-Durchlauf zurueck. Fallback (Fixwave B1, unveraendert):
 /// content-addressed von ALLEN Daten-Knoten der committeten Mitgliedschaft —
-/// dieselbe Strategie wie [`nodaric_meta::gc_chunks::fetch_manifest`] (BLAKE3-
-/// verifiziert, erster Traeger liefert), bewusst NICHT ueber die nachgerechnete
-/// Platzierung (`manifest_chunk_key` -> `place()`): bei Mitgliedschafts-Drift
-/// zwischen Write und Read (oder SetBucketFactor) kann die Platzierung vom
-/// echten Traeger streuen (Ledger H4) und das Manifest bliebe blind — ein
-/// ueberlebender Traeger liefert es immer. Gewichts-0-Mitglieder bleiben in
-/// der Liste (wie `gc_chunks::data_node_addrs`: sie koennen Alt-Bestand
-/// halten). Kein Traeger -> `Err` (der Aufrufer mappt auf 503/retryable).
+/// dieselbe Strategie wie [`nodaric_meta::gc_chunks::fetch_manifest`]
+/// (BLAKE3-verifiziert, erster Traeger liefert); ein ueberlebender Traeger
+/// liefert das Manifest immer. Gewichts-0-Mitglieder bleiben in der Liste
+/// (wie `gc_chunks::data_node_addrs`: sie koennen Alt-Bestand halten). Kein
+/// Traeger -> `Err` (der Aufrufer mappt auf 503/retryable).
 pub(crate) async fn fetch_manifest_for_read(
     client: &reqwest::Client,
     ring: &RingInfo,
     manifest_hash: &[u8; 32],
 ) -> Result<Manifest, String> {
     let mut addrs: Vec<String> = Vec::new();
+    // Nicht-authoritativer Hint (Task 7): gegen den aktuellen Ring
+    // nachgerechnete Platzierung. Jeder Fehler (z.B. kein Mitglied mit
+    // Gewicht) heisst: kein Hint — der Read geht direkt in den vollen
+    // Probe-Durchlauf (fail-open: kein Read faellt wegen des Hints aus).
+    if let Ok(hint) = placement::place(&manifest_chunk_key(manifest_hash), &ring.candidates(), 1) {
+        for owner in hint {
+            if let Some(addr) = ring.addr_of(NodeId(owner.0)) {
+                if !addr.is_empty() && !addrs.contains(&addr.to_string()) {
+                    addrs.push(addr.to_string());
+                }
+            }
+        }
+    }
+    // Fallback unveraendert (Fixwave B1): ALLE Mitglieder in Ring-Reihen-
+    // folgt, Gewichts-0 eingeschlossen — der Hint steht davor, ersetzt
+    // nichts.
     for m in &ring.members {
         if !m.addr.is_empty() && !addrs.contains(&m.addr) {
             addrs.push(m.addr.clone());
@@ -1233,6 +1256,163 @@ mod tests {
 
         // Der Fetch probeiert alle Mitglieder (auch Gewicht 0) und findet das
         // Manifest auf dem Traeger — BLAKE3-verifiziert, strict geparst.
+        let m = fetch_manifest_for_read(&reqwest::Client::new(), &ring, &hash)
+            .await
+            .unwrap();
+        assert_eq!(m, manifest);
+    }
+
+    /// Task 7 (Hint-Prioritaet): der Read-Pfad probeiert den Hint-Owner
+    /// ZUERST — die gegen den AKTUELLEN Ring nachgerechnete Platzierung (r=1)
+    /// geht der Mitgliederliste voraus. Jedes Mitglied ist ein echter
+    /// Listener, der das Manifest liefert und seine eigene Adresse
+    /// aufzeichnet: der erste Treffer beendet die Probe, also geht GENAU EINE
+    /// Anfrage an den Hint-Owner — und der ist bewusst NICHT das erste
+    /// Mitglied (Praemisse), der Hint verschiebt also die Reihenfolge.
+    /// Happy Path: O(1) GETs statt O(Mitglieder).
+    #[tokio::test]
+    async fn manifest_fetch_hint_owner_wird_erst_geprobeert() {
+        let manifest = Manifest {
+            version: 1,
+            prev: None,
+            entries: vec![],
+        };
+        let bytes = manifest_bytes(&manifest);
+        let hash = *blake3::hash(&bytes).as_bytes();
+
+        // Anfrage-Mitschnitt ueber alle Listener (Reihenfolge = Anfrage-
+        // Reihenfolge: die Probe laeuft sequenziell).
+        let recorded: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        // Drei LEBENDE Mitglieder, jedes ein echter Listener, das Manifest
+        // liefernd und die eigene adresse mitschreibend.
+        let mut addrs: Vec<String> = Vec::new();
+        let mut serves: Vec<(tokio::net::TcpListener, axum::Router)> = Vec::new();
+        for _ in 0..3 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let rec = recorded.clone();
+            let bytes_h = bytes.clone();
+            let addr_h = addr.clone();
+            let app = axum::Router::new().route(
+                "/v1/data/chunk/{hex}",
+                axum::routing::get(move || {
+                    let bytes = bytes_h.clone();
+                    let rec = rec.clone();
+                    async move {
+                        rec.lock().unwrap().push(addr_h);
+                        bytes
+                    }
+                }),
+            );
+            addrs.push(addr);
+            serves.push((listener, app));
+        }
+        for (listener, app) in serves {
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+        }
+
+        let ring = RingInfo {
+            cluster_id: "test".into(),
+            members: vec![
+                RingMember {
+                    node_id: NodeId([1; 16]),
+                    public_key: "a2V5".into(),
+                    addr: addrs[0].clone(),
+                    data_weight: 5,
+                },
+                RingMember {
+                    node_id: NodeId([2; 16]),
+                    public_key: "bXVlbGw=".into(),
+                    addr: addrs[1].clone(),
+                    data_weight: 5,
+                },
+                RingMember {
+                    node_id: NodeId([3; 16]),
+                    public_key: "ZHJpZnQ=".into(),
+                    addr: addrs[2].clone(),
+                    data_weight: 5,
+                },
+            ],
+        };
+        // Praemisse: der Hint-Owner (nachgerechnete Platzierung, r=1) ist
+        // NICHT das erste Mitglied — sonst pinnte der Test keine Umstellung.
+        let hint = placement::place(&manifest_chunk_key(&hash), &ring.candidates(), 1).unwrap();
+        let hint_owner = hint[0];
+        assert_ne!(
+            hint_owner.0, [1u8; 16],
+            "Praemisse: Hint-Owner darf nicht das erste Mitglied sein"
+        );
+        let hint_addr = ring.addr_of(NodeId(hint_owner.0)).unwrap().to_string();
+
+        let m = fetch_manifest_for_read(&reqwest::Client::new(), &ring, &hash)
+            .await
+            .unwrap();
+        assert_eq!(m, manifest);
+        // Genau EINE Probe, an den Hint-Owner (erster Treffer beendet den
+        // Durchlauf) — Happy Path O(1) statt O(Mitglieder).
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            vec![hint_addr],
+            "der Hint-Owner muss zuerst geprobt werden"
+        );
+    }
+
+    /// Task 7 (Fail-Open): kein Mitglied mit Daten-Gewicht -> die Hint-
+    /// Berechnung FEHLERLAUFEND (Platzierung) — der Read geht dann direkt in
+    /// den vollen All-Knoten-Fallback und findet den Traeger (Gewicht 0)
+    /// trotzdem. Kein Read faellt wegen eines fehlenden Hints aus.
+    #[tokio::test]
+    async fn manifest_fetch_hint_ausfaellig_volle_probe() {
+        let manifest = Manifest {
+            version: 1,
+            prev: None,
+            entries: vec![],
+        };
+        let bytes = manifest_bytes(&manifest);
+        let hash = *blake3::hash(&bytes).as_bytes();
+
+        // Traeger (echter Listener), Gewicht 0 — hinter einem toten Port.
+        let app = axum::Router::new().route(
+            "/v1/data/chunk/{hex}",
+            axum::routing::get(move || {
+                let bytes = bytes.clone();
+                async move { bytes }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let carrier_addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let ring = RingInfo {
+            cluster_id: "test".into(),
+            members: vec![
+                RingMember {
+                    node_id: NodeId([1; 16]),
+                    public_key: "a2V5".into(),
+                    addr: "127.0.0.1:1".into(),
+                    data_weight: 0,
+                },
+                RingMember {
+                    node_id: NodeId([2; 16]),
+                    public_key: "bXVlbGw=".into(),
+                    addr: carrier_addr,
+                    data_weight: 0,
+                },
+            ],
+        };
+        // Praemisse: ohne Kandidaten mit Gewicht laeuft die Hint-Berechnung
+        // in den Fehler — der Hint fehlt, der volle Probe-Durchlauf bleibt.
+        assert!(
+            placement::place(&manifest_chunk_key(&hash), &ring.candidates(), 1).is_err(),
+            "Praemisse: keine Kandidaten mit Gewicht -> Hint-Berechnung muss fehlschlagen"
+        );
+
         let m = fetch_manifest_for_read(&reqwest::Client::new(), &ring, &hash)
             .await
             .unwrap();
