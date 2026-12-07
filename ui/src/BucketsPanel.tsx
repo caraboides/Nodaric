@@ -90,7 +90,7 @@ export function DeleteJobView({
           setJob(data);
           setError(null);
         }
-        if (TERMINAL_STATES.has(data.state)) {
+        if (!cancelled && TERMINAL_STATES.has(data.state)) {
           if (data.state === "done") onDone(); // Bucket weg — Liste neu laden
           return;
         }
@@ -450,10 +450,16 @@ export function BucketsPanel({
                   >
                     Löschen
                   </CButton>
+                  {/* M2/B1 (Final-Review): laeuft bzw. ist ein Job in der
+                      Ansicht, bleibt die Taste gesperrt — ein zweiter
+                      rekursiver Loeschlauf verliess die erste Job-Sicht
+                      verwaist (Server loescht weiter, kein Re-Track-Pfad).
+                      Symmetrisch zu FileBrowser.tsx. */}
                   <CButton
                     color="danger"
                     size="sm"
                     className="ms-1"
+                    disabled={job !== null}
                     onClick={() => startRecursive(b)}
                   >
                     Rekursiv löschen

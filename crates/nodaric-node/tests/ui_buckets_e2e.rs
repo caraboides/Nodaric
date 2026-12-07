@@ -236,7 +236,7 @@ async fn wait_leader_token(h: &NodeHandle, id: &str) {
         let Some(role) = h.config_role() else {
             return false;
         };
-        role.local_admin_tokens().await.get(id).is_some()
+        role.local_admin_tokens().await.contains_key(id)
     })
     .await;
 }

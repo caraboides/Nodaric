@@ -136,6 +136,12 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
   );
 
   useEffect(() => {
+    // B3 (Final-Review): Prefix-/Bucket-Wechsel verwirft das alte Listing —
+    // sonst haengt es unter den neuen Breadcrumbs, bis der neue Fetch
+    // eintrifft (der Mount-Pfad ist unveraendert: alles ist schon leer).
+    setEntries(null);
+    setFolders([]);
+    setNextCursor(null);
     void fetchPage(prefix, null, false).catch((e) =>
       setError(e instanceof Error ? e.message : String(e)),
     );

@@ -587,7 +587,8 @@ läuft»), `ui/dist` gebaut (`cd ui && npm install && npm run build`), Port
    Erwartung: Ausgabe mit `id:` und `token:` (einmalig; Token sicher notieren).
 2. **Login:** `http://127.0.0.1:8091` öffnen, Tab Buckets, Token eingeben —
    Erwartung: Login erfolgreich, Bucket-Liste sichtbar (anfangs leer).
-   Gegenprobe: falscher Token → Fehlermeldung; 10x falsch → 429 (60 s Sperre).
+   Gegenprobe: falscher Token → Fehlermeldung; 10x falsch → gesperrt; der 11.
+   Versuch → 429 (60 s Sperre).
 3. **Bucket anlegen:** Name `ui-smoke`, Faktor 3 — Erwartung: Zeile erscheint
    mit Owner `admin`; derselbe Name erneut → Fehler `already_exists` im Dialog.
 4. **Datei hochladen:** «Browser» öffnen, eine kleine Datei (z. B.

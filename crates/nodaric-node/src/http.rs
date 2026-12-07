@@ -1046,7 +1046,7 @@ async fn admin_token_revoke(
 /// auf "admin": die Admin-Flaeche hat keinen Benutzer-Kontext, die S3-Ebene
 /// (Task 10) reicht den echten Owner nach.
 #[derive(Debug, Deserialize)]
-pub struct BucketCreateRequest {
+pub(crate) struct BucketCreateRequest {
     pub name: String,
     #[serde(default)]
     pub factor: Option<u16>,
@@ -1173,7 +1173,7 @@ async fn bucket_delete(
 /// Request fuer `PATCH /v1/config/buckets/{name}` (Plan 4, Task 4): Faktor
 /// und/oder Owner aendern; beide Felder optional, mindestens eins.
 #[derive(Debug, Deserialize)]
-pub struct BucketPatchRequest {
+pub(crate) struct BucketPatchRequest {
     #[serde(default)]
     pub factor: Option<u16>,
     #[serde(default)]

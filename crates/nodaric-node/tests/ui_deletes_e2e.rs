@@ -192,7 +192,7 @@ async fn wait_leader_token(h: &NodeHandle, id: &str) {
         let Some(role) = h.config_role() else {
             return false;
         };
-        role.local_admin_tokens().await.get(id).is_some()
+        role.local_admin_tokens().await.contains_key(id)
     })
     .await;
 }
@@ -929,6 +929,38 @@ async fn dry_run_aendert_nichts() {
     .await;
     assert_eq!(c1, 3);
     assert_eq!(c2, 3);
+
+    // Review-Focus-2 (Final-Review C1): dry_run geht vor recursive — beide
+    // Parameter zusammen: 200 {count}, KEIN Job (kein 202).
+    let res = ui_req(
+        &client,
+        node,
+        reqwest::Method::DELETE,
+        "/v1/ui/buckets/trocken?dry_run=true&recursive=true",
+        &cookie,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["count"], json!(3), "dry_run zaehlt, kein Job-Start");
+
+    // Final-Review C1: rekursiver DELETE auf unbekanntes Bucket -> 404
+    // (start_job prueft die Existenz, bevor ein Job entsteht).
+    let res = ui_req(
+        &client,
+        node,
+        reqwest::Method::DELETE,
+        "/v1/ui/buckets/ghost?recursive=true",
+        &cookie,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 404);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["code"], json!("not_found"));
 
     // Aendert NICHTS: Zeilen + Bucket bleiben.
     wait_register_count(node, "trocken", 3).await;

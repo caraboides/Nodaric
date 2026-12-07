@@ -221,6 +221,44 @@ describe("FileBrowser", () => {
     expect(prefixes).toEqual(["", "backup/", "backup/2026/", ""]);
   });
 
+  it("prefixwechsel_verwirft_altes_listing", async () => {
+    vi.useFakeTimers();
+    // B3 (Final-Review): der Fetch fuer den neuen Prefix bleibt offen — bis
+    // er eintrifft darf das alte Listing nicht unter den neuen Breadcrumbs
+    // haengen.
+    let settleBackup!: (value: UiObjectList) => void;
+    const pendingBackup = new Promise<UiObjectList>((resolve) => {
+      settleBackup = resolve;
+    });
+    stubFetch((call) => {
+      if (call.url.startsWith("/v1/ui/buckets/medien/objects?") && (call.init?.method ?? "GET") === "GET") {
+        const prefix = new URL(call.url, "http://local").searchParams.get("prefix") ?? "";
+        if (prefix === "backup/") return { ok: true, status: 200, json: () => pendingBackup };
+        if (prefix === "") return jsonResponse(LIST_ROOT);
+        return jsonResponse(LIST_EMPTY);
+      }
+      return undefined;
+    });
+    render(<FileBrowser bucket="medien" />);
+    await flush();
+    expect(screen.getByTestId("file-row-top.txt")).toBeInTheDocument();
+
+    fireEvent.click(within(screen.getByTestId("folder-row-backup")).getByRole("button", { name: "backup" }));
+    await flush();
+    // Prefix gewechselt, Antwort fuer "backup/" noch offen: das Wurzel-
+    // Listing ist verworfen (Statt alter Zeilen: Lade-Hinweis).
+    expect(screen.queryByTestId("file-row-top.txt")).toBeNull();
+    expect(screen.getByText("Lade Objekte…")).toBeInTheDocument();
+
+    // Die Antwort trifft ein: das neue Rendering steht.
+    await act(async () => {
+      settleBackup(LIST_BACKUP);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByTestId("folder-row-backup/2026")).toBeInTheDocument();
+    expect(screen.queryByTestId("file-row-top.txt")).toBeNull();
+  });
+
   it("upload_show_progress", async () => {
     vi.useFakeTimers();
     vi.stubGlobal("XMLHttpRequest", FakeXHR);

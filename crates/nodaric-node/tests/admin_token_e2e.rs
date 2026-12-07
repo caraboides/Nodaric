@@ -217,7 +217,7 @@ async fn create_list_revoke_cycle() {
     let fingerprint = tokens[0]["fingerprint"].as_str().unwrap();
     assert_eq!(fingerprint.len(), 8);
     assert_eq!(fingerprint, &full_hash[..8]);
-    assert_eq!(tokens[0]["created_at_ms"].as_u64().unwrap() > 0, true);
+    assert!(tokens[0]["created_at_ms"].as_u64().unwrap() > 0);
     assert_eq!(tokens[0]["revoked"], json!(false));
 
     // Zweites Create -> neue id (kein Ueberschreiben des Registers).

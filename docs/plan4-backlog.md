@@ -48,3 +48,10 @@ explizit aufgehoben.** Plan 4 verlangt:
 Bestätigte Grenzen: kein Editieren von Datei-Inhalten; Upload/Download/Delete; „Ordner" ist eine UI-Sicht
 auf Präfixe/Marker, keine echte S3-Entität. Rename von Dateien/Ordnern wurde nicht gefordert — nur
 anlegen/löschen (copy+delete bleibt API-Sache, keine UI-Pflicht).
+
+## Kandidaten aus dem Plan-4-Final-Review (2026-12-07)
+
+1. **UI-RAM-Wachstum** — Rate-Map pro IP, ungeswepte Sessions, Job-Registry ohne Eviction: im
+   LAN-Trust getragen; bei Exposure ausserhalb LAN revalidieren (Plan-5/6-Kandidat).
+2. **Download-Buffering** — der S3Backend-Vertrag (`ObjectGet.bytes`) puffert das ganze Objekt;
+   echtes Streaming als Plan-5/6-Kandidat.

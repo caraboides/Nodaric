@@ -64,7 +64,7 @@ pub fn ui_routes() -> Router<Arc<crate::http::AppState>> {
 /// Body von `POST /v1/ui/buckets`: Bucket-Name; Faktor optional (Default 3,
 /// validiert in der SM gegen das committete Mitgliederregister).
 #[derive(Debug, Deserialize)]
-pub struct BucketCreateRequest {
+pub(crate) struct BucketCreateRequest {
     pub name: String,
     #[serde(default)]
     pub factor: Option<u16>,
@@ -73,7 +73,7 @@ pub struct BucketCreateRequest {
 /// Body von `PATCH /v1/ui/buckets/{name}`: Faktor und/oder Owner; beide
 /// optional, mindestens eins.
 #[derive(Debug, Deserialize)]
-pub struct BucketPatchRequest {
+pub(crate) struct BucketPatchRequest {
     #[serde(default)]
     pub factor: Option<u16>,
     #[serde(default)]

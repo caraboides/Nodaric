@@ -261,6 +261,42 @@ describe("BucketsPanel", () => {
     expect(jobPct({ ...baseJob(), state: "done", deleted_keys: 0, total_keys: 0 })).toBe(100);
   });
 
+  it("rekursiv_taste_gesperrt_solange_job_offen_ist", async () => {
+    vi.useFakeTimers();
+    let job = baseJob();
+    stubFetch((call) => {
+      if (call.url === "/v1/ui/buckets/medien?dry_run=true") return jsonResponse({ count: 3 });
+      if (call.url === "/v1/ui/buckets/medien?recursive=true") {
+        return jsonResponse({ job_id: JOB_ID, total_keys: job.total_keys }, 202);
+      }
+      if (call.url === `/v1/ui/deletes/${JOB_ID}`) return jsonResponse(job);
+      return listRoute()(call);
+    });
+    render(<BucketsPanel />);
+    await flush();
+
+    const rekursiv = () => screen.getByRole("button", { name: "Rekursiv löschen" });
+    expect(rekursiv()).toBeEnabled();
+    fireEvent.click(rekursiv());
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Ja, rekursiv löschen" }));
+    await flush();
+
+    // B1 (Final-Review): solange die Job-Sicht offen ist, liesse ein zweiter
+    // rekursiver Loeschlauf die erste Job-Sicht verwaissen — die Taste bleibt
+    // gesperrt (symmetrisch zu FileBrowser.tsx).
+    expect(rekursiv()).toBeDisabled();
+
+    // Nach dem Schliessen der Job-Sicht (Endzustand) ist sie wieder frei.
+    job = { ...job, state: "done", deleted_keys: 3 };
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Schliessen" }));
+    await flush();
+    expect(rekursiv()).toBeEnabled();
+  });
+
   it("cancel_button_sendet_cancel", async () => {
     vi.useFakeTimers();
     let job = baseJob({ deleted_keys: 1000, total_keys: 2100 });

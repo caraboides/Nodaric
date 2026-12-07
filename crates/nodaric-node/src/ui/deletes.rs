@@ -454,14 +454,42 @@ async fn prefix_total(plane: &buckets::UiPlane, bucket: &str, prefix: &str) -> R
 }
 
 /// Legt den Job in der Registry an und startet den Runner (`tokio::spawn`
-/// pro Job — Vertrag). Der Runner lebt im RAM des Knotens.
+/// pro Job — Vertrag). Der Runner lebt im RAM des Knotens. Ein Watcher-Task
+/// beobachtet den JoinHandle des Runners: ein Panic darin (Expect-Pfade,
+/// Mutex-Poisoning) ueberspringt das letzte Update — der Job bliebe fuer immer
+/// `running` (UI pollt ewig, Cancel ist tot, der Registry-Eintrag leckt). Der
+/// Watcher setzt dann `failed` mit ehrlichem Ist-Stand.
 fn spawn_delete_job(state: Arc<crate::http::AppState>, job: DeleteJob) {
     let cancel = state.ui_deletes.insert(job.clone());
     let id = job.id.clone();
-    tokio::spawn(async move {
-        let (final_state, deleted, error) = run_one(state.clone(), &job, cancel).await;
-        state.ui_deletes.update(&id, final_state, deleted, error);
+    // Runner und Watcher brauchen beide Registry + Job-id — je ein Clone.
+    let runner_state = state.clone();
+    let runner_id = id.clone();
+    let runner = tokio::spawn(async move {
+        let (final_state, deleted, error) = run_one(runner_state.clone(), &job, cancel).await;
+        runner_state
+            .ui_deletes
+            .update(&runner_id, final_state, deleted, error);
     });
+    tokio::spawn(async move { watch_runner(&state.ui_deletes, &id, runner).await });
+}
+
+/// Watcher-Koerper (ohne AppState unit-testbar): wartet auf den JoinHandle des
+/// Runners; bei Panic (JoinError) setzt der Job `failed` mit ehrlichem
+/// Ist-Stand — die letzte Fortschrittsmeldung des Runners steht in der
+/// Registry. Der Normalpfad (Ok)aendert nichts: das eigene Finalupdate des
+/// Runners bleibt gelassen.
+async fn watch_runner(registry: &DeleteRegistry, id: &str, runner: tokio::task::JoinHandle<()>) {
+    if let Err(e) = runner.await {
+        tracing::warn!("UI-Loesch-Job {id} abgestuerzt: {e}");
+        let deleted = registry.get(id).map(|j| j.deleted_keys).unwrap_or(0);
+        registry.update(
+            id,
+            JobState::Failed,
+            deleted,
+            Some("Loesch-Job abgestuerzt (Panic)".into()),
+        );
+    }
 }
 
 /// Der eine Job-Lauf: queued -> running, Kern mit echten Closures (Merge-
@@ -855,6 +883,64 @@ mod tests {
         assert!(registry.cancel("a1b2c3d4e5f60718"));
         assert!(cancel.load(Ordering::Relaxed));
         assert!(!registry.cancel("unbekannt"));
+    }
+
+    /// Panic-Guard (Final-Review A1): ein Panic im Runner-Task ueberspringt das
+    /// Finalupdate — der Job bliebe fuer immer `running` (UI pollt ewig,
+    /// Cancel ist tot, der Registry-Eintrag leckt). Der Watcher beobachtet den
+    /// JoinHandle und setzt `failed` mit ehrlichem Ist-Stand (die letzte
+    /// Fortschrittsmeldung des Runners). Der Normalpfad aendert nichts — das
+    /// Finalupdate des Runners bleibt gelassen.
+    #[tokio::test]
+    async fn watcher_markiert_panik_als_failed() {
+        let registry = DeleteRegistry::default();
+        let job = DeleteJob {
+            id: "cafe000000000001".into(),
+            kind: JobKind::Folder,
+            bucket: "medien".into(),
+            prefix: "backup/".into(),
+            state: JobState::Queued,
+            deleted_keys: 0,
+            total_keys: 9,
+            error: None,
+            started_ms: 1,
+        };
+        registry.insert(job);
+        // Zwischenstand: der Runner hat 2 Keys gemeldet und panikt danach.
+        registry.update("cafe000000000001", JobState::Running, 2, None);
+        let runner = tokio::spawn(async {
+            panic!("Expect-Pfad im Runner");
+        });
+        watch_runner(&registry, "cafe000000000001", runner).await;
+        let got = registry.get("cafe000000000001").unwrap();
+        assert_eq!(got.state, JobState::Failed);
+        assert_eq!(
+            got.deleted_keys, 2,
+            "ehrlicher Ist-Stand der letzten Fortschrittsmeldung"
+        );
+        assert!(got.error.as_deref().unwrap().contains("abgestuerzt"));
+
+        // Normalpfad: der Runner endet regulär — der Watcher ruehrt nichts an.
+        let registry = DeleteRegistry::default();
+        let job = DeleteJob {
+            id: "cafe000000000002".into(),
+            kind: JobKind::BucketRecursive,
+            bucket: "medien".into(),
+            prefix: String::new(),
+            state: JobState::Queued,
+            deleted_keys: 0,
+            total_keys: 9,
+            error: None,
+            started_ms: 1,
+        };
+        registry.insert(job);
+        registry.update("cafe000000000002", JobState::Done, 9, None);
+        let ok_runner = tokio::spawn(async {});
+        watch_runner(&registry, "cafe000000000002", ok_runner).await;
+        assert_eq!(
+            registry.get("cafe000000000002").unwrap().state,
+            JobState::Done
+        );
     }
 
     /// Wire-Werte des Modells (Plan-Vertrag: kind/states in Kleinbuchstaben

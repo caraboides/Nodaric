@@ -123,11 +123,15 @@ struct RateEntry {
 }
 
 impl UiLoginRates {
-    /// True, wenn die IP gerade in der Sperre ist (429).
-    pub fn blocked(&self, ip: IpAddr, now_ms: u64) -> bool {
+    /// Sperre-Zustand der IP (429): `Some(Sperre-Ende, Epoch-ms)`, wenn die IP
+    /// gerade gesperrt ist, sonst `None`. Das Sperre-Ende geht ins Warn-Log
+    /// (Spec design-plan4: die Rate-Limit-Sperre emittiert ein Warn-Log — IP +
+    /// Sperre-Ende, NIE Token-Material).
+    pub fn blocked(&self, ip: IpAddr, now_ms: u64) -> Option<u64> {
         self.lock()
             .get(&ip)
-            .is_some_and(|e| e.blocked_until_ms > now_ms)
+            .filter(|e| e.blocked_until_ms > now_ms)
+            .map(|e| e.blocked_until_ms)
     }
 
     /// Fehlschlag records; der zehnte innerhalb von 60 s sperrt fuer 60 s.
@@ -215,7 +219,14 @@ async fn login(
 ) -> Response {
     let now_ms = nodaric_data::rebuild::now_ms();
     let ip = addr.ip();
-    if state.ui_login_rates.blocked(ip, now_ms) {
+    if let Some(blocked_until_ms) = state.ui_login_rates.blocked(ip, now_ms) {
+        // Spec design-plan4:94 — die Sperre emittiert ein Warn-Log: IP +
+        // Sperre-Ende; der Zaehler haelt nie Token-Material.
+        tracing::warn!(
+            ip = %ip,
+            blocked_until_ms,
+            "UI-Login: Rate-Limit-Sperre aktiv (429)"
+        );
         return ui_error(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limited",
@@ -398,21 +409,21 @@ mod tests {
         let rates = UiLoginRates::default();
         let ip = "127.0.0.1".parse::<IpAddr>().unwrap();
         for i in 0..10u64 {
-            assert!(!rates.blocked(ip, 1_000 + i));
+            assert!(rates.blocked(ip, 1_000 + i).is_none());
             rates.failure(ip, 1_000 + i);
         }
         // Zehnter Fehlschlag (bei 1_009) sperrt bis 61_009.
-        assert!(rates.blocked(ip, 1_000));
-        assert!(!rates.blocked(ip, 1_009 + LOGIN_BLOCK_MS + 1));
+        assert_eq!(rates.blocked(ip, 1_000), Some(1_009 + LOGIN_BLOCK_MS));
+        assert!(rates.blocked(ip, 1_009 + LOGIN_BLOCK_MS + 1).is_none());
         // Erfolg setzt zurueck.
         rates.success(ip);
-        assert!(!rates.blocked(ip, 0));
+        assert!(rates.blocked(ip, 0).is_none());
         // Neues Fenster: 9 Fehlschläge + einer ausserhalb von 60 s sperren nicht.
         for i in 0..9u64 {
             rates.failure(ip, 10_000 + i);
         }
         rates.failure(ip, 10_000 + LOGIN_FAIL_WINDOW_MS + 1);
-        assert!(!rates.blocked(ip, 0));
+        assert!(rates.blocked(ip, 0).is_none());
     }
 
     /// Cookie-Parser + Set-Cookie-Flags (Plan-Pins).

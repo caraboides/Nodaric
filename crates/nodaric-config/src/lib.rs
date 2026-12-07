@@ -2451,6 +2451,17 @@ mod tests {
             .expect_err("unbekanntes Bucket muss ablehnen");
         assert!(err.contains("fehlt"), "Grund: {err}");
         assert_eq!(rejection_code(&fehlt, &err), "not_found");
+        // Reihenfolge (Final-Review C2): leerer Owner wird VOR dem Lookup
+        // geprueft — unbekanntes Bucket + leerer Owner ist invalid_owner
+        // (nicht not_found).
+        let leer_fehlt = ConfigCmd::SetBucketOwner {
+            name: "fehlt".into(),
+            owner: String::new(),
+        };
+        let err = sm
+            .apply(&leer_fehlt)
+            .expect_err("leerer owner muss ablehnen");
+        assert_eq!(rejection_code(&leer_fehlt, &err), "invalid_owner");
         // Leerer owner -> invalid_owner; Zustand unveraendert.
         let leer = ConfigCmd::SetBucketOwner {
             name: "medien".into(),
