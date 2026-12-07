@@ -36,7 +36,9 @@ use rand::RngExt;
 use tokio::task::JoinHandle;
 
 use crate::composition::{SharedView, ViewStore};
-use crate::http::{rpc_app, ui_app, AppState, JoinResponse, RaftView};
+use crate::http::{
+    evict_session_lock, rpc_app, set_session_lock_ttl, ui_app, AppState, JoinResponse, RaftView,
+};
 use crate::ui::auth::{UiLoginRates, UiSessionStore};
 use crate::ui::deletes::DeleteRegistry;
 
@@ -1072,6 +1074,10 @@ fn data_secs(field: Option<u64>, fallback: Duration) -> Duration {
 fn spawn_chunk_gc(plane: Arc<RaftPlane>, data: DataSection) -> JoinHandle<()> {
     let grace = data_secs(data.orphan_grace_s, ORPHAN_GRACE);
     let upload_sweep_age = data_secs(data.upload_sweep_age_s, UPLOAD_SWEEP_AGE);
+    // Task 6 (Plan 5): Idle-TTL der Session-Lock-Map = 2× das Session-
+    // Sweep-Alter — der Sweeper holt die Zeile nach 1× ein und evictiert
+    // (Hook unten) den lokalen Eintrag; laenger idle ist verwaist.
+    set_session_lock_ttl(upload_sweep_age * 2);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(CHUNK_GC_INTERVAL);
         loop {
@@ -1084,6 +1090,9 @@ fn spawn_chunk_gc(plane: Arc<RaftPlane>, data: DataSection) -> JoinHandle<()> {
                 meta: &plane.meta,
                 grace,
                 upload_sweep_age,
+                // Task 6 (Plan 5): eingesammelte Session-Zeilen evicten
+                // auch den node-lokalen Lock-Eintrag (Holder-Schutz intern).
+                on_session_reaped: Some(&evict_session_lock),
             })
             .await;
             // Task 5 (Plan 5): Pass-Ergebnis in den Health-Zustand falten —

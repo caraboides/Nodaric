@@ -178,7 +178,18 @@ pub struct SweepDeps<'a> {
     pub grace: Duration,
     /// Frist bis zur Session-Expiry (Task 12; [`UPLOAD_SWEEP_AGE`]).
     pub upload_sweep_age: Duration,
+    /// Session-Lock-Eviction (Plan 5, Task 6): wird je eingesammelter
+    /// Session-Zeile aufgerufen, NACH dem erfolgreichen Zeilen-Loeschen —
+    /// der Knoten entfernt damit seinen node-lokalen Lock-Map-Eintrag der
+    /// Session. `None` = kein Hook (Tests; der Node-Runtimeuebergibt die
+    /// Eviction). Der Hook laeuft im Sweep-Task — kein Await, kein Blocken;
+    /// `Send + Sync` wegen der Spawn-Anforderung von `tokio::spawn`.
+    pub on_session_reaped: Option<SessionReapedHook<'a>>,
 }
+
+/// Hook-Typ fuer [`SweepDeps::on_session_reaped`] (Plan 5, Task 6):
+/// Sync-Funktion ueber den Session-Zeilen-Key.
+pub type SessionReapedHook<'a> = &'a (dyn Fn(&[u8]) + Send + Sync);
 
 /// Abbruch-Ursache eines Sweep-Passes (fail-closed) — Eskalations-Flaeche
 /// (Task 5, Plan 5). Die Ursachen-Klasse trennt den FREEZER (das Manifest
@@ -590,7 +601,14 @@ pub async fn orphan_sweep(deps: &SweepDeps<'_>) -> SweepReport {
             }
         }
         match delete_sm_row(deps.meta, row_key).await {
-            Ok(()) => rep.sessions_expired += 1,
+            Ok(()) => {
+                rep.sessions_expired += 1;
+                // Task 6 (Plan 5): node-lokalen Lock-Eintrag der Session
+                // mit-evicten (Holder-Schutz sitzt in der Eviction selbst).
+                if let Some(hook) = deps.on_session_reaped {
+                    hook(row_key);
+                }
+            }
             Err(e) => tracing::warn!(
                 "chunk-gc: Session-Zeile {}: {e} (naechster Takt)",
                 String::from_utf8_lossy(row_key)
@@ -601,7 +619,12 @@ pub async fn orphan_sweep(deps: &SweepDeps<'_>) -> SweepReport {
     // fehlgeschlagen): nur die Zeile — die Parts referenziert das Objekt.
     for row_key in &completed_expired {
         match delete_sm_row(deps.meta, row_key).await {
-            Ok(()) => rep.sessions_expired += 1,
+            Ok(()) => {
+                rep.sessions_expired += 1;
+                if let Some(hook) = deps.on_session_reaped {
+                    hook(row_key);
+                }
+            }
             Err(e) => tracing::warn!(
                 "chunk-gc: completed Session-Zeile {}: {e} (naechster Takt)",
                 String::from_utf8_lossy(row_key)

@@ -2211,6 +2211,8 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
             // Session-Zeile: lokal oder Forward (Task 13 — Read-Forwarding).
             let row = read_session_or_forward(&secret_hex, &meta, &deps, &bucket, &key, &upload_id)
                 .await?;
+            // Task 6: der Session-Key fuer die Lock-Eviction am Ende.
+            let skey = nodaric_meta::session_key(&bucket, &key, &upload_id);
             match row {
                 Some(r) if r.phase == nodaric_meta::SessionPhase::Open => {
                     match nodaric_data::multipart::complete_upload_with_session(
@@ -2218,10 +2220,13 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                     )
                     .await
                     {
-                        Ok(out) => Ok(CompleteOut {
-                            etag: out.etag,
-                            size: out.size,
-                        }),
+                        Ok(out) => {
+                            evict_session_lock(&skey);
+                            Ok(CompleteOut {
+                                etag: out.etag,
+                                size: out.size,
+                            })
+                        }
                         Err(UploadError::Follower {
                             key: rkey,
                             value,
@@ -2239,11 +2244,9 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                                     // Leader — der kennt die Session-Zeile
                                     // nicht anders).
                                     forward_register_put(&secret_hex, &addr, &rkey, &value).await?;
-                                    let session_key =
-                                        nodaric_meta::session_key(&bucket, &key, &upload_id);
-                                    forward_register_delete(&secret_hex, &addr, &session_key)
-                                        .await?;
+                                    forward_register_delete(&secret_hex, &addr, &skey).await?;
                                 }
+                                evict_session_lock(&skey);
                                 match result {
                                     FollowerResult::Complete(r) => Ok(CompleteOut {
                                         etag: r.etag,
@@ -2259,13 +2262,19 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                 }
                 // Idempotenz (Task 12): Zeile weg oder completed -> das
                 // Register ist die Wahrheit (Read-Forwarding wie immer).
+                // Task 6: beide Zweige bedeuten Session-Ende — Eviction.
                 Some(r) if r.phase == nodaric_meta::SessionPhase::Completed => {
+                    evict_session_lock(&skey);
                     idempotent_complete_from_register(&secret_hex, &meta, &deps, &bucket, &key)
                         .await
                 }
                 // Aborted (oder andere Phase): NoSuchUpload — Task-12-Semantik.
-                Some(_) => Err(S3Error::NoSuchUpload),
+                Some(_) => {
+                    evict_session_lock(&skey);
+                    Err(S3Error::NoSuchUpload)
+                }
                 None => {
+                    evict_session_lock(&skey);
                     idempotent_complete_from_register(&secret_hex, &meta, &deps, &bucket, &key)
                         .await
                 }
@@ -2289,12 +2298,15 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                 return Err(S3Error::NoSuchBucket);
             };
             let deps = write_deps(&meta, &chunks, &ctx);
+            // Task 6: der Session-Key fuer die Lock-Eviction am Ende.
+            let skey = nodaric_meta::session_key(&bucket, &key, &upload_id);
             // Session-Zeile: lokal oder Forward (Task 13 — Read-Forwarding).
             // Zeile weg = Gone (die S3-Schicht antwortet 404 NoSuchUpload).
             let Some(row) =
                 read_session_or_forward(&secret_hex, &meta, &deps, &bucket, &key, &upload_id)
                     .await?
             else {
+                evict_session_lock(&skey); // Zeile schon weg — Eintrag ist verwaist
                 return Ok(false);
             };
             match nodaric_data::multipart::abort_upload_with_session(
@@ -2302,8 +2314,14 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
             )
             .await
             {
-                Ok(AbortOutcome::Aborted) => Ok(true),
-                Ok(AbortOutcome::Gone) => Ok(false),
+                Ok(AbortOutcome::Aborted) => {
+                    evict_session_lock(&skey);
+                    Ok(true)
+                }
+                Ok(AbortOutcome::Gone) => {
+                    evict_session_lock(&skey);
+                    Ok(false)
+                }
                 Err(UploadError::Follower {
                     key,
                     value: _,
@@ -2316,6 +2334,7 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                     match forward_target(&role, leader).await {
                         Some(addr) => {
                             forward_register_delete(&secret_hex, &addr, &key).await?;
+                            evict_session_lock(&skey);
                             match result {
                                 FollowerResult::Aborted => Ok(true),
                                 _ => Err(S3Error::InternalError),
@@ -2700,20 +2719,158 @@ struct SessionPartRequest {
 }
 
 /// Lock-Map der Per-Session-Mutexe (Task 13): Schluessel = Session-Zeilen-
-/// Key. shortcut: Eintraege bleiben fur die Lebensdauer (Anzahl Sessions
-/// ist durch den Sweeper begrenzt; kein Eviction-Mechanismus — bei
-/// Million-Session-Skalierung nachziehen).
-type SessionLockMap = std::collections::HashMap<Vec<u8>, Arc<tokio::sync::Mutex<()>>>;
+/// Key. Eviction (Plan 5, Task 6): Eintraege werden bei Session-Ende
+/// entfernt (complete/abort -> [`evict_session_lock`], Sweep -> Hook
+/// `SweepDeps::on_session_reaped`) und ein Idle-TTL faellt Verwaiste
+/// ([`sweep_idle_session_locks`]). Ein Eintrag MIT aktivem Holder wird
+/// nie entfernt (Holder-Zaehler unter dem Map-Lock; `retire`-Flag: die
+/// Loeschung haengt am Release des letzten Holders).
+type SessionLockMap = std::collections::HashMap<Vec<u8>, SessionLockEntry>;
+
+/// Ein Map-Eintrag: Mutex + Holder-Zaehler + letzter Zugriff. Alle Felder
+/// werden NUR unter dem Map-Lock ([`std::sync::Mutex`], kein Await wahrend
+/// der halten) angefasst — der tokio-Mutex selbst lebt in einem Arc und
+/// ueberlebt die Map-Eviction, solange Holder aktiv sind.
+struct SessionLockEntry {
+    mutex: Arc<tokio::sync::Mutex<()>>,
+    /// Laufende Part-Add-Requests fuer die Session (Inkrement bei
+    /// [`session_part_lock`], Dekrement bei [`SessionLock`]::drop).
+    holders: usize,
+    /// Letzte Registrierung (Idle-TTL-Basis).
+    last_use: Instant,
+    /// Eviction war beantragt, waehrend Holder aktiv waren (Session-Ende):
+    /// [`SessionLock`]::drop loescht den Eintrag beim letzten Release.
+    retire: bool,
+}
+
+static LOCKS: std::sync::OnceLock<std::sync::Mutex<SessionLockMap>> = std::sync::OnceLock::new();
+
+fn session_lock_map() -> &'static std::sync::Mutex<SessionLockMap> {
+    LOCKS.get_or_init(|| std::sync::Mutex::new(SessionLockMap::new()))
+}
+
+/// Idle-TTL in Millisekunden (0 = Default). Geteilt zwischen Lese-
+/// [`session_lock_ttl`] und Schreib-[`set_session_lock_ttl`]-Seam.
+static SESSION_LOCK_TTL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Idle-TTL fuer verwaiste Eintraege (Plan 5, Task 6): ein Eintrag, der
+/// laenger als diese Frist nicht registriert wurde, faellt dem naechsten
+/// Sweep. Default: 2× [`nodaric_meta::gc_chunks::UPLOAD_SWEEP_AGE`] — der Sweeper holt die
+/// Session-Zeile nach 1× Frist ein und evictiert (Hook) den lokalen
+/// Eintrag; alles laenger idle als 2× ist definitiv verwaist (Zeile laengst
+/// weg, ein neuer Part-Add waere NoSuchUpload). Laufende Holder registrieren
+/// bei jedem Request neu — eine einzelne Part-Uebertragung dauert nie
+/// annaehernd die TTL. Runtime-Seam: der Chunk-GC-Loop setzt die TTL auf
+/// das Doppelte des konfigurierten `upload_sweep_age`
+/// ([`set_session_lock_ttl`]); Test-Seam: dieselbe Funktion.
+fn session_lock_ttl() -> std::time::Duration {
+    let ms = SESSION_LOCK_TTL_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if ms > 0 {
+        std::time::Duration::from_millis(ms)
+    } else {
+        nodaric_meta::gc_chunks::UPLOAD_SWEEP_AGE * 2
+    }
+}
+
+/// Seam fuer die Idle-TTL (Plan 5, Task 6): der Chunk-GC-Loop setzt das
+/// Doppelte des konfigurierten Session-Sweep-Alters; Tests setzen eine
+/// kleine Frist. `Duration::ZERO` stellt den Default wieder her.
+pub(crate) fn set_session_lock_ttl(ttl: std::time::Duration) {
+    SESSION_LOCK_TTL_MS.store(ttl.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Per-Session-Mutex fuer den atomaren Part-Add (Task 13): ein Kritischer
 /// Abschnitt pro Session-Zeile auf diesem Knoten (Leader) — Read + Merge +
-/// Commit serialisiert.
-fn session_part_lock(key: &[u8]) -> Arc<tokio::sync::Mutex<()>> {
-    static LOCKS: std::sync::OnceLock<std::sync::Mutex<SessionLockMap>> =
-        std::sync::OnceLock::new();
-    let map = LOCKS.get_or_init(|| std::sync::Mutex::new(SessionLockMap::new()));
-    let mut map = map.lock().expect("session-lock map");
-    map.entry(key.to_vec()).or_default().clone()
+/// Commit serialisiert. Der Handle registriert den Eintrag (Holder +
+/// letzter Zugriff) und gibt bei Drop den Holder frei; war waehrenddessen
+/// Eviction beantragt (Session-Ende), loescht der Drop den Eintrag.
+fn session_part_lock(key: &[u8]) -> SessionLock {
+    let mut map = session_lock_map().lock().expect("session-lock map");
+    sweep_idle_locked(&mut map);
+    let entry = map.entry(key.to_vec()).or_insert_with(|| SessionLockEntry {
+        mutex: Arc::new(tokio::sync::Mutex::new(())),
+        holders: 0,
+        last_use: Instant::now(),
+        retire: false,
+    });
+    entry.holders += 1;
+    entry.last_use = Instant::now();
+    SessionLock {
+        key: key.to_vec(),
+        mutex: entry.mutex.clone(),
+    }
+}
+
+/// Handle fuer den Per-Session-Mutex: Drop dekrementiert den Holder-Zaehler;
+/// `retire` (Session-Ende bei aktivem Holder) loescht den Eintrag beim
+/// letzten Release. Der Mutex selbst (Arc) lebt weiter, solange noch ein
+/// Holder ihn fest haelt — Eviction zerstoert nie einen laufenden Upload.
+struct SessionLock {
+    key: Vec<u8>,
+    mutex: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl SessionLock {
+    async fn acquire(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.mutex.lock().await
+    }
+}
+
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        let mut map = session_lock_map().lock().expect("session-lock map");
+        if let Some(entry) = map.get_mut(&self.key) {
+            entry.holders = entry.holders.saturating_sub(1);
+            if entry.retire && entry.holders == 0 {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// Eviction bei Session-Ende (Plan 5, Task 6): entfernt den node-lokalen
+/// Lock-Eintrag der Session-Zeile. Laufende Holder (Part-Upload in der
+/// Luft) werden NIE entfernt — der Eintrag wird nur als `retire` markiert,
+/// die Loeschung haengt am Drop des letzten Holders. Aufrufer: die
+/// complete/abort-Handler (S3-Schicht) und der Sweeper (via
+/// `SweepDeps::on_session_reaped`). Ein unknown Key ist kein Fehler (die
+/// Session lief vielleicht auf einem anderen Knoten).
+pub(crate) fn evict_session_lock(key: &[u8]) {
+    let mut map = session_lock_map().lock().expect("session-lock map");
+    match map.get_mut(key) {
+        Some(entry) if entry.holders == 0 => {
+            map.remove(key);
+        }
+        Some(entry) => entry.retire = true,
+        None => {}
+    }
+}
+
+/// Idle-TTL-Sweep (Plan 5, Task 6): entfernt Eintraege, die laenger als
+/// [`session_lock_ttl`] nicht registriert wurden UND keinen aktiven Holder
+/// haben. Lazy — kein Background-Task: im Produkt laeuft der Sweep bei
+/// jeder [`session_part_lock`] (unten); diese freie Variante dient den
+/// Tests; Eintraege sind durch die Session-Zahl begrenzt, jedes nur ein
+/// Arc.
+#[cfg(test)]
+fn sweep_idle_session_locks() {
+    let mut map = session_lock_map().lock().expect("session-lock map");
+    sweep_idle_locked(&mut map);
+}
+
+fn sweep_idle_locked(map: &mut SessionLockMap) {
+    let ttl = session_lock_ttl();
+    let now = Instant::now();
+    map.retain(|_, entry| entry.holders > 0 || now.duration_since(entry.last_use) < ttl);
+}
+
+/// Sonde fuer die Unit-Tests der Eviction (Plan 5, Task 6): Holder-Zaehler
+/// des Eintrags — `None` = Eintrag nicht mehr in der Map, `Some(n)` =
+/// anwesend mit n aktiven Holdern.
+#[cfg(test)]
+fn session_lock_holders(key: &[u8]) -> Option<usize> {
+    let map = session_lock_map().lock().expect("session-lock map");
+    map.get(key).map(|entry| entry.holders)
 }
 
 /// POST /v1/object/session-part (G1): fuegt ein Part atomar zur Session-
@@ -2738,10 +2895,14 @@ async fn object_session_part_post(
         return StatusCode::BAD_REQUEST.into_response();
     };
     let lock = session_part_lock(&skey);
-    let _guard = lock.lock().await;
+    let _guard = lock.acquire().await;
     let value = match state.meta.linearizable_get(&skey).await {
         Ok(Some(value)) => value,
         Ok(None) => {
+            // Session-Ende gesehen: der eigene Handle traegt die
+            // Eviction (Task 6) — Drop loescht den Eintrag nach dem
+            // Release unten.
+            evict_session_lock(&skey);
             return (
                 StatusCode::NOT_FOUND,
                 Json(serde_json::json!({ "nosuchupload": true })),
@@ -2755,6 +2916,7 @@ async fn object_session_part_post(
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     if row.phase != nodaric_meta::SessionPhase::Open {
+        evict_session_lock(&skey);
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "nosuchupload": true })),
@@ -3257,5 +3419,73 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
         assert_eq!(state.view.snapshot().len(), 1);
+    }
+
+    // ------------------------------------------------------------------
+    // Plan 5, Task 6: Session-Lock-Eviction der Per-Session-Mutex-Map.
+    // Sonde: `session_lock_holders` (None = Eintrag weg, Some(n) =
+    // anwesend mit n Holdern).
+    // ------------------------------------------------------------------
+
+    /// Session-Ende ohne laufenden Upload: Eviction entfernt den Eintrag.
+    #[test]
+    fn evict_session_lock_entfernt_inaktiven_eintrag() {
+        let key = b"task6-evict-inaktiv";
+        let lock = session_part_lock(key);
+        assert_eq!(
+            session_lock_holders(key),
+            Some(1),
+            "Eintrag nach Registrierung"
+        );
+        drop(lock); // kein Holder mehr — wie nach dem letzten Part
+        assert_eq!(
+            session_lock_holders(key),
+            Some(0),
+            "Holder frei, Eintrag noch da"
+        );
+        evict_session_lock(key);
+        assert_eq!(session_lock_holders(key), None, "Eviction bei session-Ende");
+    }
+
+    /// Laufender Part-Upload: Eviction entfernt NIEMALS den Lock — der
+    /// Eintrag bleibt (retire) und faellt erst mit dem letzten Holder.
+    #[test]
+    fn evict_session_lockschuetzt_aktiven_holder() {
+        let key = b"task6-evict-holder";
+        let lock = session_part_lock(key);
+        assert_eq!(session_lock_holders(key), Some(1));
+        evict_session_lock(key); // Holder aktiv -> Entry bleibt stehen
+        assert_eq!(session_lock_holders(key), Some(1), "Lock waehrend Upload");
+        drop(lock); // letzter Holder gibt frei -> retire loest Loeschung
+        assert_eq!(session_lock_holders(key), None, "Eviction nach Release");
+    }
+
+    /// Idle-TTL-Seam: ein verwaister Eintrag (Session abandoned ohne
+    /// complete/abort/sweep) faellt nach der TTL — ein Eintrag MIT
+    /// aktivem Holder uebersteht (In-Flight-Schutz wie bei der Eviction).
+    /// Ein Test (globale Seam): die beiden Faelle laufen sequenziell.
+    #[test]
+    fn idle_ttl_sweep_entfernt_verwaiste_eintraege() {
+        set_session_lock_ttl(std::time::Duration::from_millis(60));
+        let orphan = b"task6-ttl-verwaist";
+        let held = b"task6-ttl-holder";
+        let lock = session_part_lock(held); // Holder bleibt stehen
+        {
+            let _ohne_holder = session_part_lock(orphan);
+        } // Block-Ende: Holder frei, Eintrag idle
+        std::thread::sleep(std::time::Duration::from_millis(90));
+        sweep_idle_session_locks();
+        assert_eq!(
+            session_lock_holders(orphan),
+            None,
+            "Idle-TTL holt den Waisen"
+        );
+        assert_eq!(
+            session_lock_holders(held),
+            Some(1),
+            "Holder bleibt trotz TTL"
+        );
+        drop(lock);
+        set_session_lock_ttl(std::time::Duration::ZERO); // Seam zuruecksetzen
     }
 }

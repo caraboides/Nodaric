@@ -807,6 +807,7 @@ async fn multipart_abort_removes_part_chunks() {
         meta: &meta,
         grace: Duration::ZERO,
         upload_sweep_age: UPLOAD_SWEEP_AGE,
+        on_session_reaped: None,
     })
     .await;
     assert_eq!(
@@ -1268,6 +1269,7 @@ async fn sweeper_collects_stale_sessions() {
         meta: &meta,
         grace: Duration::ZERO,
         upload_sweep_age: Duration::ZERO,
+        on_session_reaped: None,
     })
     .await;
     assert_eq!(rep.session_rows, 1, "eine zeile gescannt");
@@ -1347,6 +1349,7 @@ async fn sweeper_collects_stale_sessions() {
         meta: &meta,
         grace: Duration::ZERO,
         upload_sweep_age: UPLOAD_SWEEP_AGE,
+        on_session_reaped: None,
     })
     .await;
     assert_eq!(rep2.session_rows, 1, "lebende zeile gezaehlt");

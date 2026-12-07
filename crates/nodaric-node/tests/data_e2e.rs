@@ -790,6 +790,7 @@ async fn orphan_chunk_gc_collects_unreferenced() {
             meta: &handles[li].meta_arc().expect("meta-service"),
             grace: Duration::ZERO,
             upload_sweep_age: UPLOAD_SWEEP_AGE,
+            on_session_reaped: None,
         })
         .await
     };
@@ -902,6 +903,7 @@ async fn ownership_gc_reclaims_non_owner_copy() {
             meta: &handles[li].meta_arc().expect("meta-service"),
             grace: Duration::ZERO,
             upload_sweep_age: UPLOAD_SWEEP_AGE,
+            on_session_reaped: None,
         })
         .await
     };
@@ -1036,6 +1038,7 @@ async fn freezer_escalation_im_statusfeld() {
         meta: &handles[li].meta_arc().expect("meta-service"),
         grace: Duration::ZERO,
         upload_sweep_age: UPLOAD_SWEEP_AGE,
+        on_session_reaped: None,
     })
     .await;
     assert_eq!(rep.deleted, 0, "fail-closed: kein Abbruch mit Loeschungen");
