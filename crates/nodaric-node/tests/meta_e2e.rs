@@ -2559,3 +2559,212 @@ async fn auto_split_schwelle() {
         h.shutdown().await;
     }
 }
+
+// ---------------------------------------------------------------------------
+// Plan 5 Task 3 (schliesst den Plan-3-S2-Fund): Keyspace-Trennung zwischen
+// der oeffentlichen /v1/meta-API und dem Objekt-Register. Register-Zeilen
+// leben unter DERSELBEN Key-Form (`bucket\0path`, object_key = MetaKey::
+// encode) in DERSELBEN Meta-SM — ein Meta-API-Client kann sonst eine
+// Register-Zeile mit einem MetaRecord-wert ueberschreiben: parse_register
+// scheitert, der S3-GET 500t, und der Chunk-GC zaehlt die Zeile als
+// unparsed -> ihre Chunks werden Waisen-Kandidaten. Die Sperre laeuft
+// VALUE-level (strenge parse_register-Pruefung, api.rs `register_shaped`):
+// eine Zeile, die als ObjectRegister parst, gehoert dem Datenpfad — PUT/
+// DELETE darauf -> 400 `register_keyspace`, GET -> 404, LIST laesst sie
+// weg. KEINE Key-Migration: Alt-Zeilen sind Register-foermig und sofort
+// gefenced. Der Datenpfad selbst (S3 put/get/delete -> commit_register/
+// client_write) umgeht die oeffentlichen Handler komplett.
+// ---------------------------------------------------------------------------
+
+/// Hex-Kodierung fuer die G1-Register-Route (key_hex/value_hex).
+fn hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+/// Register-Zeile ueber den EIGENEN Datenpfad schreiben: G1-Route
+/// `/v1/object/register` (commit_register/client_write). Die Route
+/// forwardt selbst NICHT (Ein-Versuch-Muster) — also jeden Knoten
+/// versuchen; genau einer ist der Leader der Meta-Gruppe.
+async fn register_put(handles: &[NodeHandle], key: &[u8], value: &[u8]) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        for h in handles {
+            let res = reqwest::Client::new()
+                .post(url(h, "/v1/object/register"))
+                .header("x-nodar-raft", support::SECRET)
+                .json(&json!({ "key_hex": hex(key), "value_hex": hex(value) }))
+                .send()
+                .await
+                .expect("node antwortet");
+            if res.status().is_success() {
+                return;
+            }
+            // 503 = Follower (die Route leitet nicht weiter) — naechster
+            // Knoten, dann Retry.
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("register_put: kein 200 ueber alle Knoten");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Register-Zeile ueber die G1-Leseroute pruefen (linearisierbar; Follower
+/// -> 503, also ebenfalls jeden Knoten versuchen).
+async fn register_get(handles: &[NodeHandle], key: &[u8]) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        for h in handles {
+            let res = reqwest::Client::new()
+                .get(url(h, "/v1/object/register"))
+                .header("x-nodar-raft", support::SECRET)
+                .query(&[("key_hex", hex(key))])
+                .send()
+                .await
+                .expect("node antwortet");
+            if res.status().is_success() {
+                return res.json().await.unwrap();
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("register_get: kein 200 ueber alle Knoten");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Kernzusage der Keyspace-Sperre: eine ueber den Datenpfad angelegte
+/// Register-Zeile ist fuer die oeffentliche Meta-API unsichtbar und
+/// unantastbar — PUT/DELETE darauf 400 `register_keyspace`, GET 404, LIST
+/// laesst sie weg, die Zeile selbst ueberlebt. Die Sperre ist WERT-
+/// basierend, nicht key-basiert: ein MetaRecord unter DERSELBEN Key-Form
+/// (`bucket\0path`, anderes Bucket/Pfad-Kombinat) dient unveraendert.
+/// Ausserdem gilt die Sperre ueber den Forward-Pfad (Follow -> Leader):
+/// der 400-Koerper uebersteht den Relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn register_keyspace_fence_von_meta_api() {
+    let (_dir, handles) = cluster_with_shard().await;
+    // Warmup: Meta-Gruppe in den Lauf bringen (Wahl + Bootstrap).
+    put_ok(&handles[0], "warmup", "k", "\"w\"").await;
+
+    // Eine echte Register-Zeile ueber den Datenpfad (G1-Route).
+    let reg = nodaric_meta::ObjectRegister {
+        size: 7,
+        etag: "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+        manifest_hash: [0xAB; 32],
+        mtime_ms: 1_764_979_200_000,
+        content_type: None,
+    };
+    let reg_value = nodaric_meta::register_bytes(&reg);
+    let reg_key = nodaric_meta::object_key("fence", "obj.bin");
+    register_put(&handles, &reg_key, &reg_value).await;
+
+    // (1) PUT auf die Register-Zeile — der Plan-3-S2-Angriff selbst
+    // (Ueberschreiben mit MetaRecord-Form) -> 400 `register_keyspace`.
+    let res = put_raw(
+        &handles[0],
+        &json!({
+            "bucket": "fence",
+            "path": "obj.bin",
+            "etag": "\"angreifer\"",
+            "size": 1,
+        }),
+        false,
+    )
+    .await;
+    assert_eq!(res.status(), 400, "PUT auf Register-Zeile gefenced");
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(
+        body["error"], "register_keyspace",
+        "Code im 400-Koerper: {body}"
+    );
+
+    // (2) GET auf die Register-Zeile -> 404 (fail-closed: die Zeile wird
+    // vom Datenpfad bedient; fuer die Meta-API existiert sie nicht —
+    // nicht unterscheidbar von einer fehlenden Meta-Zeile, kein Leak).
+    let res = get_raw(&handles[0], "fence", "obj.bin").await;
+    assert_eq!(res.status(), 404, "GET auf Register-Zeile gefenced");
+
+    // (3) DELETE auf die Register-Zeile -> 400 `register_keyspace`.
+    let res = delete_raw(&handles[0], "fence", "obj.bin", false).await;
+    assert_eq!(res.status(), 400, "DELETE auf Register-Zeile gefenced");
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["error"], "register_keyspace");
+
+    // (4) LIST laesst die Register-Zeile nicht erscheinen.
+    let res = list_raw(&handles[0], "fence", "", "", 10, None).await;
+    assert_eq!(res.status(), 200);
+    let body: Value = res.json().await.unwrap();
+    assert!(
+        body["entries"].as_array().unwrap().is_empty(),
+        "Register-Zeile nicht gelistet: {body}"
+    );
+
+    // (5) Die Zeile ueberlebt (Datenpfad-Eigentum): die G1-Leseroute
+    // zeigt denselben Wert — keine der fences hat sie erreicht.
+    let got = register_get(&handles, &reg_key).await;
+    assert_eq!(got["found"], json!(true));
+    assert_eq!(
+        got["value_hex"],
+        json!(hex(&reg_value)),
+        "Register-Zeile unveraendert"
+    );
+
+    // (6) Wert-basiert, nicht key-basiert: gleiches Bucket, anderer Pfad —
+    // ein MetaRecord unter `bucket\0path` (dieselbe Key-Form wie eine
+    // Register-Zeile) dient unveraendert.
+    let v = put_ok(&handles[0], "fence", "meta.txt", "\"m1\"").await;
+    assert!(v["version"].as_u64().unwrap() >= 1);
+    let res = get_raw(&handles[1], "fence", "meta.txt").await;
+    assert_eq!(res.status(), 200, "MetaRecord dient weiter");
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["etag"], "\"m1\"");
+    let res = delete_raw(&handles[0], "fence", "meta.txt", false).await;
+    assert_eq!(res.status(), 204, "MetaRecord-Loeschung weiterhin 204");
+
+    // (7) Sperre ueber den Forward-Pfad: ein Follow-Request wird zum
+    // Leader weitergeleitet — DORT laeuft dieselbe Sperre, und der
+    // 400-Koerper uebersteht den Relay. Follow finden: hop-markierter PUT
+    // -> 503 am Follow (kein zweiter Forward), 200 am Leader (Muster aus
+    // write_auf_follow_wird_einmal_geforwardet).
+    let mut follow = None;
+    for (i, h) in handles.iter().enumerate() {
+        let res = put_raw(
+            h,
+            &json!({ "bucket": "hopfence", "path": format!("p{i}"), "etag": "\"h\"" }),
+            true,
+        )
+        .await;
+        if res.status().as_u16() == 503 {
+            follow = Some(i);
+            break;
+        }
+    }
+    let fi = follow.expect("zwei followers, ein leader");
+    let res = put_raw(
+        &handles[fi],
+        &json!({
+            "bucket": "fence",
+            "path": "obj.bin",
+            "etag": "\"angreifer\"",
+            "size": 1,
+        }),
+        false,
+    )
+    .await;
+    assert_eq!(
+        res.status(),
+        400,
+        "Fence gilt ueber den Forward-Pfad (Follow {fi})"
+    );
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["error"], "register_keyspace");
+
+    for h in handles {
+        h.shutdown().await;
+    }
+}

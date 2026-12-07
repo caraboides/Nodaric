@@ -64,6 +64,18 @@
 //!    (Superset, kein Drop-Mechanismus im SM); die list-Pfade filtern je
 //!    Shard auf dessen Map-Range, Point-Reads routen per frischer Map —
 //!    Residuen sind nach aussen unsichtbar und Muell fuer T15-GC.
+//! 8. Keyspace-Sperre (Plan 5 Task 3, schliesst den Plan-3-S2-Fund): die
+//!    oeffentliche API und das Objekt-Register teilen sich den Keyspace —
+//!    Register-Zeilen sind `bucket\0path` wie Meta-Zeilen (identische
+//!    Kodierung) und liegen in derselben Meta-SM. Die Sperre laeuft VALUE-
+//!    Ebene: eine Zeile, deren Wert strict als `ObjectRegister` parst
+//!    (`object::parse_register` — derselbe Codec wie im Datenpfad),
+//!    gehoert dem Datenpfad, nicht dieser API. PUT/DELETE auf eine solche
+//!    Zeile -> 400 `register_keyspace`; GET darauf -> 404 (fuer die Meta-
+//!    API nicht existierend — kein Leak, fail-closed); LIST laesst sie
+//!    weg. KEINE Key-Migration: Alt-Zeilen sind Register-foermig bereits
+//!    und damit sofort gefenced. Der Datenpfad (S3 put/get/delete ->
+//!    commit_register/client_write) umgeht diese Handler komplett.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -88,7 +100,8 @@ use openraft::errors::ForwardToLeader;
 use openraft::impls::ChangeMembers;
 use openraft::{LinearizerOption, ReadPolicy};
 
-use crate::service::{meta_group_key, MetaService, StatsResp};
+use crate::object::parse_register;
+use crate::service::{meta_group_key, GroupHandle, MetaService, StatsResp};
 use crate::sm::{ListEntry, MetaCmd, MetaRaft, MetaTypeConfig, MetaValue, GATE_TTL};
 use nodaric_raftbase::GroupId;
 
@@ -290,6 +303,15 @@ async fn put_h(State(api): State<MetaApi>, headers: HeaderMap, uri: Uri, body: B
         meta_json: req.meta_json,
     };
     let value = serde_json::to_vec(&record).expect("MetaRecord ist serialisierbar");
+    // Fence (Plan 5 Task 3): die oeffentliche API schreibt nie eine Zeile,
+    // die als ObjectRegister parst. Ueber die MetaRecord-Serialisierung
+    // aktuell unerreichbar (Schluesselset {etag, size, meta_json} —
+    // `manifest_hash`/`mtime_ms` fehlen immer): die Pruefung ist der
+    // Vertrag, nicht Deko — aendert sich die Record-Form einmal, faengt
+    // sie die Kollision an der Grenze, ehe sie committet.
+    if register_shaped(&value) {
+        return err_register_keyspace();
+    }
     let cmd = MetaCmd::Put {
         key: key.clone(),
         value,
@@ -347,6 +369,12 @@ async fn get_h(State(api): State<MetaApi>, headers: HeaderMap, uri: Uri) -> Resp
             Ok(_) => {
                 let read = handle.sm.get(&key);
                 return match read {
+                    // Fence (Plan 5 Task 3): eine Zeile, die als
+                    // ObjectRegister parst, gehoert dem Datenpfad — 404
+                    // statt der Zeile: fuer die Meta-API existiert sie
+                    // nicht (fail-closed; nicht unterscheidbar von einer
+                    // fehlenden Meta-Zeile, kein Leak der Zeile).
+                    Ok(Some(v)) if register_shaped(&v.value) => err404(),
                     Ok(Some(v)) => value_response(&bucket, &path, v),
                     Ok(None) => err404(),
                     Err(e) => (
@@ -504,6 +532,36 @@ fn strict_key_params(raw_query: Option<&str>) -> Result<(String, String), &'stat
 /// erreichen (NUL-Separation, T9-Regel).
 fn is_reserved_prefix(s: &str) -> bool {
     s.starts_with('!')
+}
+
+/// Value-Level-Fence (Plan 5 Task 3, schliesst den Plan-3-S2-Fund): die
+/// oeffentliche Meta-API und das Objekt-Register teilen sich den Keyspace —
+/// Register-Zeilen sind `bucket\0path` wie Meta-Zeilen (identische
+/// Kodierung: `object::object_key` = `MetaKey::encode`). Die Grenze laeuft
+/// ueber den Wert, nicht ueber den Key: eine Zeile, deren Wert strict als
+/// `ObjectRegister` parst, gehoert dem Datenpfad — die oeffentliche API
+/// schreibt sie nicht, liest sie nicht, loescht sie nicht, listet sie
+/// nicht. Geparst wird mit demselben strengen Codec wie im Datenpfad
+/// (`object::parse_register`, T7-Strenge: Anhang/Abbruch -> Err) — nie
+/// eine zweite Format-Implementierung. Eine MetaRecord-Serialisierung
+/// parst NIEMALS als Register (festes Schluesselset {etag, size,
+/// meta_json}; `manifest_hash`/`mtime_ms` fehlen immer) — legitime Meta-
+/// Nutzung auf `bucket\0path` bleibt unbetroffen (die Sperre ist wert-
+/// basierend, nicht key-basiert). Alt-Zeilen sind Register-foermig
+/// bereits und sofort gefenced — keine Key-Migration noetig.
+fn register_shaped(value: &[u8]) -> bool {
+    parse_register(value).is_ok()
+}
+
+/// 400-Koerper der Keyspace-Sperre: maschinenlesbarer Code (Muster: der
+/// 570-Koerper) — die Zeile gehoert dem Datenpfad, nicht der oeffentlichen
+/// Meta-API.
+fn err_register_keyspace() -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        axum::Json(json!({ "error": "register_keyspace" })),
+    )
+        .into_response()
 }
 
 /// Validierte List-Parameter in kodierter Form (rohe Bytestrings).
@@ -945,6 +1003,15 @@ async fn list_h(State(api): State<MetaApi>, uri: Uri, Query(q): Query<ListQuery>
     for e in outcome.entries {
         match e {
             RawLogical::Content(l) => {
+                // Fence (Plan 5 Task 3): Register-foermige Zeilen listet die
+                // oeffentliche API nicht — ihr Wert liesse sich als
+                // MetaRecord lesen nur wegen der Feldueberschneidung
+                // etag/size; die strenge parse_register-Pruefung ist die
+                // Grenze. Der Filter laesst Cursor (next_raw = letzter
+                // gescannter Rohkey) und die truncated-Regel unangetastet.
+                if register_shaped(&l.value) {
+                    continue;
+                }
                 let path = match key_path(&l.key, strip) {
                     Ok(v) => v,
                     Err(msg) => return (StatusCode::INTERNAL_SERVER_ERROR, msg).into_response(),
@@ -1195,6 +1262,22 @@ async fn split_key_h(
 /// wuerde jede Nachgate-Schreibung im Log die Reads bis zum Release blockieren.
 fn relaxed_read_index() -> LinearizerOption {
     LinearizerOption::from(ReadPolicy::ReadIndex).with_relaxed(true)
+}
+
+/// Fence-Lesung (Plan 5 Task 3): die aktuelle Zeile unter `key` aus dem
+/// SM-Klon des Handles, linearisierbar (relaxed ReadIndex wie der GET-Pfad
+/// — ein Quiesce-Gate darf die Sperre nicht lahmlegen). `Err` = die Lesung
+/// lief lokal nicht (Follower/SM-Fehler): der Aufrufer ueberlaesst die
+/// Pruefung dem ausfuehrenden Leader — der Write wird dorthin forwardt oder
+/// scheitert, ein erfolgreicher Write setzt einen Leader voraus, der nach
+/// prueft (siehe Aufrufer-Kommentar in `local_write`).
+async fn fence_read(handle: &GroupHandle, key: &[u8]) -> Result<Option<MetaValue>, ()> {
+    handle
+        .raft
+        .ensure_linearizable(relaxed_read_index())
+        .await
+        .map_err(|_| ())?;
+    handle.sm.get(key).map_err(|_| ())
 }
 
 // ---------------------------------------------------------------------------
@@ -1726,22 +1809,35 @@ impl MetaApi {
             };
             // Zielgruppe lokal holen (Task 14): map-bekannte Gruppen wie
             // bisher; ein Unbekanntes Pin-Ziel nur mit Genesis-Vormerkung des
-            // Treibers (`pinned_group`) — nie ein Blindflug in fremde
-            // Logpraefixe.
-            let raft = match self.service.pinned_group(gid).await {
-                Some(r) => r,
+            // Treibers (`pinned_group`/`pinned_handle`) — nie ein Blindflug
+            // in fremde Logpraefixe.
+            let handle = match self.service.pinned_handle(gid).await {
+                Some(h) => h,
                 None => return err503("meta-shard wird nicht lokal repliziert"),
             };
+            // Fence (Plan 5 Task 3): eine Ziel-Zeile, die als ObjectRegister
+            // parst, gehoert dem Datenpfad — Ueberschreiben (Put) und
+            // Loeschen (Delete) sind 400 `register_keyspace` an der Grenze,
+            // VOR dem Commit. Laeuft die Lesung lokal nicht (Follow: der
+            // Write wird zum Leader forwardt, dessen Handler dieselbe
+            // Fence erneut laeuft; uebrige Fehler: der Write scheiterte
+            // genauso), wird die Pruefung uebersprungen — kein stiller
+            // Umweg: ein erfolgreicher Write setzt einen gesunden
+            // ausfuehrenden Leader voraus, und der prueft nach.
+            match fence_read(&handle, key).await {
+                Ok(Some(v)) if register_shaped(&v.value) => return err_register_keyspace(),
+                _ => {}
+            }
             // Ack-Frist auf dem client_write selbst (Task 13): ein geparktes
             // Quiesce-Gate laesst den Apply nie durchlaufen — ohne diese Frist
             // wuerde der Handler unbegrenzt haengen, statt fristgerecht 503 mit
             // Idempotenz-Hinweis zu antworten (der Eintrag kann committet sein;
             // identische Semantik zum Fehlerzweig unten).
-            match tokio::time::timeout(ACK_TIMEOUT, raft.client_write(cmd.clone())).await {
+            match tokio::time::timeout(ACK_TIMEOUT, handle.raft.client_write(cmd.clone())).await {
                 Err(_elapsed) => return err503(format!("write ack timeout: {RETRY_NOTE}")),
                 Ok(Ok(resp)) => {
                     let target = resp.log_id.index();
-                    if !self.wait_all_applied(gid, &raft, target).await {
+                    if !self.wait_all_applied(gid, &handle.raft, target).await {
                         return err503(format!("all-applied ack timeout: {RETRY_NOTE}"));
                     }
                     return if is_delete {
@@ -1767,7 +1863,7 @@ impl MetaApi {
                         match self
                             .forward(
                                 headers,
-                                &raft,
+                                &handle.raft,
                                 fwd,
                                 gid,
                                 method.clone(),
@@ -3044,5 +3140,82 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), 503, "Control LIST ohne !: keine Sperre");
+    }
+
+    // --- Plan 5 Task 3: Keyspace-Sperre (wert-Ebene, Plan-3-S2-Fund) ---
+
+    /// Die Sperre liest den Wert, nicht den Key: Register-foermige Werte
+    /// sind gefenced; MetaRecord-Serialisierungen auf derselben Key-Form
+    /// (`bucket\0path`) sind es NIEMALS (festes Schluesselset,
+    /// manifest_hash/mtime_ms fehlen) — legitime Meta-Nutzung bleibt
+    // unbetroffen. Strictness wie der Datenpfad (T7): Anhang/Abbruch sind
+    /// nicht Register-foermig.
+    #[test]
+    fn fence_wert_ebene_register_gegen_metarecord() {
+        use crate::object::{register_bytes, ObjectRegister};
+
+        let reg = ObjectRegister {
+            size: 7,
+            etag: "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+            manifest_hash: [0xAB; 32],
+            mtime_ms: 1_764_979_200_000,
+            content_type: None,
+        };
+        // Register-Form (mit und ohne content_type): gefenced.
+        assert!(register_shaped(&register_bytes(&reg)));
+        let mut v = serde_json::to_value(&reg).unwrap();
+        v.as_object_mut().unwrap().remove("content_type");
+        assert!(
+            register_shaped(&serde_json::to_vec(&v).unwrap()),
+            "fehlendes content_type = serde-default, bleibt Register-Form"
+        );
+
+        // MetaRecord-Serialisierung (jede Feldkombination — die API
+        // serialisiert IMMER alle drei Schluessel, auch null): niemals
+        // Register-Form. Die Sperre ist wert-basiert, nicht key-basiert.
+        for record in [
+            json!({ "etag": "\"e1\"", "size": 42, "meta_json": { "x": 1 } }),
+            json!({ "etag": null, "size": null, "meta_json": null }),
+            json!({ "etag": "\"e1\"", "size": 0, "meta_json": [] }),
+            // Verschachtelter Register-Inhalt in meta_json leakt nicht
+            // nach aussen: die pruefende Ebene ist die oberste.
+            json!({
+                "etag": "\"e1\"",
+                "size": 42,
+                "meta_json": serde_json::to_value(&reg).unwrap(),
+            }),
+        ] {
+            assert!(
+                !register_shaped(&serde_json::to_vec(&record).unwrap()),
+                "MetaRecord-Form ist nie Register-Form: {record}"
+            );
+        }
+
+        // Strictness wie der Datenpfad: abgeschnitten, Anhang, kein-Objekt
+        // sind nicht Register-foermig (sie waeren dann Muell-Zeilen — der
+        // Datenpfad 500t uebrigens ebenfalls; die Sperre schützt nur die
+        // wohlgeformten Register-Zeilen).
+        let bytes = register_bytes(&reg);
+        assert!(!register_shaped(&bytes[..bytes.len() - 1]), "abgeschnitten");
+        let mut garbage = bytes.clone();
+        garbage.push(b'}');
+        assert!(!register_shaped(&garbage), "Anhang");
+        assert!(!register_shaped(b"{}"));
+        assert!(!register_shaped(b"null"));
+        assert!(!register_shaped(b"[]"));
+    }
+
+    /// Der 400-Koerper der Sperre traegt den maschinenlesbaren Code
+    /// `register_keyspace` (Muster: 570-Koerper) — Status 400 an der
+    /// Grenze, vor Kodierung/Routing/Commit.
+    #[tokio::test]
+    async fn fence_koerper_register_keyspace() {
+        let resp = err_register_keyspace();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "register_keyspace");
     }
 }
