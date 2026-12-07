@@ -1,8 +1,8 @@
-//! Join-Token: signierte, ablaufbare JWTs (Ed25519, Alg `EdDSA`).
+//! Join token: signed, expiring JWTs (Ed25519, Alg `EdDSA`).
 //!
-//! Kurz entschieden statt jsonwebtoken zu nutzen: die Schlüsselformat-Interop
-//! (dalek 3 <-> jsonwebtoken 12) ist ungetestet; das Format bleibt ein normales
-//! JWT, das jede Standard-Bibliothek verifizieren kann.
+//! We decided against jsonwebtoken: the key-format interop
+//! (dalek 3 <-> jsonwebtoken 12) is untested; the format stays a normal
+//! JWT that any standard library can verify.
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -12,35 +12,35 @@ use serde::{Deserialize, Serialize};
 use crate::config::Weights;
 use crate::identity::{ClusterKey, NodeId};
 
-/// Toleranz für Uhrabweichung zwischen Token-Aussteller und Prüfer.
+/// Tolerance for clock drift between token issuer and verifier.
 const CLOCK_LEEWAY_SECS: u64 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JoinClaims {
     pub cluster_id: String,
     pub node_id: NodeId,
-    /// Base64 (standard, mit Padding) des 32-Byte-Ed25519-Public-Keys.
+    /// Base64 (standard, with padding) of the 32-byte Ed25519 public key.
     pub public_key: String,
     pub weights: Weights,
-    /// Ablaufzeit, Unix-Sekunden.
+    /// Expiry time, Unix seconds.
     pub exp: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum JoinError {
-    #[error("Token ist nicht wohlgeformt")]
+    #[error("Token is not well-formed")]
     Malformed,
-    #[error("Signatur ungültig")]
+    #[error("Invalid signature")]
     InvalidSignature,
-    #[error("Token abgelaufen")]
+    #[error("Token expired")]
     Expired,
-    #[error("Token gehört zu einem anderen Cluster")]
+    #[error("Token belongs to another cluster")]
     WrongCluster,
-    #[error("node_id passt nicht zum public_key")]
+    #[error("node_id does not match public_key")]
     KeyMismatch,
 }
 
-/// Signiert Join-Tokens mit dem Cluster-Schlüssel.
+/// Signs join tokens with the cluster key.
 pub struct JoinToken;
 
 impl JoinToken {
@@ -60,7 +60,7 @@ impl JoinToken {
         ))
     }
 
-    /// Prüft Struktur, Signatur, Ablauf, Cluster-Zugehörigkeit und ID-Konsistenz.
+    /// Checks structure, signature, expiry, cluster membership, and ID consistency.
     pub fn verify(
         token: &str,
         key: &VerifyingKey,
@@ -76,7 +76,7 @@ impl JoinToken {
         if header != br#"{"alg":"EdDSA","typ":"JWT"}"#[..] {
             return Err(JoinError::Malformed);
         }
-        // Nur der deklarierte Algorithmus wird akzeptiert (kein Algorithmus-Downgrade).
+        // Only the declared algorithm is accepted (no algorithm downgrade).
         let sig_bytes = URL_SAFE_NO_PAD
             .decode(parts[2])
             .map_err(|_| JoinError::Malformed)?;
@@ -184,7 +184,7 @@ mod tests {
         let flip_at = payload_start + 5;
         chars[flip_at] = if chars[flip_at] == 'A' { 'B' } else { 'A' };
         bad = chars.into_iter().collect();
-        // payload_end nur für Lesbarkeit; Änderung liegt im Payload
+        // payload_end only for readability; the change is in the payload
         let _ = payload_end;
         assert!(matches!(
             JoinToken::verify(&bad, &k.verifying_key(), "test"),

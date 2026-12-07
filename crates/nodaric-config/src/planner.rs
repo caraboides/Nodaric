@@ -1,32 +1,32 @@
-//! Planner (Spec §6): laeuft auf dem Leader der Config-Gruppe und huetet die
-//! Shard-Map. Task 11 kennt genau einen Plan: ist die Shard-Map leer und es
-//! gibt mindestens drei Mitglieder mit `metadata_weight > 0`, wird EIN
-//! Init-Shard ueber den ganzen Keyspace committet — Replikate sind die drei
-//! besten Metadaten-Nodes (Tie-Break: Node-ID aufsteigend).
+//! Planner (Spec §6): runs on the leader of the config group and guards the
+//! shard map. Task 11 knows exactly one plan: if the shard map is empty and
+//! there are at least three members with `metadata_weight > 0`, ONE init
+//! shard over the whole keyspace is committed — replicas are the three best
+//! metadata nodes (tie-break: node ID ascending).
 //!
-//! Task 16 ergaenzt die Auto-Split-Entscheidung [`Planner::plan_split`]: die
-//! Stats aus dem Poll (Task 12) treiben sie — `size_bytes` oder `writes_1s`
-//! einer Gruppe ueber der Schwelle (TOML `[raft]`, Defaults unten) bedeutet
-//! „splitte diese Gruppe". Die AUSFUEHRUNG (Median-Key beim Shard-Leader
-//! holen, `SplitDriver` fahren) liegt im Node-Runtime, weil der Treiber das
-//! Meta-Crate braucht — Config kann es nicht sehen (Zyklus). SINGLE-FLIGHT
-//! (Ledger T14 Regel B): der Planner fahrt nie zwei Prepare gleichzeitig;
-//! waehrend ein Flug laeuft, ueberspringt der Takt ALLE Split-Entscheidungen
-//! (`inflight`-Parameter). Ein Flug pro Takt hoch eins (log2-Verhalten: ein
-//! Kind ueber Schwelle splittet spaeter erneut).
+//! Task 16 adds the auto-split decision [`Planner::plan_split`]: the stats
+//! from the poll (Task 12) drive it — `size_bytes` or `writes_1s` of a group
+//! over the threshold (TOML `[raft]`, defaults below) means "split this
+//! group". The EXECUTION (fetch the median key at the shard leader, run the
+//! `SplitDriver`) lives in the node runtime, because the driver needs the
+//! meta crate — config cannot see it (cycle). SINGLE-FLIGHT (Ledger T14
+//! rule B): the planner never runs two prepares at once; while a flight is
+//! running, the tick SKIPS all split decisions (`inflight` parameter). One
+//! flight per tick at most (log2 behavior: a child over the threshold splits
+//! again later).
 //!
-//! Keyspace-Darstellung folgt der T6-Konvention: die volle Range ist
-//! `{start: [], end: []}` (leeres `end` = +∞). Die Brief-Notation "0..FF"
-//! beschreibt dieselbe Range — 0x00 ist als Lower-Bound implizit (start leer)
-//! und ein "FF..Ende"-Sentinel existiert im Schema nicht.
+//! Keyspace representation follows the T6 convention: the full range is
+//! `{start: [], end: []}` (empty `end` = +∞). The brief notation "0..FF"
+//! describes the same range — 0x00 is the implicit lower bound (empty start)
+//! and an "FF..end" sentinel does not exist in the schema.
 
 use nodaric_raftbase::{group_id_for_range, GroupId};
 use serde::{Deserialize, Serialize};
 
 use crate::{ConfigCmd, ConfigError, ConfigRole, NodeId, ShardMap, ShardWire};
 
-/// Statistik je Shard-Gruppe, eingesammelt vom Stats-Report (Task 12) und an
-/// [`Planner::tick`] weitergegeben. Bewusst minimal: nur die Split-Signale.
+/// Stats per shard group, collected by the stats report (Task 12) and passed
+/// to [`Planner::tick`]. Deliberately minimal: only the split signals.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShardStats {
     pub group: GroupId,
@@ -34,30 +34,30 @@ pub struct ShardStats {
     pub writes_1s: u64,
 }
 
-/// Split-Schwellen (Spec §6): die verglichenen Einheiten sind die
-/// Stats-Felder — Bytes der Gruppe bzw. angewandte Writes pro Sekunde.
-/// Werte kommen aus `[raft] meta_split_size_bytes` /
-/// `meta_split_writes_per_s` (nodaric-core, Defaults dort dokumentiert:
-/// 64 MiB / 500); der Planner sieht nur diese Struktur.
+/// Split thresholds (Spec §6): the compared units are the stats fields —
+/// bytes of the group or applied writes per second. Values come from
+/// `[raft] meta_split_size_bytes` / `meta_split_writes_per_s`
+/// (nodaric-core, defaults documented there: 64 MiB / 500); the planner
+/// only sees this structure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SplitThresholds {
     pub size_bytes: u64,
     pub writes_per_s: u64,
 }
 
-/// Replikate pro Shard (Global Constraint: 3).
+/// Replicas per shard (Global Constraint: 3).
 const REPLICAS: usize = 3;
 
 pub struct Planner;
 
 impl Planner {
-    /// Ein Planner-Takt (alle 10 s, Task-11-Regel): nur am Config-Leader
-    /// (`leader_id() == self`) wird geplant — Nicht-Leader sind ein No-op.
-    /// Commit-Fehler (kein Leader mehr, Mehrheit weg) kommen als `Err` zurueck;
-    /// der Runtime protokolliert Warnung und versucht es beim naechsten Takt
-    /// erneut. Panic ist hier nie moeglich.
+    /// One planner tick (every 10 s, Task-11 rule): only on the config
+    /// leader (`leader_id() == self`) is planned — non-leaders are a no-op.
+    /// Commit errors (no leader anymore, majority lost) come back as `Err`;
+    /// the runtime logs a warning and retries on the next tick.
+    /// Panic is never possible here.
     pub async fn tick(config: &ConfigRole, stats: &[ShardStats]) -> Result<(), ConfigError> {
-        let _ = stats; // Split-Ausloeser: hier uebergibt der Takt an plan_split (Runtime).
+        let _ = stats; // Split trigger: the tick hands it to plan_split (runtime).
         if config.leader_id().await != Some(config.id()) {
             return Ok(());
         }
@@ -67,27 +67,27 @@ impl Planner {
         };
         let resp = config.execute(cmd).await?;
         if !resp.ok {
-            // Eine Abweisung (Ueberlapp/Duplikat) kann nur ein Wettlauf mit
-            // einem anderen (alten) Leader sein — der naechste Takt sieht die
-            // Shard-Map gefuellt und hoert auf zu planen.
+            // A rejection (overlap/duplicate) can only be a race with
+            // another (old) leader — the next tick sees the shard map
+            // filled and stops planning.
             return Err(ConfigError::Write(resp.reason.unwrap_or_default()));
         }
         Ok(())
     }
 
-    /// Reine Auto-Split-Entscheidung (Task 16, Unit-Test-Fundament): welche
-    /// Gruppe darf dieser Takt splitten — oder `None` (kein Beschluss). Regeln:
-    /// - `inflight` -> `None`: ein laufender Split blockiert ALLE
-    ///   Split-Entscheidungen (Single-Flight, Ledger T14 Regel B — nie zwei
-    ///   Prepare concurrently; Init-Plan ist davon unberuehrt, `tick` laeuft
-    ///   zuerst und no-oppt bei nicht-leerer Map ohnehin).
-    /// - Keine Stats fuer eine Gruppe (Leader unerreichbar) -> Gruppe
-    ///   ueberspringen: NIEMALS blind splitten.
-    /// - Trigger strikt `>` (Groesse oder Rate ueber Schwelle) — die
-    ///   Defaultgrenze selbst traegt nicht aus.
-    /// - Hochstens EIN Split pro Takt: die erste Gruppe in Map-Reihenfolge
-    ///   (Gruppen-ID aufsteigend), die ueberschreitet — kein Split-Sturm,
-    ///   Kinder werden spaeter erneut bewertet (log2, gewollt).
+    /// Pure auto-split decision (Task 16, unit-test foundation): which group
+    /// may this tick split — or `None` (no decision). Rules:
+    /// - `inflight` -> `None`: a running split blocks ALL split decisions
+    ///   (single-flight, Ledger T14 rule B — never two prepares
+    ///   concurrently; the init plan is unaffected, `tick` runs first and
+    ///   no-ops on a non-empty map anyway).
+    /// - No stats for a group (leader unreachable) -> skip the group:
+    ///   NEVER split blind.
+    /// - Trigger strictly `>` (size or rate over threshold) — the default
+    ///   limit itself does not trigger.
+    /// - At most ONE split per tick: the first group in map order (group ID
+    ///   ascending) that exceeds — no split storm, children are
+    ///   re-evaluated later (log2, intended).
     pub fn plan_split(
         map: &ShardMap,
         stats: &[ShardStats],
@@ -108,11 +108,11 @@ impl Planner {
             .map(|s| s.id)
     }
 
-    /// Reine Init-Shard-Regel (Unit-Test-Fundament): leere Shard-Map und
-    /// mindestens drei Mitglieder mit `metadata_weight > 0` -> `AddShard` ueber
-    /// den ganzen Keyspace. Replikate: Rangfolge Weight absteigend, bei
-    /// Gleichstand Node-ID aufsteigend. Unparseable Node-IDs zahlen nicht als
-    /// Kandidaten (defensive Regel — der Join-Pfad schreibt nur valide IDs).
+    /// Pure init-shard rule (unit-test foundation): empty shard map and at
+    /// least three members with `metadata_weight > 0` -> `AddShard` over the
+    /// whole keyspace. Replicas: rank by weight descending, ties by node ID
+    /// ascending. Unparseable node IDs do not count as candidates (defensive
+    /// rule — the join path only writes valid IDs).
     fn plan(map: &ShardMap) -> Option<ConfigCmd> {
         if !map.shards.is_empty() {
             return None;
@@ -136,7 +136,7 @@ impl Planner {
             shard: ShardWire {
                 id: group_id_for_range(b""),
                 start: vec![],
-                end: vec![], // leer = +∞ (T6-Konvention) -> ganzer Keyspace
+                end: vec![], // empty = +∞ (T6 convention) -> whole keyspace
                 replicas: [best[0].1, best[1].1, best[2].1],
                 epoch: 1,
             },
@@ -178,14 +178,14 @@ mod tests {
     fn planned_shard(map: &ShardMap) -> ShardWire {
         match Planner::plan(map) {
             Some(ConfigCmd::AddShard { shard }) => shard,
-            other => panic!("AddShard erwartet, bekam {other:?}"),
+            other => panic!("expected AddShard, got {other:?}"),
         }
     }
 
     #[test]
-    fn init_shard_nimmt_best_drei_nach_weight() {
-        // Gewichte absichtlich gegen die ID-Reihenfolge: 2->70, 3->100,
-        // 5->90, 6->80, 1->50, 4->60 -> Top-3 in Rangfolge [3, 5, 6].
+    fn init_shard_takes_best_three_by_weight() {
+        // Weights deliberately against the ID order: 2->70, 3->100,
+        // 5->90, 6->80, 1->50, 4->60 -> top-3 in rank order [3, 5, 6].
         let map = map_with(&[
             peer(2, 70),
             peer(3, 100),
@@ -198,32 +198,32 @@ mod tests {
         assert_eq!(shard.id, group_id_for_range(b""));
         assert!(
             shard.start.is_empty() && shard.end.is_empty(),
-            "ganzer Keyspace (T6: leeres Ende = +∞)"
+            "whole keyspace (T6: empty end = +∞)"
         );
         assert_eq!(shard.epoch, 1);
         assert_eq!(shard.replicas, [nid(3), nid(5), nid(6)]);
     }
 
     #[test]
-    fn gleicher_weight_bricht_niedrigste_id() {
-        // Sechs gleiche Gewichte -> die drei niedrigsten IDs, aufsteigend.
+    fn equal_weight_picks_lowest_id() {
+        // Six equal weights -> the three lowest IDs, ascending.
         let peers: Vec<PeerWire> = (1..=6u8).map(|n| peer(n, 5000)).collect();
         let shard = planned_shard(&map_with(&peers));
         assert_eq!(shard.replicas, [nid(1), nid(2), nid(3)]);
     }
 
     #[test]
-    fn gewicht_null_zahlt_nicht_und_unter_drei_kein_plan() {
-        // Zwei gewichtete Nodes + einer mit Weight 0 -> kein Plan.
+    fn zero_weight_does_not_count_and_under_three_no_plan() {
+        // Two weighted nodes + one with weight 0 -> no plan.
         let map = map_with(&[peer(1, 5000), peer(2, 5000), peer(3, 0)]);
         assert_eq!(Planner::plan(&map), None);
-        // Drei gewichtete Nodes -> Plan (die Weight-0-Node bleibt draussen).
+        // Three weighted nodes -> plan (the weight-0 node stays out).
         let map = map_with(&[peer(1, 1), peer(2, 1), peer(3, 1), peer(4, 0)]);
         assert_eq!(planned_shard(&map).replicas, [nid(1), nid(2), nid(3)]);
     }
 
     #[test]
-    fn bestehende_shards_kein_plan() {
+    fn existing_shards_no_plan() {
         let mut map = map_with(&[peer(1, 9), peer(2, 9), peer(3, 9)]);
         let seed = ShardWire {
             id: group_id_for_range(b"a"),
@@ -237,10 +237,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tick_committed_init_shard_genau_einmal() {
-        // Echte (ein-knotige) Config-Rolle: Takt committet den Init-Shard,
-        // der naechste Takt ist dank Shard-Guard ein No-op — und die mit-
-        // uebergebenen Stats aendern an beidem nichts (Task-13-Fundament).
+    async fn tick_commits_init_shard_exactly_once() {
+        // Real (single-node) config role: the tick commits the init shard,
+        // the next tick is a no-op thanks to the shard guard — and the
+        // passed stats change nothing in both (Task-13 foundation).
         let dir = tempfile::tempdir().unwrap();
         let me = nid(1);
         let mut members: BTreeMap<NodeId, NodeInfo> = BTreeMap::new();
@@ -271,21 +271,17 @@ mod tests {
         }];
         Planner::tick(&role, &stats).await.unwrap();
         let map = role.local_shard_map().await;
-        assert_eq!(map.shards.len(), 1, "genau ein Init-Shard");
+        assert_eq!(map.shards.len(), 1, "exactly one init shard");
         let shard = map.shards.values().next().unwrap();
-        assert_eq!(
-            shard.replicas,
-            [nid(2), nid(4), nid(3)],
-            "best-3 nach Weight"
-        );
+        assert_eq!(shard.replicas, [nid(2), nid(4), nid(3)], "best-3 by weight");
         assert!(shard.start.is_empty() && shard.end.is_empty());
-        // Zweiter Takt: Map nicht mehr leer -> kein Duplikat, kein Fehler.
+        // Second tick: map no longer empty -> no duplicate, no error.
         Planner::tick(&role, &stats).await.unwrap();
         assert_eq!(role.local_shard_map().await.shards.len(), 1);
         role.shutdown().await.unwrap();
     }
 
-    // ---- Task 16: Auto-Split-Entscheidung (rein, ohne Rolle) ----
+    // ---- Task 16: auto-split decision (pure, without role) ----
 
     fn split_map(shards: &[(GroupId, &[u8], &[u8])]) -> ShardMap {
         let mut map = ShardMap::default();
@@ -320,27 +316,27 @@ mod tests {
     }
 
     #[test]
-    fn plan_split_grenzen_und_single_flight() {
+    fn plan_split_boundaries_and_single_flight() {
         let a = GroupId(10);
         let map = split_map(&[(a, b"", b"")]);
-        // Schwelle ueberschritten + Stats da -> Some(genau diese Gruppe).
+        // Threshold exceeded + stats present -> Some(exactly this group).
         assert_eq!(
             Planner::plan_split(&map, &[stat(a, 1025, 0)], &th(1024, 500), false),
             Some(a)
         );
-        // Schreibrate loest ebenso aus.
+        // Write rate triggers just the same.
         assert_eq!(
             Planner::plan_split(&map, &[stat(a, 10, 501)], &th(1024, 500), false),
             Some(a)
         );
-        // Strenges `>`: exakt an der Schwelle traegt nicht aus.
+        // Strict `>`: exactly at the threshold does not trigger.
         assert_eq!(
             Planner::plan_split(&map, &[stat(a, 1024, 500)], &th(1024, 500), false),
             None
         );
-        // Stats fehlen (Leader unerreichbar) -> NIE splitten.
+        // Stats missing (leader unreachable) -> NEVER split.
         assert_eq!(Planner::plan_split(&map, &[], &th(1024, 500), false), None);
-        // Stats fuer eine ANDERE Gruppe zaehlen nicht fuer die Map-Gruppe.
+        // Stats for a DIFFERENT group do not count for the map group.
         assert_eq!(
             Planner::plan_split(
                 &map,
@@ -350,7 +346,7 @@ mod tests {
             ),
             None
         );
-        // Single-Flight: laufender Flug -> keine einzige Split-Entscheidung.
+        // Single-flight: a running flight -> not a single split decision.
         assert_eq!(
             Planner::plan_split(&map, &[stat(a, 1 << 40, 1 << 40)], &th(1024, 500), true),
             None
@@ -358,16 +354,16 @@ mod tests {
     }
 
     #[test]
-    fn plan_split_einer_pro_takt_in_map_reihenfolge() {
-        // Zwei Shards, einer uebergross -> nur der uebergrosse; beide
-        // uebergross -> die erste Map-Gruppe (GroupId aufsteigend): hochstens
-        // ein Split pro Takt (kein Sturm), der Rest faellt spaeter.
+    fn plan_split_one_per_tick_in_map_order() {
+        // Two shards, one oversized -> only the oversized one; both
+        // oversized -> the first map group (GroupId ascending): at most one
+        // split per tick (no storm), the rest comes later.
         let map = split_map(&[(GroupId(20), b"m", b""), (GroupId(10), b"", b"m")]);
         let stats = [stat(GroupId(10), 9, 9), stat(GroupId(20), 9999, 0)];
         assert_eq!(
             Planner::plan_split(&map, &stats, &th(1024, 500), false),
             Some(GroupId(20)),
-            "die einzige ueberschrittene Gruppe gewinnt"
+            "the only exceeded group wins"
         );
         let stats = [stat(GroupId(10), 9999, 0), stat(GroupId(20), 9999, 0)];
         assert_eq!(

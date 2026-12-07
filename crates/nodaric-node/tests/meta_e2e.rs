@@ -157,9 +157,9 @@ async fn cluster_with_shard() -> (tempfile::TempDir, Vec<NodeHandle>) {
                 })
                 .await
             {
-                // Ein Doppel-Add wird mit "existiert bereits" abgewiesen —
-                // dann ist der Seed-Zustand ebenfalls erreicht.
-                Ok(r) if r.ok || r.reason.as_deref().unwrap_or("").contains("bereits") => {
+                // A duplicate add is rejected with "already exists" —
+                // then the seed state is reached as well.
+                Ok(r) if r.ok || r.reason.as_deref().unwrap_or("").contains("already exists") => {
                     return true
                 }
                 _ => return false,
@@ -245,7 +245,7 @@ async fn seed_shard_on(handles: &[NodeHandle], replicas: [RaftNodeId; 3]) {
                 })
                 .await
             {
-                Ok(r) if r.ok || r.reason.as_deref().unwrap_or("").contains("bereits") => {
+                Ok(r) if r.ok || r.reason.as_deref().unwrap_or("").contains("already exists") => {
                     return true
                 }
                 _ => return false,

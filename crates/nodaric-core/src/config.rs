@@ -1,4 +1,4 @@
-//! Konfiguration eines Nodes (TOML).
+//! Configuration of a node (TOML).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -7,14 +7,14 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("Gewichte müssen 10000 ergeben: metadata={metadata}, data={data}")]
+    #[error("Weights must sum to 10000: metadata={metadata}, data={data}")]
     InvalidWeights { metadata: u16, data: u16 },
-    #[error("Ungültige Konfiguration: {0}")]
+    #[error("Invalid configuration: {0}")]
     Parse(String),
 }
 
-/// Anteil der Kapazität, den ein Node für Metadaten bzw. Daten bereitstellt.
-/// Werte in Basispunkten, Summe muss 10000 sein.
+/// Share of capacity a node provides for metadata and data.
+/// Values in basis points, the sum must be 10000.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Weights {
     pub metadata: u16,
@@ -38,14 +38,14 @@ pub struct NodeSection {
     pub name: String,
     pub listen: SocketAddr,
     pub ui_listen: SocketAddr,
-    /// Dedizierter S3-Listener (Plan 3, Task 10): `None` = kein S3-Port, die
-    /// S3-Oberfläche existiert dann gar nicht. Auth ist SigV4 (Public-Fläche,
-    /// kein G1-Secret — Ledger-Regel G1: nur `/v1/s3/**` nutzt SigV4). Alte
-    /// node.toml ohne das Feld bleiben lesbar (`serde(default)`).
+    /// Dedicated S3 listener (Plan 3, Task 10): `None` = no S3 port, the
+    /// S3 surface does not exist at all. Auth is SigV4 (public surface,
+    /// no G1 secret — Ledger rule G1: only `/v1/s3/**` uses SigV4). Old
+    /// node.toml without the field stay readable (`serde(default)`).
     #[serde(default)]
     pub s3_listen: Option<SocketAddr>,
-    /// Adresse, unter der andere Nodes diesen Node erreichen. Der effektive
-    /// Peer-Port wird nach dem Binden gesetzt (Port 0 erlaubt).
+    /// Address under which other nodes reach this node. The effective
+    /// peer port is set after binding (port 0 allowed).
     pub advertise_addr: SocketAddr,
     pub data_dir: PathBuf,
     #[serde(default = "default_ui_dir")]
@@ -57,45 +57,45 @@ fn default_ui_dir() -> PathBuf {
     PathBuf::from("ui/dist")
 }
 
-/// Auto-Split-Groessenschwelle des Planners (Spec §6), falls `[raft]` sie
-/// nicht setzt: ein Shard mit `size_bytes` UBER diesem Wert ist
-/// Split-Kandidat.
+/// Auto-split size threshold of the planner (Spec §6), used when `[raft]`
+/// does not set one: a shard with `size_bytes` OVER this value is a
+/// split candidate.
 pub const DEFAULT_META_SPLIT_SIZE_BYTES: u64 = 64 * 1024 * 1024;
-/// Auto-Split-Schreibrate (Spec §6): `writes_1s` UBER diesem Wert loest den
-/// Split aus. Zaeahlt werden angewandte Put+Delete-Kommandos pro Sekunde.
+/// Auto-split write rate (Spec §6): `writes_1s` OVER this value triggers
+/// the split. Counts applied Put+Delete commands per second.
 pub const DEFAULT_META_SPLIT_WRITES_PER_S: u64 = 500;
 
-/// Optionale `[raft]`-Sektion: Konsens-Ebene (Config-Gruppe + Meta-Shards).
-/// Fehlt die Sektion, läuft der Node mitgliedschaftlich-only (Plan-1-Verhalten).
+/// Optional `[raft]` section: consensus layer (config group + meta shards).
+/// If the section is missing, the node runs membership-only (Plan 1 behavior).
 #[derive(Debug, Clone, Deserialize)]
 pub struct RaftSection {
-    /// Cluster-Raft-Secret: 64 Hex-Zeichen (32 Bytes). Pflicht, sobald der Node
-    /// an Raft-Gruppen teilnimmt (G1: alle `/raft/*`-Routes dahinter).
+    /// Cluster raft secret: 64 hex characters (32 bytes). Required as soon
+    /// as the node joins raft groups (G1: all `/raft/*` routes behind it).
     pub secret: String,
-    /// Store-Verzeichnis für `meta.redb`; Standard: `[node].data_dir`.
+    /// Store directory for `meta.redb`; default: `[node].data_dir`.
     #[serde(default)]
     pub store_dir: Option<PathBuf>,
-    /// Statischer Seed der initialen Config-Mitglieder (Plan 2: die ersten drei
-    /// Nodes), Format `"<32-Hex-NodeId>:<rpc-addr>"`. Der Bootstrapper ist die
-    /// niedrigste Node-ID (Spec §4).
+    /// Static seed of the initial config members (Plan 2: the first three
+    /// nodes), format `"<32-hex node id>:<rpc-addr>"`. The bootstrapper is
+    /// the lowest node ID (Spec §4).
     #[serde(default)]
     pub members: Vec<String>,
-    /// Auto-Split (Task 16, Spec §6): Schwellgroesse eines Shards in Bytes.
-    /// Default 64 MiB; Pflicht > 0 wenn gesetzt (0 wuerde den Planner in
-    /// Dauersplit jagen). Strenges `>` — der Defaultwert selbst traegt nicht.
+    /// Auto-split (Task 16, Spec §6): size threshold of a shard in bytes.
+    /// Default 64 MiB; must be > 0 when set (0 would send the planner into
+    /// a permanent split). Strict `>` — the default value itself does not trigger.
     #[serde(default)]
     pub meta_split_size_bytes: Option<u64>,
-    /// Auto-Split (Task 16, Spec §6): Schreibrate-Schwelle in Writes/s pro
-    /// Shard. Default 500; Pflicht > 0 wenn gesetzt. Gleiche strenge
-    /// Groesser-Regel.
+    /// Auto-split (Task 16, Spec §6): write-rate threshold in writes/s per
+    /// shard. Default 500; must be > 0 when set. Same strict
+    /// size rule.
     #[serde(default)]
     pub meta_split_writes_per_s: Option<u64>,
 }
 
 impl RaftSection {
-    /// Parst das 64-stellige Hex-Secret zu 32 Bytes.
+    /// Parses the 64-character hex secret into 32 bytes.
     pub fn secret_bytes(&self) -> Result<[u8; 32], ConfigError> {
-        let bad = || ConfigError::Parse("[raft] secret muss 64 Hex-Zeichen sein".to_string());
+        let bad = || ConfigError::Parse("[raft] secret must be 64 hex characters".to_string());
         if self.secret.len() != 64 || !self.secret.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(bad());
         }
@@ -106,47 +106,47 @@ impl RaftSection {
         Ok(out)
     }
 
-    /// Zerlegt die Mitglieder-Einträge in (NodeId-Hex, RPC-Adresse)-Paare.
+    /// Splits the member entries into (node-id-hex, rpc-addr) pairs.
     pub fn parsed_members(&self) -> Result<Vec<(String, SocketAddr)>, ConfigError> {
         self.members
             .iter()
             .map(|m| {
-                // NodeId-Hex enthaelt keinen Doppelpunkt: die erste Trennung sitzt.
+                // The node-id hex contains no colon: the first separator is the right one.
                 let (id, addr) = m.split_once(':').ok_or_else(|| {
-                    ConfigError::Parse(format!("[raft] member \"{m}\" braucht \"node-id:addr\""))
+                    ConfigError::Parse(format!("[raft] member \"{m}\" needs \"node-id:addr\""))
                 })?;
                 let addr: SocketAddr = addr.parse().map_err(|e| {
-                    ConfigError::Parse(format!("[raft] member-Adresse \"{addr}\": {e}"))
+                    ConfigError::Parse(format!("[raft] member address \"{addr}\": {e}"))
                 })?;
                 Ok((id.to_string(), addr))
             })
             .collect()
     }
 
-    /// Effektive Auto-Split-Groessenschwelle (Task 16): Feld oder Default.
+    /// Effective auto-split size threshold (Task 16): field or default.
     pub fn split_size_bytes(&self) -> u64 {
         self.meta_split_size_bytes
             .unwrap_or(DEFAULT_META_SPLIT_SIZE_BYTES)
     }
 
-    /// Effektive Auto-Split-Schreibrate (Task 16): Feld oder Default.
+    /// Effective auto-split write rate (Task 16): field or default.
     pub fn split_writes_per_s(&self) -> u64 {
         self.meta_split_writes_per_s
             .unwrap_or(DEFAULT_META_SPLIT_WRITES_PER_S)
     }
 
-    /// Task 16-Validierung: beide Schwellen (falls gesetzt) strikt > 0.
-    /// Eine 0-Schwelle wuerde den Planner im Dauertrigger laufen lassen —
-    /// lieber frueh fail-fast wie beim Secret.
+    /// Task 16 validation: both thresholds (if set) strictly > 0.
+    /// A threshold of 0 would keep the planner in a permanent trigger —
+    /// better to fail fast early, like with the secret.
     fn validate_split_thresholds(&self) -> Result<(), ConfigError> {
         if self.meta_split_size_bytes == Some(0) {
             return Err(ConfigError::Parse(
-                "[raft] meta_split_size_bytes muss > 0 sein".to_string(),
+                "[raft] meta_split_size_bytes must be > 0".to_string(),
             ));
         }
         if self.meta_split_writes_per_s == Some(0) {
             return Err(ConfigError::Parse(
-                "[raft] meta_split_writes_per_s muss > 0 sein".to_string(),
+                "[raft] meta_split_writes_per_s must be > 0".to_string(),
             ));
         }
         Ok(())
@@ -156,7 +156,7 @@ impl RaftSection {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ClusterSection {
     pub id: String,
-    /// Base64-codierter Ed25519-Public-Key, der Join-Tokens signiert.
+    /// Base64-encoded Ed25519 public key that signs join tokens.
     pub public_key: String,
     #[serde(default)]
     pub seed: Vec<SocketAddr>,
@@ -164,40 +164,41 @@ pub struct ClusterSection {
     pub join_token: Option<String>,
 }
 
-/// Optionale `[data]`-Sektion (Plan 3, Task 18): Feinjustierung der Datenbene
-/// (GC-Karenz, Upload-Sweep, Rebuild). Alle Felder optional — fehlt ein Feld
-/// (oder die ganze Sektion), gilt im Runtime die entsprechende Konstante
-/// (`ORPHAN_GRACE`/`UPLOAD_SWEEP_AGE` in `nodaric-meta::gc_chunks`,
-/// `REBUILD_*` in `nodaric-data::rebuild`, `REBUILD_INTERVAL` in der Node-
-/// Runtime). Reihenfolge: Config-Wert > Konstante > Test-Seam (Tests setzen
-/// die Deps-Strukturen direkt und umgehen beide). Alte node.toml ohne
-/// `[data]` bleiben lesbar (`serde(default)` — Ruewaertskompatilitaet).
+/// Optional `[data]` section (Plan 3, Task 18): fine-tuning of the data
+/// plane (GC grace, upload sweep, rebuild). All fields optional — a
+/// missing field (or the whole section) falls back at runtime to the
+/// matching constant (`ORPHAN_GRACE`/`UPLOAD_SWEEP_AGE` in
+/// `nodaric-meta::gc_chunks`, `REBUILD_*` in `nodaric-data::rebuild`,
+/// `REBUILD_INTERVAL` in the node runtime). Order: config value > constant
+/// > test seam (tests set the dep structures directly and bypass both).
+/// Old node.toml without `[data]` stay readable (`serde(default)` —
+/// backward compatibility).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct DataSection {
-    /// Karenz fuer verwaiste Chunks in Sekunden (Default-Konstante 3600).
+    /// Grace period for orphaned chunks in seconds (default constant 3600).
     #[serde(default)]
     pub orphan_grace_s: Option<u64>,
-    /// Frist bis zur Session-Expiry verlassener Uploads in Sekunden
-    /// (Default-Konstante 86400).
+    /// Deadline until session expiry of abandoned uploads in seconds
+    /// (default constant 86400).
     #[serde(default)]
     pub upload_sweep_age_s: Option<u64>,
-    /// Bandbreiten-Deckel des Rebuilds in MiB/s (Default-Konstante 200).
+    /// Bandwidth cap of the rebuild in MiB/s (default constant 200).
     #[serde(default)]
     pub rebuild_max_mib_per_s: Option<u64>,
-    /// Maximal parallele Rebuild-Jobs (Default-Konstante 2).
+    /// Maximum number of parallel rebuild jobs (default constant 2).
     #[serde(default)]
     pub rebuild_max_parallel: Option<usize>,
-    /// Takt der Rebuild-Erkennung in Sekunden (Default-Konstante =
-    /// Planner-Takt, 10).
+    /// Tick of the rebuild detection in seconds (default constant =
+    /// planner tick, 10).
     #[serde(default)]
     pub rebuild_interval_s: Option<u64>,
 }
 
 impl DataSection {
-    /// Task-18-Validierung: alle Schwellen (falls gesetzt) strikt > 0 —
-    /// gleiche strenge Regel wie die `[raft]`-Split-Schwellen (T16): eine
-    /// 0 waere ein Dauersweep bzw. ein Dauer-Rebuild; lieber frueh
-    /// fail-fast beim Laden.
+    /// Task 18 validation: all thresholds (if set) strictly > 0 —
+    /// same strict rule as the `[raft]` split thresholds (T16): a
+    /// 0 would be a permanent sweep or a permanent rebuild; better to
+    /// fail fast at load time.
     fn validate(&self) -> Result<(), ConfigError> {
         for (field, value) in [
             ("orphan_grace_s", self.orphan_grace_s),
@@ -206,12 +207,12 @@ impl DataSection {
             ("rebuild_interval_s", self.rebuild_interval_s),
         ] {
             if value == Some(0) {
-                return Err(ConfigError::Parse(format!("[data] {field} muss > 0 sein")));
+                return Err(ConfigError::Parse(format!("[data] {field} must be > 0")));
             }
         }
         if self.rebuild_max_parallel == Some(0) {
             return Err(ConfigError::Parse(
-                "[data] rebuild_max_parallel muss > 0 sein".to_string(),
+                "[data] rebuild_max_parallel must be > 0".to_string(),
             ));
         }
         Ok(())
@@ -223,11 +224,11 @@ pub struct NodeConfig {
     pub node: NodeSection,
     pub cluster: ClusterSection,
     pub weights: Weights,
-    /// Fehlend = Node ohne Konsens-Ebene (Plan-1-Verhalten).
+    /// Missing = node without consensus layer (Plan 1 behavior).
     #[serde(default)]
     pub raft: Option<RaftSection>,
-    /// Fehlend/leer = alle Datenbene-Werte ueber die Runtime-Konstanten
-    /// (Task 18; Sektion ist komplett optional).
+    /// Missing/empty = all data-plane values via the runtime constants
+    /// (Task 18; the section is fully optional).
     #[serde(default)]
     pub data: DataSection,
 }
@@ -238,7 +239,7 @@ impl NodeConfig {
             toml::from_str(input).map_err(|e| ConfigError::Parse(e.to_string()))?;
         cfg.weights.validate()?;
         if let Some(raft) = &cfg.raft {
-            // Frueh gegen spaete Runtime-Abstuerze: Secret-Form hier pruefen.
+            // Early check against late runtime crashes: check the secret form here.
             raft.secret_bytes()?;
             raft.validate_split_thresholds()?;
         }
@@ -300,7 +301,7 @@ data = 7000
 
     #[test]
     fn accepts_valid_config_and_fills_defaults() {
-        let cfg = NodeConfig::from_toml_str(GOOD_WEIGHTS).expect("gültige Konfiguration");
+        let cfg = NodeConfig::from_toml_str(GOOD_WEIGHTS).expect("valid configuration");
         assert_eq!(
             cfg.weights,
             Weights {
@@ -310,7 +311,7 @@ data = 7000
         );
         assert_eq!(cfg.node.ui_dir.as_path().to_str(), Some("ui/dist"));
         assert_eq!(cfg.cluster.seed.len(), 1);
-        // Waehrendes [raft]: ohne Sektion laeuft der Node mitgliedschaftlich-only.
+        // No [raft] section: the node runs membership-only.
         assert!(cfg.raft.is_none());
     }
 
@@ -339,16 +340,16 @@ members = [
 "#;
 
     #[test]
-    fn raft_section_parsiert_secret_und_members() {
-        let cfg = NodeConfig::from_toml_str(WITH_RAFT).expect("gueltige raft-Konfiguration");
-        let raft = cfg.raft.expect("[raft] vorhanden");
+    fn raft_section_parses_secret_and_members() {
+        let cfg = NodeConfig::from_toml_str(WITH_RAFT).expect("valid raft configuration");
+        let raft = cfg.raft.expect("[raft] present");
         assert_eq!(raft.secret_bytes().unwrap(), [7u8; 32]);
         assert_eq!(raft.store_dir, None);
-        // Task 16: Split-Schwellen fehlen -> Defaults (64 MiB / 500 Writes/s).
+        // Task 16: split thresholds missing -> defaults (64 MiB / 500 writes/s).
         assert_eq!(raft.meta_split_size_bytes, None);
         assert_eq!(raft.split_size_bytes(), 64 * 1024 * 1024);
         assert_eq!(raft.split_writes_per_s(), 500);
-        // 32-Hex-ID + ":" + Adresse; die ID bleibt als String stehen.
+        // 32-hex ID + ":" + address; the ID stays a string.
         let members = raft.parsed_members().unwrap();
         assert_eq!(members.len(), 1);
         assert_eq!(members[0].0, "a".repeat(32));
@@ -356,18 +357,18 @@ members = [
     }
 
     #[test]
-    fn raft_split_schwellen_lesen_und_validieren() {
+    fn raft_split_thresholds_parse_and_validate() {
         let ok = WITH_RAFT.replace(
             "secret = \"",
             "meta_split_size_bytes = 1024\nmeta_split_writes_per_s = 7\nsecret = \"",
         );
-        let cfg = NodeConfig::from_toml_str(&ok).expect("gueltige Schwellen");
+        let cfg = NodeConfig::from_toml_str(&ok).expect("valid thresholds");
         let raft = cfg.raft.unwrap();
         assert_eq!(
             (raft.split_size_bytes(), raft.split_writes_per_s()),
             (1024, 7)
         );
-        // 0 ist kein sinnvoller Trigger (Dauersplit) -> Parse-Fehler.
+        // 0 is not a sensible trigger (permanent split) -> parse error.
         let zero = WITH_RAFT.replace("secret = \"", "meta_split_size_bytes = 0\nsecret = \"");
         assert!(matches!(
             NodeConfig::from_toml_str(&zero),
@@ -382,60 +383,60 @@ members = [
     }
 
     #[test]
-    fn raft_secret_muss_hex_sein() {
-        let bad = WITH_RAFT.replace(&"07".repeat(32), "kurz");
+    fn raft_secret_must_be_hex() {
+        let bad = WITH_RAFT.replace(&"07".repeat(32), "short");
         assert!(matches!(
             NodeConfig::from_toml_str(&bad),
             Err(ConfigError::Parse(_))
         ));
     }
 
-    /// Plan 3, Task 10: `s3_listen` ist optional — alte node.toml ohne das
-    /// Feld bleiben lesbar (None = kein S3-Port), setzes Feld wird gelesen.
+    /// Plan 3, Task 10: `s3_listen` is optional — old node.toml without the
+    /// field stay readable (None = no S3 port), a set field is read.
     #[test]
-    fn s3_listen_ist_optional() {
-        // Ohne Feld: None (Ruewaertskompatilitaet — alle obigen TOML-Strings
-        // haben kein s3_listen und parsen damit ohnehin schon).
-        let cfg = NodeConfig::from_toml_str(WITH_RAFT).expect("ohne s3_listen");
+    fn s3_listen_is_optional() {
+        // Without the field: None (backward compatibility — all TOML strings
+        // above have no s3_listen and parse fine anyway).
+        let cfg = NodeConfig::from_toml_str(WITH_RAFT).expect("without s3_listen");
         assert_eq!(cfg.node.s3_listen, None);
-        // Mit Feld:Some(Adresse).
-        let mit = WITH_RAFT.replace(
+        // With the field: Some(address).
+        let with_field = WITH_RAFT.replace(
             "ui_listen = \"127.0.0.1:8090\"",
             "ui_listen = \"127.0.0.1:8090\"\ns3_listen = \"127.0.0.1:9001\"",
         );
-        let cfg = NodeConfig::from_toml_str(&mit).expect("mit s3_listen");
+        let cfg = NodeConfig::from_toml_str(&with_field).expect("with s3_listen");
         assert_eq!(cfg.node.s3_listen, Some("127.0.0.1:9001".parse().unwrap()));
     }
 
-    /// Plan 3, Task 18: `[data]` ist optional (alte node.toml ohne die
-    /// Sektion parsen mit lauter None-Rueckgabe — der Runtime faellt dann auf
-    /// die Konstanten zurueck), gesetzte Felder werden gelesen, und jede
-    /// Schwelle muss strikt > 0 sein (Muster T16).
+    /// Plan 3, Task 18: `[data]` is optional (old node.toml without the
+    /// section parse with all-None returns — the runtime then falls back
+    /// to the constants), set fields are read, and every threshold must be
+    /// strictly > 0 (pattern T16).
     #[test]
     fn data_section_defaults_and_validation() {
-        // Ohne [data]: alle Felder None (Rueckwaertskompat mit den obigen
-        // TOML-Strings, die keine [data]-Sektion haben).
-        let cfg = NodeConfig::from_toml_str(WITH_RAFT).expect("ohne [data]");
+        // Without [data]: all fields None (backward compatible with the TOML
+        // strings above, which have no [data] section).
+        let cfg = NodeConfig::from_toml_str(WITH_RAFT).expect("without [data]");
         assert_eq!(cfg.data, DataSection::default());
         assert_eq!(cfg.data.orphan_grace_s, None);
         assert_eq!(cfg.data.rebuild_max_parallel, None);
 
-        // Mit [data]: alle vier Felder gelesen. Die Sektion haengt ans Ende
-        // (eigene Tabelle — ein Replace in [raft] verschriebe die Felder in
-        // die falsche Tabelle).
-        let mit = format!(
+        // With [data]: all fields read. The section is appended at the end
+        // (its own table — a replace inside [raft] would move the fields
+        // into the wrong table).
+        let with_data = format!(
             "{WITH_RAFT}\n[data]\norphan_grace_s = 60\nupload_sweep_age_s = 120\n\
              rebuild_max_mib_per_s = 50\nrebuild_max_parallel = 4\nrebuild_interval_s = 5\n"
         );
-        let cfg = NodeConfig::from_toml_str(&mit).expect("mit [data]");
+        let cfg = NodeConfig::from_toml_str(&with_data).expect("with [data]");
         assert_eq!(cfg.data.orphan_grace_s, Some(60));
         assert_eq!(cfg.data.upload_sweep_age_s, Some(120));
         assert_eq!(cfg.data.rebuild_max_mib_per_s, Some(50));
         assert_eq!(cfg.data.rebuild_max_parallel, Some(4));
         assert_eq!(cfg.data.rebuild_interval_s, Some(5));
 
-        // Jede Schwelle strikt > 0: eine 0 ist ein Dauersweep/Dauer-Rebuild
-        // -> Parse-Fehler (gleiche strenge Regel wie [raft]-Split, T16).
+        // Every threshold strictly > 0: a 0 is a permanent sweep/rebuild
+        // -> parse error (same strict rule as [raft] split, T16).
         for field in [
             "orphan_grace_s",
             "upload_sweep_age_s",
@@ -446,7 +447,7 @@ members = [
             let zero = format!("{WITH_RAFT}\n[data]\n{field} = 0\n");
             assert!(
                 matches!(NodeConfig::from_toml_str(&zero), Err(ConfigError::Parse(_))),
-                "{field} = 0 muss ablehnen"
+                "{field} = 0 must be rejected"
             );
         }
     }

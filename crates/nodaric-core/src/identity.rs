@@ -1,4 +1,4 @@
-//! Node-Identität: Ed25519-Schlüssel, persistente Speicherung, Node-ID.
+//! Node identity: Ed25519 key, persistent storage, node ID.
 
 use std::fs;
 use std::io;
@@ -8,29 +8,26 @@ use std::path::Path;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 
-/// Identität eines Nodes, abgeleitet von seinem Ed25519-Schlüsselpaar.
+/// Identity of a node, derived from its Ed25519 key pair.
 #[derive(Debug, Clone)]
 pub struct NodeIdentity {
     key: SigningKey,
 }
 
 impl NodeIdentity {
-    /// Erzeugt eine frische, nur im Speicher vorhandene Identität.
+    /// Creates a fresh identity that exists only in memory.
     pub fn generate() -> Self {
         Self {
             key: SigningKey::from_bytes(&rand_seed()),
         }
     }
 
-    /// Liest den Seed aus `path`; erzeugt ihn mit Rechten 0600, falls die Datei fehlt.
+    /// Reads the seed from `path`; creates it with mode 0600 if the file is missing.
     pub fn load_or_create(path: &Path) -> Result<Self, io::Error> {
         if path.exists() {
             let bytes = fs::read(path)?;
             let seed: [u8; 32] = bytes.try_into().map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "identity.key muss 32 Bytes haben",
-                )
+                io::Error::new(io::ErrorKind::InvalidData, "identity.key must be 32 bytes")
             })?;
             return Ok(Self {
                 key: SigningKey::from_bytes(&seed),
@@ -56,15 +53,15 @@ impl NodeIdentity {
     }
 }
 
-/// Zufälliger 32-Byte-Seed. `getrandom` ist über ed25519-dalek ohnehin im Graph.
+/// Random 32-byte seed. `getrandom` is already in the graph via ed25519-dalek.
 fn rand_seed() -> [u8; 32] {
     let mut seed = [0u8; 32];
-    // getrandom 0.4: schreibt in den Puffer, panic nur bei Systemversagen.
-    getrandom::fill(&mut seed).expect("kein Zufallsgenerator verfügbar");
+    // getrandom 0.4: writes into the buffer, panics only on system failure.
+    getrandom::fill(&mut seed).expect("no random generator available");
     seed
 }
 
-/// Atomar schreiben (temp + rename) und dabei 0600 setzen.
+/// Write atomically (temp + rename) and set mode 0600.
 fn write_seed_atomic(path: &Path, seed: &[u8; 32]) -> Result<(), io::Error> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
@@ -85,7 +82,7 @@ fn write_seed_atomic(path: &Path, seed: &[u8; 32]) -> Result<(), io::Error> {
     fs::set_permissions(path, perms)
 }
 
-/// Signierschlüssel des Clusters; beglaubigt Join-Tokens.
+/// Cluster signing key; authenticates join tokens.
 #[derive(Debug)]
 pub struct ClusterKey {
     key: SigningKey,
@@ -114,7 +111,7 @@ impl ClusterKey {
     }
 }
 
-/// Kurzkennung eines Nodes: erste 16 Bytes von SHA-256 über dem Public Key.
+/// Short ID of a node: first 16 bytes of SHA-256 over the public key.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
@@ -122,7 +119,7 @@ impl ClusterKey {
 pub struct NodeId([u8; 16]);
 
 impl NodeId {
-    /// Konstruktur aus rohen Bytes (Tests, Rekonstruktion aus Textform).
+    /// Constructor from raw bytes (tests, reconstruction from text form).
     pub fn from_bytes(bytes: [u8; 16]) -> Self {
         Self(bytes)
     }
@@ -166,7 +163,7 @@ impl std::str::FromStr for NodeId {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         if s.len() != 32 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("NodeId braucht 32 Hex-Zeichen".into());
+            return Err("NodeId needs 32 hex characters".into());
         }
         let mut id = [0u8; 16];
         for (i, byte) in id.iter_mut().enumerate() {

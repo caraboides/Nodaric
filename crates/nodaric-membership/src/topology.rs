@@ -1,31 +1,31 @@
-//! T-Man-Ringordnung: Zieltopologie ist ein Ring über den Node-Positionen.
-//! Wie im XtreemOS-Bericht D3.2.7 gehalten: die View besteht zur Hälfte aus
-//! nächsten Vorgängern und zur Hälfte aus nächsten Nachfolgern.
+//! T-Man ring order: the target topology is a ring over the node positions.
+//! As in the XtreemOS report D3.2.7: the view consists half of the nearest
+//! predecessors and half of the nearest successors.
 
 use nodaric_core::identity::NodeId;
 
 use crate::view::PeerEntry;
 
-/// Position eines Nodes auf dem 64-Bit-Ring: erstes Big-Endian-Prefix der Node-ID.
+/// Position of a node on the 64-bit ring: first big-endian prefix of the node ID.
 pub fn ring_pos(id: &NodeId) -> u64 {
     let mut bytes = [0u8; 8];
     bytes.copy_from_slice(&id.as_bytes()[..8]);
     u64::from_be_bytes(bytes)
 }
 
-/// Kreisabstand zweier Ringpositionen: min(d, 2^64 - d).
+/// Circular distance between two ring positions: min(d, 2^64 - d).
 pub fn ring_distance(a: u64, b: u64) -> u64 {
     let d = a.abs_diff(b);
     d.min(d.wrapping_neg())
 }
 
-/// Ist `other` auf dem Ring ein Nachfolger von `me` (im Uhrzeigersinn)?
+/// Is `other` a successor of `me` on the ring (clockwise)?
 fn is_successor(me: u64, other: u64) -> bool {
     other != me && other.wrapping_sub(me) <= (u64::MAX / 2)
 }
 
-/// Nach T-Man: k/2 nächste Vorgänger + k/2 nächste Nachfolger; bei ungeradem k
-/// erhält der Successor-Bereich den Rest.
+/// Per T-Man: k/2 nearest predecessors + k/2 nearest successors; for odd k
+/// the successor range gets the remainder.
 pub fn tman_select(self_id: &NodeId, peers: &[PeerEntry], k: usize) -> Vec<PeerEntry> {
     let me = ring_pos(self_id);
     let mut successors: Vec<&PeerEntry> = peers
@@ -120,7 +120,7 @@ mod tests {
             ]),
             ..base
         };
-        // k = 2 -> ein Successor, ein Vorgänger; der nähere Successor gewinnt.
+        // k = 2 -> one successor, one predecessor; the nearer successor wins.
         let selected = tman_select(&me, &[far.clone(), close.clone(), pred.clone()], 2);
         assert!(selected.contains(&close));
         assert!(selected.contains(&pred));

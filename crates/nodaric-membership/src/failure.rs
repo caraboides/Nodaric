@@ -1,9 +1,9 @@
-//! Ausfallserkennung und Dead-Node-Cache.
+//! Failure detection and dead-node cache.
 //!
-//! Modell aus dem XtreemOS-Bericht D3.2.7: ein als verdächtig gemerkter Node
-//! wird tot, wenn er die Timeout-Spanne ohne erfolgreiche Kontaktaufnahme
-//! überdauert. Tote Nodes wandern in einen FIFO-Cache und werden periodisch
-//! erneut geprüft, damit sie nach Reparatur einer Partition wieder auftauchen.
+//! Model from the XtreemOS report D3.2.7: a node marked suspicious becomes
+//! dead when it survives the timeout span without a successful contact.
+//! Dead nodes move into a FIFO cache and are re-checked periodically, so
+//! they reappear after a partition repair.
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -46,12 +46,12 @@ impl FailureDetector {
             .unwrap_or(PeerState::Alive)
     }
 
-    /// Kontakt erfolgreich: zurück auf Alive.
+    /// Contact successful: back to Alive.
     pub fn record_success(&mut self, id: &NodeId) {
         self.tracked.remove(id);
     }
 
-    /// Kontakt fehlgeschlagen. `true`, wenn der Node dadurch auf Dead wechselt.
+    /// Contact failed. `true` when the node switches to Dead as a result.
     pub fn record_failure(&mut self, id: &NodeId, now: Instant) -> bool {
         match self.tracked.get_mut(id) {
             None => {
@@ -77,7 +77,7 @@ impl FailureDetector {
     }
 }
 
-/// FIFO-Cache toter Nodes (vollständiger Eintrag für spätere Wiederbelebung).
+/// FIFO cache of dead nodes (full entry for later revival).
 #[derive(Debug)]
 pub struct DeadNodeCache {
     capacity: usize,
@@ -94,7 +94,7 @@ impl DeadNodeCache {
         }
     }
 
-    /// Merkt einen toten Node (erneuter Eintrag hält die Einfügereihenfolge).
+    /// Remembers a dead node (a re-entry keeps the insert order).
     pub fn push(&mut self, entry: PeerEntry, now: Instant) {
         let id = entry.node_id;
         if self.seen.contains_key(&id) {
@@ -114,7 +114,7 @@ impl DeadNodeCache {
         self.seen.insert(id, now);
     }
 
-    /// Nodes, deren nächste Prüfung ansteht; setzt deren Zeitmarke auf `now`.
+    /// Nodes whose next check is due; sets their time marker to `now`.
     pub fn due(&mut self, now: Instant, interval: Duration) -> Vec<PeerEntry> {
         let mut out = Vec::new();
         for (entry, last) in self.order.iter_mut() {
@@ -127,7 +127,7 @@ impl DeadNodeCache {
         out
     }
 
-    /// Node lebt wieder: aus dem Cache entfernen.
+    /// Node is alive again: remove from the cache.
     pub fn remove(&mut self, id: &NodeId) {
         self.order.retain(|(entry, _)| entry.node_id != *id);
         self.seen.remove(id);
@@ -195,11 +195,11 @@ mod tests {
             cache.push(entry(i), now);
         }
         assert_eq!(cache.len(), 10);
-        // die ersten beiden sind verdrängt
+        // the first two were evicted
         let due = cache.due(now, Duration::ZERO);
         assert_eq!(due.len(), 10);
         assert!(!due.iter().any(|e| e.node_id == id(1)));
-        // frisch geprüft -> erst nach Interval wieder fällig
+        // just checked -> due again only after the interval
         assert!(cache.due(now, Duration::from_secs(60)).is_empty());
     }
 

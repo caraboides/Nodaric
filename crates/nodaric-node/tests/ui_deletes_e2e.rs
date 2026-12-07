@@ -137,7 +137,7 @@ async fn seed_init_shard(handles: &[NodeHandle]) {
                 })
                 .await
             {
-                Ok(r) if r.ok || r.reason.as_deref().unwrap_or("").contains("bereits") => {
+                Ok(r) if r.ok || r.reason.as_deref().unwrap_or("").contains("already exists") => {
                     return true
                 }
                 _ => return false,

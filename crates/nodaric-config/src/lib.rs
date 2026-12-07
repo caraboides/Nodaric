@@ -1,13 +1,13 @@
-//! Konfigurations-Gruppe: die verbindliche Sicht auf Cluster-Mitglieder und
-//! Shard-Grenzen. Eine eigene OpenRaft-Gruppe (3 Replikate), damit Join und
-//! Shard-Zuschnitt erst nach Commit sichtbar sind — nicht über Gossip.
+//! Config group: the authoritative view of cluster members and shard
+//! boundaries. Its own openraft group (3 replicas), so join and shard cuts
+//! only become visible after commit — not via gossip.
 //!
-//! Plan 2 stellt die Gruppe auf den echten Stapel um: 16-Byte-`NodeId` und
-//! `NodeInfo` aus `nodaric-raftbase`, persistenter `LogStore` (redb-Datei
-//! `<store_dir>/config.redb`), HTTP-Transport (`HttpFactory`, Gruppen-Key
-//! `"config"`) und die Bring-up-Regel aus Spec §4: die ersten drei Nodes sind
-//! Mitglieder, der Bootstrapper (niedrigste Node-ID) ruft `initialize()`
-//! genau einmal, wenn die Gruppe uninitialisiert ist.
+//! Plan 2 moves the group onto the real stack: 16-byte `NodeId` and
+//! `NodeInfo` from `nodaric-raftbase`, persistent `LogStore` (redb file
+//! `<store_dir>/config.redb`), HTTP transport (`HttpFactory`, group key
+//! `"config"`) and the bring-up rule from Spec §4: the first three nodes are
+//! members, the bootstrapper (lowest node ID) calls `initialize()` exactly
+//! once when the group is uninitialized.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -32,7 +32,7 @@ use openraft::type_config::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMe
 use openraft::{Config, OptionalSend, Raft, ServerState, StoredMembership};
 use serde::{Deserialize, Serialize};
 
-// Identitäten kommen jetzt aus raftbase (16 Byte, nicht mehr u64).
+// Identities now come from raftbase (16 bytes, no longer u64).
 pub use nodaric_raftbase::{GroupId, NodeId, NodeInfo};
 
 pub mod planner;
@@ -45,26 +45,26 @@ openraft::declare_raft_types!(
         R = ConfigResponse,
 );
 
-/// Stable Gruppen-ID der Config-Gruppe in den geteilten redb-Tabellen: gleiches
-/// BLAKE3-Schema wie die Shard-Gruppen, Eingang hier ist der Gruppenname (die
-/// Config-Gruppe ist kein Range-Shard).
+/// Stable group ID of the config group in the shared redb tables: same
+/// BLAKE3 schema as the shard groups, the input here is the group name (the
+/// config group is not a range shard).
 pub fn config_group() -> GroupId {
     static GROUP: LazyLock<GroupId> = LazyLock::new(|| group_id_for_range(b"config"));
     *GROUP
 }
 
-/// Pfad der Config-Redb innerhalb des Store-Verzeichnisses.
+/// Path of the config redb inside the store directory.
 pub fn config_store_path(store_dir: &Path) -> std::path::PathBuf {
     store_dir.join("config.redb")
 }
 
-/// Gruppen-Key der Config-Gruppe auf dem HTTP-Transport.
+/// Group key of the config group on the HTTP transport.
 pub const HTTP_GROUP: &str = "config";
 
-/// Ein beitretender Node, über die Gruppe committet.
+/// A node that joins, committed over the group.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerWire {
-    /// 32 Hex-Zeichen (nodaric_core::identity::NodeId)
+    /// 32 hex characters (nodaric_core::identity::NodeId)
     pub node_id: String,
     pub public_key: String,
     pub addr: String,
@@ -73,56 +73,56 @@ pub struct PeerWire {
     pub generation: u64,
 }
 
-/// Range-Eintrag der Shard-Map (Spec §5): halboffen `[start, end)`; ein leeres
-/// `end` bedeutet unbounded (Keyspace-Ende), damit der initiale Ganz-Keypace-
-/// Shard `{start: [], end: []}` darstellbar ist. `id` ist die Gruppe der
-/// Range-START-Grenze (`group_id_for_range`); `epoch` steigt mit jedem Split
-/// dieser Range (Fencing, Spec §5).
+/// Range entry of the shard map (Spec §5): half-open `[start, end)`; an
+/// empty `end` means unbounded (end of keyspace), so the initial
+/// whole-keyspace shard `{start: [], end: []}` is representable. `id` is the
+/// group of the range START boundary (`group_id_for_range`); `epoch` rises
+/// with every split of this range (fencing, Spec §5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShardWire {
     pub id: GroupId,
     pub start: Vec<u8>,
-    /// Exklusive obere Grenze; leer = unbounded.
+    /// Exclusive upper bound; empty = unbounded.
     pub end: Vec<u8>,
     pub replicas: [NodeId; 3],
     pub epoch: u64,
 }
 
 impl ShardWire {
-    /// Liegt `key` in dieser Range ([start, end), leeres end = unbounded)?
+    /// Does `key` fall in this range ([start, end), empty end = unbounded)?
     pub fn contains(&self, key: &[u8]) -> bool {
         self.start.as_slice() <= key && (self.end.is_empty() || key < self.end.as_slice())
     }
 
-    /// Überlappen sich zwei halboffene Ranges? Leeres `end` zählt als +∞;
-    /// blosses Grenzberühren ([a,m) und [m,z)) ist kein Überlapp.
+    /// Do two half-open ranges overlap? Empty `end` counts as +∞; mere
+    /// border touching ([a,m) and [m,z)) is no overlap.
     fn overlaps(&self, other: &ShardWire) -> bool {
         (other.end.is_empty() || self.start.as_slice() < other.end.as_slice())
             && (self.end.is_empty() || other.start.as_slice() < self.end.as_slice())
     }
 }
 
-/// Default-Replikationsfaktor pro Bucket (design.md:164/173: Default 3,
-/// Minimum 3; r=2 lehnt design.md:282 ab).
+/// Default replication factor per bucket (design.md:164/173: default 3,
+/// minimum 3; r=2 is rejected by design.md:282).
 pub const DEFAULT_BUCKET_FACTOR: u16 = 3;
 
 fn default_bucket_factor() -> u16 {
     DEFAULT_BUCKET_FACTOR
 }
 
-/// Eintrag im Bucket-Register (Spec §7). Die Leere-Regel für Delete (S3: 409
-/// bei nicht leerem Bucket) kann DIESE State-Machine nicht prüfen — die
-/// Emptiness lebt in der META-Gruppe (anderes Keyspace-Gebiet). Ruling
-/// Task 9: die Config-Seite bleibt bewusst lenzend (`RemoveBucket` kennt
-/// keine Objekte); das 409-not_empty-Mapping liegt in Task 10 auf der S3-
-/// Ebene (DeleteBucket fragt das Objektregister der Meta-Shards).
+/// Entry in the bucket register (Spec §7). The empty rule for delete (S3:
+/// 409 on a non-empty bucket) cannot be checked by THIS state machine —
+/// emptiness lives in the META group (different keyspace area). Ruling
+/// Task 9: the config side stays deliberately lenient (`RemoveBucket` knows
+/// no objects); the 409 not_empty mapping sits in Task 10 on the S3 level
+/// (DeleteBucket asks the object register of the meta shards).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BucketInfo {
     pub owner: String,
     pub created_at: u64,
-    /// Replikationsfaktor pro Bucket (Plan 3, Task 9). `serde(default = 3)`:
-    /// ältere persistierte Zustände, Snapshots und Marker-Zeilen ohne das
-    /// Feld bleiben lesbar.
+    /// Replication factor per bucket (Plan 3, Task 9). `serde(default = 3)`:
+    /// older persisted states, snapshots and marker rows without the field
+    /// stay readable.
     #[serde(default = "default_bucket_factor")]
     pub factor: u16,
 }
@@ -154,12 +154,11 @@ pub enum ConfigCmd {
         owner: String,
         created_at: u64,
     },
-    /// Bucket mit explizitem Replikationsfaktor (Plan 3, Task 9). Bewusst
-    /// EIGENE Variante statt eines Feldes am alten `AddBucket`: der
-    /// serde_json-LogStore repliziert alte Log-Einträge weiter, die ein
-    /// zusaetzliches Feld am alten Variant nicht kennen — deren
-    /// Deserialisierung würde dann scheitern. Apply von `AddBucket`
-    /// defaultt auf 3.
+    /// Bucket with an explicit replication factor (Plan 3, Task 9).
+    /// Deliberately its OWN variant instead of a field on the old
+    /// `AddBucket`: the serde_json LogStore keeps replicating old log
+    /// entries that do not know an extra field on the old variant — their
+    /// deserialization would then fail. Apply of `AddBucket` defaults to 3.
     #[error("AddBucketWithFactor({name}, factor={factor})")]
     AddBucketWithFactor {
         name: String,
@@ -167,34 +166,33 @@ pub enum ConfigCmd {
         created_at: u64,
         factor: u16,
     },
-    /// Replikationsfaktor eines bestehenden Buckets aendern (Plan 3, Task 9):
-    /// unbekanntes Bucket oder ungueltiger Faktor -> Ablehnung.
+    /// Change the replication factor of an existing bucket (Plan 3, Task 9):
+    /// unknown bucket or invalid factor -> rejection.
     #[error("SetBucketFactor({name}, factor={factor})")]
     SetBucketFactor { name: String, factor: u16 },
     #[error("RemoveBucket({name})")]
     RemoveBucket { name: String },
-    /// S3-Benutzer (Plan 3, Task 8): `removed=false` legt den Benutzer an
-    /// (Duplikat -> Ablehnung), `removed=true` loescht ihn (fehlt ->
-    /// Ablehnung). Das Secret ist ein Klartext-Feld der Config-SM
-    /// (Vertrauensdomaene wie raft-secret); Display/Logs zeigen NIE das
-    /// Secret (Ledger-Regel). Charset-Regel (Plan 5, Task 9): angelegte
-    /// Keys muessen ASCII-alphanumerisch sein (`a-z A-Z 0-9`) — ein `/`
-    /// wuerde den Credential-Scope der SigV4-Verifizierung aufteilen und
-    /// den Key nie authentifizierbar machen. Geloescht wird OHNE
-    /// Charset-Pruefung: Alt-Keys (z. B. mit `/`) bleiben so loeschbar
-    /// (Rotations-Pfad: loeschen + neu anlegen).
+    /// S3 user (Plan 3, Task 8): `removed=false` creates the user
+    /// (duplicate -> rejection), `removed=true` deletes it (missing ->
+    /// rejection). The secret is a plaintext field of the config SM
+    /// (trust domain like raft-secret); Display/Logs NEVER show the secret
+    /// (Ledger rule). Charset rule (Plan 5, Task 9): created keys must be
+    /// ASCII-alphanumeric (`a-z A-Z 0-9`) — a `/` would split the credential
+    /// scope of the SigV4 verification and make the key never
+    /// authenticatable. Deleting happens WITHOUT charset check: old keys
+    /// (e.g. with `/`) stay deletable (rotation path: delete + create new).
     #[error("S3User({access_key}, removed={removed})")]
     S3User {
         access_key: String,
         secret: String,
         removed: bool,
     },
-    /// Admin-Token der UI (Plan 4, Task 1): `revoked=false` legt den Token an
-    /// bzw. aktualisiert ihn (Insert/Update ueber die id), `revoked=true`
-    /// revoked einen bestehenden Token. Persistiert wird NUR der keyed
-    /// BLAKE3-Hash (siehe [`admin_token_hash`]); der Klartext existiert nur
-    /// einmalig im CLI-Output. Display/Logs zeigen nie das Hash-Material —
-    /// nur die id (Anti-Ziel-Regel).
+    /// Admin token of the UI (Plan 4, Task 1): `revoked=false` creates the
+    /// token or updates it (insert/update via the id), `revoked=true`
+    /// revokes an existing token. Only the keyed BLAKE3 hash is persisted
+    /// (see [`admin_token_hash`]); the plaintext exists only once in the
+    /// CLI output. Display/Logs never show the hash material — only the id
+    /// (anti-goal rule).
     #[error("AdminToken({id}, revoked={revoked})")]
     AdminToken {
         id: String,
@@ -202,32 +200,31 @@ pub enum ConfigCmd {
         created_at_ms: u64,
         revoked: bool,
     },
-    /// Bucket-Owner wechseln (Plan 4, Task 4: UI-PATCH owner). Unbekanntes
-    /// Bucket -> `not_found`; leerer owner -> `invalid_owner`.
+    /// Change the bucket owner (Plan 4, Task 4: UI PATCH owner). Unknown
+    /// bucket -> `not_found`; empty owner -> `invalid_owner`.
     #[error("SetBucketOwner({name}, owner={owner})")]
     SetBucketOwner { name: String, owner: String },
 }
 
-/// Eintrag im Admin-Token-Register (Plan 4, Task 1). Der Klartext-Tokens
-/// existiert nirgends — persistiert ist nur der keyed BLAKE3-Hash (siehe
-/// [`admin_token_hash`]). `revoked` tötet UI-Sessions sofort: die Middleware
-/// prüft den Status bei jedem Request gegen diese Sicht.
+/// Entry in the admin-token register (Plan 4, Task 1). The plaintext token
+/// exists nowhere — only the keyed BLAKE3 hash is persisted (see
+/// [`admin_token_hash`]). `revoked` kills UI sessions immediately: the
+/// middleware checks the status on every request against this view.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminTokenRecord {
-    /// keyed BLAKE3-Hash des Tokens als Hex (64 Zeichen); nie der Klartext.
+    /// Keyed BLAKE3 hash of the token as hex (64 characters); never the plaintext.
     pub token_hash: String,
     pub created_at_ms: u64,
     pub revoked: bool,
 }
 
-/// Hash-Ableitung fuer Admin-Tokens (Plan 4, Task 1 — Vertrags-Pin):
-/// `blake3::keyed_hash` mit der Token-id als Key und dem Klartext-Token als
-/// Input, Ausgabe als Hex (64 Zeichen, klein). `keyed_hash` verlangt einen
-/// Fix-Key von 32 Bytes: die id-Bytes werden auf 32 Byte mit Nullen
-/// aufgefuellt (echte ids sind 16-Zeichen-Hex aus Task 2 — keine Kuerzung).
-/// Das Keying macht jeden Hash id-spezifisch: der Login vergleicht pro
-/// token_id, ein Hash ueber einer id laesst sich nicht gegen eine andere id
-/// pruefen.
+/// Hash derivation for admin tokens (Plan 4, Task 1 — contract pin):
+/// `blake3::keyed_hash` with the token id as key and the plaintext token as
+/// input, output as hex (64 characters, lowercase). `keyed_hash` requires a
+/// fixed key of 32 bytes: the id bytes are padded to 32 bytes with zeros
+/// (real ids are 16-character hex from Task 2 — no truncation). The keying
+/// makes every hash id-specific: the login compares per token_id, a hash
+/// over one id cannot be checked against another id.
 pub fn admin_token_hash(id: &str, token: &str) -> String {
     let mut key = [0u8; 32];
     let n = id.len().min(key.len());
@@ -237,40 +234,40 @@ pub fn admin_token_hash(id: &str, token: &str) -> String {
         .to_string()
 }
 
-/// Stabile Apply-Codes (Plan 3, Task 9) — Maschinen-Vertrag fuer HTTP/CLI:
-/// der Reason-String bleibt fuer Menschen, der Code ist das Mapping.
-/// Festlegung: Aenderungen nur mit Doku hier + Ledger-Notiz.
+/// Stable apply codes (Plan 3, Task 9) — machine contract for HTTP/CLI: the
+/// reason string stays for humans, the code is the mapping. Rule: changes
+/// only with docs here + ledger note.
 pub mod code {
-    /// Angewandt (Anlage/Aenderung).
+    /// Applied (create/change).
     pub const OK: &str = "ok";
-    /// Geloescht (RemoveBucket/DropShard/S3User-Loeschung).
+    /// Deleted (RemoveBucket/DropShard/S3User delete).
     pub const REMOVED_OK: &str = "removed_ok";
-    /// Existiert bereits (Duplikat-Bucket/-Shard/-Benutzer). HTTP: 409.
+    /// Already exists (duplicate bucket/shard/user). HTTP: 409.
     pub const ALREADY_EXISTS: &str = "already_exists";
-    /// Eintrag fehlt (Loeschen/Drop/Update eines unbekannten Eintrags).
-    /// HTTP: 404 (Ledger T6->T9: DropShard/fehlt -> 404).
+    /// Entry missing (delete/drop/update of an unknown entry).
+    /// HTTP: 404 (Ledger T6->T9: DropShard/missing -> 404).
     pub const NOT_FOUND: &str = "not_found";
-    /// Bucket-Faktor < 3 oder > Anzahl Daten-Gewichts-Mitglieder. HTTP: 400.
+    /// Bucket factor < 3 or > number of data-weight members. HTTP: 400.
     pub const INVALID_FACTOR: &str = "invalid_factor";
-    /// Bucket-Owner leer (SetBucketOwner). HTTP: 400.
+    /// Bucket owner empty (SetBucketOwner). HTTP: 400.
     pub const INVALID_OWNER: &str = "invalid_owner";
-    /// Shard-Range-Ueberlapp (AddShard). HTTP: 400.
+    /// Shard range overlap (AddShard). HTTP: 400.
     pub const OVERLAP: &str = "overlap";
-    /// Split-Kollision auf der rechten ID — Alarm-Pfad (Ledger T6->T9).
+    /// Split collision on the right ID — alarm path (Ledger T6->T9).
     pub const COLLISION_ALARM: &str = "collision_alarm";
-    /// Replikat ist kein Mitglied (Member-Replace).
+    /// Replica is not a member (member replace).
     pub const MISSING_MEMBER: &str = "missing_member";
-    /// Replikat-Set ungueltig (nicht drei verschiedene Knoten).
+    /// Replica set invalid (not three distinct nodes).
     pub const INVALID_REPLICAS: &str = "invalid_replicas";
-    /// split_key liegt nicht streng innerhalb der Mutter-Range.
+    /// split_key does not lie strictly inside the mother range.
     pub const INVALID_SPLIT_KEY: &str = "invalid_split_key";
-    /// Allgemeiner Eingabefehler (z. B. S3User ohne access_key/secret).
+    /// General input error (e.g. S3User without access_key/secret).
     /// HTTP: 400.
     pub const INVALID: &str = "invalid";
 }
 
-/// Stabiler Code fuer eine ERFOLGREICHE Apply: Loesch-Kommandos tragen
-/// `removed_ok`, alles andere `ok`.
+/// Stable code for a SUCCESSFUL apply: delete commands carry `removed_ok`,
+/// everything else `ok`.
 pub fn success_code(cmd: &ConfigCmd) -> &'static str {
     match cmd {
         ConfigCmd::RemoveBucket { .. } | ConfigCmd::DropShard { .. } => code::REMOVED_OK,
@@ -279,9 +276,9 @@ pub fn success_code(cmd: &ConfigCmd) -> &'static str {
     }
 }
 
-/// Mappt eine Apply-Ablehnung auf den stabilen Code. Die Reason-Strings
-/// werden in diesem Crate gebaut (gleiche Datei), das Matching ist damit ein
-/// interner Vertrag — jede Zuordnung ist in `code_field_stable` gepinnt.
+/// Maps an apply rejection to the stable code. The reason strings are built
+/// in this crate (same file), so the matching is an internal contract —
+/// every mapping is pinned in `code_field_stable`.
 pub fn rejection_code(cmd: &ConfigCmd, reason: &str) -> &'static str {
     match cmd {
         ConfigCmd::AddShard { .. } => {
@@ -292,10 +289,10 @@ pub fn rejection_code(cmd: &ConfigCmd, reason: &str) -> &'static str {
             }
         }
         ConfigCmd::SplitShard { .. } => {
-            if reason.contains("existiert bereits") {
-                // Ledger T6->T9: rechte Split-ID kollidiert -> Alarm.
+            if reason.contains("already exists") {
+                // Ledger T6->T9: right split ID collides -> alarm.
                 code::COLLISION_ALARM
-            } else if reason.contains("fehlt") {
+            } else if reason.contains("missing") {
                 code::NOT_FOUND
             } else {
                 code::INVALID_SPLIT_KEY
@@ -303,16 +300,16 @@ pub fn rejection_code(cmd: &ConfigCmd, reason: &str) -> &'static str {
         }
         ConfigCmd::DropShard { .. } => code::NOT_FOUND,
         ConfigCmd::UpdateShardReplicas { .. } => {
-            if reason.contains("fehlt") {
+            if reason.contains("missing") {
                 code::NOT_FOUND
-            } else if reason.contains("Mitglied") {
+            } else if reason.contains("member") {
                 code::MISSING_MEMBER
             } else {
                 code::INVALID_REPLICAS
             }
         }
         ConfigCmd::AddBucket { .. } | ConfigCmd::AddBucketWithFactor { .. } => {
-            if reason.contains("existiert bereits") {
+            if reason.contains("already exists") {
                 code::ALREADY_EXISTS
             } else if reason.contains("factor") {
                 code::INVALID_FACTOR
@@ -321,24 +318,24 @@ pub fn rejection_code(cmd: &ConfigCmd, reason: &str) -> &'static str {
             }
         }
         ConfigCmd::SetBucketFactor { .. } => {
-            if reason.contains("fehlt") {
+            if reason.contains("missing") {
                 code::NOT_FOUND
             } else {
                 code::INVALID_FACTOR
             }
         }
         ConfigCmd::AdminToken { .. } => {
-            if reason.contains("fehlt") || reason.contains("bereits revoked") {
-                // Unbekannte id UND bereits revoked: fuer den Client gibt es
-                // unter dieser id keinen revocierbaren Token -> 404 (der
-                // Revoke-Vertrag kennt nur 204 und 404).
+            if reason.contains("missing") || reason.contains("already revoked") {
+                // Unknown id AND already revoked: for the client there is
+                // no revocable token under this id -> 404 (the revoke
+                // contract only knows 204 and 404).
                 code::NOT_FOUND
             } else {
                 code::INVALID
             }
         }
         ConfigCmd::SetBucketOwner { .. } => {
-            if reason.contains("fehlt") {
+            if reason.contains("missing") {
                 code::NOT_FOUND
             } else {
                 code::INVALID_OWNER
@@ -346,30 +343,30 @@ pub fn rejection_code(cmd: &ConfigCmd, reason: &str) -> &'static str {
         }
         ConfigCmd::RemoveBucket { .. } => code::NOT_FOUND,
         ConfigCmd::S3User { .. } => {
-            if reason.contains("existiert bereits") {
+            if reason.contains("already exists") {
                 code::ALREADY_EXISTS
-            } else if reason.contains("fehlt") {
+            } else if reason.contains("missing") {
                 code::NOT_FOUND
             } else {
                 code::INVALID
             }
         }
-        // Join/Remove lehnt nie ab — der Pfad ist defensiv.
+        // Join/Remove never reject — the path is defensive.
         ConfigCmd::Join(_) | ConfigCmd::Remove { .. } => code::OK,
     }
 }
 
-/// Antwort auf jeden client_write: `ok=false` bei abgelehnter Apply (z. B.
-/// Range-Overlap, Bucket-Duplikat) mit Grund — der Eintrag wurde NICHT
-/// geändert, aber committet (Raft-Log behält das Kommando; Ablehnung ist ein
-/// legitimer, wiederholbarer Zustand, kein Fehler des Konsenses).
+/// Answer to every client_write: `ok=false` on a rejected apply (e.g. range
+/// overlap, bucket duplicate) with a reason — the entry was NOT changed, but
+/// committed (the raft log keeps the command; rejection is a legitimate,
+/// repeatable state, no consensus error).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigResponse {
     pub ok: bool,
     pub reason: Option<String>,
-    /// Stabiler Maschinen-Code (Modul [`code`], Plan 3 Task 9).
-    /// `serde(default)`: ältere serialisierte Antworten ohne das Feld bleiben
-    /// lesbar.
+    /// Stable machine code (module [`code`], Plan 3 Task 9).
+    /// `serde(default)`: older serialized answers without the field stay
+    /// readable.
     #[serde(default)]
     pub code: Option<String>,
 }
@@ -397,19 +394,19 @@ impl fmt::Display for ConfigResponse {
         if self.ok {
             write!(f, "ok")
         } else {
-            write!(f, "abgelehnt: {}", self.reason.as_deref().unwrap_or("?"))
+            write!(f, "rejected: {}", self.reason.as_deref().unwrap_or("?"))
         }
     }
 }
 
-/// Verbindliche Mitglieder-, Shard- und Bucket-Sicht (read-only Projektion
-/// des SM-Zustands).
+/// Authoritative members, shard and bucket view (read-only projection of
+/// the SM state).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShardMap {
     pub members: BTreeMap<String, PeerWire>,
-    /// Shard-ID -> Range-Eintrag. Nach GroupId (Hash) sortiert, NICHT nach
-    /// Keyspace — Range-Lookups linearen Uberlauf nutzen (Map-Groesse ist
-    /// klein: Splits, keine Per-Key-Eintraege).
+    /// Shard ID -> range entry. Sorted by GroupId (hash), NOT by keyspace —
+    /// range lookups use linear over-scan (map size is small: splits, no
+    /// per-key entries).
     #[serde(default)]
     pub shards: BTreeMap<GroupId, ShardWire>,
     #[serde(default)]
@@ -417,14 +414,14 @@ pub struct ShardMap {
 }
 
 impl ShardMap {
-    /// Owner-Shard eines Keys: halboffen [start, end), leeres end = unbounded.
+    /// Owner shard of a key: half-open [start, end), empty end = unbounded.
     pub fn shard_for(&self, key: &[u8]) -> Option<&ShardWire> {
         self.shards.values().find(|s| s.contains(key))
     }
 
-    /// Alle Shards, deren Range den Bereich [start, end) echt schneidet
-    /// (leeres `end` = +∞; blosses Beruehren wie bei `overlaps` Keiner) —
-    /// Praefix-Listing (Task 10) ueber die Shard-Grenzen hinweg.
+    /// All shards whose range truly cuts the area [start, end) (empty `end`
+    /// = +∞; mere touching like in `overlaps` counts as none) — prefix
+    /// listing (Task 10) across the shard boundaries.
     pub fn shards_intersecting(&self, start: &[u8], end: Option<&[u8]>) -> Vec<&ShardWire> {
         self.shards
             .values()
@@ -442,13 +439,13 @@ impl ShardMap {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("kein Leader erreichbar")]
+    #[error("no leader reachable")]
     NoLeader,
-    #[error("Schreibvorgang/Lesung nur am Leader — weiterleiten an {0:?}")]
+    #[error("Write/read only on the leader — forward to {0:?}")]
     ForwardToLeader(Option<NodeId>),
-    #[error("Schreibvorgang fehlgeschlagen: {0}")]
+    #[error("Write failed: {0}")]
     Write(String),
-    #[error("Speicherfehler: {0}")]
+    #[error("Storage error: {0}")]
     Storage(String),
 }
 
@@ -463,7 +460,7 @@ fn storage_err<E: fmt::Display>(e: E) -> ConfigError {
 }
 
 // ---------------------------------------------------------------------------
-// State Machine (persistiert den angewandten Zustand in der redb-Datei)
+// State machine (persists the applied state in the redb file)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -473,44 +470,41 @@ pub struct StateMachineData {
     pub shards: BTreeMap<GroupId, ShardWire>,
     #[serde(default)]
     pub buckets: BTreeMap<String, BucketInfo>,
-    /// S3-Benutzer nach Access Key (Plan 3, Task 8). `serde(default)`:
-    /// aeltere persistierte/Snapshot-Zustaende ohne das Feld bleiben lesbar.
+    /// S3 users by access key (Plan 3, Task 8). `serde(default)`: older
+    /// persisted/snapshot states without the field stay readable.
     #[serde(default)]
     pub s3_users: BTreeMap<String, S3User>,
-    /// Admin-Tokens nach Token-id (Plan 4, Task 1). `serde(default)`:
-    /// aeltere persistierte/Snapshot-Zustaende ohne das Feld bleiben lesbar.
+    /// Admin tokens by token id (Plan 4, Task 1). `serde(default)`: older
+    /// persisted/snapshot states without the field stay readable.
     #[serde(default)]
     pub admin_tokens: BTreeMap<String, AdminTokenRecord>,
 }
 
 impl StateMachineData {
-    /// Mitglieder mit Daten-Gewicht > 0 — Obergrenze fuer den Bucket-Faktor
-    /// (design.md:173). Quelle der Wahrheit ist das COMMITTETE
-    /// Mitgliederregister dieser State-Machine (T14-Lehre: nicht die
-    /// <= 2 s alte Watcher-Kopie).
+    /// Members with data weight > 0 — upper bound for the bucket factor
+    /// (design.md:173). Source of truth is the COMMITTED member register of
+    /// this state machine (T14 lesson: not the <= 2 s old watcher copy).
     fn data_members(&self) -> usize {
         self.members.values().filter(|p| p.data_weight > 0).count()
     }
 
-    /// Faktor-Validierung (Spec): >= 3 (r=2 bietet keinen Ausfallschutz)
-    /// und <= Anzahl Mitglieder mit data_weight > 0.
+    /// Factor validation (Spec): >= 3 (r=2 offers no failover protection)
+    /// and <= number of members with data_weight > 0.
     fn check_factor(&self, factor: u16) -> Result<(), String> {
         if factor < DEFAULT_BUCKET_FACTOR {
-            return Err(format!(
-                "factor muss mindestens {DEFAULT_BUCKET_FACTOR} sein"
-            ));
+            return Err(format!("factor must be at least {DEFAULT_BUCKET_FACTOR}"));
         }
         let data_members = self.data_members();
         if (factor as usize) > data_members {
             return Err(format!(
-                "factor {factor} groesser als die {data_members} Daten-Mitglieder"
+                "factor {factor} is greater than the {data_members} data members"
             ));
         }
         Ok(())
     }
 
-    /// Apply eines Normal-Kommandos; `Err(Grund)` = bewusste Abweisung ohne
-    /// Zustandsaenderung (Ueberlapp-Schutz, Duplikat-/Unbekannt-Faelle).
+    /// Apply of a normal command; `Err(reason)` = deliberate rejection
+    /// without state change (overlap protection, duplicate/unknown cases).
     pub fn apply(&mut self, cmd: &ConfigCmd) -> Result<(), String> {
         match cmd {
             ConfigCmd::Join(peer) => {
@@ -523,7 +517,7 @@ impl StateMachineData {
             }
             ConfigCmd::AddShard { shard } => {
                 if self.shards.contains_key(&shard.id) {
-                    return Err(format!("shard {} existiert bereits", shard.id.0));
+                    return Err(format!("shard {} already exists", shard.id.0));
                 }
                 if let Some(hit) = self.shards.values().find(|s| s.overlaps(shard)) {
                     return Err(format!("range overlap with shard {}", hit.id.0));
@@ -537,28 +531,28 @@ impl StateMachineData {
                 right_replicas,
             } => {
                 let Some(prev) = self.shards.get(old) else {
-                    return Err(format!("shard {} fehlt", old.0));
+                    return Err(format!("shard {} missing", old.0));
                 };
-                // split_key muss streng innerhalb [start, end) liegen, sonst
-                // entsteht eine leere/verkehrte Links-Range.
+                // split_key must lie strictly inside [start, end), otherwise
+                // an empty/wrong left range is created.
                 if prev.start.as_slice() >= split_key.as_slice()
                     || (!prev.end.is_empty() && split_key.as_slice() >= prev.end.as_slice())
                 {
                     return Err(format!(
-                        "split_key ausserhalb von shard {} ({:?})",
+                        "split_key outside shard {} ({:?})",
                         old.0, split_key
                     ));
                 }
                 let (end, epoch) = (prev.end.clone(), prev.epoch + 1);
-                // Rechtes Kind: neue ID aus der Split-Grenze (kann mit dem
-                // Ueberlapp-Schutz gueltiger Sequenzen nicht kollidieren;
-                // der Check ist nur die Verteidigung) — VOR der Mutter-
-                // Aenderung, damit ein abgelehnter Split nichts veraendert.
+                // Right child: new ID from the split boundary (cannot collide
+                // with the overlap protection of valid sequences; the check
+                // is only the defense) — BEFORE the mother change, so a
+                // rejected split changes nothing.
                 let right_id = group_id_for_range(split_key);
                 if self.shards.contains_key(&right_id) {
-                    return Err(format!("shard {} existiert bereits", right_id.0));
+                    return Err(format!("shard {} already exists", right_id.0));
                 }
-                // Linkes Kind = Mutter: ID bleibt, Range verengt, epoch +1.
+                // Left child = mother: ID stays, range narrows, epoch +1.
                 let left = self.shards.get_mut(old).expect("just looked up");
                 left.end = split_key.clone();
                 left.epoch = epoch;
@@ -573,35 +567,35 @@ impl StateMachineData {
                 Ok(())
             }
             ConfigCmd::DropShard { id } => {
-                // Konsistent mit RemoveBucket: fehlender Eintrag -> ok=false.
+                // Consistent with RemoveBucket: missing entry -> ok=false.
                 if self.shards.remove(id).is_none() {
-                    return Err(format!("shard {} fehlt", id.0));
+                    return Err(format!("shard {} missing", id.0));
                 }
                 Ok(())
             }
             ConfigCmd::UpdateShardReplicas { group, replicas } => {
-                // Member-Replace (Task 15): tauscht die Replikate eines
-                // bestehenden Shards, OHNE seine Range zu veraendern — die
-                // Ueberlapp-Regel bleibt unangetastet, die ID und das Ende sind
-                // gleich. Epoch bleibt as-is: Replace ist kein Split (kein
-                // Range-Wechsel, der ein Fencing-zeugnis braeuchte); die neue
-                // Mitgliedschaft ist bereits per change_membership committet,
-                // ehe dieser Eintrag committet wird (Reihenfolge: split.rs /
-                // replace-driver). Validierung: Gruppe muss existieren, die
-                // drei Replikate paarweise verschieden und im Mitglieder-
-                // Register bekannt (min-3-Regel Spec §2, r=3 fix).
+                // Member replace (Task 15): swaps the replicas of an existing
+                // shard WITHOUT changing its range — the overlap rule stays
+                // untouched, the ID and the end are the same. Epoch stays
+                // as-is: replace is no split (no range change that would need
+                // a fencing certificate); the new membership is already
+                // committed via change_membership before this entry commits
+                // (order: split.rs / replace-driver). Validation: the group
+                // must exist, the three replicas must be pairwise distinct
+                // and known in the member register (min-3 rule Spec §2, r=3
+                // fixed).
                 let Some(shard) = self.shards.get_mut(group) else {
-                    return Err(format!("shard {} fehlt", group.0));
+                    return Err(format!("shard {} missing", group.0));
                 };
                 if replicas[0] == replicas[1]
                     || replicas[0] == replicas[2]
                     || replicas[1] == replicas[2]
                 {
-                    return Err("replicas brauchen drei verschiedene Knoten".into());
+                    return Err("replicas need three different nodes".into());
                 }
                 for r in replicas {
                     if !self.members.contains_key(&r.to_string()) {
-                        return Err(format!("replica {r} ist kein Mitglied"));
+                        return Err(format!("replica {r} is not a member"));
                     }
                 }
                 shard.replicas = *replicas;
@@ -612,10 +606,10 @@ impl StateMachineData {
                 owner,
                 created_at,
             } => {
-                // Alter Befehl bleibt unveraendert (Log-Replay): Faktor
-                // defaultet auf 3.
+                // The old command stays unchanged (log replay): factor
+                // defaults to 3.
                 if self.buckets.contains_key(name) {
-                    return Err(format!("bucket {name} existiert bereits"));
+                    return Err(format!("bucket {name} already exists"));
                 }
                 self.buckets.insert(
                     name.clone(),
@@ -634,7 +628,7 @@ impl StateMachineData {
                 factor,
             } => {
                 if self.buckets.contains_key(name) {
-                    return Err(format!("bucket {name} existiert bereits"));
+                    return Err(format!("bucket {name} already exists"));
                 }
                 self.check_factor(*factor)?;
                 self.buckets.insert(
@@ -650,14 +644,14 @@ impl StateMachineData {
             ConfigCmd::SetBucketFactor { name, factor } => {
                 self.check_factor(*factor)?;
                 let Some(bucket) = self.buckets.get_mut(name) else {
-                    return Err(format!("bucket {name} fehlt"));
+                    return Err(format!("bucket {name} missing"));
                 };
                 bucket.factor = *factor;
                 Ok(())
             }
             ConfigCmd::RemoveBucket { name } => {
                 if self.buckets.remove(name).is_none() {
-                    return Err(format!("bucket {name} fehlt"));
+                    return Err(format!("bucket {name} missing"));
                 }
                 Ok(())
             }
@@ -667,25 +661,25 @@ impl StateMachineData {
                 removed,
             } => {
                 if *removed {
-                    // Konsistent mit RemoveBucket/DropShard: fehlt -> Ablehnung.
+                    // Consistent with RemoveBucket/DropShard: missing -> rejection.
                     if self.s3_users.remove(access_key).is_none() {
-                        return Err(format!("s3-user {access_key} fehlt"));
+                        return Err(format!("s3-user {access_key} missing"));
                     }
                     Ok(())
                 } else {
                     if access_key.is_empty() || secret.is_empty() {
-                        return Err("s3-user braucht access_key und secret".into());
+                        return Err("s3-user needs access_key and secret".into());
                     }
-                    // Charset (Plan 5, Task 9): Defense in Depth — die Route
-                    // (http.rs) prueft dasselbe vor; hier faellt die zweite
-                    // Linie (jeder Apply-Pfad, nicht nur der Route-Pfad).
+                    // Charset (Plan 5, Task 9): defense in depth — the route
+                    // (http.rs) checks the same thing first; here is the
+                    // second line (every apply path, not just the route path).
                     if !nodaric_s3::valid_access_key(access_key) {
                         return Err(
-                            "s3-user access_key nur mit a-z A-Z 0-9 (alphanumerisch)".into()
+                            "s3-user access_key only allows a-z A-Z 0-9 (alphanumeric)".into()
                         );
                     }
                     if self.s3_users.contains_key(access_key) {
-                        return Err(format!("s3-user {access_key} existiert bereits"));
+                        return Err(format!("s3-user {access_key} already exists"));
                     }
                     self.s3_users.insert(
                         access_key.clone(),
@@ -704,24 +698,24 @@ impl StateMachineData {
                 revoked,
             } => {
                 if *revoked {
-                    // Revoke: nur bestehende, noch nicht revoked Tokens —
-                    // unbekannte id und doppelter Revoke lehnen ab (beide
-                    // munden auf not_found). token_hash/created_at_ms bleiben
-                    // dabei unangetastet: das CLI kennt den Klartext (und
-                    // damit den vollen Hash) nicht zurueck.
+                    // Revoke: only existing, not-yet-revoked tokens —
+                    // unknown id and double revoke are rejected (both map to
+                    // not_found). token_hash/created_at_ms stay untouched:
+                    // the CLI does not know the plaintext (and thus the full
+                    // hash) back.
                     let Some(record) = self.admin_tokens.get_mut(id) else {
-                        return Err(format!("admin-token {id} fehlt"));
+                        return Err(format!("admin-token {id} missing"));
                     };
                     if record.revoked {
-                        return Err(format!("admin-token {id} ist bereits revoked"));
+                        return Err(format!("admin-token {id} is already revoked"));
                     }
                     record.revoked = true;
                     Ok(())
                 } else {
                     if id.is_empty() || token_hash.is_empty() {
-                        return Err("admin-token braucht id und token_hash".into());
+                        return Err("admin-token needs id and token_hash".into());
                     }
-                    // Insert/Update: gleiche id ueberschreibt den Record.
+                    // Insert/update: same id overwrites the record.
                     self.admin_tokens.insert(
                         id.clone(),
                         AdminTokenRecord {
@@ -735,10 +729,10 @@ impl StateMachineData {
             }
             ConfigCmd::SetBucketOwner { name, owner } => {
                 if owner.is_empty() {
-                    return Err("bucket-owner darf nicht leer sein".into());
+                    return Err("bucket-owner must not be empty".into());
                 }
                 let Some(bucket) = self.buckets.get_mut(name) else {
-                    return Err(format!("bucket {name} fehlt"));
+                    return Err(format!("bucket {name} missing"));
                 };
                 bucket.owner = owner.clone();
                 Ok(())
@@ -746,7 +740,7 @@ impl StateMachineData {
         }
     }
 
-    /// Read-only-Projektion des angewandten Zustands.
+    /// Read-only projection of the applied state.
     pub fn shard_map(&self) -> ShardMap {
         ShardMap {
             members: self.members.clone(),
@@ -764,9 +758,9 @@ struct SmInner {
     snapshot: Option<(SnapshotMetaOf<TypeConfig>, Vec<u8>)>,
 }
 
-/// Persistierte Zeile des angewandten Zustands: eine Zeile in `SM_TABLE`
-/// (Gruppen-Präfix ++ `"applied"`). Die Raft-Log-Einträge liegen getrennt im
-/// `LogStore` (STATE/LOG-Tabelle) — hier lebt nur die Anwendungs-Sicht.
+/// Persisted row of the applied state: one row in `SM_TABLE` (group prefix
+/// ++ `"applied"`). The raft log entries live separately in the `LogStore`
+/// (STATE/LOG table) — here only the applied view lives.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(bound = "")]
 struct SmPersist {
@@ -786,8 +780,8 @@ pub struct StateMachineStore {
 pub type SnapshotData = SnapshotBytes;
 
 impl StateMachineStore {
-    /// Oeffnet die SM über die geteilte Datenbank und liest den persistierten
-    /// angewandten Zustand (fehlende Zeile = frische Gruppe).
+    /// Opens the SM over the shared database and reads the persisted applied
+    /// state (missing row = fresh group).
     pub fn open(store: Arc<Store>, group: GroupId) -> Result<Self, io::Error> {
         let inner = load_persisted(&store, group)?;
         Ok(Self {
@@ -801,8 +795,8 @@ impl StateMachineStore {
         group_key(self.group.0, b"applied")
     }
 
-    /// Schreibt den SM-Zustand in EINER Transaktion und committet (fsync vor
-    /// Rückkehr) — aufrufbar nur mit gehaltenem `inner`-Lock.
+    /// Writes the SM state in ONE transaction and commits (fsync before
+    /// return) — callable only with the `inner` lock held.
     fn persist_locked(&self, inner: &SmInner) -> Result<(), io::Error> {
         let json = serde_json::to_vec(&SmPersist {
             last_applied: inner.last_applied,
@@ -825,14 +819,14 @@ impl StateMachineStore {
         self.inner.lock().await.state.shard_map()
     }
 
-    /// Angewandte S3-Benutzer-Sicht (Lesepfad der SigV4-Verifizierung,
-    /// Task 10): Access Key -> Benutzer.
+    /// Applied S3 user view (read path of the SigV4 verification, Task 10):
+    /// access key -> user.
     pub async fn s3_users(&self) -> BTreeMap<String, S3User> {
         self.inner.lock().await.state.s3_users.clone()
     }
 
-    /// Angewandte Admin-Token-Sicht (Lesepfad der UI-Auth, Plan 4): Token-id
-    /// -> Record (Hash, Zeitstempel, Revocierungs-Status).
+    /// Applied admin-token view (read path of the UI auth, Plan 4): token id
+    /// -> record (hash, timestamp, revoke status).
     pub async fn admin_tokens(&self) -> BTreeMap<String, AdminTokenRecord> {
         self.inner.lock().await.state.admin_tokens.clone()
     }
@@ -846,7 +840,7 @@ fn load_persisted(store: &Store, group: GroupId) -> Result<SmInner, io::Error> {
     let rx = store.reader().map_err(io_err)?;
     let table = match rx.open_table(SM_TABLE) {
         Ok(t) => t,
-        // Frische Datei: noch keine SM-Zeile.
+        // Fresh file: no SM row yet.
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(SmInner::default()),
         Err(e) => return Err(io_err(e)),
     };
@@ -876,8 +870,8 @@ impl RaftSnapshotBuilder<TypeConfig> for StateMachineStore {
             last_membership: inner.last_membership.clone(),
         };
         inner.snapshot = Some((meta.clone(), data.clone()));
-        // Snapshot-Marker mit fsync — purge-Ablauf und Rejoin dürfen nicht auf
-        // einem Zustand ohne Snapshot-Zeile aufsetzen.
+        // Snapshot marker with fsync — purge expiry and rejoin must not build
+        // on a state without the snapshot row.
         self.persist_locked(&inner)?;
         Ok(SnapshotOf::<TypeConfig, SnapshotData> {
             meta,
@@ -913,7 +907,7 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
                     openraft::EntryPayload::Normal(cmd) => match inner.state.apply(&cmd) {
                         Ok(()) => ConfigResponse::applied(success_code(&cmd)),
                         Err(reason) => {
-                            tracing::warn!("ConfigCmd {cmd} abgelehnt: {reason}");
+                            tracing::warn!("ConfigCmd {cmd} rejected: {reason}");
                             let code = rejection_code(&cmd, &reason);
                             ConfigResponse::rejected(reason, code)
                         }
@@ -926,8 +920,8 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
                 };
                 responders.push((responder, resp));
             }
-            // fsync-before-reply: ein OK an den Client steht erst auf Disk,
-            // wenn der angewandte Zustand committet ist.
+            // fsync-before-reply: an OK to the client only stands on disk
+            // once the applied state is committed.
             self.persist_locked(&inner)?;
         }
         for (responder, resp) in responders {
@@ -978,8 +972,9 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
 
 pub type ConfigRaft = Raft<TypeConfig, StateMachineStore>;
 
-/// Offene Heartbeat-/Wahl-Taktung aller Nodaric-Gruppen (config + meta-shards):
-/// schnell genug fuer Tests, gleichmaessig statt je Crate dupliziert.
+/// Open heartbeat/election timing of all Nodaric groups (config +
+/// meta-shards): fast enough for tests, uniform instead of duplicated per
+/// crate.
 pub fn raft_config() -> Arc<Config> {
     Arc::new(
         Config {
@@ -990,12 +985,12 @@ pub fn raft_config() -> Arc<Config> {
             ..Default::default()
         }
         .validate()
-        .expect("openraft-Konfiguration gültig"),
+        .expect("openraft configuration valid"),
     )
 }
 
-/// Eine Rolle der Config-Gruppe: eigener Raft-Core + HTTP-Router auf einem
-/// echten Listener, persistenter Log und SM in einer redb-Datei.
+/// One role of the config group: own raft core + HTTP router on a real
+/// listener, persistent log and SM in one redb file.
 pub struct ConfigRole {
     id: NodeId,
     raft: Arc<ConfigRaft>,
@@ -1008,7 +1003,7 @@ pub struct ConfigRole {
 }
 
 impl ConfigRole {
-    /// Startet die Rolle und bindet den HTTP-Router an `bind`.
+    /// Starts the role and binds the HTTP router to `bind`.
     pub async fn start(
         node: NodeId,
         bind: SocketAddr,
@@ -1022,9 +1017,9 @@ impl ConfigRole {
         Self::start_with_listener(node, listener, members, store_dir, raft_secret).await
     }
 
-    /// Wie [`start`](Self::start), aber mit vorab gebundenem Listener — so
-    /// kennen Tests die Adresse, bevor die Membership-Karte gebaut wird, und
-    /// der Port verfällt nicht zwischen Bind und Use.
+    /// Like [`start`](Self::start), but with a pre-bound listener — so tests
+    /// know the address before the membership map is built, and the port
+    /// does not expire between bind and use.
     pub async fn start_with_listener(
         node: NodeId,
         listener: tokio::net::TcpListener,
@@ -1059,8 +1054,8 @@ impl ConfigRole {
         })
     }
 
-    /// Rolle aus fertig gebauten Teilen (Task 8: der Node bringt Listener und
-    /// `RaftHttpState` selbst mit und verbindet die Gruppe über
+    /// Role from finished parts (Task 8: the node brings the listener and
+    /// `RaftHttpState` itself and connects the group via
     /// [`register_http`](Self::register_http)).
     pub fn from_parts(
         node: NodeId,
@@ -1083,8 +1078,8 @@ impl ConfigRole {
         }
     }
 
-    /// Registriert die Config-Gruppe unter [`HTTP_GROUP`] in einem (gemeinsamen)
-    /// `RaftHttpState`, z. B. dem RPC-Listener des Nodes.
+    /// Registers the config group under [`HTTP_GROUP`] in a (shared)
+    /// `RaftHttpState`, e.g. the RPC listener of the node.
     pub fn register_http(raft: &Arc<ConfigRaft>, state: &RaftHttpState) {
         state.register(HTTP_GROUP, Arc::new(RaftInstance::new(raft.clone())));
     }
@@ -1101,11 +1096,10 @@ impl ConfigRole {
         })
     }
 
-    /// Bring-up-Regel aus Spec §4: nur die ersten drei Nodes sind Mitglieder
-    /// (`leader_candidate`), und von ihnen initiiert NUR die niedrigste Node-ID
-    /// — und das genau einmal, nämlich wenn `is_initialized()` false ist.
-    /// Alle anderen laufen einfach mit. Rückgabe: hat dieser Aufruf die
-    /// Gruppe gestiftet?
+    /// Bring-up rule from Spec §4: only the first three nodes are members
+    /// (`leader_candidate`), and among them ONLY the lowest node ID
+    /// initiates — and that exactly once, namely when `is_initialized()` is
+    /// false. All others just run. Return: did this call found the group?
     pub async fn maybe_bootstrap(&self, leader_candidate: bool) -> Result<bool, ConfigError> {
         if !leader_candidate {
             return Ok(false);
@@ -1128,8 +1122,8 @@ impl ConfigRole {
         Ok(true)
     }
 
-    /// Fügt ein Mitglied hinzu; kehrt erst nach Commit + Apply (mit fsync)
-    /// zurück. Kein Leader hier -> `ConfigError::ForwardToLeader`.
+    /// Adds a member; returns only after commit + apply (with fsync).
+    /// No leader here -> `ConfigError::ForwardToLeader`.
     pub async fn join(&self, entry: PeerWire) -> Result<(), ConfigError> {
         self.raft
             .client_write(ConfigCmd::Join(entry))
@@ -1138,19 +1132,19 @@ impl ConfigRole {
         Ok(())
     }
 
-    /// Committet ein beliebiges Konfig-Kommando und liefert das Apply-Votum
-    /// (`ok`/`reason`) zurueck — der Schreibpfad der Meta-API (T9): eine
-    /// Abweisung (Ueberlapp, Duplikat, fehlt) ist `Ok(resp)` mit `ok=false`,
-    /// kein Konsensfehler. Konsens-/Redirect-Fehler bleiben `ConfigError`.
+    /// Commits any config command and returns the apply verdict (`ok` /
+    /// `reason`) — the write path of the meta API (T9): a rejection
+    /// (overlap, duplicate, missing) is `Ok(resp)` with `ok=false`, no
+    /// consensus error. Consensus/redirect errors stay `ConfigError`.
     pub async fn execute(&self, cmd: ConfigCmd) -> Result<ConfigResponse, ConfigError> {
         let resp = self.raft.client_write(cmd).await.map_err(map_write_err)?;
         Ok(resp.data)
     }
 
-    /// Bequemer Einstieg fuer den Member-Replace (Task 15): persistiert das
-    /// neue Replikate-Set eines Shards in der committeten Map. Wird VON dem
-    /// Treiber erst NACH catch-up + change_membership gerufen — die Map darf
-    /// nie ein Replikat nennen, das noch nicht nachgezogen hat.
+    /// Convenient entry for the member replace (Task 15): persists the new
+    /// replica set of a shard in the committed map. Called BY the driver
+    /// only AFTER catch-up + change_membership — the map must never name a
+    /// replica that has not caught up yet.
     pub async fn update_shard_replicas(
         &self,
         group: GroupId,
@@ -1160,8 +1154,8 @@ impl ConfigRole {
             .await
     }
 
-    /// Committete Sicht — nur am Leader (read-your-writes). Auf Followers:
-    /// `ForwardToLeader(leader_id)` für das Redirect des Aufrufers.
+    /// Committed view — only on the leader (read-your-writes). On followers:
+    /// `ForwardToLeader(leader_id)` for the redirect of the caller.
     pub async fn shard_map(&self) -> Result<ShardMap, ConfigError> {
         let metrics = self.raft.metrics().borrow_watched().clone();
         if !matches!(metrics.state, ServerState::Leader) {
@@ -1170,22 +1164,22 @@ impl ConfigRole {
         Ok(self.sm.shard_map().await)
     }
 
-    /// Lokal angewandte Sicht dieser Rolle (lineare Lesehilfe für Tests,
-    /// Monitoring und Read-Fallbacks des Nodes).
+    /// Locally applied view of this role (linear read aid for tests,
+    /// monitoring and read fallbacks of the node).
     pub async fn local_shard_map(&self) -> ShardMap {
         self.sm.shard_map().await
     }
 
-    /// Lokal angewandte S3-Benutzer-Sicht dieser Rolle (wie
-    /// `local_shard_map`; der G1-Admin-Endpunkt `/v1/config/s3-users` laeuft
-    /// bereits auf dem Config-Leader).
+    /// Locally applied S3 user view of this role (like `local_shard_map`;
+    /// the G1 admin endpoint `/v1/config/s3-users` already runs on the
+    /// config leader).
     pub async fn local_s3_users(&self) -> BTreeMap<String, S3User> {
         self.sm.s3_users().await
     }
 
-    /// Lokal angewandte Admin-Token-Sicht dieser Rolle (wie `local_s3_users`;
-    /// die UI-Middleware prueft den Revocierungs-Status bei JEDEM Request —
-    /// sofortiger Session-Tod bei Revocation, Betreiber-Entscheid Plan 4).
+    /// Locally applied admin-token view of this role (like `local_s3_users`;
+    /// the UI middleware checks the revoke status on EVERY request — instant
+    /// session death on revocation, operator decision Plan 4).
     pub async fn local_admin_tokens(&self) -> BTreeMap<String, AdminTokenRecord> {
         self.sm.admin_tokens().await
     }
@@ -1198,8 +1192,8 @@ impl ConfigRole {
         self.addr
     }
 
-    /// Aktuelle Knoten-Adressen aus der committeten Membership (nach Restart
-    /// automatisch korrekt); Fallback: die Start-Karte.
+    /// Current node addresses from the committed membership (automatically
+    /// correct after restart); fallback: the start map.
     pub async fn nodes(&self) -> BTreeMap<NodeId, NodeInfo> {
         let metrics = self.raft.metrics().borrow_watched().clone();
         let nodes: BTreeMap<NodeId, NodeInfo> = metrics
@@ -1215,7 +1209,7 @@ impl ConfigRole {
         }
     }
 
-    /// Leader laut lokaler Metrik (für Redirects des Node-Runtimes).
+    /// Leader per local metrics (for redirects of the node runtime).
     pub async fn leader_id(&self) -> Option<NodeId> {
         self.raft.metrics().borrow_watched().current_leader
     }
@@ -1227,7 +1221,7 @@ impl ConfigRole {
         )
     }
 
-    /// Wartet (max. `timeout`) auf einen erkennbaren Leader.
+    /// Waits (max. `timeout`) for a recognizable leader.
     pub async fn wait_leader(&self, timeout: Duration) -> Result<NodeId, ConfigError> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
@@ -1241,12 +1235,12 @@ impl ConfigRole {
         }
     }
 
-    /// Index des letzten Log-Eintrags dieser Rolle.
+    /// Index of the last log entry of this role.
     pub async fn last_log_index(&self) -> Option<u64> {
         self.raft.metrics().borrow_watched().last_log_index
     }
 
-    /// Index bis wohin das Log dieser Rolle getilgt (purged) ist.
+    /// Index up to which the log of this role is purged.
     pub async fn purged_log_index(&self) -> Option<u64> {
         self.raft
             .metrics()
@@ -1264,16 +1258,16 @@ impl ConfigRole {
         &self.sm
     }
 
-    /// Router offline nehmen (Partition testen): Raft-Core läuft weiter, aber
-    /// keine eingehenden RPCs mehr.
+    /// Take the router offline (test partitions): the raft core keeps
+    /// running, but no incoming RPCs anymore.
     pub fn kill_router(&mut self) {
         if let Some(handle) = self.server.take() {
             handle.abort();
         }
     }
 
-    /// Router auf derselben Adresse wieder anbinden (Membership-Adressen
-    /// bleiben gültig).
+    /// Rebind the router on the same address (membership addresses stay
+    /// valid).
     pub async fn restart_router(&mut self) -> Result<(), ConfigError> {
         let listener = tokio::net::TcpListener::bind(self.addr)
             .await
@@ -1282,7 +1276,7 @@ impl ConfigRole {
         Ok(())
     }
 
-    /// Rolle beenden: Router weg, Raft-Core gestoppt, Store freigegeben.
+    /// Shut the role down: router gone, raft core stopped, store released.
     pub async fn shutdown(self) -> Result<(), ConfigError> {
         if let Some(handle) = &self.server {
             handle.abort();
@@ -1291,17 +1285,17 @@ impl ConfigRole {
             .shutdown()
             .await
             .map_err(|e| ConfigError::Write(e.to_string()))?;
-        // Die redb-Datei ist gesperrt, solange irgendwo ein Arc<Store> lebt —
-        // auch Nachzügler-Tasks des Cores halten nach shutdown() kurz Referenzen.
-        // Ohne dieses Warten schlägt ein sofortiger Re-Start mit
-        // "Database already open" fehl.
+        // The redb file is locked as long as an Arc<Store> lives anywhere —
+        // even late tasks of the core keep references briefly after
+        // shutdown(). Without this wait, an immediate restart fails with
+        // "Database already open".
         let weak = Arc::downgrade(&self.store);
         drop(self);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while weak.strong_count() > 0 {
             if tokio::time::Instant::now() >= deadline {
                 return Err(ConfigError::Storage(
-                    "Store-Referenzen nach Shutdown nicht frei".into(),
+                    "Store references not freed after shutdown".into(),
                 ));
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1352,7 +1346,7 @@ mod tests {
     }
 
     #[test]
-    fn peer_wire_und_kommandos_stabil_serialisiert() {
+    fn peer_wire_and_commands_serialize_stably() {
         let p = peer();
         let json = serde_json::to_string(&ConfigCmd::Join(p.clone())).unwrap();
         let back: ConfigCmd = serde_json::from_str(&json).unwrap();
@@ -1364,7 +1358,7 @@ mod tests {
             .to_string(),
             "Remove(x)"
         );
-        // Neue Kommandos muessen ueber den Raft-Draht (serde) stabil roundtrippen.
+        // New commands must roundtrip stably over the raft wire (serde).
         let cmds = [
             ConfigCmd::AddShard {
                 shard: shard(b"a", b"m", 1),
@@ -1380,12 +1374,12 @@ mod tests {
                 replicas: rep(4),
             },
             ConfigCmd::AddBucket {
-                name: "medien".into(),
+                name: "media".into(),
                 owner: "alice".into(),
                 created_at: 7,
             },
             ConfigCmd::RemoveBucket {
-                name: "medien".into(),
+                name: "media".into(),
             },
         ];
         for cmd in cmds {
@@ -1400,18 +1394,18 @@ mod tests {
         sm.apply(&ConfigCmd::AddShard {
             shard: shard(b"a", b"m", 1),
         })
-        .expect("AddShard links");
+        .expect("AddShard left");
         sm.apply(&ConfigCmd::AddShard {
             shard: shard(b"m", b"", 1),
         })
-        .expect("AddShard rechts (offenes Ende)");
+        .expect("AddShard right (open end)");
         let map = sm.shard_map();
         assert_eq!(map.shards.len(), 2);
         assert_eq!(map.shard_for(b"abc").unwrap().start, b"a");
         assert_eq!(map.shard_for(b"z").unwrap().start, b"m");
-        // Mitglieder bleiben von Shard-Kommandos unberuehrt.
+        // Members stay untouched by shard commands.
         assert_eq!(map.members, sm.members);
-        // DropShard entfernt den Eintrag wieder.
+        // DropShard removes the entry again.
         sm.apply(&ConfigCmd::DropShard {
             id: group_id_for_range(b"a"),
         })
@@ -1419,7 +1413,7 @@ mod tests {
         let map = sm.shard_map();
         assert_eq!(map.shards.len(), 1);
         assert_eq!(map.shard_for(b"abc"), None);
-        // Unbekannter DropShard -> abgelehnt (konsistent mit RemoveBucket).
+        // Unknown DropShard -> rejected (consistent with RemoveBucket).
         assert!(sm
             .apply(&ConfigCmd::DropShard { id: GroupId(999) })
             .is_err());
@@ -1433,30 +1427,30 @@ mod tests {
             shard: shard(b"a", b"m", 1),
         })
         .unwrap();
-        // Ueberlappende Range -> No-op mit Grund (kein stiller Ersatz).
+        // Overlapping range -> no-op with reason (no silent replace).
         let err = sm
             .apply(&ConfigCmd::AddShard {
                 shard: shard(b"b", b"z", 1),
             })
-            .expect_err("Overlap muss abgelehnt werden");
-        assert!(err.contains("overlap"), "Grund: {err}");
+            .expect_err("overlap must be rejected");
+        assert!(err.contains("overlap"), "reason: {err}");
         assert_eq!(sm.shards.len(), 1);
-        // Grenzberuehrung ist KEIN Ueberlapp (halboffen): [a,m) und [m,z).
+        // Border touching is NOT overlap (half-open): [a,m) and [m,z).
         sm.apply(&ConfigCmd::AddShard {
             shard: shard(b"m", b"z", 1),
         })
-        .expect("Grenze beruehrt nur");
-        // Gleiches Ende wie der Nachbar mit offenem Ende: [m,z) vs. [z,∅) okay.
+        .expect("border only touches");
+        // Same end as the neighbor with open end: [m,z) vs. [z,∞) okay.
         sm.apply(&ConfigCmd::AddShard {
             shard: shard(b"z", b"", 1),
         })
-        .expect("offenes Ende schliesst an");
+        .expect("open end adjoins");
     }
 
     #[test]
     fn add_shard_duplicate_id_rejected_without_overlap() {
-        // Der ID-Check zindet auch ohne Range-Ueberlapp (BLAKE3-Praefix-
-        // Kollision nachgestellt: gleiche GroupId, disjunkte Range).
+        // The ID check fires even without range overlap (simulated BLAKE3
+        // prefix collision: same GroupId, disjoint range).
         let mut sm = StateMachineData::default();
         sm.apply(&ConfigCmd::AddShard {
             shard: shard(b"a", b"m", 1),
@@ -1472,23 +1466,24 @@ mod tests {
                     epoch: 1,
                 },
             })
-            .expect_err("doppelte Shard-ID muss ablehnen");
-        assert!(err.contains("existiert bereits"), "Grund: {err}");
+            .expect_err("duplicate shard ID must be rejected");
+        assert!(err.contains("already exists"), "reason: {err}");
         assert_eq!(sm.shards.len(), 1);
     }
 
     #[test]
     fn split_collision_rejects_without_touching_mother() {
-        // Apply-Vertrag: Err = keine Zustandsaenderung. Gesaete Kollision auf
-        // der Rechten-ID (id == group_id_for_range(split_key)) darf die
-        // Mutter nicht verengt/gebumpt hinterlassen.
+        // Apply contract: Err = no state change. A simulated collision on
+        // the right ID (id == group_id_for_range(split_key)) must not leave
+        // the mother narrowed/bumped.
         let mut sm = StateMachineData::default();
         let mother = shard(b"", b"", 1);
         sm.apply(&ConfigCmd::AddShard {
             shard: mother.clone(),
         })
         .unwrap();
-        // Seed direkt ins Feld: Range-ueberlappende Waise mit der Rechten-ID.
+        // Seed directly into the field: orphan with overlapping range and
+        // the right ID.
         sm.shards
             .insert(group_id_for_range(b"m"), shard(b"m", b"n", 1));
         let err = sm
@@ -1497,22 +1492,22 @@ mod tests {
                 split_key: b"m".to_vec(),
                 right_replicas: rep(7),
             })
-            .expect_err("Rechten-ID-Kollision muss ablehnen");
-        assert!(err.contains("existiert bereits"), "Grund: {err}");
+            .expect_err("right-ID collision must be rejected");
+        assert!(err.contains("already exists"), "reason: {err}");
         let left = &sm.shards[&mother.id];
         assert_eq!(
             (left.start.as_slice(), left.end.as_slice()),
             (&b""[..], &b""[..]),
-            "Mutter-Range unveraendert"
+            "mother range unchanged"
         );
-        assert_eq!(left.epoch, 1, "epoch nicht angehoben");
-        assert_eq!(sm.shards.len(), 2, "kein rechtes Kind eingefuegt");
+        assert_eq!(left.epoch, 1, "epoch not bumped");
+        assert_eq!(sm.shards.len(), 2, "no right child inserted");
     }
 
     #[test]
     fn split_replaces_entry_and_bumps_epoch() {
         let mut sm = StateMachineData::default();
-        let mother = shard(b"", b"", 3); // ganzer Keyspace
+        let mother = shard(b"", b"", 3); // whole keyspace
         sm.apply(&ConfigCmd::AddShard {
             shard: mother.clone(),
         })
@@ -1524,15 +1519,15 @@ mod tests {
         })
         .expect("Split");
         assert_eq!(sm.shards.len(), 2);
-        // Linkes Kind = Mutter: behaelt ID, verengt die Range, epoch +1.
+        // Left child = mother: keeps ID, narrows the range, epoch +1.
         let left = &sm.shards[&mother.id];
         assert_eq!(
             (left.start.as_slice(), left.end.as_slice()),
             (&b""[..], &b"m"[..])
         );
         assert_eq!(left.epoch, 4);
-        // Rechtes Kind: neue ID aus der Split-Grenze, erbt das alte Ende,
-        // gleiche hochgezogene Epoch, neue Replikate.
+        // Right child: new ID from the split boundary, inherits the old end,
+        // same bumped epoch, new replicas.
         let right_id = group_id_for_range(b"m");
         let right = &sm.shards[&right_id];
         assert_eq!(
@@ -1541,11 +1536,10 @@ mod tests {
         );
         assert_eq!(right.epoch, 4);
         assert_eq!(right.replicas, rep(7));
-        // Nach dem Commit routingt die Map auf beide Kinder.
+        // After the commit the map routes to both children.
         assert_eq!(sm.shard_map().shard_for(b"mz").unwrap().id, right_id);
         assert_eq!(sm.shard_map().shard_for(b"az").unwrap().id, mother.id);
-        // Unbekanntes Alter / Schluessel ausserhalb der Range -> abgelehnt,
-        // Map unveraendert.
+        // Unknown old / key outside the range -> rejected, map unchanged.
         assert!(sm
             .apply(&ConfigCmd::SplitShard {
                 old: GroupId(999),
@@ -1556,14 +1550,14 @@ mod tests {
         assert!(sm
             .apply(&ConfigCmd::SplitShard {
                 old: right_id,
-                split_key: b"a".to_vec(), // unterhalb von [m,∞)
+                split_key: b"a".to_vec(), // below [m,∞)
                 right_replicas: rep(7),
             })
             .is_err());
         assert!(sm
             .apply(&ConfigCmd::SplitShard {
                 old: mother.id,
-                split_key: b"m".to_vec(), // == Ende, nicht streng innerhalb
+                split_key: b"m".to_vec(), // == end, not strictly inside
                 right_replicas: rep(7),
             })
             .is_err());
@@ -1571,8 +1565,8 @@ mod tests {
     }
 
     #[test]
-    fn update_shard_replicas_validierung_und_persistenz() {
-        // Gruppe mit drei Replikaten + Mitglieder-Register.
+    fn update_shard_replicas_validation_and_persistence() {
+        // Group with three replicas + member register.
         let mut sm = StateMachineData::default();
         for n in 1..=4u8 {
             sm.apply(&ConfigCmd::Join(PeerWire {
@@ -1591,7 +1585,7 @@ mod tests {
         })
         .unwrap();
 
-        // Unbekannte Gruppe -> abgelehnt, Zustand unveraendert.
+        // Unknown group -> rejected, state unchanged.
         assert!(sm
             .apply(&ConfigCmd::UpdateShardReplicas {
                 group: GroupId(999),
@@ -1599,85 +1593,86 @@ mod tests {
             })
             .is_err());
 
-        // Unbekanntes Mitglied -> abgelehnt.
+        // Unknown member -> rejected.
         let err = sm
             .apply(&ConfigCmd::UpdateShardReplicas {
                 group: shard.id,
                 replicas: [NodeId([1; 16]), NodeId([2; 16]), NodeId([9; 16])],
             })
-            .expect_err("kein Mitglied muss ablehnen");
-        assert!(err.contains("Mitglied"), "Grund: {err}");
+            .expect_err("no member must be rejected");
+        assert!(err.contains("member"), "reason: {err}");
 
-        // Duplikat-Replikat -> abgelehnt.
+        // Duplicate replica -> rejected.
         let err = sm
             .apply(&ConfigCmd::UpdateShardReplicas {
                 group: shard.id,
                 replicas: [NodeId([1; 16]), NodeId([1; 16]), NodeId([2; 16])],
             })
-            .expect_err("dup muss ablehnen");
-        assert!(err.contains("verschiedene"), "Grund: {err}");
+            .expect_err("dup must be rejected");
+        assert!(err.contains("different"), "reason: {err}");
 
-        // Gueltiger Tausch (3 -> 4): setzt die Replikate, laesst Range + Epoch.
-        let neu = [NodeId([2; 16]), NodeId([3; 16]), NodeId([4; 16])];
+        // Valid swap (3 -> 4): sets the replicas, leaves range + epoch.
+        let new_replicas = [NodeId([2; 16]), NodeId([3; 16]), NodeId([4; 16])];
         sm.apply(&ConfigCmd::UpdateShardReplicas {
             group: shard.id,
-            replicas: neu,
+            replicas: new_replicas,
         })
-        .expect("valides Update");
+        .expect("valid update");
         let got = &sm.shards[&shard.id];
-        assert_eq!(got.replicas, neu);
-        assert_eq!(got.epoch, 7, "epoch bleibt as-is (kein Split)");
+        assert_eq!(got.replicas, new_replicas);
+        assert_eq!(got.epoch, 7, "epoch stays as-is (no split)");
         assert_eq!(
             (got.start.as_slice(), got.end.as_slice()),
             (&b""[..], &b""[..])
         );
-        assert_eq!(sm.shards.len(), 1, "keine neue Range angelegt");
+        assert_eq!(sm.shards.len(), 1, "no new range created");
 
-        // JSON-Roundtrip (Persistenz/Snapshot-Form): StateMachineData traegt
-        // shards direkt — Update ist damit automatisch snapshot-faehig.
+        // JSON roundtrip (persistence/snapshot form): StateMachineData
+        // carries shards directly — update is thus automatically
+        // snapshot-capable.
         let json = serde_json::to_string(&sm).unwrap();
         let back: StateMachineData = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.shards[&shard.id].replicas, neu);
+        assert_eq!(back.shards[&shard.id].replicas, new_replicas);
     }
 
     #[test]
     fn bucket_add_remove() {
         let mut sm = StateMachineData::default();
         sm.apply(&ConfigCmd::AddBucket {
-            name: "medien".into(),
+            name: "media".into(),
             owner: "alice".into(),
             created_at: 7,
         })
         .unwrap();
-        // Duplikat -> abgelehnt mit Flag (idempotenter No-op).
+        // Duplicate -> rejected with flag (idempotent no-op).
         let err = sm
             .apply(&ConfigCmd::AddBucket {
-                name: "medien".into(),
+                name: "media".into(),
                 owner: "bob".into(),
                 created_at: 9,
             })
-            .expect_err("Duplikat abgelehnt");
-        assert!(err.contains("medien"), "Grund: {err}");
+            .expect_err("duplicate rejected");
+        assert!(err.contains("media"), "reason: {err}");
         let map = sm.shard_map();
-        assert!(map.contains_bucket("medien"));
-        assert_eq!(map.buckets["medien"].owner, "alice");
-        assert_eq!(map.buckets["medien"].created_at, 7);
-        // Unbekanntes Remove -> abgelehnt (T9 mappt das auf 404).
+        assert!(map.contains_bucket("media"));
+        assert_eq!(map.buckets["media"].owner, "alice");
+        assert_eq!(map.buckets["media"].created_at, 7);
+        // Unknown remove -> rejected (T9 maps it to 404).
         assert!(sm
             .apply(&ConfigCmd::RemoveBucket {
-                name: "fehlt".into()
+                name: "missing".into()
             })
             .is_err());
         sm.apply(&ConfigCmd::RemoveBucket {
-            name: "medien".into(),
+            name: "media".into(),
         })
         .unwrap();
-        assert!(!sm.shard_map().contains_bucket("medien"));
+        assert!(!sm.shard_map().contains_bucket("media"));
     }
 
     #[test]
     fn s3_user_roundtrip() {
-        // Anlegen (erzeugte Form 20/40), Duplikat und leer werden abgelehnt.
+        // Create (generated form 20/40), duplicate and empty are rejected.
         let mut sm = StateMachineData::default();
         let user = nodaric_s3::generate_user();
         sm.apply(&ConfigCmd::S3User {
@@ -1685,15 +1680,15 @@ mod tests {
             secret: user.secret.clone(),
             removed: false,
         })
-        .expect("Anlage");
+        .expect("create");
         let err = sm
             .apply(&ConfigCmd::S3User {
                 access_key: user.access_key.clone(),
                 secret: user.secret.clone(),
                 removed: false,
             })
-            .expect_err("Duplikat abgelehnt");
-        assert!(err.contains("existiert bereits"), "Grund: {err}");
+            .expect_err("duplicate rejected");
+        assert!(err.contains("already exists"), "reason: {err}");
         assert!(sm
             .apply(&ConfigCmd::S3User {
                 access_key: String::new(),
@@ -1701,9 +1696,9 @@ mod tests {
                 removed: false,
             })
             .is_err());
-        // Charset (Plan 5, Task 9): '/' ist der Fail-Closed-Footgun
-        // (Credential-Scope-Zerlegung), auch Leerzeichen faellt durch;
-        // alphanumeric kleingeschrieben gilt (Akzeptanz-Anker).
+        // Charset (Plan 5, Task 9): '/' is the fail-closed footgun
+        // (credential-scope split), spaces also fall through; alphanumeric
+        // lowercase counts (acceptance anchor).
         assert!(sm
             .apply(&ConfigCmd::S3User {
                 access_key: "AKID/SLASH".into(),
@@ -1723,15 +1718,15 @@ mod tests {
             secret: "S".into(),
             removed: false,
         })
-        .expect("alphanumeric (klein) gilt");
+        .expect("alphanumeric (lowercase) counts");
         sm.apply(&ConfigCmd::S3User {
             access_key: "acceptance".into(),
             secret: String::new(),
             removed: true,
         })
-        .expect("Loeschung");
-        // Alt-Keys (praexistent, z. B. mit '/') werden NICHT migriert,
-        // bleiben aber loeschbar — Rotations-Pfad: loeschen + neu anlegen.
+        .expect("delete");
+        // Old keys (pre-existing, e.g. with '/') are NOT migrated, but stay
+        // deletable — rotation path: delete + create new.
         sm.s3_users.insert(
             "ALT/KEY".into(),
             nodaric_s3::S3User {
@@ -1744,15 +1739,15 @@ mod tests {
             secret: String::new(),
             removed: true,
         })
-        .expect("Alt-Key mit '/' muss loeschbar bleiben");
-        // Persistenz-/Snapshot-Form: StateMachineData traegt s3_users direkt.
+        .expect("old key with '/' must stay deletable");
+        // Persistence/snapshot form: StateMachineData carries s3_users directly.
         let json = serde_json::to_string(&sm).unwrap();
         let back: StateMachineData = serde_json::from_str(&json).unwrap();
         assert_eq!(back.s3_users[&user.access_key], user);
-        // Aeltere Zustaende ohne das Feld bleiben lesbar.
+        // Older states without the field stay readable.
         let old: StateMachineData = serde_json::from_str(r#"{"members":{}}"#).unwrap();
         assert!(old.s3_users.is_empty());
-        // Kommando roundtrippt stabil ueber den Raft-Draht (serde/JSON).
+        // Command roundtrips stably over the raft wire (serde/JSON).
         let cmd = ConfigCmd::S3User {
             access_key: user.access_key.clone(),
             secret: user.secret.clone(),
@@ -1760,17 +1755,17 @@ mod tests {
         };
         let json = serde_json::to_string(&cmd).unwrap();
         assert_eq!(serde_json::from_str::<ConfigCmd>(&json).unwrap(), cmd);
-        // Display (landet in Logs/tracing) nennt NIE das Secret.
+        // Display (lands in logs/tracing) NEVER names the secret.
         let shown = cmd.to_string();
-        assert!(shown.contains(&user.access_key), "Display: {shown}");
-        assert!(!shown.contains(&user.secret), "Secret im Display: {shown}");
-        // Loeschen: vorhanden -> weg; fehlt -> Ablehnung (wie RemoveBucket).
+        assert!(shown.contains(&user.access_key), "display: {shown}");
+        assert!(!shown.contains(&user.secret), "secret in display: {shown}");
+        // Delete: present -> gone; missing -> rejection (like RemoveBucket).
         sm.apply(&ConfigCmd::S3User {
             access_key: user.access_key.clone(),
             secret: String::new(),
             removed: true,
         })
-        .expect("Loeschung");
+        .expect("delete");
         assert!(sm.s3_users.is_empty());
         assert!(sm
             .apply(&ConfigCmd::S3User {
@@ -1793,22 +1788,22 @@ mod tests {
         })
         .unwrap();
         let map = sm.shard_map();
-        // start inklusiv, Ende exklusiv.
+        // start inclusive, end exclusive.
         assert_eq!(map.shard_for(b"a").unwrap().start, b"a");
-        assert_eq!(map.shard_for(b"m"), None); // Ende exklusiv -> Luecke
-        assert_eq!(map.shard_for(b"s"), None); // Luecke zwischen den Shards
+        assert_eq!(map.shard_for(b"m"), None); // end exclusive -> gap
+        assert_eq!(map.shard_for(b"s"), None); // gap between the shards
         assert_eq!(map.shard_for(b"t").unwrap().start, b"t");
-        // Offenes Ende (leeres `end`) faengt alles bis Keyspace-Ende.
+        // Open end (empty `end`) catches everything up to the keyspace end.
         assert_eq!(map.shard_for(&[0xff, 0xfe]).unwrap().start, b"t");
-        // Unterhalb aller Shards -> None.
+        // Below all shards -> None.
         assert_eq!(map.shard_for(b""), None);
     }
 
     #[test]
-    fn shards_intersecting_findet_praefix_bereich() {
-        // Task 10: ein Praefix-Listing deckt den kodierten Bereich [start, end)
-        // ab; gesuchte Shards sind alle Ranges mit echtem Ueberlapp (leeres
-        // Shard-Ende = +∞; blosses Beruehren wie bei `overlaps` Keiner).
+    fn shards_intersecting_finds_prefix_range() {
+        // Task 10: a prefix listing covers the encoded area [start, end);
+        // the shards found are all ranges with true overlap (empty shard
+        // end = +∞; mere touching like in `overlaps` counts as none).
         let mut map = ShardMap::default();
         for s in [
             shard(b"a", b"m", 1),
@@ -1817,38 +1812,38 @@ mod tests {
         ] {
             map.shards.insert(s.id, s);
         }
-        // Verglichen wird sortiert nach Range-Start — die Map haelt nach
-        // GroupId (Hash), nicht nach Keyspace.
+        // Compared sorted by range start — the map holds by GroupId (hash),
+        // not by keyspace.
         let ids = |v: Vec<&ShardWire>| -> Vec<Vec<u8>> {
             let mut starts: Vec<Vec<u8>> = v.into_iter().map(|s| s.start.clone()).collect();
             starts.sort();
             starts
         };
-        // Query [m, t): genau der mittlere Shard; die Nachbarn beruehren nur.
+        // Query [m, t): exactly the middle shard; the neighbors only touch.
         assert_eq!(
             ids(map.shards_intersecting(b"m", Some(b"t"))),
             vec![b"m".to_vec()]
         );
-        // Query [a, z): alle drei — auch der offene [t,∞).
+        // Query [a, z): all three — including the open [t,∞).
         assert_eq!(ids(map.shards_intersecting(b"a", Some(b"z"))).len(), 3);
-        // Query [a, m): nur der erste (Beruehren bei m schliesst den zweiten aus).
+        // Query [a, m): only the first (touching at m excludes the second).
         assert_eq!(
             ids(map.shards_intersecting(b"a", Some(b"m"))),
             vec![b"a".to_vec()]
         );
-        // Ende None = +∞: trifft jeden Shard ab m.
+        // End None = +∞: meets every shard from m.
         assert_eq!(
             ids(map.shards_intersecting(b"m", None)),
             vec![b"m".to_vec(), b"t".to_vec()]
         );
-        // Query unterhalb aller Shards -> keiner.
+        // Query below all shards -> none.
         assert!(map.shards_intersecting(b"0", Some(b"a")).is_empty());
     }
 
     #[test]
     fn state_machine_data_json_roundtrip() {
-        // Persistenzpfad (SmPersist/SmInner) und Snapshot serialisieren genau
-        // dieses Struct — Round-trip haelt auch ueber einen Restart.
+        // The persistence path (SmPersist/SmInner) and the snapshot serialize
+        // exactly this struct — the round-trip holds across a restart too.
         let mut sm = StateMachineData::default();
         sm.apply(&ConfigCmd::Join(peer())).unwrap();
         sm.apply(&ConfigCmd::AddShard {
@@ -1864,13 +1859,13 @@ mod tests {
         let json = serde_json::to_string(&sm).unwrap();
         let back: StateMachineData = serde_json::from_str(&json).unwrap();
         assert_eq!(back, sm);
-        // Aeltere persistierten Zustaende ohne die neuen Felder bleiben lesbar.
+        // Older persisted states without the new fields stay readable.
         let old: StateMachineData = serde_json::from_str(r#"{"members":{}}"#).unwrap();
         assert!(old.shards.is_empty() && old.buckets.is_empty());
     }
 
     #[test]
-    fn config_gruppen_id_und_pfad_stabil() {
+    fn config_group_id_and_path_stable() {
         assert_eq!(config_group(), group_id_for_range(b"config"));
         assert_eq!(
             config_store_path(Path::new("/data")),
@@ -1880,10 +1875,10 @@ mod tests {
 
     #[test]
     fn add_bucket_with_factor_persists() {
-        // Plan 3, Task 9: neue Variante statt Feld am alten AddBucket —
-        // der serde_json-LogStore behält alte Einträge replay-fähig.
+        // Plan 3, Task 9: new variant instead of a field on the old
+        // AddBucket — the serde_json LogStore keeps old entries replayable.
         let mut sm = StateMachineData::default();
-        // Fünf Daten-Mitglieder, damit Faktor 5 die Validierung besteht.
+        // Five data members, so factor 5 passes validation.
         for n in 1..=5u8 {
             sm.apply(&ConfigCmd::Join(PeerWire {
                 node_id: NodeId([n; 16]).to_string(),
@@ -1896,26 +1891,26 @@ mod tests {
             .unwrap();
         }
         sm.apply(&ConfigCmd::AddBucketWithFactor {
-            name: "medien".into(),
+            name: "media".into(),
             owner: "alice".into(),
             created_at: 7,
             factor: 5,
         })
         .expect("AddBucketWithFactor");
-        assert_eq!(sm.shard_map().buckets["medien"].factor, 5);
-        // Snapshot-/Persistenz-Form: StateMachineData wird direkt
-        // serialisiert — der Faktor übersteht den Roundtrip.
+        assert_eq!(sm.shard_map().buckets["media"].factor, 5);
+        // Snapshot/persistence form: StateMachineData is serialized directly
+        // — the factor survives the roundtrip.
         let json = serde_json::to_string(&sm).unwrap();
         let back: StateMachineData = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.buckets["medien"].factor, 5);
-        // Alte Bucket-Zeile OHNE Faktor (aeltere Snapshots/Marker-Zeilen):
-        // lesbar mit Default 3.
-        let alt: StateMachineData = serde_json::from_str(
+        assert_eq!(back.buckets["media"].factor, 5);
+        // Old bucket row WITHOUT factor (older snapshots/marker rows):
+        // readable with default 3.
+        let legacy: StateMachineData = serde_json::from_str(
             r#"{"members":{},"buckets":{"alt":{"owner":"o","created_at":1}}}"#,
         )
         .unwrap();
-        assert_eq!(alt.buckets["alt"].factor, DEFAULT_BUCKET_FACTOR);
-        // Kommando roundtrippt stabil über den Raft-Draht.
+        assert_eq!(legacy.buckets["alt"].factor, DEFAULT_BUCKET_FACTOR);
+        // Command roundtrips stably over the raft wire.
         let cmd = ConfigCmd::AddBucketWithFactor {
             name: "b".into(),
             owner: "o".into(),
@@ -1928,35 +1923,35 @@ mod tests {
 
     #[test]
     fn old_addbucket_defaults_factor3() {
-        // Der alte AddBucket bleibt unverändert (Log-Replay): Apply füllt
-        // den Default-Faktor 3 (design.md:164).
+        // The old AddBucket stays unchanged (log replay): apply fills the
+        // default factor 3 (design.md:164).
         let mut sm = StateMachineData::default();
         sm.apply(&ConfigCmd::AddBucket {
-            name: "medien".into(),
+            name: "media".into(),
             owner: "alice".into(),
             created_at: 7,
         })
         .unwrap();
-        assert_eq!(sm.shard_map().buckets["medien"].factor, 3);
+        assert_eq!(sm.shard_map().buckets["media"].factor, 3);
     }
 
     #[test]
     fn factor_validation() {
-        // Quelle der Wahrheit ist das committete SM-Mitgliederregister
-        // (T14-Lehre: NICHT die <= 2 s alte Watcher-Kopie); zaehlen
-        // Mitglieder mit data_weight > 0 (design.md:173).
+        // Source of truth is the committed SM member register (T14 lesson:
+        // NOT the <= 2 s old watcher copy); count members with
+        // data_weight > 0 (design.md:173).
         let mut sm = StateMachineData::default();
-        // Noch keine Mitglieder: schon Faktor 3 ueberschreitet die Zahl.
+        // No members yet: already factor 3 exceeds the number.
         let err = sm
             .apply(&ConfigCmd::AddBucketWithFactor {
-                name: "frueh".into(),
+                name: "early".into(),
                 owner: "o".into(),
                 created_at: 1,
                 factor: 3,
             })
-            .expect_err("keine Daten-Mitglieder -> ablehnen");
-        assert!(err.contains("factor"), "Grund: {err}");
-        // Drei Daten-Mitglieder + ein reines Meta-Mitglied (zaehlt nicht).
+            .expect_err("no data members -> reject");
+        assert!(err.contains("factor"), "reason: {err}");
+        // Three data members + one pure meta member (does not count).
         for (n, dw) in [(1u8, 5000u16), (2, 5000), (3, 5000), (4, 0)] {
             sm.apply(&ConfigCmd::Join(PeerWire {
                 node_id: NodeId([n; 16]).to_string(),
@@ -1976,14 +1971,13 @@ mod tests {
                 factor,
             })
         };
-        // < 3 -> abgelehnt (r=2 bietet keinen Ausfallschutz, design.md:282).
-        assert!(add(&mut sm, "klein", 2).is_err());
-        // > Daten-Mitglieder (3; das Meta-Mitglied zaehlt nicht) ->
-        // abgelehnt.
-        let err = add(&mut sm, "gross", 4).expect_err("Faktor 4 > 3 Daten-Mitglieder");
-        assert!(err.contains("Daten-Mitglieder"), "Grund: {err}");
-        // Grenzwert: Faktor == Daten-Mitglieder ist erlaubt.
-        add(&mut sm, "rand", 3).expect("Faktor 3 == Daten-Mitglieder");
+        // < 3 -> rejected (r=2 offers no failover protection, design.md:282).
+        assert!(add(&mut sm, "small", 2).is_err());
+        // > data members (3; the meta member does not count) -> rejected.
+        let err = add(&mut sm, "large", 4).expect_err("factor 4 > 3 data members");
+        assert!(err.contains("data members"), "reason: {err}");
+        // Boundary: factor == data members is allowed.
+        add(&mut sm, "edge", 3).expect("factor 3 == data members");
     }
 
     #[test]
@@ -2001,47 +1995,47 @@ mod tests {
             .unwrap();
         }
         sm.apply(&ConfigCmd::AddBucket {
-            name: "medien".into(),
+            name: "media".into(),
             owner: "alice".into(),
             created_at: 7,
         })
         .unwrap();
-        // Vorhanden -> Faktor gesetzt; owner/created_at bleiben.
+        // Present -> factor set; owner/created_at stay.
         sm.apply(&ConfigCmd::SetBucketFactor {
-            name: "medien".into(),
+            name: "media".into(),
             factor: 4,
         })
         .expect("SetBucketFactor");
-        let b = &sm.shard_map().buckets["medien"];
+        let b = &sm.shard_map().buckets["media"];
         assert_eq!((b.factor, b.owner.as_str(), b.created_at), (4, "alice", 7));
-        // Unbekanntes Bucket -> abgelehnt, Zustand unveraendert.
+        // Unknown bucket -> rejected, state unchanged.
         assert!(sm
             .apply(&ConfigCmd::SetBucketFactor {
-                name: "fehlt".into(),
+                name: "missing".into(),
                 factor: 3,
             })
             .is_err());
-        // Ungueltiger Faktor (< 3) -> abgelehnt.
+        // Invalid factor (< 3) -> rejected.
         let err = sm
             .apply(&ConfigCmd::SetBucketFactor {
-                name: "medien".into(),
+                name: "media".into(),
                 factor: 2,
             })
-            .expect_err("Faktor 2 muss ablehnen");
-        assert!(err.contains("factor"), "Grund: {err}");
-        assert_eq!(sm.shard_map().buckets["medien"].factor, 4, "unverandert");
-        // JSON-Roundtrip (Snapshot-Form).
+            .expect_err("factor 2 must be rejected");
+        assert!(err.contains("factor"), "reason: {err}");
+        assert_eq!(sm.shard_map().buckets["media"].factor, 4, "unchanged");
+        // JSON roundtrip (snapshot form).
         let json = serde_json::to_string(&sm).unwrap();
         let back: StateMachineData = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.buckets["medien"].factor, 4);
+        assert_eq!(back.buckets["media"].factor, 4);
     }
 
     #[test]
     fn code_field_stable() {
-        // Maschinen-Vertrag (Plan 3, Task 9): jede Ablehnung mündet in einen
-        // stabilen Code; der Reason-String bleibt fuer Menschen. Der Apply-
-        // Loop fuellt beides — hier ist die Zuordnung gepinnt, den Loop
-        // beweisen die HTTP-e2e-Tests (Code im Antwort-Body).
+        // Machine contract (Plan 3, Task 9): every rejection lands in a
+        // stable code; the reason string stays for humans. The apply loop
+        // fills both — here the mapping is pinned, the loop is proven by the
+        // HTTP e2e tests (code in the response body).
         let mut sm = StateMachineData::default();
         for n in 1..=3u8 {
             sm.apply(&ConfigCmd::Join(PeerWire {
@@ -2056,14 +2050,14 @@ mod tests {
         }
         let reject = |sm: &mut StateMachineData, cmd: &ConfigCmd| -> String {
             match sm.apply(cmd) {
-                Ok(()) => panic!("{} muss ablehnen", cmd),
+                Ok(()) => panic!("{} must be rejected", cmd),
                 Err(reason) => rejection_code(cmd, &reason).to_string(),
             }
         };
 
-        // Bucket-/Benutzer-Faelle.
+        // Bucket/user cases.
         sm.apply(&ConfigCmd::AddBucket {
-            name: "medien".into(),
+            name: "media".into(),
             owner: "alice".into(),
             created_at: 7,
         })
@@ -2072,7 +2066,7 @@ mod tests {
             reject(
                 &mut sm,
                 &ConfigCmd::AddBucket {
-                    name: "medien".into(),
+                    name: "media".into(),
                     owner: "bob".into(),
                     created_at: 9,
                 }
@@ -2083,7 +2077,7 @@ mod tests {
             reject(
                 &mut sm,
                 &ConfigCmd::AddBucketWithFactor {
-                    name: "klein".into(),
+                    name: "small".into(),
                     owner: "o".into(),
                     created_at: 1,
                     factor: 2,
@@ -2095,7 +2089,7 @@ mod tests {
             reject(
                 &mut sm,
                 &ConfigCmd::AddBucketWithFactor {
-                    name: "gross".into(),
+                    name: "large".into(),
                     owner: "o".into(),
                     created_at: 1,
                     factor: 4,
@@ -2107,7 +2101,7 @@ mod tests {
             reject(
                 &mut sm,
                 &ConfigCmd::SetBucketFactor {
-                    name: "fehlt".into(),
+                    name: "missing".into(),
                     factor: 3,
                 }
             ),
@@ -2117,7 +2111,7 @@ mod tests {
             reject(
                 &mut sm,
                 &ConfigCmd::SetBucketFactor {
-                    name: "medien".into(),
+                    name: "media".into(),
                     factor: 2,
                 }
             ),
@@ -2127,7 +2121,7 @@ mod tests {
             reject(
                 &mut sm,
                 &ConfigCmd::RemoveBucket {
-                    name: "fehlt".into()
+                    name: "missing".into()
                 }
             ),
             "not_found"
@@ -2161,8 +2155,8 @@ mod tests {
             ),
             "invalid"
         );
-        // Charset-Ablehnung (Plan 5, Task 9) muendet auf invalid — der
-        // Reason nennt die erlaubten Zeichen, nicht "fehlt"/"bereits".
+        // Charset rejection (Plan 5, Task 9) lands on invalid — the reason
+        // names the allowed characters, not "missing"/"already".
         assert_eq!(
             reject(
                 &mut sm,
@@ -2178,7 +2172,7 @@ mod tests {
             reject(
                 &mut sm,
                 &ConfigCmd::S3User {
-                    access_key: "fehlt".into(),
+                    access_key: "missing".into(),
                     secret: String::new(),
                     removed: true,
                 }
@@ -2186,7 +2180,7 @@ mod tests {
             "not_found"
         );
 
-        // Shard-Faelle (Ledger T6->T9: Kollision auf der rechten Split-ID =
+        // Shard cases (Ledger T6->T9: collision on the right split ID =
         // collision_alarm).
         let mother = shard(b"", b"", 1);
         sm.apply(&ConfigCmd::AddShard {
@@ -2223,8 +2217,8 @@ mod tests {
             ),
             "already_exists"
         );
-        // Gesaete Kollision auf der rechten ID (direkt ins Feld, wie im
-        // split_collision-Test).
+        // Simulated collision on the right ID (directly into the field, like
+        // in the split_collision test).
         sm.shards
             .insert(group_id_for_range(b"m"), shard(b"m", b"n", 1));
         assert_eq!(
@@ -2249,7 +2243,7 @@ mod tests {
             ),
             "not_found"
         );
-        // split_key ausserhalb der Mutter-Range: bounded Mutter noetig.
+        // split_key outside the mother range: bounded mother needed.
         let bounded = shard(b"a", b"m", 1);
         sm.shards.insert(bounded.id, bounded.clone());
         assert_eq!(
@@ -2298,9 +2292,9 @@ mod tests {
             "invalid_replicas"
         );
 
-        // Erfolgs-Codes: Loesch-Kommandos tragen removed_ok, der Rest ok.
+        // Success codes: delete commands carry removed_ok, the rest ok.
         sm.apply(&ConfigCmd::RemoveBucket {
-            name: "medien".into(),
+            name: "media".into(),
         })
         .unwrap();
         assert_eq!(
@@ -2337,8 +2331,8 @@ mod tests {
             "ok"
         );
 
-        // ConfigResponse: code ist serde-default — aeltere serialisierte
-        // Antworten ohne das Feld bleiben lesbar.
+        // ConfigResponse: code is serde-default — older serialized answers
+        // without the field stay readable.
         let old: ConfigResponse = serde_json::from_str(r#"{"ok":false,"reason":"x"}"#).unwrap();
         assert_eq!(old.code, None);
         let resp = ConfigResponse {
@@ -2351,8 +2345,8 @@ mod tests {
     }
 
     #[test]
-    fn type_config_nutzt_16_byte_ids() {
-        // Migration P1: C::NodeId ist der raftbase-NodeId (16 Bytes, hex-Serde).
+    fn type_config_uses_16_byte_ids() {
+        // Migration P1: C::NodeId is the raftbase NodeId (16 bytes, hex serde).
         let id = NodeId([0xab; 16]);
         let json = serde_json::to_string(&id).unwrap();
         assert_eq!(json, format!("\"{}\"", "ab".repeat(16)));
@@ -2361,100 +2355,100 @@ mod tests {
     }
 
     #[test]
-    fn admin_token_hash_ableitung_ist_gekeytes_blake3_hex() {
-        // Exakte Vertrags-Ableitung (Plan-Pin): keyed_hash(id als Key,
-        // token als Input), Hex. keyed_hash verlangt 32 Byte: die id wird
-        // mit Nullen aufgefuellt (echte ids: 16-Zeichen-Hex, keine Kuerzung).
-        let h = admin_token_hash("mein-id", "mein-token");
+    fn admin_token_hash_is_keyed_blake3_hex() {
+        // Exact contract derivation (plan pin): keyed_hash(id as key, token
+        // as input), hex. keyed_hash requires 32 bytes: the id is padded
+        // with zeros (real ids: 16-character hex, no truncation).
+        let h = admin_token_hash("my-id", "my-token");
         let mut key = [0u8; 32];
-        key[..b"mein-id".len()].copy_from_slice(b"mein-id");
+        key[..b"my-id".len()].copy_from_slice(b"my-id");
         assert_eq!(
             h,
-            blake3::keyed_hash(&key, b"mein-token").to_hex().to_string()
+            blake3::keyed_hash(&key, b"my-token").to_hex().to_string()
         );
-        assert_eq!(h.len(), 64, "64 Hex-Zeichen");
+        assert_eq!(h.len(), 64, "64 hex characters");
         assert!(h
             .chars()
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
-        // Deterministisch + id-spezifisch (Keying): gleicher Token, andere id
-        // -> anderer Hash (der Login prüft pro token_id).
-        assert_eq!(h, admin_token_hash("mein-id", "mein-token"));
-        assert_ne!(h, admin_token_hash("andere-id", "mein-token"));
-        assert_ne!(h, admin_token_hash("mein-id", "anderer-token"));
+        // Deterministic + id-specific (keying): same token, different id ->
+        // different hash (the login checks per token_id).
+        assert_eq!(h, admin_token_hash("my-id", "my-token"));
+        assert_ne!(h, admin_token_hash("other-id", "my-token"));
+        assert_ne!(h, admin_token_hash("my-id", "other-token"));
     }
 
     #[test]
-    fn admin_token_anlegen_und_revocieren() {
+    fn admin_token_create_and_revoke() {
         let mut sm = StateMachineData::default();
-        // Anlegen: Record landet mit Hash + Zeitstempel, revoked=false.
+        // Create: record lands with hash + timestamp, revoked=false.
         let create = ConfigCmd::AdminToken {
             id: "abcd1234".into(),
-            token_hash: admin_token_hash("abcd1234", "klartext"),
+            token_hash: admin_token_hash("abcd1234", "plaintext"),
             created_at_ms: 1234,
             revoked: false,
         };
-        sm.apply(&create).expect("Anlage");
+        sm.apply(&create).expect("create");
         let rec = &sm.admin_tokens["abcd1234"];
-        assert_eq!(rec.token_hash, admin_token_hash("abcd1234", "klartext"));
+        assert_eq!(rec.token_hash, admin_token_hash("abcd1234", "plaintext"));
         assert_eq!(rec.created_at_ms, 1234);
         assert!(!rec.revoked);
-        // Insert/Update: gleiche id ueberschreibt den Record.
+        // Insert/update: same id overwrites the record.
         sm.apply(&ConfigCmd::AdminToken {
             id: "abcd1234".into(),
-            token_hash: "neuer-hash".into(),
+            token_hash: "new-hash".into(),
             created_at_ms: 5678,
             revoked: false,
         })
-        .expect("Update");
+        .expect("update");
         assert_eq!(sm.admin_tokens.len(), 1);
-        assert_eq!(sm.admin_tokens["abcd1234"].token_hash, "neuer-hash");
-        // Leere Felder -> abgelehnt (invalid).
-        let leer = ConfigCmd::AdminToken {
+        assert_eq!(sm.admin_tokens["abcd1234"].token_hash, "new-hash");
+        // Empty fields -> rejected (invalid).
+        let empty = ConfigCmd::AdminToken {
             id: String::new(),
             token_hash: String::new(),
             created_at_ms: 0,
             revoked: false,
         };
-        let err = sm.apply(&leer).expect_err("leere Felder muessen ablehnen");
-        assert_eq!(rejection_code(&leer, &err), "invalid");
-        // Revoke unbekannter id -> not_found.
-        let fehlt = ConfigCmd::AdminToken {
-            id: "fehlt".into(),
+        let err = sm.apply(&empty).expect_err("empty fields must be rejected");
+        assert_eq!(rejection_code(&empty, &err), "invalid");
+        // Revoke of unknown id -> not_found.
+        let missing = ConfigCmd::AdminToken {
+            id: "missing".into(),
             token_hash: String::new(),
             created_at_ms: 0,
             revoked: true,
         };
-        let err = sm.apply(&fehlt).expect_err("unbekannte id muss ablehnen");
-        assert!(err.contains("fehlt"), "Grund: {err}");
-        assert_eq!(rejection_code(&fehlt, &err), "not_found");
-        // Revoke: Flag setzt; Register-Werte bleiben stehen (Hash/Zeit
-        // werden beim Revoke ignoriert — das CLI kennt den Klartext nicht).
+        let err = sm.apply(&missing).expect_err("unknown id must be rejected");
+        assert!(err.contains("missing"), "reason: {err}");
+        assert_eq!(rejection_code(&missing, &err), "not_found");
+        // Revoke: flag set; register values stay (hash/time are ignored on
+        // revoke — the CLI does not know the plaintext).
         let revoke = ConfigCmd::AdminToken {
             id: "abcd1234".into(),
             token_hash: String::new(),
             created_at_ms: 0,
             revoked: true,
         };
-        sm.apply(&revoke).expect("Revoke");
+        sm.apply(&revoke).expect("revoke");
         let rec = &sm.admin_tokens["abcd1234"];
         assert!(rec.revoked);
-        assert_eq!(rec.token_hash, "neuer-hash");
+        assert_eq!(rec.token_hash, "new-hash");
         assert_eq!(rec.created_at_ms, 5678);
-        // Zweiter Revoke -> abgelehnt (not_found: kein revocierbarer Token).
+        // Second revoke -> rejected (not_found: no revocable token).
         let err = sm
             .apply(&revoke)
-            .expect_err("doppelter Revoke muss ablehnen");
+            .expect_err("double revoke must be rejected");
         assert_eq!(rejection_code(&revoke, &err), "not_found");
-        // Erfolgs-Code: ok — Revoke loescht nichts (Record bleibt stehen).
+        // Success code: ok — revoke deletes nothing (record stays).
         assert_eq!(success_code(&revoke), "ok");
-        // Display nennt nie den Hash (Anti-Ziel: Token/Hash nicht in Logs).
+        // Display never names the hash (anti-goal: token/hash not in logs).
         let shown = create.to_string();
-        assert!(shown.contains("abcd1234"), "Display: {shown}");
+        assert!(shown.contains("abcd1234"), "display: {shown}");
         assert!(
-            !shown.contains(&admin_token_hash("abcd1234", "klartext")),
-            "Hash im Display: {shown}"
+            !shown.contains(&admin_token_hash("abcd1234", "plaintext")),
+            "hash in display: {shown}"
         );
-        // Kommando roundtrippt stabil ueber den Raft-Draht (serde).
+        // Command roundtrips stably over the raft wire (serde).
         let json = serde_json::to_string(&create).unwrap();
         assert_eq!(serde_json::from_str::<ConfigCmd>(&json).unwrap(), create);
     }
@@ -2469,7 +2463,7 @@ mod tests {
                 created_at_ms: ts,
                 revoked: false,
             })
-            .expect("Anlage");
+            .expect("create");
         }
         sm.apply(&ConfigCmd::AdminToken {
             id: "t1".into(),
@@ -2477,9 +2471,9 @@ mod tests {
             created_at_ms: 0,
             revoked: true,
         })
-        .expect("Revoke");
-        // Snapshot-/Persistenz-Form: StateMachineData wird direkt serialisiert
-        // (SmPersist und der Snapshot-Builder nutzen genau dieses Struct).
+        .expect("revoke");
+        // Snapshot/persistence form: StateMachineData is serialized directly
+        // (SmPersist and the snapshot builder use exactly this struct).
         let json = serde_json::to_string(&sm).unwrap();
         let back: StateMachineData = serde_json::from_str(&json).unwrap();
         assert_eq!(back, sm);
@@ -2492,72 +2486,71 @@ mod tests {
     }
 
     #[test]
-    fn set_bucket_owner_wechselt_und_validiert() {
+    fn set_bucket_owner_changes_and_validates() {
         let mut sm = StateMachineData::default();
         sm.apply(&ConfigCmd::AddBucket {
-            name: "medien".into(),
+            name: "media".into(),
             owner: "alice".into(),
             created_at: 7,
         })
         .unwrap();
-        // Erfolg: owner wechselt, created_at/factor bleiben.
+        // Success: owner changes, created_at/factor stay.
         let cmd = ConfigCmd::SetBucketOwner {
-            name: "medien".into(),
+            name: "media".into(),
             owner: "bob".into(),
         };
         sm.apply(&cmd).expect("SetBucketOwner");
-        let b = &sm.shard_map().buckets["medien"];
+        let b = &sm.shard_map().buckets["media"];
         assert_eq!(
             (b.owner.as_str(), b.created_at, b.factor),
             ("bob", 7, DEFAULT_BUCKET_FACTOR)
         );
-        // Unbekanntes Bucket -> not_found.
-        let fehlt = ConfigCmd::SetBucketOwner {
-            name: "fehlt".into(),
+        // Unknown bucket -> not_found.
+        let missing_bucket = ConfigCmd::SetBucketOwner {
+            name: "missing".into(),
             owner: "bob".into(),
         };
         let err = sm
-            .apply(&fehlt)
-            .expect_err("unbekanntes Bucket muss ablehnen");
-        assert!(err.contains("fehlt"), "Grund: {err}");
-        assert_eq!(rejection_code(&fehlt, &err), "not_found");
-        // Reihenfolge (Final-Review C2): leerer Owner wird VOR dem Lookup
-        // geprueft — unbekanntes Bucket + leerer Owner ist invalid_owner
-        // (nicht not_found).
-        let leer_fehlt = ConfigCmd::SetBucketOwner {
-            name: "fehlt".into(),
+            .apply(&missing_bucket)
+            .expect_err("unknown bucket must be rejected");
+        assert!(err.contains("missing"), "reason: {err}");
+        assert_eq!(rejection_code(&missing_bucket, &err), "not_found");
+        // Order (Final-Review C2): empty owner is checked BEFORE the lookup
+        // — unknown bucket + empty owner is invalid_owner (not not_found).
+        let empty_missing = ConfigCmd::SetBucketOwner {
+            name: "missing".into(),
             owner: String::new(),
         };
         let err = sm
-            .apply(&leer_fehlt)
-            .expect_err("leerer owner muss ablehnen");
-        assert_eq!(rejection_code(&leer_fehlt, &err), "invalid_owner");
-        // Leerer owner -> invalid_owner; Zustand unveraendert.
-        let leer = ConfigCmd::SetBucketOwner {
-            name: "medien".into(),
+            .apply(&empty_missing)
+            .expect_err("empty owner must be rejected");
+        assert_eq!(rejection_code(&empty_missing, &err), "invalid_owner");
+        // Empty owner -> invalid_owner; state unchanged.
+        let empty = ConfigCmd::SetBucketOwner {
+            name: "media".into(),
             owner: String::new(),
         };
-        let err = sm.apply(&leer).expect_err("leerer owner muss ablehnen");
-        assert_eq!(rejection_code(&leer, &err), "invalid_owner");
-        assert_eq!(sm.shard_map().buckets["medien"].owner, "bob", "unverandert");
-        // Erfolgs-Code ok + Kommando roundtrippt ueber den Raft-Draht.
+        let err = sm.apply(&empty).expect_err("empty owner must be rejected");
+        assert_eq!(rejection_code(&empty, &err), "invalid_owner");
+        assert_eq!(sm.shard_map().buckets["media"].owner, "bob", "unchanged");
+        // Success code ok + command roundtrips over the raft wire.
         assert_eq!(success_code(&cmd), "ok");
         let json = serde_json::to_string(&cmd).unwrap();
         assert_eq!(serde_json::from_str::<ConfigCmd>(&json).unwrap(), cmd);
     }
 
     #[test]
-    fn alter_state_ohne_admin_tokens_laedt() {
-        // serde-default: aeltere persistierte/Snapshot-Zustaende ohne das
-        // Feld admin_tokens bleiben lesbar (Muster: BucketInfo.factor).
+    fn old_state_without_admin_tokens_loads() {
+        // serde-default: older persisted/snapshot states without the
+        // admin_tokens field stay readable (pattern: BucketInfo.factor).
         let old: StateMachineData = serde_json::from_str(r#"{"members":{}}"#).unwrap();
         assert!(old.admin_tokens.is_empty());
-        // Uebergangszustand Plan 3 -> 4: Buckets da, Tokens noch nicht.
-        let alt: StateMachineData = serde_json::from_str(
+        // Transition state Plan 3 -> 4: buckets present, tokens not yet.
+        let transition: StateMachineData = serde_json::from_str(
             r#"{"members":{},"buckets":{"b":{"owner":"o","created_at":1,"factor":3}}}"#,
         )
         .unwrap();
-        assert!(alt.admin_tokens.is_empty());
-        assert_eq!(alt.buckets["b"].owner, "o");
+        assert!(transition.admin_tokens.is_empty());
+        assert_eq!(transition.buckets["b"].owner, "o");
     }
 }

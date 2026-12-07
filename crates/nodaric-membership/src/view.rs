@@ -1,4 +1,4 @@
-//! Cyclon-artige Peer-View: begrenzte Menge bekannter Nodes mit Shuffle-Austausch.
+//! Cyclon-like peer view: bounded set of known nodes with shuffle exchange.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -8,19 +8,19 @@ use nodaric_core::identity::NodeId;
 use rand::{Rng, RngExt};
 use serde::{Deserialize, Serialize};
 
-/// Ein bekannter Node. `generation` steigt mit jeder Zustandsänderung (Adress- oder
-/// Gewichtswechsel); die höhere Generation gewinnt.
+/// A known node. `generation` rises with every state change (address or
+/// weight change); the higher generation wins.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerEntry {
     pub node_id: NodeId,
-    /// Base64 des Ed25519-Public-Keys; dient der Identitätsprüfung.
+    /// Base64 of the Ed25519 public key; used for the identity check.
     pub public_key: String,
     pub addr: SocketAddr,
     pub weights: Weights,
     pub generation: u64,
 }
 
-/// Standardgrösse der View (wie in Scalaris: k = 8).
+/// Standard size of the view (as in Scalaris: k = 8).
 pub const DEFAULT_VIEW_SIZE: usize = 8;
 
 #[derive(Debug, Clone)]
@@ -29,8 +29,8 @@ pub struct PeerView {
     peers: HashMap<NodeId, PeerEntry>,
 }
 
-/// Prüft die kryptografische Bindung: node_id muss vom public_key abgeleitet sein.
-/// Hält merge gegenüber nachgebauten Einträgen dicht (Review-Fix #2).
+/// Checks the cryptographic binding: node_id must be derived from public_key.
+/// Keeps merge closed against forged entries (Review-Fix #2).
 fn identity_bound(entry: &PeerEntry) -> bool {
     use base64::Engine;
     let Ok(pk) = base64::engine::general_purpose::STANDARD.decode(&entry.public_key) else {
@@ -53,8 +53,8 @@ impl PeerView {
         }
     }
 
-    /// Übernimmt eingehende Einträge: nur mit kryptografisch gebundener Identität;
-    /// gleiche ID mit anderem Schlüssel wird verworfen, nie ersetzt.
+    /// Takes incoming entries: only with cryptographically bound identity;
+    /// same ID with a different key is dropped, never replaces.
     pub fn merge(&mut self, incoming: Vec<PeerEntry>) {
         for entry in incoming {
             if entry.public_key.is_empty() || !identity_bound(&entry) {
@@ -77,7 +77,7 @@ impl PeerView {
         self.trim();
     }
 
-    /// Hält die k Einträge mit der höchsten Generation.
+    /// Keeps the k entries with the highest generation.
     fn trim(&mut self) {
         if self.peers.len() <= self.k {
             return;
@@ -98,7 +98,7 @@ impl PeerView {
         self.peers.len()
     }
 
-    /// Entfernt einen Node aus der View (z. B. nach Dead-Erklärung).
+    /// Removes a node from the view (e.g. after a dead declaration).
     pub fn remove(&mut self, id: &NodeId) {
         self.peers.remove(id);
     }
@@ -107,14 +107,14 @@ impl PeerView {
         self.peers.is_empty()
     }
 
-    /// Deterministische Ansicht (nach Node-ID sortiert).
+    /// Deterministic view (sorted by node ID).
     pub fn entries(&self) -> Vec<PeerEntry> {
         let mut v: Vec<PeerEntry> = self.peers.values().cloned().collect();
         v.sort_by_key(|p| p.node_id);
         v
     }
 
-    /// Zufälliger Peer für die nächste Shuffle-Runde.
+    /// Random peer for the next shuffle round.
     pub fn random_peer(&self, rng: &mut (impl Rng + RngExt)) -> Option<PeerEntry> {
         if self.peers.is_empty() {
             return None;
@@ -123,8 +123,8 @@ impl PeerView {
         self.entries().into_iter().nth(index)
     }
 
-    /// Shuffle im Sinne von Cyclon: Ziel-Peer auswählen, eigene View (ohne Ziel)
-    /// halbieren und beides zum Austausch zurückgeben.
+    /// Shuffle in the sense of Cyclon: pick a target peer, halve the own view
+    /// (without the target), and return both for the exchange.
     pub fn shuffle_out(
         &mut self,
         rng: &mut (impl Rng + RngExt),
@@ -136,7 +136,7 @@ impl PeerView {
         Some((target, sample))
     }
 
-    /// Antwort auf einen Shuffle: Sender und dessen View einpflegen.
+    /// Answer to a shuffle: store the sender and its view.
     pub fn shuffle_in(&mut self, sender: PeerEntry, incoming: Vec<PeerEntry>) {
         let mut all = incoming;
         all.push(sender);
@@ -144,8 +144,9 @@ impl PeerView {
     }
 }
 
-/// `POST /v1/gossip/shuffle`: eigene Sampler werden aus der Verbindung nicht übertragen –
-/// der Absender steht im Feld `sender`, die Adresse kommt serverseitig aus ConnectInfo.
+/// `POST /v1/gossip/shuffle`: own samplers are not transferred over the
+/// connection — the sender is in the field `sender`, the address comes
+/// server-side from ConnectInfo.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShuffleRequest {
     pub sender: PeerEntry,
@@ -183,7 +184,7 @@ mod tests {
     fn merge_rejects_node_id_not_derived_from_public_key() {
         let mut view = PeerView::new(8);
         let mut forged = peer(3, 1, "k");
-        forged.node_id = NodeId::from_bytes([42; 16]); // pass nicht zum public_key
+        forged.node_id = NodeId::from_bytes([42; 16]); // key does not match public_key
         view.merge(vec![forged]);
         assert_eq!(view.len(), 0);
     }
@@ -217,7 +218,7 @@ mod tests {
         let old = peer(1, 1, "k");
         view.merge(vec![old.clone()]);
         let mut swapped = peer(2, 9, "k");
-        swapped.node_id = old.node_id; // fremder Schlüssel unter bekannter ID
+        swapped.node_id = old.node_id; // foreign key under a known ID
         view.merge(vec![swapped]);
         assert_eq!(view.entries()[0].public_key, old.public_key);
     }
