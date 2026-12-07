@@ -12,7 +12,8 @@
 The operator will push this project to a new public repository. For that:
 
 1. Everything a visitor reads must be in **simple English**: docs, code comments, test names,
-   UI labels, CLI messages. German text must not appear in the public repo.
+   UI labels, CLI messages, and every commit message in the history (subjects AND bodies).
+   German text must not appear in the public repo — including `git log`.
 2. The open backlog (6 items) should be finished — they are stability and hygiene items
    from the Plan-4/Plan-5 reviews.
 3. A **README** must exist (the repo has none).
@@ -34,8 +35,10 @@ The operator will push this project to a new public repository. For that:
 5. **History rewritten locally**: every commit's work-email metadata becomes
    `caraboides@googlemail.com` (the operator's personal address, already used in early
    history), and the work-email string is replaced in the content of EVERY blob of
-   EVERY revision. Names stay. Commit content stays (except the email string).
-   Then verification proves the email is gone from metadata AND content.
+   EVERY revision. Names stay. Commit content stays (except the email string), and
+   German commit messages are translated to simple English (operator decision: "Alles"
+   — everything, see section 5). Then verification proves the email is gone from
+   metadata AND content, and no German remains in any commit message.
 6. Chat and scratch ledgers stay German — they are not project text.
 
 ## Non-Goals
@@ -55,8 +58,9 @@ The operator will push this project to a new public repository. For that:
 - No coverage loss through renames: every German test name gets an English counterpart
   with the same assertions. Count before = count after.
 - The history rewrite must not touch anything besides the email map, the work-email
-  string inside blob contents, and the papers paths. A rewrite that drops, reorders,
-  or content-alters commits beyond those three is a defect.
+  string inside blob contents, the papers paths, and German commit messages
+  (subject/body translation). A rewrite that drops, reorders, or alters commits beyond
+  those four is a defect.
 - The public repo must not contain secrets: no tokens, no keys, no `.dev-cluster/` state.
   (Current state is clean; verification re-checks it.)
 
@@ -79,8 +83,9 @@ The operator will push this project to a new public repository. For that:
 - Batch 1-5 translate the repo into simple English while it is stable.
 - The 6 backlog items are then written directly in English (no re-translation).
 - README + references.bib come after the backlog.
-- The history rewrite is the last step: it runs on the final tree, so it scrubs everything
-  (old German commits + new English commits) in one pass.
+- The history rewrite is the last step: it runs on the final tree, so it scrubs
+  everything in one pass — old German commits (messages included), the new English
+  commits, the email, and the papers.
 
 Rejected: B (backlog first, translate once at the end — delays the public-readiness the
 operator cares about) and C (translate per task — mixed-language review diffs).
@@ -169,6 +174,12 @@ doc map. Simple English, ≤ ~150 lines.
   which quotes it 4 times — this document is being fixed to never spell it out, and the
   replace step neutralizes the old draft blob in history.)
 - Path purge: `docs/papers/` (all blobs gone from all trees).
+- Messages: EVERY commit whose subject or body contains German is translated to simple
+  English via a mapping table applied by the filter-repo message callback. Preliminary
+  scans (umlauts/ß + German function words, two passes) found ~24 of 116 commits; the
+  authoritative list comes from inspecting ALL messages during the task (116 messages is
+  small enough to eyeball). Subjects and bodies only — names, dates, order, and the
+  commit count stay untouched.
 - The mailmap and replace-text expressions are generated during the task and live OUTSIDE
   the repo tree — they are never committed (committing them would reintroduce the email).
 - Verification (evidence in the report):
@@ -177,7 +188,9 @@ doc map. Simple English, ≤ ~150 lines.
   `git grep` over every revision) → zero hits;
   (c) `git log --all -- docs/papers` → empty;
   (d) `git rev-list --all --count` unchanged vs pre-rewrite (no commits lost/dropped);
-  (e) workspace suite green post-rewrite.
+  (e) workspace suite green post-rewrite;
+  (f) German-marker scan over `git log --all --format='%B'` (umlauts/ß + function-word
+      list + manual review of the translated set) → zero hits.
 - NO push. The rewritten `main` stays local; the operator pushes it to their new repo.
 
 ### 6. Publish handoff (documentation only)
@@ -198,8 +211,15 @@ how to create the new repo, push the rewritten `main`, what to verify (no email 
 
 **Operator:** everything to simple English · approach A (translation first) · gmail email
 for new commits and as rewrite target · PR-ref leak ignored (operator pushes to a new
-repo themselves) · papers replaced by BibTeX references.
+repo themselves) · papers replaced by BibTeX references · **German commit messages:
+translate ALL of them in the rewrite ("Alles")** · **work email gone from the repo in
+ANY form — metadata AND file contents ("nicht mehr im repo")**.
 
-**My calls (correctable):** batch order (core→storage→meta/s3→node/UI→docs) · test-name
-mapping rules · backlog order (flakes first = verification speed for everything after) ·
-README outline · handoff note as `docs/publishing.md` · `session.json` into `.gitignore`.
+**My calls (correctable):** email scrub covers blob contents, not just metadata (read
+from "nicht mehr im repo") · mailmap/replace expressions live outside the repo, never
+committed · authoritative German-message list comes from inspecting all 116 messages
+during the rewrite task (preliminary scans: ~24) · batch order (core→storage→meta/s3→
+node/UI→docs) · test-name mapping rules · backlog order (flakes first = verification
+speed for everything after) · README outline · handoff note as `docs/publishing.md` ·
+`session.json` into `.gitignore` · rewrite runs on local `main` after merging the
+feature branch (the handoff pushes that `main`).
