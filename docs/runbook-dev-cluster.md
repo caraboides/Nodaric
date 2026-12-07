@@ -490,6 +490,136 @@ den Config-Leader. Tab **Rebuild**.
   blockiert nur vorhandene Eintraege). Nebeneffekt: die Telemetrie-Historie
   startet leer.
 
+## Admin-UI: Login, Tokens und Schreib-Fläche (Plan 4)
+
+Die Web-UI ist seit Plan 4 eine Schreib-Fläche hinter einem Admin-Login
+(Spec: `docs/design-plan4-admin-ui.md`, Amendement in `docs/design.md`). Der
+öffentliche Statusbereich (Status-/Rebuild-Endpunkte) bleibt ohne Anmeldung
+lesbar — schreibend sind nur die `/v1/ui/*`-Routen hinter dem Login.
+
+### Login und Admin-Tokens
+
+Admin-Tokens liegen clusterweit in der Config-SM (repliziert, nur der Hash —
+der Klartext existiert serverseitig nirgends). Verwaltet werden sie per CLI
+über die G1-Route; wie bei `s3-user` alle drei RPC-Adressen probieren, bis
+eine funktioniert (Follower antworten mit 503 «not config leader»):
+
+```bash
+SECRET="$(cat .dev-cluster/raft.secret)"
+for addr in 9101 9102 9103; do
+  nodaric admin-token create --addr "127.0.0.1:$addr" --secret "$SECRET" && break
+done
+# Ausgabe: id: <16-hex>  token: <64-hex> — das Token erscheint NUR hier, einmalig.
+```
+
+- `nodaric admin-token list` zeigt nur Fingerprints (erste 8 Hex des Hashes),
+  nie Klartext. `nodaric admin-token revoke --addr ... --secret ... --id <id>`
+  widerruft ein Token (404, wenn die id fehlt oder schon revoked ist).
+- Verlorenes Token: revoke + neu anlegen — das Klartext-Token lässt sich
+  nicht wieder beschaffen (wie beim `s3-user`-Secret).
+- UI öffnen: `http://127.0.0.1:8091` (node-1; die Schreib-Routen gibt es auf
+  dem UI-Port aller drei Nodes). Tab **Buckets**, Token in das Login-Feld
+  eingeben. Der Login (`POST /v1/ui/login`) setzt das Session-Cookie
+  `nodaric_ui_session` (HttpOnly, SameSite=Strict, Path=/).
+
+### Session-Semantik
+
+- **TTL 12 h** mit gleitendem Refresh — jeder authentifizierte Request lädt
+  die Session ab; Browser-Session-Cookie ohne Max-Age.
+- **Revocation tötet laufende Sessions sofort** (Betreiber-Entscheid): die
+  Middleware prüft den Token-Status bei JEDEM Request gegen die aktuelle
+  Config-SM. Nach `admin-token revoke` liefert die alte Session ab dem
+  nächsten Request 401 — nicht erst nach TTL-Ablauf.
+- **Rate-Limit:** 10 Fehlversuche je IP in 60 s → 429 `rate_limited` für 60 s
+  (RAM-Zähler; nach 60 s wieder frischer Versuch).
+- **CSRF:** alle Nicht-GET/HEAD-Routen unter `/v1/ui/*` verlangen den Header
+  `X-Nodar-UI: 1` (sonst 400 `csrf_guard`). Die UI setzt den Header zentral im
+  Fetch-Helper — nie von Hand nachbauen; externe Skripte, die `/v1/ui/*`
+  schreiben, müssen ihn selbst mitschicken.
+
+### Seitenüberblick
+
+- **Login-Gate:** bei 401 flippt die App aufs Login-Panel. Status- und
+  Rebuild-Tab bleiben ohne Session sichtbar (ihre Endpunkte braucht keine
+  Auth); das Gate kommt reaktiv, wenn eine UI-Route 401et.
+- **Buckets:** Liste mit Name, Faktor und Owner. Aktionen: anlegen (Name +
+  Faktor), Faktor/Owner patchen, löschen — leer sofort (Confirm), nicht leer
+  rekursiv: Bestätigungsdialog zeigt zuerst die Dry-Run-Anzahl der Keys,
+  dann läuft ein Lösch-Job mit Polling (`deleted_keys`/`total_keys`, Balken
+  geklemmt, Rohezahlen ehrlich); Abbrechen zwischen den Batches möglich
+  (State `cancelled`, Rest bleibt).
+- **FileBrowser** (pro Bucket, über den «Browser»-Button in der Bucket-Zeile):
+  Ordner-/Objekt-Listing mit Breadcrumbs und «Mehr laden» (Cursor-Pagination),
+  Upload mit Fortschrittsbalken (XHR-Stream), Download (Blob), Datei löschen
+  (Confirm, idempotent), Ordner anlegen (Directory-Marker via `?folder=1`),
+  Ordner rekursiv löschen (Dry-Run-Count → Confirm → Job-Polling wie beim
+  Bucket; inklusive der Keys unter dem Präfix und des Markers selbst).
+
+### Grenzen (dokumentierte Wahl, keine Bugs)
+
+- **Kein Inhalts-Editing** im Browser (bestätigte Betreiber-Grenze) und kein
+  Rename von Dateien/Ordnern (copy+delete bleibt API-Sache).
+- **Lösch-Jobs sind flüchtig:** RAM-Registry ohne Persistenz — nach einem
+  Node-Neustart liefert `GET /v1/ui/deletes/{id}` 404. Ein Node-Neustart
+  während eines Jobs bricht ihn ab; der Ist-Stand geht verloren.
+- **LAN-Trust:** kein TLS; das Token steht im Klartext nur in der einmaligen
+  CLI-Ausgabe (dieselbe Vertrauensdomäne wie `s3-user`-Secrets und das
+  raft-secret — Betreiber-Entscheid). Vor Nicht-LAN-Exposure gilt die
+  Backlog-Wartepunkt-LAN-Trust-Revalidierung.
+- **Zähl-Abweichung:** Dry-Run-Count und Job-`total_keys` können unter Apply-Lag
+  um eine Zeile divergieren — die UI zeigt beide Zahlen ehrlich.
+
+### Umgebungshinweis Dev-Cluster
+
+Port 8091 wurde früher vom ntfy-Container blockiert; der Container wurde
+deaktiviert (Betreiber-Entscheid). Falls je gebraucht:
+`docker start odysseus-ntfy-1` startet ihn wieder — dann blockiert er 8091
+und der Dev-Cluster-UI-Port muss weichen (Container stoppen oder UI-Port
+wählen).
+
+### Manueller Admin-UI-Smoke (Browser gegen den Dev-Cluster)
+
+Voraussetzung: Dev-Cluster läuft (`./scripts/dev-cluster.sh`, bis «Cluster
+läuft»), `ui/dist` gebaut (`cd ui && npm install && npm run build`), Port
+8091 frei (Umgebungshinweis oben). Erwartung pro Schritt steht dahinter.
+
+1. **Token anlegen:** die `admin-token create`-Schleife oben ausführen —
+   Erwartung: Ausgabe mit `id:` und `token:` (einmalig; Token sicher notieren).
+2. **Login:** `http://127.0.0.1:8091` öffnen, Tab Buckets, Token eingeben —
+   Erwartung: Login erfolgreich, Bucket-Liste sichtbar (anfangs leer).
+   Gegenprobe: falscher Token → Fehlermeldung; 10x falsch → gesperrt; der 11.
+   Versuch → 429 (60 s Sperre).
+3. **Bucket anlegen:** Name `ui-smoke`, Faktor 3 — Erwartung: Zeile erscheint
+   mit Owner `admin`; derselbe Name erneut → Fehler `already_exists` im Dialog.
+4. **Datei hochladen:** «Browser» öffnen, eine kleine Datei (z. B.
+   `/tmp/smoke.txt`) auswählen — Erwartung: Fortschrittsbalken läuft bis
+   100 %, danach zeigt das Listing die Datei mit Grösse/Zeitstempel.
+5. **Browser-Listing prüfen:** die Datei ist sichtbar (Eintrag, nicht
+   Ordner); bei grossen Ordner-Inhalten erscheint «Mehr laden» und hängt
+   die nächste Seite an.
+6. **Herunterladen:** Download der Datei klicken — Erwartung: Browser
+   speichert sie; `md5sum` der geladenen Datei == `md5sum` des Originals.
+7. **Datei löschen:** «Löschen» klicken, Confirm — Erwartung: Datei
+   verschwindet aus dem Listing (204, idempotent — ein zweiter Löschauftrag
+   wäre ebenfalls ok).
+8. **Ordner anlegen:** «Ordner anlegen» mit Name `smoke` — Erwartung:
+   Ordner-Zeile `smoke/` im Listing (Directory-Marker, 0 Bytes).
+9. **In den Ordner eine Datei legen:** per Breadcrumb in `smoke/`
+   navigieren, dort eine Datei hochladen — Erwartung: Datei im Ordner-Listing.
+10. **Ordner rekursiv löschen:** auf `smoke/` «Ordner löschen» — Erwartung:
+    Confirm zeigt die Dry-Run-Anzahl (mind. 1 Key + Marker); nach Bestätigung
+    pollt der Job bis `done`; Ordner, Marker und enthaltene Keys sind weg.
+    Gegenprobe (optional): grossen Prefix wählen, während `running` abbrechen —
+    Erwartung: State `cancelled`, ehrlicher Ist-Stand, Rest bleibt.
+11. **Bucket löschen:** zurück zur Bucket-Liste, `ui-smoke` löschen —
+    Erwartung: der Bucket ist leer (alles gelöscht) und verschwindet sofort;
+    ist er doch nicht leer, zeigt der rekursive Weg den Dry-Run-Count und
+    löscht per Job.
+12. **Revocation-Check (optional):** Token per CLI revoke — Erwartung: der
+    nächste authentifizierte UI-Request liefert 401 und die App flippt aufs
+    Login-Panel (sofortiger Tod, keine TTL-Wartezeit); ein neu angelegtes
+    Token funktioniert wieder.
+
 ## Manueller UI-Smoke (Rebuild-Ring gegen den echten Cluster)
 
 Voraussetzung: `ui/dist` existiert (sonst einmalig `cd ui && npm install &&

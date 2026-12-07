@@ -242,6 +242,16 @@ Damit kann später Prometheus oder ein eigenes Dashboard andocken.
 Zugriff: standardmässig aus dem LAN erreichbar, optional mit Admin-Token geschützt.
 Schreibende Aktionen bietet das Interface nicht.
 
+**Amendement (Plan 4, 2026-12-06):** Diese Regel ist aufgehoben. Seit
+Plan 4 ist die Web-UI eine Schreib-Fläche hinter einem Admin-Login: Admin-Tokens
+verwaltet die CLI (`nodaric admin-token create|list|revoke`), der Login setzt ein
+Session-Cookie (`nodaric_ui_session`, TTL 12 h mit gleitendem Refresh; Revocation
+tötet laufende Sessions sofort). Die UI bietet Bucket-Verwaltung (anlegen, Faktor und
+Owner ändern, löschen — leer oder rekursiv als Job) und einen Datei-Browser mit
+Upload, Download, Löschen und Ordnern. Read-only bleibt nur der öffentliche
+Statusbereich (Status- und Rebuild-Endpunkte ohne Anmeldung). Details: Spec
+`docs/design-plan4-admin-ui.md`, Runbook-Abschnitt «Admin-UI».
+
 ## Betrachtete Alternativen
 
 ### A) Geordnete DHT mit Range-Shards — gewählt
@@ -283,7 +293,7 @@ abbildet. B wäre schneller fertig, hätte aber einen späteren Umbau erzwungen.
 | 18 | Replikate auf disjunkten Nodes, Lesen braucht Mehrheit von r | Ein Node-Ausfall darf kein Objekt verlieren |
 | 19 | Membership über T-Man + Cyclon und Dead-Node-Cache | Ring-Reparatur nach Partitionen ist belegt |
 | 20 | Mindestgrösse 3 Nodes, kein Dev-Modus mit 1–2 Nodes | Keine vorgetäuschte Haltbarkeit |
-| 21 | Webinterface pro Node auf Port 8090, read-only, plus JSON-API | Betriebszustand ohne extra Werkzeug sichtbar |
+| 21 | Webinterface pro Node auf Port 8090, read-only, plus JSON-API — seit Plan 4 schreibend hinter Admin-Login (Amendement in Betriebsoberfläche) | Betriebszustand ohne extra Werkzeug sichtbar |
 | 22 | Oberfläche als React-SPA mit CoreUI | Schnell baubar, vertraute Komponenten |
 | 23 | Dependency Injection über Shaku | Services austauschbar, Tests ohne Netzwerk |
 | 24 | Bei 2 erreichbaren Nodes: Lesen ja, Schreiben 503 | Verfügbarkeit ohne Unterreplikation |

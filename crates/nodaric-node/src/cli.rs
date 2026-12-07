@@ -75,6 +75,12 @@ pub enum Command {
         #[command(subcommand)]
         action: BucketAction,
     },
+    /// Admin-Token-Verwaltung der UI (Plan 4, Task 2) ueber die G1-Route
+    /// `/v1/config/admin-tokens` des Config-Leaders.
+    AdminToken {
+        #[command(subcommand)]
+        action: AdminTokenAction,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -150,6 +156,40 @@ pub enum S3UserAction {
         /// Zu loeschender Access Key.
         #[arg(long)]
         access_key: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AdminTokenAction {
+    /// Neues Admin-Token erzeugen. Der 64-Zeichen-Klein-Hex-Klartext wird
+    /// hier (CLI) erzeugt und GENAU EINMAL auf stdout gedruckt — serverseitig
+    /// persistiert nur der keyed BLAKE3-Hash (die Liste zeigt Fingerprints).
+    Create {
+        #[arg(long)]
+        addr: std::net::SocketAddr,
+        /// Raft-Secret (Hex, 64 Zeichen) — G1-Header der Admin-Route.
+        #[arg(long)]
+        secret: String,
+    },
+    /// Admin-Tokens mit Fingerprint, Erstellungszeit und Revocierungs-Status
+    /// listen (nie der Klartext, nie der volle Hash).
+    List {
+        #[arg(long)]
+        addr: std::net::SocketAddr,
+        /// Raft-Secret (Hex, 64 Zeichen) — G1-Header der Admin-Route.
+        #[arg(long)]
+        secret: String,
+    },
+    /// Admin-Token revocieren — tötet die UI-Sessions dieser id sofort.
+    Revoke {
+        #[arg(long)]
+        addr: std::net::SocketAddr,
+        /// Raft-Secret (Hex, 64 Zeichen) — G1-Header der Admin-Route.
+        #[arg(long)]
+        secret: String,
+        /// Id des Tokens (16 Hex-Zeichen aus `create`).
+        #[arg(long)]
+        id: String,
     },
 }
 
@@ -630,6 +670,72 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                         b["created_at"].as_u64().unwrap_or(0)
                     );
                 }
+                Ok(())
+            }
+        },
+        Command::AdminToken { action } => match action {
+            AdminTokenAction::Create { addr, secret } => {
+                // Der Klartext entsteht nur hier — der Server sieht ihn einmal
+                // im Body und antwortet mit id + token (einzige Ausgabe).
+                let token = crate::http::random_hex(32);
+                let res = reqwest::Client::new()
+                    .post(format!("http://{addr}/v1/config/admin-tokens"))
+                    .header("x-nodar-raft", secret)
+                    .json(&serde_json::json!({ "token": token }))
+                    .send()
+                    .await?;
+                let (status, body) = meta_body(res).await;
+                if !status.is_success() {
+                    return Err(meta_err("admin-token create", status, &body).into());
+                }
+                println!("id: {}", body["id"].as_str().unwrap_or("?"));
+                println!("token: {}", body["token"].as_str().unwrap_or("?"));
+                println!("(das Token erscheint nur bei der Erzeugung)");
+                Ok(())
+            }
+            AdminTokenAction::List { addr, secret } => {
+                let res = reqwest::Client::new()
+                    .get(format!("http://{addr}/v1/config/admin-tokens"))
+                    .header("x-nodar-raft", secret)
+                    .send()
+                    .await?;
+                let (status, body) = meta_body(res).await;
+                if !status.is_success() {
+                    return Err(meta_err("admin-token list", status, &body).into());
+                }
+                let tokens = body["tokens"].as_array().cloned().unwrap_or_default();
+                println!("{} Admin-Tokens", tokens.len());
+                for t in tokens {
+                    println!(
+                        "  {}  fingerprint {}  erstellt {}  revoked {}",
+                        t["id"].as_str().unwrap_or("?"),
+                        t["fingerprint"].as_str().unwrap_or("?"),
+                        t["created_at_ms"].as_u64().unwrap_or(0),
+                        t["revoked"].as_bool().unwrap_or(false)
+                    );
+                }
+                Ok(())
+            }
+            AdminTokenAction::Revoke { addr, secret, id } => {
+                let res = reqwest::Client::new()
+                    .post(format!(
+                        "http://{addr}/v1/config/admin-tokens/{}/revoke",
+                        // Id als percent-kodiertes Pfad-Segment (Muster bucket
+                        // delete): die id ist normalerweise reiner Hex, aber
+                        // --id kommt vom Menschen.
+                        percent_encoding::utf8_percent_encode(
+                            &id,
+                            percent_encoding::NON_ALPHANUMERIC
+                        )
+                    ))
+                    .header("x-nodar-raft", secret)
+                    .send()
+                    .await?;
+                let (status, body) = meta_body(res).await;
+                if !status.is_success() {
+                    return Err(meta_err("admin-token revoke", status, &body).into());
+                }
+                println!("revoked: {id}");
                 Ok(())
             }
         },
@@ -1138,6 +1244,90 @@ mod tests {
         assert!(
             Cli::try_parse_from(["nodaric", "bucket", "list", "--addr", "127.0.0.1:9001"]).is_err()
         );
+    }
+
+    #[test]
+    fn parses_admin_token_commands() {
+        // Create: addr + secret Pflicht (G1); der Klartext erzeugt die CLI.
+        let cli = Cli::try_parse_from([
+            "nodaric",
+            "admin-token",
+            "create",
+            "--addr",
+            "127.0.0.1:9001",
+            "--secret",
+            &"07".repeat(32),
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::AdminToken {
+                action: AdminTokenAction::Create { .. }
+            }
+        ));
+        assert!(Cli::try_parse_from([
+            "nodaric",
+            "admin-token",
+            "create",
+            "--addr",
+            "127.0.0.1:9001",
+        ])
+        .is_err());
+        // List: addr + secret Pflicht.
+        let cli = Cli::try_parse_from([
+            "nodaric",
+            "admin-token",
+            "list",
+            "--addr",
+            "127.0.0.1:9001",
+            "--secret",
+            &"07".repeat(32),
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::AdminToken {
+                action: AdminTokenAction::List { .. }
+            }
+        ));
+        assert!(Cli::try_parse_from([
+            "nodaric",
+            "admin-token",
+            "list",
+            "--addr",
+            "127.0.0.1:9001"
+        ])
+        .is_err());
+        // Revoke: id Pflicht.
+        let cli = Cli::try_parse_from([
+            "nodaric",
+            "admin-token",
+            "revoke",
+            "--addr",
+            "127.0.0.1:9001",
+            "--secret",
+            &"07".repeat(32),
+            "--id",
+            "abcd1234abcd1234",
+        ])
+        .unwrap();
+        let Command::AdminToken {
+            action: AdminTokenAction::Revoke { id, .. },
+        } = cli.command
+        else {
+            panic!("falscher subcommand");
+        };
+        assert_eq!(id, "abcd1234abcd1234");
+        assert!(Cli::try_parse_from([
+            "nodaric",
+            "admin-token",
+            "revoke",
+            "--addr",
+            "127.0.0.1:9001",
+            "--secret",
+            &"07".repeat(32),
+        ])
+        .is_err());
     }
 
     #[test]

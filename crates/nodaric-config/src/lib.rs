@@ -184,6 +184,52 @@ pub enum ConfigCmd {
         secret: String,
         removed: bool,
     },
+    /// Admin-Token der UI (Plan 4, Task 1): `revoked=false` legt den Token an
+    /// bzw. aktualisiert ihn (Insert/Update ueber die id), `revoked=true`
+    /// revoked einen bestehenden Token. Persistiert wird NUR der keyed
+    /// BLAKE3-Hash (siehe [`admin_token_hash`]); der Klartext existiert nur
+    /// einmalig im CLI-Output. Display/Logs zeigen nie das Hash-Material —
+    /// nur die id (Anti-Ziel-Regel).
+    #[error("AdminToken({id}, revoked={revoked})")]
+    AdminToken {
+        id: String,
+        token_hash: String,
+        created_at_ms: u64,
+        revoked: bool,
+    },
+    /// Bucket-Owner wechseln (Plan 4, Task 4: UI-PATCH owner). Unbekanntes
+    /// Bucket -> `not_found`; leerer owner -> `invalid_owner`.
+    #[error("SetBucketOwner({name}, owner={owner})")]
+    SetBucketOwner { name: String, owner: String },
+}
+
+/// Eintrag im Admin-Token-Register (Plan 4, Task 1). Der Klartext-Tokens
+/// existiert nirgends — persistiert ist nur der keyed BLAKE3-Hash (siehe
+/// [`admin_token_hash`]). `revoked` tötet UI-Sessions sofort: die Middleware
+/// prüft den Status bei jedem Request gegen diese Sicht.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminTokenRecord {
+    /// keyed BLAKE3-Hash des Tokens als Hex (64 Zeichen); nie der Klartext.
+    pub token_hash: String,
+    pub created_at_ms: u64,
+    pub revoked: bool,
+}
+
+/// Hash-Ableitung fuer Admin-Tokens (Plan 4, Task 1 — Vertrags-Pin):
+/// `blake3::keyed_hash` mit der Token-id als Key und dem Klartext-Token als
+/// Input, Ausgabe als Hex (64 Zeichen, klein). `keyed_hash` verlangt einen
+/// Fix-Key von 32 Bytes: die id-Bytes werden auf 32 Byte mit Nullen
+/// aufgefuellt (echte ids sind 16-Zeichen-Hex aus Task 2 — keine Kuerzung).
+/// Das Keying macht jeden Hash id-spezifisch: der Login vergleicht pro
+/// token_id, ein Hash ueber einer id laesst sich nicht gegen eine andere id
+/// pruefen.
+pub fn admin_token_hash(id: &str, token: &str) -> String {
+    let mut key = [0u8; 32];
+    let n = id.len().min(key.len());
+    key[..n].copy_from_slice(&id.as_bytes()[..n]);
+    blake3::keyed_hash(&key, token.as_bytes())
+        .to_hex()
+        .to_string()
 }
 
 /// Stabile Apply-Codes (Plan 3, Task 9) — Maschinen-Vertrag fuer HTTP/CLI:
@@ -201,6 +247,8 @@ pub mod code {
     pub const NOT_FOUND: &str = "not_found";
     /// Bucket-Faktor < 3 oder > Anzahl Daten-Gewichts-Mitglieder. HTTP: 400.
     pub const INVALID_FACTOR: &str = "invalid_factor";
+    /// Bucket-Owner leer (SetBucketOwner). HTTP: 400.
+    pub const INVALID_OWNER: &str = "invalid_owner";
     /// Shard-Range-Ueberlapp (AddShard). HTTP: 400.
     pub const OVERLAP: &str = "overlap";
     /// Split-Kollision auf der rechten ID — Alarm-Pfad (Ledger T6->T9).
@@ -272,6 +320,23 @@ pub fn rejection_code(cmd: &ConfigCmd, reason: &str) -> &'static str {
                 code::NOT_FOUND
             } else {
                 code::INVALID_FACTOR
+            }
+        }
+        ConfigCmd::AdminToken { .. } => {
+            if reason.contains("fehlt") || reason.contains("bereits revoked") {
+                // Unbekannte id UND bereits revoked: fuer den Client gibt es
+                // unter dieser id keinen revocierbaren Token -> 404 (der
+                // Revoke-Vertrag kennt nur 204 und 404).
+                code::NOT_FOUND
+            } else {
+                code::INVALID
+            }
+        }
+        ConfigCmd::SetBucketOwner { .. } => {
+            if reason.contains("fehlt") {
+                code::NOT_FOUND
+            } else {
+                code::INVALID_OWNER
             }
         }
         ConfigCmd::RemoveBucket { .. } => code::NOT_FOUND,
@@ -407,6 +472,10 @@ pub struct StateMachineData {
     /// aeltere persistierte/Snapshot-Zustaende ohne das Feld bleiben lesbar.
     #[serde(default)]
     pub s3_users: BTreeMap<String, S3User>,
+    /// Admin-Tokens nach Token-id (Plan 4, Task 1). `serde(default)`:
+    /// aeltere persistierte/Snapshot-Zustaende ohne das Feld bleiben lesbar.
+    #[serde(default)]
+    pub admin_tokens: BTreeMap<String, AdminTokenRecord>,
 }
 
 impl StateMachineData {
@@ -615,6 +684,52 @@ impl StateMachineData {
                     Ok(())
                 }
             }
+            ConfigCmd::AdminToken {
+                id,
+                token_hash,
+                created_at_ms,
+                revoked,
+            } => {
+                if *revoked {
+                    // Revoke: nur bestehende, noch nicht revoked Tokens —
+                    // unbekannte id und doppelter Revoke lehnen ab (beide
+                    // munden auf not_found). token_hash/created_at_ms bleiben
+                    // dabei unangetastet: das CLI kennt den Klartext (und
+                    // damit den vollen Hash) nicht zurueck.
+                    let Some(record) = self.admin_tokens.get_mut(id) else {
+                        return Err(format!("admin-token {id} fehlt"));
+                    };
+                    if record.revoked {
+                        return Err(format!("admin-token {id} ist bereits revoked"));
+                    }
+                    record.revoked = true;
+                    Ok(())
+                } else {
+                    if id.is_empty() || token_hash.is_empty() {
+                        return Err("admin-token braucht id und token_hash".into());
+                    }
+                    // Insert/Update: gleiche id ueberschreibt den Record.
+                    self.admin_tokens.insert(
+                        id.clone(),
+                        AdminTokenRecord {
+                            token_hash: token_hash.clone(),
+                            created_at_ms: *created_at_ms,
+                            revoked: false,
+                        },
+                    );
+                    Ok(())
+                }
+            }
+            ConfigCmd::SetBucketOwner { name, owner } => {
+                if owner.is_empty() {
+                    return Err("bucket-owner darf nicht leer sein".into());
+                }
+                let Some(bucket) = self.buckets.get_mut(name) else {
+                    return Err(format!("bucket {name} fehlt"));
+                };
+                bucket.owner = owner.clone();
+                Ok(())
+            }
         }
     }
 
@@ -701,6 +816,12 @@ impl StateMachineStore {
     /// Task 10): Access Key -> Benutzer.
     pub async fn s3_users(&self) -> BTreeMap<String, S3User> {
         self.inner.lock().await.state.s3_users.clone()
+    }
+
+    /// Angewandte Admin-Token-Sicht (Lesepfad der UI-Auth, Plan 4): Token-id
+    /// -> Record (Hash, Zeitstempel, Revocierungs-Status).
+    pub async fn admin_tokens(&self) -> BTreeMap<String, AdminTokenRecord> {
+        self.inner.lock().await.state.admin_tokens.clone()
     }
 }
 
@@ -1047,6 +1168,13 @@ impl ConfigRole {
     /// bereits auf dem Config-Leader).
     pub async fn local_s3_users(&self) -> BTreeMap<String, S3User> {
         self.sm.s3_users().await
+    }
+
+    /// Lokal angewandte Admin-Token-Sicht dieser Rolle (wie `local_s3_users`;
+    /// die UI-Middleware prueft den Revocierungs-Status bei JEDEM Request —
+    /// sofortiger Session-Tod bei Revocation, Betreiber-Entscheid Plan 4).
+    pub async fn local_admin_tokens(&self) -> BTreeMap<String, AdminTokenRecord> {
+        self.sm.admin_tokens().await
     }
 
     pub fn id(&self) -> NodeId {
@@ -2160,5 +2288,206 @@ mod tests {
         assert_eq!(json, format!("\"{}\"", "ab".repeat(16)));
         let back: NodeId = serde_json::from_str(&json).unwrap();
         assert_eq!(back, id);
+    }
+
+    #[test]
+    fn admin_token_hash_ableitung_ist_gekeytes_blake3_hex() {
+        // Exakte Vertrags-Ableitung (Plan-Pin): keyed_hash(id als Key,
+        // token als Input), Hex. keyed_hash verlangt 32 Byte: die id wird
+        // mit Nullen aufgefuellt (echte ids: 16-Zeichen-Hex, keine Kuerzung).
+        let h = admin_token_hash("mein-id", "mein-token");
+        let mut key = [0u8; 32];
+        key[..b"mein-id".len()].copy_from_slice(b"mein-id");
+        assert_eq!(
+            h,
+            blake3::keyed_hash(&key, b"mein-token").to_hex().to_string()
+        );
+        assert_eq!(h.len(), 64, "64 Hex-Zeichen");
+        assert!(h
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        // Deterministisch + id-spezifisch (Keying): gleicher Token, andere id
+        // -> anderer Hash (der Login prüft pro token_id).
+        assert_eq!(h, admin_token_hash("mein-id", "mein-token"));
+        assert_ne!(h, admin_token_hash("andere-id", "mein-token"));
+        assert_ne!(h, admin_token_hash("mein-id", "anderer-token"));
+    }
+
+    #[test]
+    fn admin_token_anlegen_und_revocieren() {
+        let mut sm = StateMachineData::default();
+        // Anlegen: Record landet mit Hash + Zeitstempel, revoked=false.
+        let create = ConfigCmd::AdminToken {
+            id: "abcd1234".into(),
+            token_hash: admin_token_hash("abcd1234", "klartext"),
+            created_at_ms: 1234,
+            revoked: false,
+        };
+        sm.apply(&create).expect("Anlage");
+        let rec = &sm.admin_tokens["abcd1234"];
+        assert_eq!(rec.token_hash, admin_token_hash("abcd1234", "klartext"));
+        assert_eq!(rec.created_at_ms, 1234);
+        assert!(!rec.revoked);
+        // Insert/Update: gleiche id ueberschreibt den Record.
+        sm.apply(&ConfigCmd::AdminToken {
+            id: "abcd1234".into(),
+            token_hash: "neuer-hash".into(),
+            created_at_ms: 5678,
+            revoked: false,
+        })
+        .expect("Update");
+        assert_eq!(sm.admin_tokens.len(), 1);
+        assert_eq!(sm.admin_tokens["abcd1234"].token_hash, "neuer-hash");
+        // Leere Felder -> abgelehnt (invalid).
+        let leer = ConfigCmd::AdminToken {
+            id: String::new(),
+            token_hash: String::new(),
+            created_at_ms: 0,
+            revoked: false,
+        };
+        let err = sm.apply(&leer).expect_err("leere Felder muessen ablehnen");
+        assert_eq!(rejection_code(&leer, &err), "invalid");
+        // Revoke unbekannter id -> not_found.
+        let fehlt = ConfigCmd::AdminToken {
+            id: "fehlt".into(),
+            token_hash: String::new(),
+            created_at_ms: 0,
+            revoked: true,
+        };
+        let err = sm.apply(&fehlt).expect_err("unbekannte id muss ablehnen");
+        assert!(err.contains("fehlt"), "Grund: {err}");
+        assert_eq!(rejection_code(&fehlt, &err), "not_found");
+        // Revoke: Flag setzt; Register-Werte bleiben stehen (Hash/Zeit
+        // werden beim Revoke ignoriert — das CLI kennt den Klartext nicht).
+        let revoke = ConfigCmd::AdminToken {
+            id: "abcd1234".into(),
+            token_hash: String::new(),
+            created_at_ms: 0,
+            revoked: true,
+        };
+        sm.apply(&revoke).expect("Revoke");
+        let rec = &sm.admin_tokens["abcd1234"];
+        assert!(rec.revoked);
+        assert_eq!(rec.token_hash, "neuer-hash");
+        assert_eq!(rec.created_at_ms, 5678);
+        // Zweiter Revoke -> abgelehnt (not_found: kein revocierbarer Token).
+        let err = sm
+            .apply(&revoke)
+            .expect_err("doppelter Revoke muss ablehnen");
+        assert_eq!(rejection_code(&revoke, &err), "not_found");
+        // Erfolgs-Code: ok — Revoke loescht nichts (Record bleibt stehen).
+        assert_eq!(success_code(&revoke), "ok");
+        // Display nennt nie den Hash (Anti-Ziel: Token/Hash nicht in Logs).
+        let shown = create.to_string();
+        assert!(shown.contains("abcd1234"), "Display: {shown}");
+        assert!(
+            !shown.contains(&admin_token_hash("abcd1234", "klartext")),
+            "Hash im Display: {shown}"
+        );
+        // Kommando roundtrippt stabil ueber den Raft-Draht (serde).
+        let json = serde_json::to_string(&create).unwrap();
+        assert_eq!(serde_json::from_str::<ConfigCmd>(&json).unwrap(), create);
+    }
+
+    #[test]
+    fn admin_token_snapshot_roundtrip() {
+        let mut sm = StateMachineData::default();
+        for (id, tok, ts) in [("t1", "tok1", 100u64), ("t2", "tok2", 200)] {
+            sm.apply(&ConfigCmd::AdminToken {
+                id: id.into(),
+                token_hash: admin_token_hash(id, tok),
+                created_at_ms: ts,
+                revoked: false,
+            })
+            .expect("Anlage");
+        }
+        sm.apply(&ConfigCmd::AdminToken {
+            id: "t1".into(),
+            token_hash: String::new(),
+            created_at_ms: 0,
+            revoked: true,
+        })
+        .expect("Revoke");
+        // Snapshot-/Persistenz-Form: StateMachineData wird direkt serialisiert
+        // (SmPersist und der Snapshot-Builder nutzen genau dieses Struct).
+        let json = serde_json::to_string(&sm).unwrap();
+        let back: StateMachineData = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, sm);
+        assert!(back.admin_tokens["t1"].revoked);
+        assert!(!back.admin_tokens["t2"].revoked);
+        assert_eq!(
+            back.admin_tokens["t2"].token_hash,
+            admin_token_hash("t2", "tok2")
+        );
+    }
+
+    #[test]
+    fn set_bucket_owner_wechselt_und_validiert() {
+        let mut sm = StateMachineData::default();
+        sm.apply(&ConfigCmd::AddBucket {
+            name: "medien".into(),
+            owner: "alice".into(),
+            created_at: 7,
+        })
+        .unwrap();
+        // Erfolg: owner wechselt, created_at/factor bleiben.
+        let cmd = ConfigCmd::SetBucketOwner {
+            name: "medien".into(),
+            owner: "bob".into(),
+        };
+        sm.apply(&cmd).expect("SetBucketOwner");
+        let b = &sm.shard_map().buckets["medien"];
+        assert_eq!(
+            (b.owner.as_str(), b.created_at, b.factor),
+            ("bob", 7, DEFAULT_BUCKET_FACTOR)
+        );
+        // Unbekanntes Bucket -> not_found.
+        let fehlt = ConfigCmd::SetBucketOwner {
+            name: "fehlt".into(),
+            owner: "bob".into(),
+        };
+        let err = sm
+            .apply(&fehlt)
+            .expect_err("unbekanntes Bucket muss ablehnen");
+        assert!(err.contains("fehlt"), "Grund: {err}");
+        assert_eq!(rejection_code(&fehlt, &err), "not_found");
+        // Reihenfolge (Final-Review C2): leerer Owner wird VOR dem Lookup
+        // geprueft — unbekanntes Bucket + leerer Owner ist invalid_owner
+        // (nicht not_found).
+        let leer_fehlt = ConfigCmd::SetBucketOwner {
+            name: "fehlt".into(),
+            owner: String::new(),
+        };
+        let err = sm
+            .apply(&leer_fehlt)
+            .expect_err("leerer owner muss ablehnen");
+        assert_eq!(rejection_code(&leer_fehlt, &err), "invalid_owner");
+        // Leerer owner -> invalid_owner; Zustand unveraendert.
+        let leer = ConfigCmd::SetBucketOwner {
+            name: "medien".into(),
+            owner: String::new(),
+        };
+        let err = sm.apply(&leer).expect_err("leerer owner muss ablehnen");
+        assert_eq!(rejection_code(&leer, &err), "invalid_owner");
+        assert_eq!(sm.shard_map().buckets["medien"].owner, "bob", "unverandert");
+        // Erfolgs-Code ok + Kommando roundtrippt ueber den Raft-Draht.
+        assert_eq!(success_code(&cmd), "ok");
+        let json = serde_json::to_string(&cmd).unwrap();
+        assert_eq!(serde_json::from_str::<ConfigCmd>(&json).unwrap(), cmd);
+    }
+
+    #[test]
+    fn alter_state_ohne_admin_tokens_laedt() {
+        // serde-default: aeltere persistierte/Snapshot-Zustaende ohne das
+        // Feld admin_tokens bleiben lesbar (Muster: BucketInfo.factor).
+        let old: StateMachineData = serde_json::from_str(r#"{"members":{}}"#).unwrap();
+        assert!(old.admin_tokens.is_empty());
+        // Uebergangszustand Plan 3 -> 4: Buckets da, Tokens noch nicht.
+        let alt: StateMachineData = serde_json::from_str(
+            r#"{"members":{},"buckets":{"b":{"owner":"o","created_at":1,"factor":3}}}"#,
+        )
+        .unwrap();
+        assert!(alt.admin_tokens.is_empty());
+        assert_eq!(alt.buckets["b"].owner, "o");
     }
 }

@@ -1163,6 +1163,7 @@ name = "nodaric-config"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "blake3",
  "futures",
  "nodaric-raftbase",
  "nodaric-s3",
@@ -1256,6 +1257,7 @@ dependencies = [
  "clap",
  "ed25519-dalek",
  "futures",
+ "getrandom 0.4.3",
  "hyper",
  "md-5",
  "nodaric-config",

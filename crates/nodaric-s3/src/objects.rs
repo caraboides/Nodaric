@@ -61,6 +61,10 @@ pub struct ObjectPut {
     pub etag: String,
     pub size: u64,
     pub mtime_ms: u64,
+    /// Raft-Log-Index des Register-Commits (T9-Konvention — wie
+    /// `nodaric_data::write::PutResult::version`); die UI-Objekt-Route
+    /// (Plan 4, Task 5) nennt ihn im PUT-Vertrag `{etag, size, version}`.
+    pub version: u64,
 }
 
 /// Ergebnis von GetObject. `range` = die Aufgeloeste ABSOLUTE Slice-Grenze

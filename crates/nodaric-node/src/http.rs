@@ -37,6 +37,8 @@ use nodaric_s3::{
 };
 
 use crate::composition::{SharedView, ViewStore};
+use crate::ui::auth::{UiLoginRates, UiSessionStore};
+use crate::ui::deletes::DeleteRegistry;
 
 pub struct AppState {
     pub config: NodeConfig,
@@ -50,6 +52,18 @@ pub struct AppState {
     /// Endpunkt `/api/v1/rebuild` liest den Live-Stand als Snapshot). Nur mit
     /// `[raft]` gesetzt: die Queue lebt auf dem Config-Leader.
     pub rebuild_queue: Option<Arc<tokio::sync::Mutex<nodaric_data::rebuild::RebuildQueue>>>,
+    /// RAM-Session-Store der UI (Plan 4, Task 3): Session-ID -> Token-id +
+    /// Ablauf. Revocation tötet Sessions sofort — die Middleware liest den
+    /// Token-Status bei jedem Request neu gegen die lokale Register-Sicht.
+    pub ui_sessions: UiSessionStore,
+    /// Pro-IP-Zaehler fuer fehlgeschlagene UI-Logins (Plan 4, Task 3):
+    /// 10 Fehlschläge je 60 s -> 60 s Sperre (RAM, nie Token-Material).
+    pub ui_login_rates: UiLoginRates,
+    /// RAM-Registry der UI-Loesch-Jobs (Plan 4, Task 6): rekursive
+    /// Bucket-/Ordner-Loeschung als asynchrone Jobs. Fluechtig bei einem
+    /// Node-Neustart (GET -> 404, ehrlich); die Loesch-Commits selbst
+    /// ueberleben.
+    pub ui_deletes: DeleteRegistry,
 }
 
 /// Read-only view of the raft plane on the HTTP side: the shared
@@ -248,8 +262,19 @@ pub fn rpc_app(state: Arc<AppState>) -> Router {
                     .route("/v1/config/replace-member", post(replace_member))
                     .route("/v1/config/gc", post(gc_once))
                     .route("/v1/config/s3-users", get(s3_user_list).post(s3_user_write))
+                    .route(
+                        "/v1/config/admin-tokens",
+                        get(admin_token_list).post(admin_token_create),
+                    )
+                    .route(
+                        "/v1/config/admin-tokens/{id}/revoke",
+                        post(admin_token_revoke),
+                    )
                     .route("/v1/config/buckets", get(bucket_list).post(bucket_create))
-                    .route("/v1/config/buckets/{name}", delete(bucket_delete))
+                    .route(
+                        "/v1/config/buckets/{name}",
+                        delete(bucket_delete).patch(bucket_patch),
+                    )
                     .with_state(state),
             ),
     }
@@ -874,13 +899,154 @@ async fn s3_user_list(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
     (StatusCode::OK, Json(serde_json::json!({"users": list}))).into_response()
 }
 
+/// Body von `POST /v1/config/admin-tokens` (Plan 4, Task 2): der
+/// 64-Zeichen-Klein-Hex-Klartext vom CLI. Die id erzeugt der Server, der
+/// Klartext wird nie persistiert — nur der keyed BLAKE3-Hash
+/// (`nodaric_config::admin_token_hash`).
+#[derive(Debug, Deserialize)]
+pub struct AdminTokenCreateRequest {
+    pub token: String,
+}
+
+/// Admin-Token erzeugen (Plan 4, Task 2) hinter G1 + Config-Leaderschaft
+/// (gleiches Gate wie die S3-User-Route): die id ist 8 Zufalls-Bytes als
+/// Klein-Hex (16 Zeichen), committiert wird NUR der Hash. 200 = {id, token}
+/// EINMALIG (der Klartext existiert sonst nirgends — Ledger-Regel); 400 bei
+/// falscher Token-Form (Trust-Grenze: der Vertrag sagt 64 Klein-Hex);
+/// Ablehnungen/Konsensfehler wie beim S3-User-Write gemappt.
+async fn admin_token_create(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<AdminTokenCreateRequest>,
+) -> impl IntoResponse {
+    let (_meta, role) = match split_guard(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if req.token.len() != 64
+        || !req
+            .token
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "code": nodaric_config::code::INVALID,
+                "error": "token muss 64 Zeichen Klein-Hex sein",
+            })),
+        )
+            .into_response();
+    }
+    let id = random_hex(8);
+    let token_hash = nodaric_config::admin_token_hash(&id, &req.token);
+    let created_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    match role
+        .execute(nodaric_config::ConfigCmd::AdminToken {
+            id: id.clone(),
+            token_hash,
+            created_at_ms,
+            revoked: false,
+        })
+        .await
+    {
+        Ok(resp) if resp.ok => (
+            StatusCode::OK,
+            Json(serde_json::json!({"id": id, "token": req.token})),
+        )
+            .into_response(),
+        // Apply-Ablehnung ist kein Konsensfehler: 400 mit Grund (wie S3-User).
+        Ok(resp) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": resp.reason.unwrap_or_else(|| "abgelehnt".into())
+            })),
+        )
+            .into_response(),
+        Err(e) => config_err_response("admin-token create", &e),
+    }
+}
+
+/// Liste der Admin-Tokens (Plan 4, Task 2): id + Fingerprint (erste 8 Hex des
+/// Hashes) + Erstellungszeit + Revocierungs-Flag — aus der lokal angewandten
+/// Config-Sicht (authoritative, wie beim S3-User-List). Nie der Klartext, nie
+/// der volle Hash (Anti-Ziel-Regel).
+async fn admin_token_list(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let (_meta, role) = match split_guard(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let tokens = role.local_admin_tokens().await;
+    let list: Vec<serde_json::Value> = tokens
+        .iter()
+        .map(|(id, rec)| {
+            serde_json::json!({
+                "id": id,
+                "fingerprint": rec.token_hash.chars().take(8).collect::<String>(),
+                "created_at_ms": rec.created_at_ms,
+                "revoked": rec.revoked,
+            })
+        })
+        .collect();
+    (StatusCode::OK, Json(serde_json::json!({"tokens": list}))).into_response()
+}
+
+/// Admin-Token revocieren (Plan 4, Task 2): 204 = revoked; 404 `not_found` —
+/// unbekannte id UND bereits revoked lehnt die Apply mit demselben Code ab,
+/// daher committet die Route blind (Task-1-Vertrag, kein Precheck noetig).
+/// Revoked tötet die UI-Sessions dieser id sofort (Task 3).
+async fn admin_token_revoke(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let (_meta, role) = match split_guard(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match role
+        .execute(nodaric_config::ConfigCmd::AdminToken {
+            id,
+            token_hash: String::new(),
+            created_at_ms: 0,
+            revoked: true,
+        })
+        .await
+    {
+        Ok(resp) if resp.ok => StatusCode::NO_CONTENT.into_response(),
+        Ok(resp) => {
+            let code = resp
+                .code
+                .as_deref()
+                .unwrap_or(nodaric_config::code::INVALID);
+            let status = if code == nodaric_config::code::NOT_FOUND {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (
+                status,
+                Json(serde_json::json!({"code": code, "error": resp.reason})),
+            )
+                .into_response()
+        }
+        Err(e) => config_err_response("admin-token revoke", &e),
+    }
+}
+
 /// Request fuer `POST /v1/config/buckets` (Plan 3, Task 9): Bucket-Name;
 /// Faktor optional (Default 3; validiert in der SM gegen das committete
 /// Mitgliederregister — T14-Lehre: nicht die Watcher-Kopie). Owner defaultet
 /// auf "admin": die Admin-Flaeche hat keinen Benutzer-Kontext, die S3-Ebene
 /// (Task 10) reicht den echten Owner nach.
 #[derive(Debug, Deserialize)]
-pub struct BucketCreateRequest {
+pub(crate) struct BucketCreateRequest {
     pub name: String,
     #[serde(default)]
     pub factor: Option<u16>,
@@ -1004,6 +1170,84 @@ async fn bucket_delete(
     }
 }
 
+/// Request fuer `PATCH /v1/config/buckets/{name}` (Plan 4, Task 4): Faktor
+/// und/oder Owner aendern; beide Felder optional, mindestens eins.
+#[derive(Debug, Deserialize)]
+pub(crate) struct BucketPatchRequest {
+    #[serde(default)]
+    pub factor: Option<u16>,
+    #[serde(default)]
+    pub owner: Option<String>,
+}
+
+/// Bucket-Faktor/-Owner patchen (Plan 4, Task 4): die UI-Bucket-Routen haben
+/// auf Followern keinen eigenen Konsenspfad — dieser Endpunkt ist deren
+/// Forward-Ziel (gleiche `split_guard`-Ordnung wie create/delete: G1 +
+/// Leaderschaft). Beide Felder werden NACHEINANDER committet (Faktor
+/// zuerst); faellt der zweite Teil ab, bleibt der erste angewandt (Teil-
+/// Anwendung — der Client sieht den Code des abgelehnten Teils). Ein leerer
+/// Owner wird FRUEH abgefangen, damit die haeufigste Teil-Anwendung (Faktor
+/// ja, Owner leer) gar nicht erst entsteht; die SM bleibt die letzte
+/// Instanz (`invalid_owner`).
+async fn bucket_patch(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(req): Json<BucketPatchRequest>,
+) -> impl IntoResponse {
+    let (_meta, role) = match split_guard(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if req.factor.is_none() && req.owner.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "code": nodaric_config::code::INVALID,
+                "error": "weder factor noch owner angegeben",
+            })),
+        )
+            .into_response();
+    }
+    if req.owner.as_deref() == Some("") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "code": nodaric_config::code::INVALID_OWNER,
+                "error": "owner darf nicht leer sein",
+            })),
+        )
+            .into_response();
+    }
+    if let Some(factor) = req.factor {
+        match role
+            .execute(nodaric_config::ConfigCmd::SetBucketFactor {
+                name: name.clone(),
+                factor,
+            })
+            .await
+        {
+            Ok(resp) if resp.ok => {}
+            Ok(resp) => return bucket_rejection(&resp),
+            Err(e) => return config_err_response("bucket patch factor", &e),
+        }
+    }
+    if let Some(owner) = req.owner {
+        match role
+            .execute(nodaric_config::ConfigCmd::SetBucketOwner {
+                name: name.clone(),
+                owner,
+            })
+            .await
+        {
+            Ok(resp) if resp.ok => {}
+            Ok(resp) => return bucket_rejection(&resp),
+            Err(e) => return config_err_response("bucket patch owner", &e),
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
 /// Bucket-Liste (Plan 3, Task 9): Name, Faktor, Owner, created_at — aus der
 /// lokal angewandten Config-Sicht (authoritative, wie beim S3-User-List).
 async fn bucket_list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
@@ -1046,6 +1290,7 @@ async fn bucket_list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
 /// Writes das Register-Commit (die Daten-Fragmente sind bereits repliziert
 /// — content-addressed); der S3-Client braucht den Leader nicht zu kennen:
 /// "S3-Gateway auf jedem Node".
+#[derive(Clone)]
 pub(crate) struct S3NodeBackend {
     role: Arc<nodaric_config::ConfigRole>,
     meta: Arc<nodaric_meta::MetaService>,
@@ -1213,9 +1458,20 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+/// Zufallsbytes als Klein-Hex — derselbe OS-Zufallspfad wie `generate_user`
+/// (nodaric-s3): getrandom 0.4. 8 Bytes = Admin-Token-id (16 Zeichen, Route),
+/// 32 Bytes = Admin-Token-Klartext (64 Zeichen, CLI-Seite).
+pub(crate) fn random_hex(len: usize) -> String {
+    let mut buf = vec![0u8; len];
+    getrandom::fill(&mut buf).expect("kein Zufallsgenerator verfügbar");
+    hex_bytes(&buf)
+}
+
 /// Leader-Adresse aus der committeten Membership (gleiche Quelle wie die
-/// Redirects der Node-Runtime); unbekannt/leer -> None.
-async fn leader_addr(
+/// Redirects der Node-Runtime); unbekannt/leer -> None. pub(crate) seit
+/// Plan 4 Task 4: die UI-Bucket-Routen (ui/buckets.rs) forwarden nach dem
+/// gleichen Muster an die G1-Admin-Route des Leaders.
+pub(crate) async fn leader_addr(
     role: &Arc<nodaric_config::ConfigRole>,
     id: nodaric_raftbase::NodeId,
 ) -> Option<String> {
@@ -1262,8 +1518,9 @@ async fn forward_bucket_write(
     }
 }
 
-/// Sekunden seit der Epoch (wie beim G1-Bucket-Create).
-fn now_epoch_secs() -> u64 {
+/// Sekunden seit der Epoch (wie beim G1-Bucket-Create). pub(crate) seit
+/// Plan 4 Task 4: die UI-Bucket-Routen schreiben dieselbe Register-Einheit.
+pub(crate) fn now_epoch_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -1481,6 +1738,7 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                     etag: out.etag,
                     size: out.size,
                     mtime_ms: out.mtime_ms,
+                    version: out.version,
                 }),
                 // Follower: die Daten-Fragmente sind bereits repliziert
                 // (content-addressed); nur das Register-Commit forwardet
@@ -2118,6 +2376,9 @@ async fn forward_register_put(
         etag: body["etag"].as_str().unwrap_or_default().to_string(),
         size: body["size"].as_u64().unwrap_or(0),
         mtime_ms: body["mtime_ms"].as_u64().unwrap_or(0),
+        // Die G1-Register-Route liefert den Commit-Log-Index als
+        // `version` mit (T9-Konvention).
+        version: body["version"].as_u64().unwrap_or(0),
     })
 }
 
@@ -2567,12 +2828,13 @@ async fn shuffle(
         .into_response()
 }
 
-/// UI-Port: API-Endpunkte plus ausgelieferte SPA; ohne Build-Ordner 503-Hinweis.
+/// UI-Port: API-Endpunkte plus die /v1/ui/*-Flaeche (Plan 4, Task 3) plus
+/// ausgelieferte SPA; ohne Build-Ordner 503-Hinweis.
 pub fn ui_app(state: Arc<AppState>) -> Router {
     use tower_http::services::{ServeDir, ServeFile};
     let ui_dir = state.config.node.ui_dir.clone();
     let index = ui_dir.join("index.html");
-    let api = router(state);
+    let api = router(state.clone()).merge(crate::ui::ui_router(state));
     if index.is_file() {
         api.fallback_service(ServeDir::new(ui_dir).fallback(ServeFile::new(index)))
     } else {
@@ -2642,6 +2904,9 @@ mod tests {
             started: Instant::now(),
             raft: None,
             rebuild_queue: None,
+            ui_sessions: UiSessionStore::default(),
+            ui_login_rates: UiLoginRates::default(),
+            ui_deletes: DeleteRegistry::default(),
         })
     }
 
@@ -2767,6 +3032,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        // CARRY Task-3-M1: die UI-Flaeche lebt AUF dem UI-Port, nicht auf
+        // dem RPC-Port — /v1/ui/login existiert dort gar nicht.
+        let res = rpc_app(test_state())
+            .oneshot(
+                Request::post("/v1/ui/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -2819,6 +3096,9 @@ mod tests {
             started: Instant::now(),
             raft: None,
             rebuild_queue: None,
+            ui_sessions: UiSessionStore::default(),
+            ui_login_rates: UiLoginRates::default(),
+            ui_deletes: DeleteRegistry::default(),
         });
         let res = app(state.clone())
             .oneshot(

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 axum.workspace = true
+blake3.workspace = true
 futures = "0.3"
 nodaric-raftbase = { path = "../nodaric-raftbase" }
 nodaric-s3 = { path = "../nodaric-s3" }

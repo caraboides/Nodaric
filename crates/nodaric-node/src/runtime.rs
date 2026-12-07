@@ -37,6 +37,8 @@ use tokio::task::JoinHandle;
 
 use crate::composition::{SharedView, ViewStore};
 use crate::http::{rpc_app, ui_app, AppState, JoinResponse, RaftView};
+use crate::ui::auth::{UiLoginRates, UiSessionStore};
+use crate::ui::deletes::DeleteRegistry;
 
 pub const CYCLON_INTERVAL: Duration = Duration::from_millis(4900);
 pub const DEAD_CHECK_INTERVAL: Duration = Duration::from_secs(10);
@@ -218,6 +220,9 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
         started: Instant::now(),
         raft: plane.as_ref().map(|p| p.view.clone()),
         rebuild_queue: rebuild_queue.clone(),
+        ui_sessions: UiSessionStore::default(),
+        ui_login_rates: UiLoginRates::default(),
+        ui_deletes: DeleteRegistry::default(),
     });
 
     let client = reqwest::Client::builder()
