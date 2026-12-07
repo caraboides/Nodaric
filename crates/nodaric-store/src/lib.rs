@@ -1,27 +1,27 @@
-//! `nodaric-store` ist die unterste Speicherschicht der Metadata-Ebene.
+//! `nodaric-store` is the lowest storage layer of the metadata plane.
 //!
-//! Das Crate ist ein reiner `redb`-Wrapper ohne Abhaengigkeit von `nodaric-core`
-//! oder openraft. Alle Raft-Tabellen teilen ein Adressschema: Der Schluessel ist
-//! immer die 8 Byte grosse Gruppen-ID (big-endian) gefolgt vom eigentlichen
-//! Innenschluessel. Ein Bereich `group..group + 1` trifft damit exakt eine
-//! Gruppe, und eine Tabelle genuegt fuer alle Gruppen.
+//! The crate is a pure `redb` wrapper without a dependency on `nodaric-core`
+//! or openraft. All Raft tables share one addressing scheme: the key is
+//! always the 8-byte group id (big-endian) followed by the actual inner
+//! key. A range `group..group + 1` therefore hits exactly one group, and
+//! one table suffices for all groups.
 //!
-//! Haltbarkeit: `redb` ist selbst WAL-frei (Copy-on-Write); der fsync passiert
-//! im Aufruferfluss in `WriteTransaction::commit()`.
+//! Durability: `redb` is itself WAL-free (copy-on-write); the fsync happens
+//! in the caller flow in `WriteTransaction::commit()`.
 
 use std::path::Path;
 
 use redb::{ReadTransaction, TableDefinition, WriteTransaction};
 
-/// Fehler der Speicherschicht.
+/// Errors of the storage layer.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// Datenbankdatei konnte nicht geoeffnet oder angelegt werden.
-    #[error("Datenbank konnte nicht geoeffnet werden: {0}")]
+    /// The database file could not be opened or created.
+    #[error("database could not be opened: {0}")]
     Database(#[from] redb::DatabaseError),
-    /// Transaktion konnte nicht begonnen werden (box: der redb-Fehler ist
-    /// gross; clippy `result_large_err` auf jedem Result-Rueckgabewert).
-    #[error("Transaktion konnte nicht begonnen werden: {0}")]
+    /// The transaction could not be started (boxed: the redb error is
+    /// large; clippy `result_large_err` on every Result return).
+    #[error("transaction could not be started: {0}")]
     Transaction(#[source] Box<redb::TransactionError>),
 }
 
@@ -31,30 +31,29 @@ impl From<redb::TransactionError> for Error {
     }
 }
 
-/// Raft-Log-Tabelle: Schluessel = Gruppe (8 B) ++ Index (8 B), Wert = Entry-Bytes.
+/// Raft log table: key = group (8 B) ++ index (8 B), value = entry bytes.
 pub const LOG_TABLE: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("raft_log");
 
-/// Tabelle der angewandten State-Machine-Daten: Schluessel = Gruppe (8 B) ++ innere Bytes.
+/// Table of applied state machine data: key = group (8 B) ++ inner bytes.
 pub const SM_TABLE: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("raft_sm");
 
-/// Einzelne `redb`-Datenbankdatei als Speicher eines Knotens.
+/// A single `redb` database file as the storage of one node.
 pub struct Store {
     db: redb::Database,
 }
 
 impl Store {
-    /// Oeffnet die Datenbank in `path`; legt sie an, wenn die Datei fehlt.
+    /// Opens the database at `path`; creates it if the file is missing.
     ///
-    /// redb haelt die Exklusiv-Sperre nicht im `Database`-Handle allein,
-    /// sondern in dessen Transaktions-Referenzgraph: Nach dem letzten
-    /// `Arc<Store>`-Drop (shutdown-Warteschleife) kann die Freigabe um
-    /// Scheduler-Fristen verspaetet sein — unter CPU-Last fiel ein
-    /// sofortiger Re-Open schon als `DatabaseAlreadyOpen` durch (Ledger
-    /// cluster_http-Flake). Daher: genau dieser Fehler wird bounded
-    /// nachgewaehlt (die Halter werden gelaufen, der Sperr-Release ist
-    /// synchron zum Drop); alle anderen Fehler propagieren sofort. Bleibt
-    /// die Sperre dauerhaft belegt (zwei echte Halter auf derselben
-    /// Datei), kommt der Fehler nach der Frist unveraendert.
+    /// redb does not hold the exclusive lock in the `Database` handle alone,
+    /// but in its transaction reference graph: after the last `Arc<Store>`
+    /// drop (shutdown wait loop) the release can be delayed by scheduler
+    /// deadlines — under CPU load an immediate re-open already fell through
+    /// as `DatabaseAlreadyOpen` (ledger cluster_http flake). Hence: exactly
+    /// this error is retried with a bound (the holders run out, the lock
+    /// release is synchronous to the drop); all other errors propagate
+    /// immediately. If the lock stays held for good (two real holders on
+    /// the same file), the error arrives unchanged after the deadline.
     pub fn open(path: &Path) -> Result<Self, Error> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
@@ -71,19 +70,19 @@ impl Store {
         }
     }
 
-    /// Beginnt eine Schreibtransaktion. Committen (inkl. fsync) ueber
-    /// `WriteTransaction::commit()`; Fehler dorthin propagiert der Aufrufer.
+    /// Begins a write transaction. Committing (incl. fsync) via
+    /// `WriteTransaction::commit()`; the caller propagates errors from there.
     pub fn writer(&self) -> Result<WriteTransaction, Error> {
         Ok(self.db.begin_write()?)
     }
 
-    /// Beginnt eine Snapshot-Lesetransaktion.
+    /// Begins a snapshot read transaction.
     pub fn reader(&self) -> Result<ReadTransaction, Error> {
         Ok(self.db.begin_read()?)
     }
 }
 
-/// Baut den Tabellen-Schluessel: Gruppen-Praefix (8 B, big-endian) ++ Innenschluessel.
+/// Builds the table key: group prefix (8 B, big-endian) ++ inner key.
 pub fn group_key(group_id: u64, inner: &[u8]) -> Vec<u8> {
     let mut key = Vec::with_capacity(8 + inner.len());
     key.extend_from_slice(&group_id.to_be_bytes());
@@ -91,14 +90,14 @@ pub fn group_key(group_id: u64, inner: &[u8]) -> Vec<u8> {
     key
 }
 
-/// Schluessel einer Log-Zeile: Gruppen-Praefix ++ Index (8 B, big-endian).
+/// Key of a log row: group prefix ++ index (8 B, big-endian).
 pub fn log_key(group_id: u64, index: u64) -> Vec<u8> {
     group_key(group_id, &index.to_be_bytes())
 }
 
-/// Bereichsgrenzen einer Gruppe: `start` inklusiv, Ende exklusiv (Praefix der
-/// naechsten Gruppe). `None` als Ende nur bei `group_id == u64::MAX`; dort dann
-/// unbounded `start..` verwenden.
+/// Range bounds of a group: `start` inclusive, end exclusive (prefix of the
+/// next group). `None` as end only for `group_id == u64::MAX`; there use
+/// unbounded `start..`.
 pub fn group_bounds(group_id: u64) -> (Vec<u8>, Option<Vec<u8>>) {
     (
         group_id.to_be_bytes().to_vec(),
@@ -150,11 +149,11 @@ mod tests {
         assert_eq!(log.range(&start2[..]..&end2[..]).unwrap().count(), 0);
     }
 
-    /// Task 18 (cluster_http-Flake-Klasse): ein Open auf eine noch gesperrte
-    /// Datei muss die FRIST durchhalten, bis der Halter faellt — hier: der
-    /// Holder-Drop aus einem anderen Thread nach ~200 ms.
+    /// Task 18 (cluster_http flake class): an open on a still-locked file
+    /// must hold out the DEADLINE until the holder falls — here: the
+    /// holder drop from another thread after ~200 ms.
     #[test]
-    fn open_wartet_bounded_auf_lockfreigabe() {
+    fn open_waits_bounded_for_lock_release() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("m.redb");
         let holder = Store::open(&path).unwrap();
@@ -162,7 +161,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(200));
             drop(holder);
         });
-        let reopened = Store::open(&path).expect("open waitet die Freigabe ab");
+        let reopened = Store::open(&path).expect("open waits out the release");
         t.join().unwrap();
         drop(reopened);
     }

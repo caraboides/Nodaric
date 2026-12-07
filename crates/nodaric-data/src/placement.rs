@@ -1,57 +1,56 @@
-//! Token-Ring-Platzierung für Chunks (Plan 3, Task 3): reine Logik, kein
-//! I/O, kein Async, kein Node-Wiring — die Runtime-Integration ist Task 5.
+//! Token-ring placement for chunks (Plan 3, Task 3): pure logic, no
+//! I/O, no async, no node wiring — the runtime integration is Task 5.
 //!
-//! Der Ring aus Node-Tokens dient ausschliesslich dem Routing und als
-//! Platzierungshinweis (design.md:120-124): ein Chunk geht an die ersten `r`
-//! verschiedenen Kandidaten mit Daten-Gewicht, zählt ab dem Ring-Startpunkt
-//! des Chunk-Keys und wrapped über das Ringende. Die Besitzer werden im
-//! Manifest festgehalten und nicht bei jedem Zugriff neu berechnet
-//! (design.md:158-160); der Ring ist nur Hinweis für Reparatur und
-//! Neuplatzierung.
+//! The ring of node tokens serves only routing and as a placement hint
+//! (design.md:120-124): a chunk goes to the first `r` distinct candidates
+//! with data weight, counted from the ring start point of the chunk key
+//! and wrapping over the ring end. The owners are recorded in the manifest
+//! and not recomputed on every access (design.md:158-160); the ring is
+//! only a hint for repair and replacement.
 //!
-//! Eigener `NodeId`-Typ statt `nodaric-raftbase::types::NodeId`: das Crate
-//! hält bewusst keine Abhängigkeit auf andere nodaric-Crates (Muster wie
-//! `http::AUTH_HEADER`, Ledger-Entscheidung Task 2). Die 16 Bytes und die
-//! Hex-Konvention sind identisch zu `nodaric-raftbase`/`nodaric-core`;
-//! Task 5 konvertiert per `NodeId(id.0)` aus dem raftbase-Typ.
+//! Own `NodeId` type instead of `nodaric-raftbase::types::NodeId`: the
+//! crate deliberately keeps no dependency on other nodaric crates (pattern
+//! like `http::AUTH_HEADER`, ledger decision Task 2). The 16 bytes and the
+//! hex convention are identical to `nodaric-raftbase`/`nodaric-core`;
+//! Task 5 converts via `NodeId(id.0)` from the raftbase type.
 
-/// Node-Kennung: 16 Bytes, byte-identische Konvention wie
-/// `nodaric-raftbase::types::NodeId` und `nodaric_core::identity::NodeId`.
+/// Node identifier: 16 bytes, byte-identical convention like
+/// `nodaric-raftbase::types::NodeId` and `nodaric_core::identity::NodeId`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(pub [u8; 16]);
 
-/// Ein Platzierungskandidat. Ebener Datenträger (kein Builder, keine
-/// Logik): Task 5 fuellt ihn aus `PeerWire` (public_key -> Token,
-/// data_weight direkt).
+/// A placement candidate. Plain data carrier (no builder, no logic):
+/// Task 5 fills it from `PeerWire` (public_key -> token, data_weight
+/// directly).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Candidate {
     pub id: NodeId,
-    /// Ring-Position des Nodes: `keyspace_token(cluster_id, public_key)`.
+    /// Ring position of the node: `keyspace_token(cluster_id, public_key)`.
     pub token: u64,
-    /// Daten-Gewicht des Nodes; 0 bedeutet "nie wählen".
+    /// Data weight of the node; 0 means "never choose".
     pub data_weight: u16,
 }
 
-/// Fehler der Platzierung.
+/// Errors of the placement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlacementError {
-    /// Es gibt weniger Kandidaten mit Daten-Gewicht als Replikate gewünscht.
+    /// There are fewer candidates with data weight than replicas desired.
     NotEnoughDataNodes,
 }
 
 impl std::fmt::Display for PlacementError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotEnoughDataNodes => write!(f, "zu wenige Knoten mit Daten-Gewicht"),
+            Self::NotEnoughDataNodes => write!(f, "too few nodes with data weight"),
         }
     }
 }
 
 impl std::error::Error for PlacementError {}
 
-/// Keyspace-Token eines Nodes: BLAKE3(`cluster_id || public_key_hex`),
-/// erste 8 Bytes big-endian als u64 (design.md:120-122). Deterministisch;
-/// `cluster_id` stammt aus dem Join-Token bzw. der `[cluster]`-Config.
+/// Keyspace token of a node: BLAKE3(`cluster_id || public_key_hex`),
+/// first 8 bytes big-endian as u64 (design.md:120-122). Deterministic;
+/// `cluster_id` comes from the join token resp. the `[cluster]` config.
 pub fn keyspace_token(cluster_id: &str, public_key_hex: &str) -> u64 {
     let mut hasher = blake3::Hasher::new();
     hasher.update(cluster_id.as_bytes());
@@ -59,16 +58,15 @@ pub fn keyspace_token(cluster_id: &str, public_key_hex: &str) -> u64 {
     first8_big_endian(hasher.finalize().as_bytes())
 }
 
-/// Platzierung: wählt die ersten `r` verschiedenen Kandidaten mit
-/// `data_weight > 0`, gezählt ab dem Ring-Startpunkt des Chunk-Keys und mit
-/// Wrap über das Ringende. Deterministisch: gleicher Input -> gleiche
-/// Reihenfolge.
+/// Placement: chooses the first `r` distinct candidates with
+/// `data_weight > 0`, counted from the ring start point of the chunk key
+/// with wrap over the ring end. Deterministic: same input -> same order.
 ///
-/// Ablauf: Kandidaten mit `data_weight > 0` filtern, nach
-/// `(token, id)` sortieren (Aufstieg, Tie-Break über die ID-Bytes damit
-/// gleiche Tokens nie von der Eingangsreihenfolge abhängen können),
-/// Doppel-IDs entfernen, dann ab dem ersten Eintrag mit
-/// `token >= start_token` im Wrap die ersten `r` ids sammeln.
+/// Flow: filter candidates with `data_weight > 0`, sort by
+/// `(token, id)` (ascending, tie-break over the id bytes so equal tokens
+/// can never depend on the input order), remove duplicate ids, then
+/// collect the first `r` ids starting at the first entry with
+/// `token >= start_token`, wrapping.
 pub fn place(
     chunk_key: &[u8],
     candidates: &[Candidate],
@@ -81,8 +79,8 @@ pub fn place(
         .collect();
     ring.sort_by_key(|c| (c.token, c.id.0));
 
-    // Doppelte Node-IDs (gleicher Knoten, mehrere Einträge) einmal zählen;
-    // der Eintrag mit dem kleineren Token gewinnt (sortiert zuerst).
+    // Duplicate node ids (same node, several entries) count once; the
+    // entry with the smaller token wins (sorted first).
     let mut seen = std::collections::HashSet::new();
     ring.retain(|c| seen.insert(c.id));
 
@@ -93,11 +91,11 @@ pub fn place(
         return Ok(Vec::new());
     }
 
-    // Ring-Startpunkt des Chunk-Keys: erster Eintrag mit Token >= Start,
-    // sonst Wrap auf den kleinsten Token (halboffen wie die Shard-Grenzen).
+    // Ring start point of the chunk key: first entry with token >= start,
+    // else wrap to the smallest token (half-open like the shard bounds).
     let start = first8_big_endian(blake3::hash(chunk_key).as_bytes());
-    // Liegt der Start über dem letzten Token, zeigt partition_point auf
-    // ring.len(): das ist der Wrap-Punkt und wird auf Index 0 gebogen.
+    // If the start lies above the last token, partition_point points at
+    // ring.len(): that is the wrap point and bends to index 0.
     let mut idx = ring.partition_point(|c| c.token < start) % ring.len();
     let mut out = Vec::with_capacity(r);
     while out.len() < r {
@@ -107,8 +105,8 @@ pub fn place(
     Ok(out)
 }
 
-/// Erste 8 Bytes eines BLAKE3-Digests, big-endian als u64 — gleiche
-/// Konvention wie `group_id_for_range` in nodaric-raftbase.
+/// First 8 bytes of a BLAKE3 digest, big-endian as u64 — same convention
+/// as `group_id_for_range` in nodaric-raftbase.
 fn first8_big_endian(digest: &[u8; 32]) -> u64 {
     let mut bytes = [0u8; 8];
     bytes.copy_from_slice(&digest[..8]);
@@ -127,8 +125,8 @@ mod tests {
         }
     }
 
-    /// Start-Token eines Chunk-Keys, unabhängig von der Implementierung
-    /// nachgerechnet (BLAKE3, erste 8 Bytes big-endian).
+    /// Start token of a chunk key, recomputed independently of the
+    /// implementation (BLAKE3, first 8 bytes big-endian).
     fn start_of(chunk_key: &[u8]) -> u64 {
         let digest = blake3::hash(chunk_key);
         let mut bytes = [0u8; 8];
@@ -138,11 +136,11 @@ mod tests {
 
     #[test]
     fn ring_start_rotation() {
-        // Vier Keys mit verschiedenen Start-Tokens suchen; deren Startwerte dienen
-        // als Ring-Tokens. Dann muss jeder Key genau seinen eigenen Knoten
-        // als Besitzer liefern (halboffen: Token == Start zählt) — der
-        // Startpunkt rotiert mit dem Chunk-Key, die Reihenfolge bleibt
-        // deterministisch.
+        // Search for four keys with different start tokens; their start
+        // values serve as ring tokens. Then every key must deliver exactly
+        // its own node as owner (half-open: token == start counts) — the
+        // start point rotates with the chunk key, the order stays
+        // deterministic.
         let mut picked: Vec<(String, u64)> = Vec::new();
         let mut seen_starts = std::collections::HashSet::new();
         for i in 0..200u32 {
@@ -167,22 +165,18 @@ mod tests {
 
         let mut owners = std::collections::HashSet::new();
         for (i, (key, _start)) in picked.iter().enumerate() {
-            // Determinismus: gleicher Key, gleiches Ergebnis.
+            // Determinism: same key, same result.
             let got = place(key.as_bytes(), &ring, 1).unwrap();
             assert_eq!(got, place(key.as_bytes(), &ring, 1).unwrap());
-            assert_eq!(
-                got,
-                vec![ring[i].id],
-                "Key {key} landete auf dem falschen Knoten"
-            );
+            assert_eq!(got, vec![ring[i].id], "key {key} landed on the wrong node");
             owners.insert(got[0]);
         }
-        assert_eq!(owners.len(), 4, "Startpunkt rotiert nicht über den Ring");
+        assert_eq!(owners.len(), 4, "start point does not rotate over the ring");
     }
 
     #[test]
-    fn disjunkt_und_gewicht_gefiltert() {
-        // Knoten 2 hat data_weight=0: darf nie gewählt werden.
+    fn disjoint_and_zero_weight_filtered() {
+        // Node 2 has data_weight=0: must never be chosen.
         let ring = [
             cand(1, 10, 1),
             cand(2, 20, 0),
@@ -193,17 +187,17 @@ mod tests {
             let key = format!("k{i}");
             let got = place(key.as_bytes(), &ring, 2).unwrap();
             assert_eq!(got.len(), 2);
-            assert_ne!(got[0], got[1], "Replikate müssen disjunkt sein");
+            assert_ne!(got[0], got[1], "replicas must be disjoint");
             assert!(
                 got.iter().all(|id| *id != NodeId([2; 16])),
-                "Knoten ohne Daten-Gewicht wurde gewählt"
+                "node without data weight was chosen"
             );
         }
     }
 
     #[test]
-    fn doppelte_node_id_wird_nicht_doppelt_platziert() {
-        // Dieselbe Node-ID mit zwei Tokens zählt nur einmal.
+    fn duplicate_node_id_is_not_placed_twice() {
+        // The same node id with two tokens counts only once.
         let ring = [
             Candidate {
                 id: NodeId([7; 16]),
@@ -223,30 +217,30 @@ mod tests {
     }
 
     #[test]
-    fn zu_wenig_knoten_fehler() {
-        // Nur 2 Kandidaten mit Gewicht (Knoten 2 zählt wegen Gewicht 0 nie):
-        // r=3 ist nicht erfüllbar.
+    fn too_few_nodes_error() {
+        // Only 2 candidates with weight (node 2 never counts due to weight
+        // 0): r=3 is not satisfiable.
         let ring = [cand(1, 10, 1), cand(2, 20, 0), cand(3, 30, 1)];
         assert_eq!(
             place(b"x", &ring, 3),
             Err(PlacementError::NotEnoughDataNodes)
         );
-        // Leerer Ring mit r >= 1: ebenfalls Fehler.
+        // Empty ring with r >= 1: also an error.
         assert_eq!(place(b"x", &[], 1), Err(PlacementError::NotEnoughDataNodes));
-        // r=0 ist erlaubt und ergibt eine leere Auswahl.
+        // r=0 is allowed and yields an empty selection.
         assert_eq!(place(b"x", &ring, 0).unwrap(), Vec::new());
     }
 
     #[test]
-    fn wrap_über_ringende() {
-        // Tokens werden aus dem Start-Token eines festen Keys abgeleitet:
-        // der Ring ist 2^64 breit, kleine feste Tokens liegen fast nie
-        // über dem Startpunkt — dann wäre der Wrap-Fall untestbar.
+    fn wrap_over_ring_end() {
+        // Tokens are derived from the start token of a fixed key: the ring
+        // is 2^64 wide, small fixed tokens almost never lie above the
+        // start point — then the wrap case would be untestable.
         let key: &[u8] = b"wrap-test";
         let start = start_of(key);
 
-        // Fall 1: Start zwischen den Tokens — zuerst der Knoten mit dem
-        // Token >= Start, dann Wrap auf den kleinsten Token.
+        // Case 1: start between the tokens — first the node with the
+        // token >= start, then wrap to the smallest token.
         let between = [
             cand(1, start.saturating_sub(10), 1),
             cand(2, start.saturating_add(10), 1),
@@ -256,8 +250,8 @@ mod tests {
             vec![NodeId([2; 16]), NodeId([1; 16])]
         );
 
-        // Fall 2: Start über beiden Tokens (reiner Wrap) — der Zähler
-        // beginnt beim kleinsten Token und läuft normal weiter.
+        // Case 2: start above both tokens (pure wrap) — the counter starts
+        // at the smallest token and continues normally.
         let above = [
             cand(1, start.saturating_add(1), 1),
             cand(2, start.saturating_add(2), 1),
@@ -269,7 +263,7 @@ mod tests {
     }
 
     #[test]
-    fn keyspace_token_deterministisch_und_sensitiv() {
+    fn keyspace_token_deterministic_and_sensitive() {
         assert_eq!(
             keyspace_token("cluster-a", "abcd"),
             keyspace_token("cluster-a", "abcd")

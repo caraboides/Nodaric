@@ -1,14 +1,14 @@
-//! Persistenter OpenRaft-Log-Store auf `nodaric-store` (redb).
+//! Persistent OpenRaft log store on `nodaric-store` (redb).
 //!
-//! Ein `LogStore<C>` ist die Log-Schicht EINER Raft-Gruppe; er adressiert im
-//! geteilten redb die Tabellen `LOG_TABLE` (Gruppe ++ Index -> Entry-JSON) und
-//! `STATE_TABLE` (Gruppe -> {last_purged, committed, vote}).
+//! A `LogStore<C>` is the log layer of ONE Raft group; it addresses in the
+//! shared redb the tables `LOG_TABLE` (group ++ index -> entry JSON) and
+//! `STATE_TABLE` (group -> {last_purged, committed, vote}).
 //!
-//! Haltbarkeit: Jede Mutation laeuft in EINER Schreibtransaktion; die
-//! `IOFlushed`-Rueckmeldung in `append` erfolgt erst NACH `tx.commit()`
-//! (fsync-before-reply, analog zu den Haltbarkeitsregeln aus plan-2-design).
-//! Leser oeffnen pro Aufruf eine frische Lesetransaktion, ein einmal
-//! erzeugter `LogReader` sieht also auch spaeter angehaengte Entries.
+//! Durability: every mutation runs in ONE write transaction; the
+//! `IOFlushed` reply in `append` happens only AFTER `tx.commit()`
+//! (fsync-before-reply, like the durability rules from plan-2-design).
+//! Readers open a fresh read transaction per call, so a once-created
+//! `LogReader` also sees entries appended later.
 
 use std::io;
 use std::marker::PhantomData;
@@ -25,10 +25,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::{GroupId, NodeId, NodeInfo};
 
-/// Gruppe -> persistenter Log-Zustand als JSON ({last_purged, committed, vote}).
+/// group -> persistent log state as JSON ({last_purged, committed, vote}).
 pub const STATE_TABLE: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("raft_state");
 
-/// Zustand einer Gruppe, wie er in `STATE_TABLE` liegt.
+/// State of a group, as it sits in `STATE_TABLE`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(bound = "")]
 struct GroupState<C: RaftTypeConfig> {
@@ -37,10 +37,10 @@ struct GroupState<C: RaftTypeConfig> {
     vote: Option<VoteOf<C>>,
 }
 
-/// Persistenter Log-Speicher einer Raft-Gruppe auf der geteilten redb-Datei.
+/// Persistent log storage of a Raft group on the shared redb file.
 ///
-/// `C::NodeId`/`C::Node` sind auf die Metadata-Ebenen-Typen festgelegt; die
-/// Serde-Schranken ergeben sich aus der JSON-Ablage von Entries und Zustand.
+/// `C::NodeId`/`C::Node` are fixed to the metadata-plane types; the serde
+/// bounds follow from the JSON storage of entries and state.
 pub struct LogStore<C>
 where
     C: RaftTypeConfig<NodeId = NodeId, Node = NodeInfo>,
@@ -76,7 +76,7 @@ where
     LogIdOf<C>: Serialize + for<'de> Deserialize<'de>,
     VoteOf<C>: Serialize + for<'de> Deserialize<'de>,
 {
-    /// Bindet die Gruppe `group` an die gemeinsame Datenbank `store`.
+    /// Binds the group `group` to the shared database `store`.
     pub fn new(store: Arc<Store>, group: GroupId) -> Self {
         Self {
             store,
@@ -85,15 +85,15 @@ where
         }
     }
 
-    /// Zeilen schluessel der STATE-Tabelle: reines Gruppen-Praefix (8 B BE).
+    /// Row key of the STATE table: pure group prefix (8 B BE).
     fn state_key(&self) -> Vec<u8> {
         group_bounds(self.group.0).0
     }
 
-    /// Laedt den Zustand mit frischer Lesetransaktion.
+    /// Loads the state with a fresh read transaction.
     fn read_state_rx(&self, rx: &redb::ReadTransaction) -> Result<GroupState<C>, io::Error> {
         let key = self.state_key();
-        // Frische DB: Tabelle kann fehlen; open_table wuerfe, fehlend = leer.
+        // Fresh DB: table can be missing; open_table would throw, missing = empty.
         let Some(table) = read_table(rx, STATE_TABLE)? else {
             return Ok(GroupState::default());
         };
@@ -104,7 +104,7 @@ where
         state_from_json(&json)
     }
 
-    /// Liest den Zustand innerhalb einer offenen Schreibtransaktion.
+    /// Reads the state inside an open write transaction.
     fn read_state_tx(&self, tx: &mut redb::WriteTransaction) -> Result<GroupState<C>, io::Error> {
         let key = self.state_key();
         let table = tx.open_table(STATE_TABLE).map_err(io_err)?;
@@ -115,7 +115,7 @@ where
         state_from_json(&json)
     }
 
-    /// Schreibt den Zustand in eine offene Schreibtransaktion (Commit dort).
+    /// Writes the state into an open write transaction (commit there).
     fn write_state_tx(
         &self,
         tx: &mut redb::WriteTransaction,
@@ -128,8 +128,8 @@ where
         Ok(())
     }
 
-    /// LogId des letzten vorhandenen Entries der Gruppe (ohne Entschluesselung
-    /// aller Zeilen: Rueckwaerts ueber die BE-Byte-Schluessel).
+    /// LogId of the last existing entry of the group (without decrypting
+    /// all rows: backwards over the BE-byte keys).
     fn last_entry_log_id(
         &self,
         table: &impl ReadableTable<&'static [u8], &'static [u8]>,
@@ -152,13 +152,13 @@ where
     }
 }
 
-/// Alle redb-/Serde-Fehler werden zu `io::Error` gefaltet (offenes API der
-/// Storage-Traits); die Meldung bleibt lesbar.
+/// All redb/serde errors are folded into `io::Error` (open API of the
+/// storage traits); the message stays readable.
 fn io_err<E: std::fmt::Display>(e: E) -> io::Error {
     io::Error::other(e.to_string())
 }
 
-/// Hebt den gespeicherten JSON-Wert zurueck; fehlende Zeile = Default-Zustand.
+/// Returns the stored JSON value; missing row = default state.
 fn state_from_json<C>(json: &Option<Vec<u8>>) -> Result<GroupState<C>, io::Error>
 where
     C: RaftTypeConfig<NodeId = NodeId, Node = NodeInfo>,
@@ -172,7 +172,7 @@ where
     }
 }
 
-/// Oeffnet eine Lesetabelle; eine fehlende Tabelle (frische DB) bedeutet leer.
+/// Opens a read table; a missing table (fresh DB) means empty.
 fn read_table<K, V>(
     rx: &redb::ReadTransaction,
     def: TableDefinition<'_, K, V>,
@@ -195,16 +195,16 @@ where
     LogIdOf<C>: Serialize + for<'de> Deserialize<'de>,
     VoteOf<C>: Serialize + for<'de> Deserialize<'de>,
 {
-    /// Oeffnet pro Aufruf eine frische Lesetransaktion; ein Reader sieht damit
-    /// auch nach seiner Erzeugung geschriebene Entries (Suite:
+    /// Opens a fresh read transaction per call; a reader thus also sees
+    /// entries written after its creation (suite:
     /// `log_reader_reads_new_entries`).
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + std::fmt::Debug + Send>(
         &mut self,
         range: RB,
     ) -> Result<Vec<C::Entry>, io::Error> {
         use std::ops::Bound;
-        // Unter/ober Grenze in Index-Raum; die Index-Bytes sind BE, also ist
-        // die BYTE-Reihenfolge im Gruppenbereich gleich der Index-Reihenfolge.
+        // Under/over bound in index space; the index bytes are BE, so the
+        // BYTE order in the group range equals the index order.
         let from: u64 = match range.start_bound() {
             Bound::Included(i) => *i,
             Bound::Excluded(i) => i.saturating_add(1),
@@ -220,7 +220,7 @@ where
         }
         let rx = self.store.reader().map_err(io_err)?;
         let Some(table) = read_table(&rx, nodaric_store::LOG_TABLE)? else {
-            return Ok(Vec::new()); // frische DB: noch keine Entries
+            return Ok(Vec::new()); // fresh DB: no entries yet
         };
         let lo = log_key(self.group.0, from);
         let (prefix, end) = group_bounds(self.group.0);
@@ -232,8 +232,8 @@ where
         let mut out = Vec::new();
         let mut iter = table.range::<&[u8]>(bounds).map_err(io_err)?;
         while let Some((k, v)) = iter.next().transpose().map_err(io_err)? {
-            // Nach dem Gruppen-Praefix stehen 8 Index-Bytes; Gruppe pruefen
-            // (noetig bei lo aus der naechsten Gruppe) und Index filtern.
+            // After the group prefix come 8 index bytes; check the group
+            // (needed for lo from the next group) and filter the index.
             let key = k.value();
             if key.len() < 16 || key[..8] != prefix[..] {
                 break;
@@ -285,7 +285,7 @@ where
         let mut state = self.read_state_tx(&mut tx)?;
         state.vote = Some(vote.clone());
         self.write_state_tx(&mut tx, &state)?;
-        // Persistenz vor Rueckkehr (Trait-Vertrag).
+        // Persistence before return (trait contract).
         tx.commit().map_err(io_err)?;
         Ok(())
     }
@@ -321,8 +321,8 @@ where
             }
             tx.commit().map_err(io_err)
         })();
-        // fsync-before-reply: der Callback feuert erst nach erfolgreichem
-        // Commit; bei Fehler wird er mit dem Fehler informiert.
+        // fsync-before-reply: the callback fires only after a successful
+        // commit; on error it is informed with the error.
         match result {
             Ok(()) => callback.io_completed(Ok(())),
             Err(e) => {
@@ -335,8 +335,8 @@ where
     }
 
     async fn truncate_after(&mut self, last_log_id: Option<LogIdOf<C>>) -> Result<(), io::Error> {
-        // from = Index hinter dem zu haltenden Entry; bei u64::MAX gibt es
-        // nichts zu schneiden (checked, damit kein Overflow aus dem Add kommt).
+        // from = index behind the entry to keep; at u64::MAX there is
+        // nothing to cut (checked, so no overflow comes from the add).
         let from = match last_log_id {
             None => 0,
             Some(id) => match id.index().checked_add(1) {
@@ -370,8 +370,8 @@ where
     }
 
     async fn purge(&mut self, log_id: LogIdOf<C>) -> Result<(), io::Error> {
-        // Entfernt alles bis inkl. `log_id` und setzt last_purged — in EINER
-        // Transaktion, damit kein Reader je ein Loch sieht.
+        // Removes everything up to and incl. `log_id` and sets last_purged —
+        // in ONE transaction, so no reader ever sees a hole.
         let mut tx = self.store.writer().map_err(io_err)?;
         {
             let mut table = tx.open_table(nodaric_store::LOG_TABLE).map_err(io_err)?;
@@ -409,9 +409,9 @@ mod tests {
     use openraft::{OptionalSend, StorageError, StoredMembership};
     use tempfile::TempDir;
 
-    // Die Suite konstruiert Test-Knoten aus u64 (C::NodeId: From<u64>).
-    // Nur im Test: Identitaet bleibt der 16-Byte-Wert, u64-Ableitungen sind
-    // laut design.md keine Identitaet.
+    // The suite constructs test nodes from u64 (C::NodeId: From<u64>).
+    // Only in tests: identity stays the 16-byte value, u64 derivations are
+    // not identity per design.md.
     impl From<u64> for NodeId {
         fn from(n: u64) -> Self {
             NodeId((n as u128).to_be_bytes())
@@ -447,7 +447,7 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------
-    // In-Memory-State-Machine (nur fuer die Suite noetig; LogStore ist Task 3)
+    // In-memory state machine (only needed for the suite; LogStore is Task 3)
     // ---------------------------------------------------------------------
 
     #[derive(Debug, Default)]
@@ -457,8 +457,8 @@ mod tests {
         snapshot: Option<(SnapshotMetaOf<TestConfig>, Vec<u8>)>,
     }
 
-    /// Snapshot-Inhalt: die beiden Zeiger des SM (kein echter Anwendungs-
-    /// zustand — die Suite prueft nur Meta und applied_state).
+    /// Snapshot content: the two pointers of the SM (no real application
+    /// state — the suite only checks meta and applied_state).
     #[derive(Debug, Serialize, Deserialize)]
     struct SmPersist {
         last_applied: Option<LogIdOf<TestConfig>>,
@@ -564,7 +564,7 @@ mod tests {
         async fn build(
             &self,
         ) -> Result<(TempDir, LogStore<TestConfig>, MemSM), StorageError<TestConfig>> {
-            let dir = TempDir::new().expect("tempdir anlegen");
+            let dir = TempDir::new().expect("create tempdir");
             let store = open_store(&dir);
             Ok((dir, LogStore::new(store, GroupId(1)), MemSM::default()))
         }
@@ -574,11 +574,11 @@ mod tests {
     async fn suite_passes() {
         Suite::test_all(TestBuilder)
             .await
-            .expect("openraft Log-Suite");
+            .expect("openraft log suite");
     }
 
     // ---------------------------------------------------------------------
-    // Handtests: Persistenz ueber Neustart, Semantik-Grenzen
+    // Hand tests: persistence across restart, semantic boundaries
     // ---------------------------------------------------------------------
 
     #[tokio::test(flavor = "multi_thread")]
@@ -596,7 +596,7 @@ mod tests {
             drop(ls);
             drop(store);
         }
-        // Neustart: neue Store-Instanz auf derselben Datei.
+        // Restart: new store instance on the same file.
         let store = open_store(&dir);
         let mut ls = LogStore::<TestConfig>::new(store.clone(), GroupId(7));
         let state = ls.get_log_state().await.unwrap();
@@ -624,7 +624,7 @@ mod tests {
         let store = open_store(&dir);
         let mut ls = LogStore::<TestConfig>::new(store.clone(), GroupId(3));
 
-        // purge(loescht id selbst und alles darunter)
+        // purge(deletes id itself and everything below)
         append(&mut ls, (0..=3u64).map(|i| blank(1, i)).collect()).await;
         ls.purge(log_id(1, 2)).await.unwrap();
         let ids = ls
@@ -637,11 +637,11 @@ mod tests {
         assert_eq!(ids, vec![3]);
         ls.purge(log_id(1, 3)).await.unwrap();
         let state = ls.get_log_state().await.unwrap();
-        // leer: last_log_id == last_purged
+        // empty: last_log_id == last_purged
         assert_eq!(state.last_purged_log_id.as_ref(), Some(&log_id(1, 3)));
         assert_eq!(state.last_log_id, state.last_purged_log_id);
 
-        // truncate_after(Some) haelt id und alles darunter; None loescht alles
+        // truncate_after(Some) keeps id and everything below; None deletes everything
         append(&mut ls, (4..=6u64).map(|i| blank(2, i)).collect()).await;
         ls.truncate_after(Some(log_id(2, 5))).await.unwrap();
         let ids = ls
@@ -656,7 +656,7 @@ mod tests {
         assert!(ls.try_get_log_entries(0..10).await.unwrap().is_empty());
         let state = ls.get_log_state().await.unwrap();
         assert_eq!(state.last_log_id, state.last_purged_log_id);
-        // u64::MAX-Grenze: kein Overflow im "Index + 1"
+        // u64::MAX boundary: no overflow in "index + 1"
         ls.truncate_after(Some(log_id(2, u64::MAX))).await.unwrap();
     }
 
@@ -669,8 +669,8 @@ mod tests {
         ls.append(vec![blank(1, 0)], IOFlushed::signal(tx))
             .await
             .unwrap();
-        // Callback erst nach tx.commit() — nach Erhalt MUSS ein frischer
-        // Reader (neue Lesetransaktion) den Entry sehen.
+        // Callback only after tx.commit() — after receiving it, a fresh
+        // reader (new read transaction) MUST see the entry.
         rx.await.unwrap().unwrap();
         assert_eq!(ls.try_get_log_entries(0..1).await.unwrap().len(), 1);
     }
@@ -689,14 +689,14 @@ mod tests {
         assert_eq!(
             b.get_log_state().await.unwrap().last_purged_log_id,
             None,
-            "purge der Gruppe 1 darf Gruppe 2 nicht anfassen"
+            "purge of group 1 must not touch group 2"
         );
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn group_id_max_boundary_isolated() {
-        // GroupId(u64::MAX) hat keine naechste Gruppe: group_bounds liefert
-        // None-Ende -> Unbounded-Zweig in Lese-, Truncate- und Purge-Pfad.
+        // GroupId(u64::MAX) has no next group: group_bounds returns a
+        // None end -> unbounded branch in the read, truncate, and purge path.
         let dir = TempDir::new().unwrap();
         let store = open_store(&dir);
         let mut last = LogStore::<TestConfig>::new(store.clone(), GroupId(u64::MAX));
@@ -723,7 +723,7 @@ mod tests {
         assert_eq!(
             before.get_log_state().await.unwrap().last_purged_log_id,
             None,
-            "MAX-Gruppe darf auf Unbounded-Ende nicht in Gruppe MAX-1 greifen"
+            "the MAX group with an unbounded end must not reach into group MAX-1"
         );
     }
 }

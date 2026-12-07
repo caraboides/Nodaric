@@ -1,13 +1,13 @@
-//! Identitäts- und Gruppentypen der Meta-Daten-Ebene.
+//! Identity and group types of the metadata plane.
 //!
-//! Konvention für openraft: `C::NodeId = NodeId`, `C::Node = NodeInfo`.
+//! Convention for openraft: `C::NodeId = NodeId`, `C::Node = NodeInfo`.
 
-/// Kennung eines Nodes: 16 Bytes, kanonische Textform ist 32-stelliges
-/// Lowercase-Hex. Ordnung/Hashing erfolgen über die Bytes.
+/// Node identifier: 16 bytes; the canonical text form is 32-digit
+/// lowercase hex. Ordering and hashing use the bytes.
 ///
-/// Identität bleibt immer der 16-Byte-Wert (design.md: keine u64-Ableitungen
-/// für Identität).
-/// Serde stabil als Hex-String, analog zu `nodaric-core::identity::NodeId`.
+/// Identity always stays the 16-byte value (design.md: no u64 derivations
+/// for identity).
+/// Serde stays stable as a hex string, like `nodaric-core::identity::NodeId`.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
@@ -28,7 +28,7 @@ impl std::str::FromStr for NodeId {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         if s.len() != 32 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("NodeId braucht 32 Hex-Zeichen".into());
+            return Err("NodeId needs 32 hex characters".into());
         }
         let mut id = [0u8; 16];
         for (i, byte) in id.iter_mut().enumerate() {
@@ -51,10 +51,10 @@ impl From<NodeId> for String {
     }
 }
 
-// --- Konvertierung zur Core-Identität (Ledger-Ruling Task 2/P1) ---
-// Beide NodeIds tragen dieselben 16 Bytes; die Implementierungen liegen hier
-// (und nicht in nodaric-config), weil die Orphan-Rule Fremdtyp-Impls sonst
-// nicht erlaubt.
+// --- Conversion to the core identity (Ledger ruling Task 2/P1) ---
+// Both NodeIds carry the same 16 bytes; the impls live here (and not in
+// nodaric-config), because the orphan rule would not allow impls for
+// foreign types.
 
 impl From<nodaric_core::identity::NodeId> for NodeId {
     fn from(id: nodaric_core::identity::NodeId) -> Self {
@@ -80,27 +80,27 @@ impl From<&NodeId> for nodaric_core::identity::NodeId {
     }
 }
 
-/// Netzwerkinformation eines Raft-Knotens (`C::Node`), serde-fähig.
-/// `Default` nur im Test: openrafts Test-Suite verlangt `C::Node: Default`;
-/// produktiv soll ein NodeInfo nie "leer" erzeugt werden koennen.
+/// Network information of a Raft node (`C::Node`), serde-capable.
+/// `Default` only for tests: openraft's test suite requires `C::Node: Default`;
+/// in production a NodeInfo should never be created "empty".
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(test, derive(Default))]
 pub struct NodeInfo {
-    /// Adresse, über die der Knoten erreichbar ist (z. B. "host:port").
+    /// Address the node is reachable at (e.g. "host:port").
     pub addr: String,
 }
 
-/// Kennung einer Replica-Gruppe. Gruppiert Ranges per Hash; ordnet sie nicht.
+/// Identifier of a replica group. Groups ranges by hash; does not order them.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
 pub struct GroupId(pub u64);
 
-/// Gruppen-Kennung eines Range-Starts: BLAKE3 über die Start-Bytes,
-/// erste 8 Bytes big-endian als u64.
+/// Group id of a range start: BLAKE3 over the start bytes,
+/// first 8 bytes big-endian as u64.
 ///
-/// Deterministisch (gleicher Start -> gleiche ID), aber ein Hash: keine
-/// Ordnung zum Keyspace, Grenzen werden nur unterschieden.
+/// Deterministic (same start -> same id), but a hash: no order over the
+/// keyspace, boundaries are only distinguished.
 pub fn group_id_for_range(start: &[u8]) -> GroupId {
     let digest = blake3::hash(start);
     let mut bytes = [0u8; 8];
@@ -122,7 +122,7 @@ mod tests {
         assert_eq!(text, "dead00112233445566778899aabbccff");
         assert_eq!(text.len(), 32);
         assert_eq!(text.parse::<NodeId>().unwrap(), id);
-        // Serde stabil als Hex-String (over-the-wire kanonische Form).
+        // Serde stable as a hex string (canonical over-the-wire form).
         let json = serde_json::to_string(&id).unwrap();
         assert_eq!(json, "\"dead00112233445566778899aabbccff\"");
         let back: NodeId = serde_json::from_str(&json).unwrap();
@@ -132,7 +132,7 @@ mod tests {
 
     #[test]
     fn core_node_id_conversions_roundtrip() {
-        // Bidirektionale From-Impls: gleiche 16 Bytes, keine semantische Mischung.
+        // Bidirectional From impls: same 16 bytes, no semantic mixing.
         let core = nodaric_core::identity::NodeId::from_bytes([
             0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
             0xcd, 0xef,
@@ -143,20 +143,20 @@ mod tests {
         assert_eq!(back, core);
         assert_eq!(NodeId::from(&core), raft);
         assert_eq!(nodaric_core::identity::NodeId::from(&raft), core);
-        // Hex-Textform identisch (gleiche Bytes, gleiche Display-Logik).
+        // Hex text form identical (same bytes, same display logic).
         assert_eq!(raft.to_string(), core.to_string());
     }
 
     #[test]
     fn group_id_is_stable_and_range_order() {
-        // Determinismus: gleicher Range-Start -> gleiche GroupId.
+        // Determinism: same range start -> same GroupId.
         assert_eq!(group_id_for_range(b"m-a"), group_id_for_range(b"m-a"));
-        // Unterschiedliche Range-Starts (A < B) -> unterschiedliche IDs.
+        // Different range starts (A < B) -> different ids.
         assert_ne!(group_id_for_range(b"m-a"), group_id_for_range(b"m-b"));
         assert_ne!(group_id_for_range(b""), group_id_for_range(b"m-a"));
-        // GroupId ist ein BLAKE3-Hash, NICHT nach Keyspace sortiert: eine
-        // lexikografisch kleinere Grenze kann die groessere ID haben.
-        // Gewaehrleistet ist nur Determinismus + Unterscheidbarkeit der Grenzen.
+        // GroupId is a BLAKE3 hash, NOT sorted by keyspace: a
+        // lexicographically smaller boundary can have the larger id.
+        // Only determinism + distinguishability of boundaries is guaranteed.
         assert_eq!(
             group_id_for_range(b"m-a"),
             GroupId({

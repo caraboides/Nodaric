@@ -1,16 +1,16 @@
-//! Ausgehender HTTP-Transport für openraft 0.10 (`RaftNetworkV2`, reqwest).
+//! Outgoing HTTP transport for openraft 0.10 (`RaftNetworkV2`, reqwest).
 //!
-//! Ein `HttpFactory` gehört zu GENAU einer Raft-Gruppe (`group_key` wie
-//! `"config"` oder `"meta-<u64>"`); er erzeugt pro Ziel-Node einen
-//! `HttpNetwork`, der JSON-Envelopes nach
-//! `http://{C::Node.addr}/raft/{group_key}/...` POSTet. Der `reqwest::Client`
-//! poolt Verbindungen — Task 5/8 teilt einen Client über alle Gruppen (ein
-//! Port pro Node, analog zum RPC-Listener-Plan).
+//! An `HttpFactory` belongs to EXACTLY one Raft group (`group_key` like
+//! `"config"` or `"meta-<u64>"`); it creates one `HttpNetwork` per target
+//! node, which POSTs JSON envelopes to
+//! `http://{C::Node.addr}/raft/{group_key}/...`. The `reqwest::Client`
+//! pools connections — Task 5/8 shares one client over all groups (one
+//! port per node, like the RPC listener plan).
 //!
-//! Fehlersemantic (openraft 0.10 Doku): JEDER Transport-, Status- oder
-//! Decode-Fehler wird zu `RPCError::Unreachable` bzw.
-//! `StreamingError::Unreachable`; nur die Protokollantworten selbst
-//! (Vote/Append-Ergebnisse) erreichen den Aufrufer als `Ok`.
+//! Error semantics (openraft 0.10 docs): EVERY transport, status, or
+//! decode error becomes `RPCError::Unreachable` resp.
+//! `StreamingError::Unreachable`; only the protocol answers themselves
+//! (vote/append results) reach the caller as `Ok`.
 
 use std::future::Future;
 use std::io::Read;
@@ -32,9 +32,9 @@ use serde::{Deserialize, Serialize};
 use crate::http::{raft_secret_hex, RAFT_AUTH_HEADER};
 use crate::types::{NodeId, NodeInfo};
 
-/// Bündelt alle Serde-Schranken, die der HTTP-Transport an einen Typ-Config
-/// stellt (JSON ist das Drahtformat; die RPC-Nachrichten selbst derivieren
-/// `bound = ""`, entscheidend sind die Bausteine).
+/// Bundles all serde bounds the HTTP transport puts on a type config
+/// (JSON is the wire format; the RPC messages themselves derive
+/// `bound = ""`, the building blocks are what matter).
 pub trait WireConfig: RaftTypeConfig<NodeId = NodeId, Node = NodeInfo>
 where
     Self::Entry: Serialize + DeserializeOwned,
@@ -54,24 +54,24 @@ where
 {
 }
 
-/// Snapshot-Drahtformat: EIN POST pro Transfer, Daten base64-im-JSON.
-/// Der Empfänger dekodiert erst vollständig und installed erst dann — ein
-/// abgebrochener Transfer korruptiert die Ziel-Gruppe nicht (kein Staging).
-/// Chunked Streaming ist aufgeschoben, bis Snapshots nicht mehr in den RAM
-/// passen (dann eigene Route mit Offset-Headern).
+/// Snapshot wire format: ONE POST per transfer, data base64-in-JSON.
+/// The receiver decodes fully and installs only then — an aborted transfer
+/// does not corrupt the target group (no staging).
+/// Chunked streaming is postponed until snapshots no longer fit in RAM
+/// (then a own route with offset headers).
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(bound = "")]
 pub struct SnapshotEnvelope<C: WireConfig> {
-    /// Leader-Vote für die Install-Prüfung (`install_full_snapshot(vote, ..)`).
+    /// Leader vote for the install check (`install_full_snapshot(vote, ..)`).
     pub vote: VoteOf<C>,
-    /// Snapshot-Metadaten (last_log_id + last_membership).
+    /// Snapshot metadata (last_log_id + last_membership).
     pub meta: SnapshotMetaOf<C>,
-    /// Vollständiger Snapshot-Inhalt.
+    /// Full snapshot content.
     pub data_base64: String,
 }
 
 impl<C: WireConfig> SnapshotEnvelope<C> {
-    /// Dekodiert die Snapshot-Bytes; `Err`-Text ist 400-würdig (Body defekt).
+    /// Decodes the snapshot bytes; the `Err` text is 400-worthy (body corrupt).
     pub fn decode_data(&self) -> Result<Vec<u8>, String> {
         BASE64_STANDARD
             .decode(&self.data_base64)
@@ -79,8 +79,8 @@ impl<C: WireConfig> SnapshotEnvelope<C> {
     }
 }
 
-/// Factory für eine Gruppe; `SD` = `SM::SnapshotData` des zugehörigen
-/// State-Machine-Typs (`Raft::new` verlangt Übereinstimmung).
+/// Factory for one group; `SD` = `SM::SnapshotData` of the associated
+/// state machine type (`Raft::new` requires them to match).
 pub struct HttpFactory<C: WireConfig, SD> {
     client: reqwest::Client,
     group_key: String,
@@ -97,20 +97,20 @@ impl<C: WireConfig, SD> HttpFactory<C, SD> {
     }
 }
 
-/// Reqwest-Client, der das G1-Secret als `X-Nodar-Raft`-Header auf jedem
-/// Request mitschickt — Gegenstück zu `RaftHttpState::new`. Task 5/8 bauen
-/// damit ihre HttpFactory-Clients; ohne Header antwortet der Peer mit 401.
+/// Reqwest client that sends the G1 secret as an `X-Nodar-Raft` header on
+/// every request — counterpart to `RaftHttpState::new`. Task 5/8 build
+/// their HttpFactory clients with it; without the header the peer answers 401.
 pub fn authenticated_client(secret: [u8; 32]) -> reqwest::Client {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
         reqwest::header::HeaderName::from_static(RAFT_AUTH_HEADER),
         reqwest::header::HeaderValue::from_str(&raft_secret_hex(&secret))
-            .expect("Hex ist header-sicher"),
+            .expect("hex is header-safe"),
     );
     reqwest::Client::builder()
         .default_headers(headers)
         .build()
-        .expect("reqwest-Client baut")
+        .expect("reqwest client builds")
 }
 
 impl<C: WireConfig, SD> Clone for HttpFactory<C, SD> {
@@ -139,7 +139,7 @@ where
     }
 }
 
-/// Ein RPC-Pfad zu einem Ziel-Node für eine Gruppe.
+/// One RPC path to a target node for one group.
 pub struct HttpNetwork<C: WireConfig, SD> {
     client: reqwest::Client,
     base: String,
@@ -147,9 +147,9 @@ pub struct HttpNetwork<C: WireConfig, SD> {
 }
 
 impl<C: WireConfig, SD> HttpNetwork<C, SD> {
-    /// POST `req` als JSON nach `{base}/{route}` und dekodiere `R`.
-    /// Jeder Fehlschlag (Connect, Timeout, !=2xx, Decode) wird zum
-    /// String-Briefing für `Unreachable`.
+    /// POST `req` as JSON to `{base}/{route}` and decode `R`.
+    /// Every failure (connect, timeout, !=2xx, decode) becomes a
+    /// string briefing for `Unreachable`.
     async fn call<R>(
         &self,
         route: &str,
@@ -169,16 +169,13 @@ impl<C: WireConfig, SD> HttpNetwork<C, SD> {
             .await
             .map_err(|e| format!("{url}: {e}"))?;
         if !res.status().is_success() {
-            return Err(format!(
-                "{url}: ferne Seite antwortete HTTP {}",
-                res.status()
-            ));
+            return Err(format!("{url}: remote side answered HTTP {}", res.status()));
         }
         let bytes = res
             .bytes()
             .await
-            .map_err(|e| format!("{url}: Body-Read: {e}"))?;
-        serde_json::from_slice(&bytes).map_err(|e| format!("{url}: Antwort-JSON: {e}"))
+            .map_err(|e| format!("{url}: body read: {e}"))?;
+        serde_json::from_slice(&bytes).map_err(|e| format!("{url}: answer JSON: {e}"))
     }
 }
 
@@ -225,9 +222,9 @@ where
         &mut self,
         vote: VoteOf<C>,
         snapshot: SnapshotOf<C, SD>,
-        // cancel wird ignoriert: der eine POST (mit soft_ttl-Timeout) ist
-        // atomisch; ein später eintreffender, abbestellter Snapshot wird vom
-        // Empfänger wie jeder Leadervote-Wechsel behandelt.
+        // cancel is ignored: the one POST (with soft_ttl timeout) is
+        // atomic; a late-arriving, cancelled snapshot is treated by the
+        // receiver like any leader-vote change.
         _cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
         option: RPCOption,
     ) -> Result<SnapshotResponse<C>, StreamingError<C>> {
@@ -235,7 +232,7 @@ where
         let mut reader = snapshot.snapshot;
         reader.read_to_end(&mut data).map_err(|e| {
             StreamingError::Unreachable(Unreachable::from_string(format!(
-                "Snapshot-Daten lesen: {e}"
+                "snapshot data read: {e}"
             )))
         })?;
         let envelope = SnapshotEnvelope::<C> {
@@ -259,9 +256,9 @@ where
     }
 }
 
-/// Jedem Transport-/Status-/Decode-Fehlschlag folgt Unreachable (openraft 0.10
-/// Doku: ein nicht erreichbarer Node soll Backoff auslösen, kein Protokoll-
-/// fehler sein) — identische Semantik zum In-Process-Netz in nodaric-config.
+/// Every transport/status/decode failure follows Unreachable (openraft 0.10
+/// docs: an unreachable node should trigger backoff, not be a protocol
+/// error) — identical semantics to the in-process network in nodaric-config.
 fn unreachable_err<C: WireConfig>(msg: String) -> RPCError<C> {
     RPCError::Unreachable(Unreachable::from_string(msg))
 }
@@ -290,7 +287,7 @@ mod tests {
 
     #[tokio::test]
     async fn factory_maps_transport_errors_to_unreachable() {
-        // Toter Port: binden, Adresse merken, Listener fallen lassen.
+        // Dead port: bind, remember the address, drop the listener.
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         drop(l);
@@ -306,10 +303,10 @@ mod tests {
         let err = net
             .vote(rpc, RPCOption::new(Duration::from_secs(2)))
             .await
-            .expect_err("toter Port muss Fehler liefern");
+            .expect_err("dead port must deliver an error");
         assert!(
             matches!(err, RPCError::Unreachable(_)),
-            "erwarte Unreachable, bekam {err:?}"
+            "expected Unreachable, got {err:?}"
         );
     }
 }

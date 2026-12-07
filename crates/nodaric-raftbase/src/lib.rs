@@ -1,6 +1,6 @@
-//! Geteilte Identitäts- und Typ-Basis für die Meta-Daten-Ebene (Plan 2).
+//! Shared identity and type base for the metadata plane (Plan 2).
 //!
-//! Konvention für openraft: `C::NodeId = NodeId`, `C::Node = NodeInfo`.
+//! Convention for openraft: `C::NodeId = NodeId`, `C::Node = NodeInfo`.
 
 pub mod http;
 pub mod log_store;

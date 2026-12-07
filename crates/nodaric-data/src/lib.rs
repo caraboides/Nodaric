@@ -1,29 +1,27 @@
-//! `nodaric-data` ist die Content-Schicht der Objekt-Datenbene (Plan 3,
-//! Task 1). Der `ChunkStore` legt Objektdaten als Content-Addressed-Dateien
-//! ab: eine Datei pro BLAKE3-Hash (32 Bytes), Name `<hex>.chunk` direkt
-//! unter dem übergebenen Verzeichnis — die Node-Ablage nutzt dafür
-//! `data_dir/chunks/`.
+//! `nodaric-data` is the content layer of the object data plane (Plan 3,
+//! Task 1). The `ChunkStore` stores object data as content-addressed files:
+//! one file per BLAKE3 hash (32 bytes), named `<hex>.chunk` directly under
+//! the passed directory — the node layout uses `data_dir/chunks/` for it.
 //!
-//! Das Crate hängt absichtlich an nichts: kein `nodaric-store`, kein redb,
-//! kein Raft — die Datenbene wächst unabhängig von der Metadata-Ebene.
-//! Ausnahme (Task 5): `write` integriert die Objekt-Pipeline mit der
-//! Meta-SM (`nodaric-meta`) — die Content-Schicht (`ChunkStore`, http,
-//! placement) bleibt dep-frei.
+//! The crate deliberately hangs on nothing: no `nodaric-store`, no redb,
+//! no Raft — the data plane grows independently of the metadata plane.
+//! Exception (Task 5): `write` integrates the object pipeline with the
+//! meta SM (`nodaric-meta`) — the content layer (`ChunkStore`, http,
+//! placement) stays dependency-free.
 //!
-//! Haltbarkeitsdisziplin wie im ganzen Plan, nur auf Datei-Ebene:
-//! atomisches Schreiben über tmp-Datei (0600, Muster aus
-//! `nodaric-core::identity`) + `rename`, `fsync` der Dateiinhalte vor der
-//! Antwort, plus ein Verzeichnis-`fsync` nach dem Rename, damit auch das
-//! Rename selbst crash-fest ist. Beim `put` wird der eingehende Strom
-//! inkrementell mit BLAKE3 gehasht; weicht er vom deklarierten Hash ab, wird
-//! abgebrochen (`Err` mit `InvalidData`) und das tmp-File gelöscht — ein
-//! vorhandener Chunk mit demselben Hash bleibt unangetastet, das Rename
-//! passiert in diesem Fall nie.
+//! Durability discipline like in the whole plan, only at file level:
+//! atomic writing via tmp file (0600, pattern from `nodaric-core::identity`)
+//! + `rename`, `fsync` of the file contents before the answer, plus a
+//! directory `fsync` after the rename, so the rename itself is crash-proof.
+//! During `put` the incoming stream is hashed incrementally with BLAKE3; if
+//! it deviates from the declared hash, it is aborted (`Err` with
+//! `InvalidData`) and the tmp file is deleted — an existing chunk with the
+//! same hash stays untouched, the rename never happens in that case.
 //!
-//! Idempotenz ist inhärent: derselbe Hash bedeutet derselbe Inhalt, ein
-//! Überschreiben kann inhaltlich nie schiefgehen. `put` ist async (Stream),
-//! `get`/`delete`/`inventory`/`size_on_disk` arbeiten synchron — die
-//! Dateien sind klein (Fragments bis 16 MiB) und liegen im Page-Cache.
+//! Idempotence is inherent: the same hash means the same content, an
+//! overwrite can never go wrong content-wise. `put` is async (stream),
+//! `get`/`delete`/`inventory`/`size_on_disk` work synchronously — the
+//! files are small (fragments up to 16 MiB) and sit in the page cache.
 
 pub mod http;
 pub mod multipart;
@@ -40,43 +38,41 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use futures::AsyncRead;
 use futures::AsyncReadExt;
 
-/// Lesepuffer des put-Streams: 64 KiB — kleiner Overhead pro Syscall, für
-/// BLAKE3 und die Schreibvorgänge gross genug.
+/// Read buffer of the put stream: 64 KiB — small overhead per syscall,
+/// large enough for BLAKE3 and the write operations.
 const READ_BUF: usize = 64 * 1024;
 
-/// Zähler für eindeutige tmp-Dateinamen. Neben der PID: auch mehrere
-/// Prozesse im selben Verzeichnis kollidieren nicht; `create_new` macht eine
-/// Kollision zum harten Fehler, nie zu stale Daten.
+/// Counter for unique tmp file names. Besides the PID: multiple processes
+/// in the same directory do not collide either; `create_new` makes a
+/// collision a hard error, never stale data.
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Task 7 (Waisen-GC): Per-Chunk-Stat des Inventory-Scans — die Grace
-/// braucht das Datei-Alter (Mtime), die Loeschen-Buchhaltung die Groesse.
+/// Task 7 (orphan GC): per-chunk stat of the inventory scan — the grace
+/// needs the file age (mtime), the delete accounting the size.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChunkStat {
     pub hash: [u8; 32],
     pub size: u64,
-    /// Millisekunden seit der Epoch (Datei-Mtime); ein nicht lesbares oder
-    /// vor-epochales Mtime zaehlt als 0 (also "sehr alt").
+    /// Milliseconds since the epoch (file mtime); an unreadable or
+    /// pre-epochal mtime counts as 0 (i.e. "very old").
     pub mtime_ms: u64,
 }
 
-/// Content-Addressed-Chunk-Ablage auf der Festplatte: eine Datei pro
-/// BLAKE3-Hash.
+/// Content-addressed chunk storage on disk: one file per BLAKE3 hash.
 #[derive(Debug)]
 pub struct ChunkStore {
     dir: PathBuf,
 }
 
 impl ChunkStore {
-    /// Öffnet das Chunk-Verzeichnis und legt es an, falls es fehlt
-    /// (create-or-open, Analogon zu `Store::open` in nodaric-store).
-    /// Beim Oeffnen werden ueberlebende Put-tmp-Dateien geerntet (T1-M1:
-    /// ein SIGKILL mitten im Put hinterlaesst `*.chunk.*.tmp`, die das
-    /// Inventory nie sieht). Sicher ist das, weil ein lebender Schreiber
-    /// seine tmp-Dateien selbst besitzt (put raeumt im Fehlerpfad auf) und
-    /// das Verzeichnis-Eigentum genau EINEM Store pro Node gilt (`open`
-    /// laeuft einmal vor dem Verkehr) — jede tmp-Datei bei Open ist
-    /// ueberlebendes Muell eines toten Prozesses.
+    /// Opens the chunk directory and creates it if missing
+    /// (create-or-open, analogue to `Store::open` in nodaric-store).
+    /// On open, surviving put tmp files are reaped (T1-M1: a SIGKILL
+    /// mid-put leaves `*.chunk.*.tmp` behind that the inventory never
+    /// sees). This is safe because a living writer owns its tmp files
+    /// itself (put cleans up in the error path) and the directory belongs
+    /// to exactly ONE store per node (`open` runs once before the traffic)
+    /// — every tmp file at open is surviving junk of a dead process.
     pub fn open(dir: &Path) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
         reap_stale_tmp(dir);
@@ -85,18 +81,18 @@ impl ChunkStore {
         })
     }
 
-    /// Legt den Chunk unter `hash` ab und gibt die Dateigrösse zurück.
+    /// Stores the chunk under `hash` and returns the file size.
     ///
-    /// `bytes` wird in 64-KiB-Happen gelesen und dabei inkrementell mit
-    /// BLAKE3 gehasht. Weicht der Hash vom deklarierten `hash` ab, wird
-    /// abgebrochen: `Err` mit `InvalidData`, das tmp-File wird gelöscht und
-    /// ein ggf. vorhandener Chunk mit demselben Hash bleibt unangetastet.
-    /// Idempotent: gleicher Hash, gleicher Inhalt — ein zweiter put
-    /// überschreibt inhaltlich nichts.
+    /// `bytes` is read in 64-KiB chunks and hashed incrementally with
+    /// BLAKE3. If the hash deviates from the declared `hash`, it is
+    /// aborted: `Err` with `InvalidData`, the tmp file is deleted, and a
+    /// possibly existing chunk with the same hash stays untouched.
+    /// Idempotent: same hash, same content — a second put overwrites
+    /// nothing content-wise.
     ///
-    /// Ablauf: frisches tmp-File (0600) → Strom hineinschreiben und hashen
-    /// → `fsync` der Datei → `rename` über den Zielpfad → `fsync` des
-    /// Verzeichnisses; alles vor der Antwort.
+    /// Flow: fresh tmp file (0600) → write the stream in and hash →
+    /// `fsync` the file → `rename` to the target path → `fsync` the
+    /// directory; all before the answer.
     pub async fn put<R>(&self, hash: &[u8; 32], bytes: R) -> io::Result<u64>
     where
         R: AsyncRead + Unpin,
@@ -110,21 +106,21 @@ impl ChunkStore {
         match stream_to_tmp(bytes, &tmp, hash).await {
             Ok(size) => {
                 fs::rename(&tmp, self.chunk_path(hash))?;
-                // Verzeichnis-fsync: macht das Rename selbst crash-fest,
-                // damit ein "put Ok" einen Neustart überlebt.
+                // Directory fsync: makes the rename itself crash-proof,
+                // so a "put Ok" survives a restart.
                 fs::File::open(&self.dir)?.sync_all()?;
                 Ok(size)
             }
             Err(e) => {
-                // Bei Stream-Fehler oder Hash-Abweichung darf kein
-                // tmp-File übrig bleiben; der Zielpfad wird nie berührt.
+                // On stream error or hash deviation no tmp file may be
+                // left; the target path is never touched.
                 let _ = fs::remove_file(&tmp);
                 Err(e)
             }
         }
     }
 
-    /// Liefert den Chunk-Inhalt; `None`, wenn der Chunk nicht existiert.
+    /// Returns the chunk content; `None` if the chunk does not exist.
     pub fn get(&self, hash: &[u8; 32]) -> io::Result<Option<Vec<u8>>> {
         match fs::read(self.chunk_path(hash)) {
             Ok(content) => Ok(Some(content)),
@@ -133,21 +129,21 @@ impl ChunkStore {
         }
     }
 
-    /// Entfernt den Chunk und gibt zurück, ob er vorher vorhanden war
-    /// (idempotent: ein fehlender Chunk ist kein Fehler).
+    /// Removes the chunk and returns whether it existed before
+    /// (idempotent: a missing chunk is not an error).
     pub fn delete(&self, hash: &[u8; 32]) -> io::Result<bool> {
         Ok(self.remove_chunk(hash, None)?.0)
     }
 
-    /// Task 7 (Waisen-GC): Entfernt den Chunk — mit optionaler Grace am Ort
-    /// der Loeschung. `max_age_ms = Some(t)`: nur loeschen, wenn die Datei
-    /// mindestens `t` ms alt ist; ein juengerer Chunk bleibt stehen. Das
-    /// schliesst das TOCTOU-Fenster zwischen Inventory-Scan und DELETE: ein
-    /// zwischenzeitlich neu geschriebener Chunk (In-Flight-Put) ist beim
-    /// Loeschen frisch und wird abgelehnt, statt ein lebendes Objekt zu
-    /// zerstoeren. `None` = bedingungsloses Loeschen (T2-Vertrag).
-    /// Rueckgabe: `(existed, deleted)` — `existed` = die Datei war da,
-    /// `deleted` = sie ist jetzt weg.
+    /// Task 7 (orphan GC): removes the chunk — with optional grace at the
+    /// place of the deletion. `max_age_ms = Some(t)`: only delete if the
+    /// file is at least `t` ms old; a younger chunk stays. This closes the
+    /// TOCTOU window between inventory scan and DELETE: a chunk rewritten
+    /// in the meantime (in-flight put) is fresh at delete time and is
+    /// rejected, instead of destroying a living object. `None` =
+    /// unconditional deletion (T2 contract).
+    /// Return: `(existed, deleted)` — `existed` = the file was there,
+    /// `deleted` = it is gone now.
     pub fn remove_chunk(
         &self,
         hash: &[u8; 32],
@@ -162,7 +158,7 @@ impl ChunkStore {
         if let Some(max_age_ms) = max_age_ms {
             let age_ms = epoch_millis_of(md.modified().ok());
             if epoch_now_ms().saturating_sub(age_ms) < max_age_ms {
-                return Ok((true, false)); // zu frisch: Grace-Schutz am Ort.
+                return Ok((true, false)); // too fresh: grace protection on site.
             }
         }
         match fs::remove_file(&path) {
@@ -172,8 +168,8 @@ impl ChunkStore {
         }
     }
 
-    /// Alle abgelagerten Hashes, aufsteigend sortiert — deterministische
-    /// Scan-Reihenfolge für Konsumenten wie GC und Rebuild.
+    /// All stored hashes, sorted ascending — deterministic scan order for
+    /// consumers like GC and rebuild.
     pub fn inventory(&self) -> io::Result<Vec<[u8; 32]>> {
         let mut hashes: Vec<[u8; 32]> = self
             .chunk_files()?
@@ -184,12 +180,12 @@ impl ChunkStore {
         Ok(hashes)
     }
 
-    /// Task 7 (Waisen-GC): Inventory mit Per-Chunk-Stats (Groesse + Mtime),
-    /// aufsteigend nach Hash. Die Schwester-Route zur reinen Hash-Liste
-    /// (Vorwaertskompatibilitaet, T2-Doku): ein Top-Level-Array kann keine
-    /// zusaetzlichen Felder tragen, ohne Konsumenten zu brechen. Ein
-    /// zwischenzeitlich verschwundener Chunk (Datei fehlt beim Stat) wird
-    /// uebersprungen — ein einzelnes Wegfallchen darf den Scan nicht kippen.
+    /// Task 7 (orphan GC): inventory with per-chunk stats (size + mtime),
+    /// ascending by hash. The sister route to the pure hash list
+    /// (forward compatibility, T2 doc): a top-level array cannot carry
+    /// additional fields without breaking consumers. A chunk that vanished
+    /// in the meantime (file missing at stat) is skipped — a single
+    /// dropout must not tip over the scan.
     pub fn inventory_stats(&self) -> io::Result<Vec<ChunkStat>> {
         let mut out = Vec::new();
         for (path, hash) in self.chunk_files()? {
@@ -208,8 +204,7 @@ impl ChunkStore {
         Ok(out)
     }
 
-    /// Summe der Chunk-Grössen auf der Festplatte; tmp-Dateien zählen nicht
-    /// mit.
+    /// Sum of the chunk sizes on disk; tmp files do not count.
     pub fn size_on_disk(&self) -> io::Result<u64> {
         let mut total = 0u64;
         for (path, _) in self.chunk_files()? {
@@ -218,14 +213,14 @@ impl ChunkStore {
         Ok(total)
     }
 
-    /// Zielpfad eines Chunks: `<dir>/<hex>.chunk`.
+    /// Target path of a chunk: `<dir>/<hex>.chunk`.
     fn chunk_path(&self, hash: &[u8; 32]) -> PathBuf {
         self.dir.join(format!("{}.chunk", hash_hex(hash)))
     }
 
-    /// Alle gültigen Chunk-Dateien des Verzeichnisses als (Pfad, Hash).
-    /// Fremd- und tmp-Dateien werden übersprungen: eine defekte oder fremde
-    /// Datei soll den Datenbereich nicht lahmlegen.
+    /// All valid chunk files of the directory as (path, hash).
+    /// Foreign and tmp files are skipped: a defective or foreign file
+    /// should not cripple the data area.
     fn chunk_files(&self) -> io::Result<Vec<(PathBuf, [u8; 32])>> {
         let mut out = Vec::new();
         for entry in fs::read_dir(&self.dir)? {
@@ -245,10 +240,10 @@ impl ChunkStore {
     }
 }
 
-/// Liest `bytes` in 64-KiB-Happen, hasht sie inkrementell (BLAKE3) und
-/// schreibt sie in das frische tmp-File `tmp`; gibt die Gesamtgrösse
-/// zurück. Bei Hash-Abweichung: `Err` mit `InvalidData`. Das tmp-File bleibt
-/// bei jedem Fehler liegen — die Aufräumung übernimmt `put`.
+/// Reads `bytes` in 64-KiB chunks, hashes them incrementally (BLAKE3) and
+/// writes them into the fresh tmp file `tmp`; returns the total size.
+/// On hash deviation: `Err` with `InvalidData`. The tmp file stays on
+/// every error — the cleanup is handled by `put`.
 async fn stream_to_tmp<R>(mut bytes: R, tmp: &Path, hash: &[u8; 32]) -> io::Result<u64>
 where
     R: AsyncRead + Unpin,
@@ -275,7 +270,7 @@ where
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "BLAKE3-Abweichung: deklariert {}, Strom ergibt {}",
+                "BLAKE3 mismatch: declared {}, stream yields {}",
                 hash_hex(hash),
                 hash_hex(actual.as_bytes())
             ),
@@ -285,14 +280,14 @@ where
     Ok(size)
 }
 
-/// Kleinbuchstaben-Hex (wie `raft_secret_hex` in nodaric-raftbase).
+/// Lowercase hex (like `raft_secret_hex` in nodaric-raftbase).
 pub(crate) fn hash_hex(hash: &[u8; 32]) -> String {
     hash.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Dekodiert 64-stelliges Hex (beide Schreibweisen) zu einem Hash; `None`
-/// bei allem anderen. Manuelle Nibble-Dekodierung statt `from_str_radix`,
-/// damit keine Vorzeichen-Formen wie `+1` durchgehen.
+/// Decodes 64-digit hex (both spellings) to a hash; `None` for everything
+/// else. Manual nibble decoding instead of `from_str_radix`, so no sign
+/// forms like `+1` get through.
 pub(crate) fn hash_from_hex(stem: &str) -> Option<[u8; 32]> {
     let bytes = stem.as_bytes();
     if bytes.len() != 64 {
@@ -305,9 +300,9 @@ pub(crate) fn hash_from_hex(stem: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// Nibble-Dekodierung (Haus-Disziplin, s. `hash_from_hex`): manuell statt
-/// `from_str_radix`, damit keine Vorzeichen-Formen wie `+1` durchgehen.
-/// pub(crate) fuer die Wiederverwendung (Task 14: Queue-File-Codec).
+/// Nibble decoding (house discipline, see `hash_from_hex`): manual instead
+/// of `from_str_radix`, so no sign forms like `+1` get through.
+/// pub(crate) for reuse (Task 14: queue file codec).
 pub(crate) fn nibble(c: u8) -> Option<u8> {
     match c {
         b'0'..=b'9' => Some(c - b'0'),
@@ -317,11 +312,11 @@ pub(crate) fn nibble(c: u8) -> Option<u8> {
     }
 }
 
-/// Task 7 / T1-M1: entfernt ueberlebende Put-tmp-Dateien
-/// (`<hex>.chunk.<pid>.<seq>.tmp`) aus `dir` — beim `open` des Stores.
-/// Fehler pro Datei sind unschaedlich: eine fremde oder gesperrte Datei
-/// darf das Oeffnen des Datenbereichs nicht lahmlegen (Muster
-/// `chunk_files`: defekte Dateien werden uebersprungen, nie propagated).
+/// Task 7 / T1-M1: removes surviving put tmp files
+/// (`<hex>.chunk.<pid>.<seq>.tmp`) from `dir` — at `open` of the store.
+/// Per-file errors are harmless: a foreign or locked file must not cripple
+/// opening the data area (pattern `chunk_files`: defective files are
+/// skipped, never propagated).
 fn reap_stale_tmp(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -339,10 +334,10 @@ fn reap_stale_tmp(dir: &Path) {
     }
 }
 
-/// Mtime (oder ein anderes Zeitstempel) als Millisekunden seit der Epoch;
-/// unlesbar oder vor-epochal zaehlt als 0 ("sehr alt" — fuer die Grace
-/// die sichere Richtung: ein Chunk ohne brauchbares Mtime wird nicht
-/// faelschlich als frisch gelten und ueberleben).
+/// Mtime (or another timestamp) as milliseconds since the epoch;
+/// unreadable or pre-epochal counts as 0 ("very old" — the safe direction
+/// for the grace: a chunk without a usable mtime is not falsely treated as
+/// fresh and survives).
 fn epoch_millis_of(mtime: Option<std::time::SystemTime>) -> u64 {
     mtime
         .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
@@ -350,8 +345,8 @@ fn epoch_millis_of(mtime: Option<std::time::SystemTime>) -> u64 {
         .unwrap_or(0)
 }
 
-/// Jetzt als Millisekunden seit der Epoch; eine Uhr vor der Epoch (typisch
-/// nur in Tests) zaehlt als u64::MAX — damit ist JEDE Datei "genug alt".
+/// Now as milliseconds since the epoch; a clock before the epoch (typical
+/// only in tests) counts as u64::MAX — so EVERY file is "old enough".
 fn epoch_now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -364,9 +359,9 @@ mod tests {
     use super::*;
     use std::fs;
 
-    /// Frisches Temp-Verzeichnis mit geöffnetem ChunkStore darin
-    /// (`<tempdir>/<name>`). Das TempDir muss gebunden bleiben, sonst
-    /// verschwindet es mitten im Test.
+    /// Fresh temp directory with an opened ChunkStore inside it
+    /// (`<tempdir>/<name>`). The TempDir must stay bound, otherwise it
+    /// disappears mid-test.
     fn store_in_tempdir(name: &str) -> (tempfile::TempDir, ChunkStore) {
         let dir = tempfile::tempdir().unwrap();
         let store = ChunkStore::open(&dir.path().join(name)).unwrap();
@@ -378,10 +373,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn roundtrip_binfaellige_bytes() {
+    async fn roundtrip_binary_bytes() {
         let (_dir, store) = store_in_tempdir("chunks");
 
-        // 0x00/0xFF im Wechsel.
+        // 0x00/0xFF alternating.
         let content: Vec<u8> = (0..4096)
             .map(|i| if i % 2 == 0 { 0x00 } else { 0xFF })
             .collect();
@@ -390,7 +385,7 @@ mod tests {
         assert_eq!(size, content.len() as u64);
         assert_eq!(store.get(&hash).unwrap(), Some(content));
 
-        // Leerer Chunk: Grösse 0, Some(leer).
+        // Empty chunk: size 0, Some(empty).
         let empty: &[u8] = &[];
         let empty_hash = hash_of(empty);
         assert_eq!(store.put(&empty_hash, empty).await.unwrap(), 0);
@@ -398,21 +393,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn put_idempotent_gleicher_hash() {
+    async fn put_idempotent_same_hash() {
         let (dir, store) = store_in_tempdir("chunks");
-        let content = b"gleicher Inhalt".to_vec();
+        let content = b"same content".to_vec();
         let hash = hash_of(&content);
 
         let size_1 = store.put(&hash, content.as_slice()).await.unwrap();
         let size_2 = store.put(&hash, content.as_slice()).await.unwrap();
         assert_eq!(size_1, size_2);
         assert_eq!(store.get(&hash).unwrap(), Some(content));
-        // Genau eine Datei: kein tmp-Müll, kein Doppel abgelegt.
+        // Exactly one file: no tmp junk, no duplicate stored.
         assert_eq!(fs::read_dir(dir.path().join("chunks")).unwrap().count(), 1);
     }
 
     #[tokio::test]
-    async fn delete_entfernt_nur_das_chunk() {
+    async fn delete_removes_only_the_chunk() {
         let (_dir, store) = store_in_tempdir("chunks");
         let chunk_a = b"chunk-a".to_vec();
         let chunk_b = b"chunk-b".to_vec();
@@ -424,17 +419,17 @@ mod tests {
         assert!(store.delete(&hash_a).unwrap());
         assert_eq!(store.get(&hash_a).unwrap(), None);
         assert_eq!(store.get(&hash_b).unwrap(), Some(chunk_b));
-        // Erneutes Löschen: war nicht mehr da.
+        // Deleting again: it was no longer there.
         assert!(!store.delete(&hash_a).unwrap());
     }
 
     #[tokio::test]
-    async fn inventory_sortiert() {
+    async fn inventory_sorted() {
         let (_dir, store) = store_in_tempdir("chunks");
         assert!(store.inventory().unwrap().is_empty());
 
-        // Absichtlich unsortiert ablegen.
-        let contents = [b"zulu".to_vec(), b"alpha".to_vec(), b"miete".to_vec()];
+        // Store deliberately unsorted.
+        let contents = [b"zulu".to_vec(), b"alpha".to_vec(), b"zeta".to_vec()];
         let mut hashes: Vec<[u8; 32]> = contents.iter().map(|c| hash_of(c)).collect();
         for (content, hash) in contents.iter().zip(hashes.iter()) {
             store.put(hash, content.as_slice()).await.unwrap();
@@ -442,7 +437,7 @@ mod tests {
         hashes.sort_unstable();
         assert_eq!(store.inventory().unwrap(), hashes);
 
-        // Ein Delete wirkt sich im Inventory aus.
+        // A delete shows up in the inventory.
         store.delete(&hashes[0]).unwrap();
         let mut expected = hashes.clone();
         expected.remove(0);
@@ -450,10 +445,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restart_behaelt_alle_chunks() {
+    async fn restart_keeps_all_chunks() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("chunks");
-        let contents = [b"erster".to_vec(), b"zweiter".to_vec(), b"dritter".to_vec()];
+        let contents = [b"first".to_vec(), b"second".to_vec(), b"third".to_vec()];
 
         let (inventory, size) = {
             let store = ChunkStore::open(&path).unwrap();
@@ -465,7 +460,7 @@ mod tests {
             }
             hashes.sort_unstable();
             (store.inventory().unwrap(), store.size_on_disk().unwrap())
-        }; // Store hier gedroppt; Neustart aus demselben Verzeichnis.
+        }; // Store dropped here; restart from the same directory.
 
         let store = ChunkStore::open(&path).unwrap();
         for content in &contents {
@@ -477,89 +472,89 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn put_falsche_bytes_werden_abgelehnt() {
+    async fn put_rejects_wrong_bytes() {
         let (dir, store) = store_in_tempdir("chunks");
-        let good = b"korrekter Inhalt".to_vec();
+        let good = b"correct content".to_vec();
         let hash_good = hash_of(&good);
         store.put(&hash_good, good.as_slice()).await.unwrap();
 
-        // Behaupteter Hash passt nicht zum Strom: Ablehnung, der vorhandene
-        // Chunk mit demselben Hash bleibt unangetastet.
-        let bogus = b"ganz andere Bytes".to_vec();
+        // Claimed hash does not match the stream: rejection, the existing
+        // chunk with the same hash stays untouched.
+        let bogus = b"completely different bytes".to_vec();
         let err = store.put(&hash_good, bogus.as_slice()).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(store.get(&hash_good).unwrap(), Some(good));
 
-        // Für einen frischen Hash: es wird gar nichts abgelegt.
-        let hash_foreign = hash_of(b"fremd");
+        // For a fresh hash: nothing is stored at all.
+        let hash_foreign = hash_of(b"foreign");
         assert!(store.put(&hash_foreign, bogus.as_slice()).await.is_err());
         assert_eq!(store.get(&hash_foreign).unwrap(), None);
-        // Kein tmp-Müll im Verzeichnis.
+        // No tmp junk in the directory.
         assert_eq!(fs::read_dir(dir.path().join("chunks")).unwrap().count(), 1);
     }
 
-    /// T1-M1 (Ledger): ein SIGKILL mitten im Put hinterlaesst
-    /// `<hex>.chunk.<pid>.<seq>.tmp` — `open` erntet sie beim Naechststart.
-    /// Fremde Dateien (kein `.chunk.`-Stamm) und vorhandene Chunks bleiben
-    /// unangetastet.
+    /// T1-M1 (ledger): a SIGKILL mid-put leaves
+    /// `<hex>.chunk.<pid>.<seq>.tmp` behind — `open` reaps it at the next
+    /// start. Foreign files (no `.chunk.` stem) and existing chunks stay
+    /// untouched.
     #[test]
-    fn open_fegt_stale_tmp_dateien() {
+    fn open_removes_stale_tmp_files() {
         let dir = tempfile::tempdir().unwrap();
         let chunks = dir.path().join("chunks");
         fs::create_dir_all(&chunks).unwrap();
 
-        // Waisen-tmp in put-Form + eine fremde Datei (kein Chunk-Stop).
+        // Orphan tmp in put form + one foreign file (no chunk stem).
         let stale = chunks.join(format!(
             "{}.chunk.{}.{}.tmp",
-            hash_hex(&hash_of(b"waisen-put")),
+            hash_hex(&hash_of(b"orphan-put")),
             4242,
             7
         ));
-        fs::write(&stale, b"teil-written").unwrap();
-        let foreign = chunks.join("notizen.txt");
-        fs::write(&foreign, b"fremd").unwrap();
+        fs::write(&stale, b"part-written").unwrap();
+        let foreign = chunks.join("notes.txt");
+        fs::write(&foreign, b"foreign").unwrap();
 
-        // Die stale tmp-Datei ist beim Open weg; Fremdes bleibt unangetastet.
+        // The stale tmp file is gone at open; foreign stays untouched.
         let store = ChunkStore::open(&chunks).unwrap();
-        assert!(!stale.exists(), "stale tmp-Datei ist geerntet");
-        assert!(foreign.exists(), "fremde Datei unangetastet");
+        assert!(!stale.exists(), "stale tmp file is reaped");
+        assert!(foreign.exists(), "foreign file untouched");
         assert!(
             store.inventory().unwrap().is_empty(),
-            "Open laesst den (leeren) Chunk-Bereich heil"
+            "open leaves the (empty) chunk area intact"
         );
-        // Ein zweiter Open ist idempotent (nichts mehr zu ernten).
+        // A second open is idempotent (nothing left to reap).
         let _store2 = ChunkStore::open(&chunks).unwrap();
         assert!(foreign.exists());
     }
 
-    /// Task 7: `remove_chunk` prueft die Grace AM ORT der Loeschung —
-    /// ein juengerer Chunk bleibt stehen (In-Flight-Schutz gegen das
-    /// TOCTOU-Fenster Inventory-Scan -> DELETE), `max_age_ms = 0` und
-    /// `None` loeschen bedingungslos.
+    /// Task 7: `remove_chunk` checks the grace AT THE PLACE of the
+    /// deletion — a younger chunk stays (in-flight protection against the
+    /// TOCTOU window inventory scan -> DELETE), `max_age_ms = 0` and
+    /// `None` delete unconditionally.
     #[tokio::test]
-    async fn remove_chunk_grace_am_ort_der_loeschung() {
+    async fn remove_chunk_grace_at_delete_time() {
         let (_dir, store) = store_in_tempdir("chunks");
         let content = b"grace-test chunk".to_vec();
         let hash = hash_of(&content);
         store.put(&hash, content.as_slice()).await.unwrap();
 
-        // Riesige Grace: Datei ist juenger -> bleibt stehen (existed, nicht deleted).
+        // Huge grace: file is younger -> stays (existed, not deleted).
         assert_eq!(
             store.remove_chunk(&hash, Some(3_600_000)).unwrap(),
             (true, false),
-            "frischer Chunk: Grace-Schutz"
+            "fresh chunk: grace protection"
         );
         assert_eq!(store.get(&hash).unwrap(), Some(content.clone()));
 
-        // Grace 0: bedingungslos weg — und das Response-Paar stimmt.
+        // Grace 0: gone unconditionally — and the response pair matches.
         assert_eq!(store.remove_chunk(&hash, Some(0)).unwrap(), (true, true));
         assert_eq!(store.get(&hash).unwrap(), None);
 
-        // Fehlender Chunk: (false, false) — idempotent wie `delete`.
+        // Missing chunk: (false, false) — idempotent like `delete`.
         assert_eq!(store.remove_chunk(&hash, Some(0)).unwrap(), (false, false));
         assert_eq!(store.remove_chunk(&hash, None).unwrap(), (false, false));
 
-        // None = bedingungsloses Loeschen (T2-Vertrag von `delete`).
+        // None = unconditional deletion (T2 contract of `delete`).
         store.put(&hash, content.as_slice()).await.unwrap();
         assert_eq!(store.remove_chunk(&hash, None).unwrap(), (true, true));
         assert_eq!(store.get(&hash).unwrap(), None);

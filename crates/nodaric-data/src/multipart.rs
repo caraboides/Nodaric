@@ -1,63 +1,62 @@
-//! Multipart-Upload-Pipeline (Plan 3, Task 12): CreateMultipartUpload /
+//! Multipart upload pipeline (Plan 3, Task 12): CreateMultipartUpload /
 //! UploadPart / ListParts / CompleteMultipartUpload / AbortMultipartUpload.
 //!
-//! Die Session-Zeile (Codec in `nodaric_meta::uploads`, Key `!uploads/...`)
-//! ist das Register der laufenden Session bis zum Objekt-Register-Commit von
-//! Complete — danach ist das Objekt-Register die Wahrheit und die Zeile ist
-//! weg (Ueberlebende Residuen sammelt der Sweeper in `gc_chunks` ein).
+//! The session row (codec in `nodaric_meta::uploads`, key `!uploads/...`)
+//! is the register of the running session until the object register commit
+//! of Complete — after that the object register is the truth and the row
+//! is gone (surviving residues are collected by the sweeper in `gc_chunks`).
 //!
-//! **UploadPart** reuse't die Fragment-Maschinerie von Task 5: ein Part ist
-//! EIN Fragment <= 16 MiB (`PART_MAX_SIZE` == `FRAGMENT_SIZE`) — BLAKE3 +
-//! MD5 (Part-ETag; die Multipart-Regel braucht beide), Platzierung mit dem
-//! Bucket-FAKTOR (Ledger H2 — `replication`-Parameter), r-fache Replikation
-//! mit fsync-Ack. Der Part-Chunk bleibt ein normaler Content-Chunk (T2-
-//! Store); sein Platzierungs-Key ist pro (Objekt, Session, PartNumber).
+//! **UploadPart** reuses the fragment machinery from Task 5: a part is ONE
+//! fragment <= 16 MiB (`PART_MAX_SIZE` == `FRAGMENT_SIZE`) — BLAKE3 +
+//! MD5 (part ETag; the multipart rule needs both), placement with the
+//! bucket FACTOR (ledger H2 — `replication` parameter), r-fold replication
+//! with fsync ack. The part chunk stays a normal content chunk (T2 store);
+//! its placement key is per (object, session, part number).
 //!
-//! **CompleteMultipartUpload** streamt NICHT neu: die Session-Zaehlung
-//! liefert Part-Hashes/Owner/MD5s — das Manifest wird aus den Parts gebaut
-//! (Offset kumuliert, sortiert nach part_number), der Manifest-Chunk r-fach
-//! repliziert, EIN `client_write` committet das Register (ETag =
-//! `md5(concat der Part-MD5s)-N` — S3-Regel). Jeder Part-Chunk wird vorher
-//! ueber die Owner geholt und BLAKE3-verifiziert (die gewaehlte Variante
-//! "Hash gegen Chunk-Store pruefen" — ein Teil-Upload, dessen Chunk
-//! zwischenzeitlich verschwunden ist, scheitert hier statt stilles
-//! Korrupt-Objekt zu committen).
+//! **CompleteMultipartUpload** does NOT stream anew: the session count
+//! delivers part hashes/owners/MD5s — the manifest is built from the parts
+//! (offset accumulated, sorted by part_number), the manifest chunk is
+//! replicated r-fold, ONE `client_write` commits the register (ETag =
+//! `md5(concat of the part MD5s)-N` — S3 rule). Every part chunk is fetched
+//! from the owners beforehand and BLAKE3-verified (the chosen variant
+//! "check hash against chunk store" — a partial upload whose chunk vanished
+//! in the meantime fails here instead of committing a silent corrupt
+//! object).
 //!
-//! **Part-Groessen-Regel (S3):** Nicht-letzte Parts muessen >= 5 MiB sein
-//! (`PART_MIN_SIZE`), der letzte darf beliebig klein (auch 0 Bytes) sein —
-//! geprueft beim Complete (S3-Semantik: `EntityTooSmall` kommt vom Complete,
-//! nicht vom UploadPart). Ein 0-Bytes-Part erzeugt keinen Chunk und traegt
-//! keinen Manifest-Eintrag (er hat keine Bytes) — zaehlt aber fuer den
-//! ETag-Nenner N (S3 zaehlt alle Parts der Session).
+//! **Part size rule (S3):** non-final parts must be >= 5 MiB
+//! (`PART_MIN_SIZE`), the last may be arbitrarily small (even 0 bytes) —
+//! checked at Complete (S3 semantics: `EntityTooSmall` comes from Complete,
+//! not from UploadPart). A 0-byte part produces no chunk and carries no
+//! manifest entry (it has no bytes) — but it counts for the ETag divisor N
+//! (S3 counts all parts of the session).
 //!
-//! **Idempotenz (dokumentierte Wahl):** Complete nach Erfolg (Zeile weg,
-//! Register da) liefert das Register-Resultat zurueck (idempotent-success
-//! statt S3-Fehler — freundlicher fuer Clients, die den Commit-ACK verloren
-//! haben). Ein Replay einer open-Session (Zeile noch da, z. B. weil der
-//! Zeilen-Loescher nach dem Register-Commit fehlschlug) laeuft erneut durch
-//! und committet das Register erneut — idempotent im RESULTAT (gleicher
-//! Register-Inhalt/ETag), NICHT in den Bytes: `register_bytes` traegt
-//! `mtime_ms = jetzt`, das weicht bei jedem Replay vom ersten Commit ab.
+//! **Idempotence (documented choice):** Complete after success (row gone,
+//! register there) returns the register result (idempotent-success instead
+//! of an S3 error — friendlier for clients that lost the commit ACK). A
+//! replay of an open session (row still there, e.g. because the row
+//! deleter failed after the register commit) runs through again and commits
+//! the register again — idempotent in the RESULT (same register
+//! content/ETag), NOT in the bytes: `register_bytes` carries
+//! `mtime_ms = now`, which deviates from the first commit on every replay.
 //!
-//! **Follower:** wie `put_object` (Task 11) bleibt die Library lokal —
-//! Linearisierbare Reads (ReadIndex) funktionieren auch am Follower; ein
-//! Commit auf einem Follow antwortet mit `UploadError::Follower` (Zeile +
-//! bereits berechnetes Resultat liegen bereit) und die oeffentliche Schicht
-//! forwardet die Zeile(n) genau einmal an die G1-Register-Route des Leaders.
+//! **Follower:** like `put_object` (Task 11) the library stays local —
+//! linearizable reads (ReadIndex) work on the follower too; a commit on a
+//! follower answers with `UploadError::Follower` (row + already computed
+//! result are ready) and the public layer forwards the row(s) exactly once
+//! to the G1 register route of the leader.
 //!
-//! **Abort:** loescht NUR die Session-Zeile — die Part-Chunks werden als
-//! Waisen liegen gelassen und von der Waisen-GC (Task 7) eingesammelt
-//! (Referenz-Scan + Grace + `max_age_ms`). Grund (Ledger H1, wie beim
-//! `delete_object` in `write`): der Store ist content-addressed — identischer
-//! Inhalt unterschiedlicher Objekte teilt dieselbe Chunk-Datei, der einzige
-//! sichere Chunk-Loescher ist der referenzgepruefte GC. Nach dem Zeilen-
-//! Loescher zaehlt die Session nicht mehr als Referenz (der Scan sieht nur
-//! lebende Zeilen), die Parts fallen als Waisen in Phase 2. Das schliesst
-//! auch die Race des alten Pfads (Chunk-DELETE VOR dem Zeilen-Loescher: ein
-//! gleichzeitiges Complete, das die Zeile als open las, haette ein Register
-//! auf geloeschte Chunks committet). Die Spec-Form ("gibt Part-Chunks frei"
-//! und 24h-Sweeper) ist damit erfuellt: die GC-Wiedergewinnung ist die
-//! Freigabe, das Anti-Goal verbietet nur PERMANENTES Residuum.
+//! **Abort:** deletes ONLY the session row — the part chunks are left as
+//! orphans and collected by the orphan GC (Task 7) (reference scan + grace
+//! + `max_age_ms`). Reason (ledger H1, like `delete_object` in `write`):
+//! the store is content-addressed — identical content of different objects
+//! shares the same chunk file, the only safe chunk deleter is the
+//! reference-checked GC. After the row deleter the session no longer counts
+//! as a reference (the scan sees only live rows), the parts fall as orphans
+//! in phase 2. This also closes the race of the old path (chunk DELETE
+//! BEFORE the row deleter: a concurrent Complete that read the row as open
+//! would have committed a register on deleted chunks). The spec form ("frees
+//! part chunks" and 24h sweeper) is thus fulfilled: the GC reclaim is the
+//! release, the anti-goal only forbids PERMANENT residue.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -75,122 +74,120 @@ use crate::write::{
     WriteDeps, WriteError, FRAGMENT_SIZE,
 };
 
-/// Part-Groessen-Obergrenze: 16 MiB — ein Part ist EIN Fragment (die
-/// Task-5-Pipeline streamt in genau dieser Breite; ein groesserer Part
-/// waere ein Multi-Fragment-Chunk und zerbroechte das Session-Schema).
+/// Part size upper bound: 16 MiB — a part is ONE fragment (the Task-5
+/// pipeline streams in exactly this width; a larger part would be a
+/// multi-fragment chunk and break the session schema).
 pub const PART_MAX_SIZE: usize = FRAGMENT_SIZE;
 
-/// Part-Groessen-Untergrenze fuer NICHT-letzte Parts (S3-Regel): 5 MiB.
-/// Der letzte Part darf beliebig klein sein (auch 0 Bytes).
+/// Part size lower bound for NON-final parts (S3 rule): 5 MiB.
+/// The last part may be arbitrarily small (even 0 bytes).
 pub const PART_MIN_SIZE: u64 = 5 * 1024 * 1024;
 
-/// Part-Nummer-Bereich (S3-Spec): 1..=10000.
+/// Part number range (S3 spec): 1..=10000.
 pub const PART_NUMBER_MIN: u32 = 1;
 pub const PART_NUMBER_MAX: u32 = 10000;
 
-/// Eine Part-Angabe aus dem Complete-Request (S3-Wire: PartNumber + ETag;
-/// die S3-Schicht parst das XML und strip't die Quotes).
+/// A part specification from the Complete request (S3 wire: PartNumber +
+/// ETag; the S3 layer parses the XML and strips the quotes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartRequest {
     pub part_number: u32,
     pub etag: String,
 }
 
-/// Ergebnis eines gueltigen `complete_upload`.
+/// Result of a valid `complete_upload`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompleteResult {
-    /// Multipart-ETag: `md5(concat der Part-MD5s)-N` (S3-Regel).
+    /// Multipart ETag: `md5(concat of the part MD5s)-N` (S3 rule).
     pub etag: String,
-    /// Gesamtgroesse in Bytes (Summe der Part-Laengen).
+    /// Total size in bytes (sum of the part lengths).
     pub size: u64,
-    /// Raft-Log-Index des Register-Commits (0 = Idempotenz-Pfad/Forward).
+    /// Raft log index of the register commit (0 = idempotence path/forward).
     pub version: u64,
-    /// Erstellungszeit des Register-Eintrags in ms seit der Epoch.
+    /// Creation time of the register entry in ms since the epoch.
     pub mtime_ms: u64,
 }
 
-/// Ergebnis eines `abort_upload`.
+/// Result of an `abort_upload`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AbortOutcome {
-    /// Zeile war open: Zeile geloescht (Part-Chunks werden als Waisen
-    /// liegen gelassen — die Waisen-GC holt sie referenzgeprueft ein,
-    /// Ledger H1).
+    /// Row was open: row deleted (part chunks are left as orphans — the
+    /// orphan GC collects them reference-checked, ledger H1).
     Aborted,
-    /// Zeile fehlte oder war completed/aborted-Residuum: nichts zu
-    /// abbrechen (S3-Schicht: 404 NoSuchUpload).
+    /// Row was missing or was a completed/aborted residue: nothing to
+    /// abort (S3 layer: 404 NoSuchUpload).
     Gone,
 }
 
-/// Was ein Follower-Forward zurueckliefern soll (die Library hat das
-/// Resultat schon berechnet, bevor der Commit anlief).
+/// What a follower forward should deliver back (the library has already
+/// computed the result before the commit ran).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FollowerResult {
-    /// CreateMultipartUpload: Zeile committet, nichts zuAntworten ausser OK.
+    /// CreateMultipartUpload: row committed, nothing to answer but OK.
     Created,
-    /// UploadPart: der Part-ETag (MD5-Hex) der Session-Zeile.
+    /// UploadPart: the part ETag (MD5 hex) of the session row.
     PartUploaded(String),
-    /// CompleteMultipartUpload: das berechnete Register-Resultat.
+    /// CompleteMultipartUpload: the computed register result.
     Complete(CompleteResult),
-    /// AbortMultipartUpload: die Session war open (204).
+    /// AbortMultipartUpload: the session was open (204).
     Aborted,
 }
 
-/// Fehler der Multipart-Pipeline.
+/// Errors of the multipart pipeline.
 #[derive(Debug, thiserror::Error)]
 pub enum UploadError {
-    /// NUL in bucket/key oder Muell in der uploadId (T9-Regel + Key-Form —
-    /// die oeffentliche Kante lehnt solche Eingaben mit 400 ab).
-    #[error("bucket, key und uploadId duerfen kein NUL/'/'-Muell enthalten")]
+    /// NUL in bucket/key or junk in the uploadId (T9 rule + key form —
+    /// the public edge rejects such input with 400).
+    #[error("bucket, key and uploadId must not contain NUL/'/' junk")]
     InvalidKey,
 
-    /// Lesefehler auf dem Body-Stream.
+    /// Read error on the body stream.
     #[error("body-stream: {0}")]
     Body(#[source] std::io::Error),
 
-    /// Platzierung nicht moeglich (zu wenige Knoten mit Daten-Gewicht).
-    #[error("platzierung: {0}")]
+    /// Placement not possible (too few nodes with data weight).
+    #[error("placement: {0}")]
     Placement(#[source] placement::PlacementError),
 
-    /// Ein der r Replikate ist fehlgeschlagen/timeout (503-Semantik: kein
-    /// Teil-Erfolg; abgelagerte Part-Chunks bleiben liegen — Abandon,
-    /// Waisen-GC Task 7).
-    #[error("replikat nicht erreichbar: {0}")]
+    /// One of the r replicas failed/timed out (503 semantics: no partial
+    /// success; stored part chunks stay — abandon, orphan GC Task 7).
+    #[error("replica unreachable: {0}")]
     ReplicaUnavailable(String),
 
-    /// Meta-Ebene: kein Shard, keine lokale Gruppe, Raft-Fehler oder Ack-
-    /// Abbruch. Ein fehlgeschlagener Versuch KANN committet sein (Retry-
-    /// Note in der Meldung; Replays sind idempotent).
+    /// Meta plane: no shard, no local group, Raft error or ack abort. A
+    /// failed attempt CAN be committed (retry note in the message; replays
+    /// are idempotent).
     #[error("meta: {0}")]
     Meta(String),
 
-    /// Die Session existiert nicht (oder ist abgeschlossen/abgebrochen —
-    /// S3-404-Semantik NoSuchUpload).
-    #[error("upload-session existiert nicht (oder ist nicht mehr open)")]
+    /// The session does not exist (or is completed/aborted — S3-404
+    /// semantics NoSuchUpload).
+    #[error("upload session does not exist (or is no longer open)")]
     NoSuchUpload,
 
-    /// Part groesser als `PART_MAX_SIZE` (16 MiB — ein Part = ein Fragment).
-    #[error("part groesser als {max} bytes", max = PART_MAX_SIZE)]
+    /// Part larger than `PART_MAX_SIZE` (16 MiB — a part = one fragment).
+    #[error("part larger than {max} bytes", max = PART_MAX_SIZE)]
     EntityTooLarge,
 
-    /// Nicht-letzter Part unter `PART_MIN_SIZE` (5 MiB — S3-Regel, am
-    /// Complete geprueft).
-    #[error("nicht-letzter part unter {min} bytes", min = PART_MIN_SIZE)]
+    /// Non-final part below `PART_MIN_SIZE` (5 MiB — S3 rule, checked at
+    /// Complete).
+    #[error("non-final part below {min} bytes", min = PART_MIN_SIZE)]
     EntityTooSmall,
 
-    /// Unpassende Part-Angabe im Complete-Request (Nummer/ETag/Reihenfolge/
-    /// Anzahl weichen von der Session ab).
-    #[error("ungueltige part-Angabe: {0}")]
+    /// Mismatching part specification in the Complete request (number/
+    /// ETag/order/count deviate from the session).
+    #[error("invalid part specification: {0}")]
     InvalidPart(String),
 
-    /// Bytes weichen vom Schema/Hash ab (Korruption oder fremde Daten).
-    #[error("beschaedigt: {0}")]
+    /// Bytes deviate from the schema/hash (corruption or foreign data).
+    #[error("corrupt: {0}")]
     Corrupt(String),
 
-    /// Commit auf einem FOLLOWER (Vor-Lesen oder Commit — ForwardToLeader:
-    /// abgelehnt VOR dem Append, nichts committet). Die oeffentliche Schicht
-    /// forwardet die Zeile(n) genau einmal an die G1-Register-Route des
-    /// Leaders; `result` traegt das bereits berechnete Ergebnis.
-    #[error("meta: follower (leader {leader:?}); zeile bereit zum forward")]
+    /// Commit on a FOLLOWER (pre-read or commit — ForwardToLeader: rejected
+    /// BEFORE the append, nothing committed). The public layer forwards the
+    /// row(s) exactly once to the G1 register route of the leader; `result`
+    /// carries the already computed result.
+    #[error("meta: follower (leader {leader:?}); row ready to forward")]
     Follower {
         key: Vec<u8>,
         value: Vec<u8>,
@@ -200,10 +197,10 @@ pub enum UploadError {
 }
 
 // ---------------------------------------------------------------------------
-// Interne Helfer
+// Internal helpers
 // ---------------------------------------------------------------------------
 
-/// Jetzt als Millisekunden seit der Epoch (wie in der Schreib-Pipeline).
+/// Now as milliseconds since the epoch (like in the write pipeline).
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -211,9 +208,9 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Kanten-Validierung: bucket/key NUL-frei (T9-Regel), uploadId nicht leer,
-/// kein NUL, kein '/' (Key-Segment-Trenner — sonst verschwommen die
-/// Session-Keys).
+/// Edge validation: bucket/key NUL-free (T9 rule), uploadId not empty,
+/// no NUL, no '/' (key segment separator — otherwise the session keys
+/// blur).
 fn validate(bucket: &str, key: &str, upload_id: &str) -> Result<(), UploadError> {
     if bucket.contains('\0') || key.contains('\0') {
         return Err(UploadError::InvalidKey);
@@ -224,16 +221,16 @@ fn validate(bucket: &str, key: &str, upload_id: &str) -> Result<(), UploadError>
     Ok(())
 }
 
-/// Linearisierbare Session-Lesung (T9-GET-Muster wie `head_object`:
-/// ReadIndex bestaetigt die Fuehrung; auch am Follow funktioniert der
-/// ReadIndex-Read). `None` = Zeile fehlt.
-/// Die Session-Zeile linearisierbar lesen (ReadIndex) — `None` = Zeile fehlt.
+/// Linearizable session read (T9 GET pattern like `head_object`: ReadIndex
+/// confirms the leadership; the ReadIndex read works on a follower too).
+/// `None` = row missing.
+/// Read the session row linearizably (ReadIndex) — `None` = row missing.
 ///
-/// pub seit Task 13: die Knoten-Seite liest die Zeile VOR den Multipart-
-/// Operationen (UploadPart/Complete/Abort/ListParts) und forwardet sie auf
-/// einem Meta-Follower einmalig an den Leader (G1-Register-Route — die
-/// Session-Zeile ist eine Register-Zeile). Ein Follower-Scheitern kommt als
-/// `UploadError::Meta` zurueck (die Library bleibt lokal — Haus-Regel).
+/// pub since Task 13: the node side reads the row BEFORE the multipart
+/// operations (UploadPart/Complete/Abort/ListParts) and forwards it on a
+/// meta follower once to the leader (G1 register route — the session row
+/// is a register row). A follower failure comes back as `UploadError::Meta`
+/// (the library stays local — house rule).
 pub async fn read_session(
     deps: &WriteDeps,
     bucket: &str,
@@ -244,9 +241,9 @@ pub async fn read_session(
     let gid = deps
         .meta
         .route(&key_bytes)
-        .ok_or_else(|| UploadError::Meta("kein shard fuer den session-schluessel".into()))?;
+        .ok_or_else(|| UploadError::Meta("no shard for the session key".into()))?;
     let handle = deps.meta.pinned_handle(gid).await.ok_or_else(|| {
-        UploadError::Meta(format!("meta-gruppe {gid:?} wird nicht lokal repliziert"))
+        UploadError::Meta(format!("meta group {gid:?} is not replicated locally"))
     })?;
     handle
         .raft
@@ -254,7 +251,7 @@ pub async fn read_session(
         .await
         .map_err(|e| {
             UploadError::Meta(format!(
-                "linearisierbare lesung: {e} (follower? Leader-Routing der Reads waere ein Proxy-Pfad)"
+                "linearizable read: {e} (follower? leader-routing of the reads would be a proxy path)"
             ))
         })?;
     let value = handle
@@ -265,13 +262,13 @@ pub async fn read_session(
         None => Ok(None),
         Some(v) => parse_session(&v.value)
             .map(Some)
-            .map_err(|e| UploadError::Corrupt(format!("session-zeile: {e}"))),
+            .map_err(|e| UploadError::Corrupt(format!("session row: {e}"))),
     }
 }
 
-/// Platzierungs-Key eines Part-Chunks: Session-Key + `/part/` +
-/// u64-be(partNumber) — pro (Objekt, Session, Part), wie `fragment_chunk_key`
-/// pro (Objekt, index). NICHT der Storage-Key (der ist der Content-Hash).
+/// Placement key of a part chunk: session key + `/part/` +
+/// u64-be(part number) — per (object, session, part), like `fragment_chunk_key`
+/// per (object, index). NOT the storage key (that is the content hash).
 fn part_chunk_key(bucket: &str, key: &str, upload_id: &str, part_number: u32) -> Vec<u8> {
     let mut out = session_key(bucket, key, upload_id);
     out.extend_from_slice(b"/part/");
@@ -279,11 +276,10 @@ fn part_chunk_key(bucket: &str, key: &str, upload_id: &str, part_number: u32) ->
     out
 }
 
-/// Offsets der Part-Menge neu berechnen: sortiert nach part_number,
-/// kumulativ aufwaerts. Wird bei jedem Session-Update gerufen — das Offset-
-/// Feld traegt damit immer den Stand der aktuellen Part-Menge (Parts
-/// koennen ausser der Reihenfolge eintreffen; der endgueltige Offset steht
-/// so schon in der Zeile).
+/// Recompute the offsets of the part set: sorted by part_number,
+/// cumulatively upward. Called on every session update — the offset field
+/// thus always carries the state of the current part set (parts can arrive
+/// out of order; the final offset is already in the row).
 fn recompute_offsets(parts: &mut [PartMeta]) {
     parts.sort_by_key(|p| p.part_number);
     let mut offset = 0u64;
@@ -293,15 +289,15 @@ fn recompute_offsets(parts: &mut [PartMeta]) {
     }
 }
 
-/// MD5-Hex einer 16-Byte-Digest-Zeile (Part-ETag / Multipart-Regel).
+/// MD5 hex of a 16-byte digest line (part ETag / multipart rule).
 fn md5_digest_hex(md5: &[u8; 16]) -> String {
     md5.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Idempotenz-Pfad von Complete: die Session-Zeile ist weg (oder completed)
-/// — das Register ist die Wahrheit. Existiert ein Register, ist das Objekt
-/// da und das Complete-Ergebnis ist sein ETag/ seine Groesse (dokumentierte
-/// Wahl: idempotent-success). Fehlt auch das Register: NoSuchUpload.
+/// Idempotence path of Complete: the session row is gone (or completed)
+/// — the register is the truth. If a register exists, the object is there
+/// and the Complete result is its ETag/its size (documented choice:
+/// idempotent-success). If the register is also missing: NoSuchUpload.
 async fn idempotent_result(
     deps: &WriteDeps,
     bucket: &str,
@@ -320,12 +316,12 @@ async fn idempotent_result(
 }
 
 // ---------------------------------------------------------------------------
-// Operationen
+// Operations
 // ---------------------------------------------------------------------------
 
-/// CreateMultipartUpload: die offene Session-Zeile (kein Part, created_at =
-/// jetzt) via `client_write` — interner Pfad, NICHT die oeffentliche Meta-
-/// Route (die sperrt `!`-Praefixe; Task-4-Review).
+/// CreateMultipartUpload: the open session row (no part, created_at =
+/// now) via `client_write` — internal path, NOT the public meta route
+/// (which blocks `!` prefixes; Task-4 review).
 pub async fn create_upload(
     deps: &WriteDeps,
     bucket: &str,
@@ -354,11 +350,11 @@ pub async fn create_upload(
     }
 }
 
-/// UploadPart: ein Part <= 16 MiB als EIN Fragment (BLAKE3 + MD5, r-fache
-/// Replikation mit fsync-Ack), dann die Session-Zeile updaten (gleiche
-/// PartNumber ueberschreibt — S3-Semantik; Offsets neu berechnet).
-/// `replication`: Bucket-FAKTOR (Ledger H2 — Part-Platzierung wie die
-/// Fragment-Pipeline).
+/// UploadPart: a part <= 16 MiB as ONE fragment (BLAKE3 + MD5, r-fold
+/// replication with fsync ack), then update the session row (same part
+/// number overwrites — S3 semantics; offsets recomputed).
+/// `replication`: bucket FACTOR (ledger H2 — part placement like the
+/// fragment pipeline).
 pub async fn upload_part(
     deps: &WriteDeps,
     bucket: &str,
@@ -371,7 +367,7 @@ pub async fn upload_part(
     validate(bucket, key, upload_id)?;
     if !(PART_NUMBER_MIN..=PART_NUMBER_MAX).contains(&part_number) {
         return Err(UploadError::InvalidPart(format!(
-            "partNumber {part_number} ausserhalb {}..={}",
+            "partNumber {part_number} outside {}..={}",
             PART_NUMBER_MIN, PART_NUMBER_MAX
         )));
     }
@@ -400,16 +396,16 @@ pub async fn upload_part(
     }
 }
 
-/// Body-Staging eines Parts (Task 13): Body lesen (<= 16 MiB), BLAKE3/MD5,
-/// Platzierung + r-fache Replikation der Fragment-Chunks — OHNE Session-
-/// Zeilen-Commit.
+/// Body staging of a part (Task 13): read the body (<= 16 MiB),
+/// BLAKE3/MD5, placement + r-fold replication of the fragment chunks —
+/// WITHOUT session row commit.
 ///
-/// Warum getrennt: aws-cli laedt Parts PARALLEL (s3transfer). Der alte
-/// Weg (Read der Zeile -> Chunk -> Commit der ganzen Zeile) war ein
-/// loser Read-Modify-Write: zwei parallele Parts lasen dieselbe Zeile,
-/// der letzte Commit gewann — Updates gingen verloren. Der Knoten ruft
-/// daher hier nur das Staging auf und commitet die Zeile anschliessend
-/// atomar AM Leader (`apply_part_to_session` unter Leader-Mutex, Route
+/// Why separate: aws-cli uploads parts IN PARALLEL (s3transfer). The old
+/// path (read the row -> chunk -> commit the whole row) was a loose
+/// read-modify-write: two parallel parts read the same row, the last
+/// commit won — updates were lost. The node therefore calls only the
+/// staging here and commits the row afterwards atomically AT the leader
+/// (`apply_part_to_session` under leader mutex, route
 /// `/v1/object/session-part`).
 pub async fn stage_part(
     deps: &WriteDeps,
@@ -423,12 +419,12 @@ pub async fn stage_part(
     validate(bucket, key, upload_id)?;
     if !(PART_NUMBER_MIN..=PART_NUMBER_MAX).contains(&part_number) {
         return Err(UploadError::InvalidPart(format!(
-            "partNumber {part_number} ausserhalb {}..={}",
+            "partNumber {part_number} outside {}..={}",
             PART_NUMBER_MIN, PART_NUMBER_MAX
         )));
     }
-    // Body mit Obergrenze lesen: > 16 MiB -> EntityTooLarge (ein Part =
-    // ein Fragment; darueber zerbroechte das Session-Schema).
+    // Read the body with an upper bound: > 16 MiB -> EntityTooLarge (one
+    // part = one fragment; above that the session schema breaks).
     let mut buf = Vec::new();
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
@@ -442,7 +438,7 @@ pub async fn stage_part(
         }
     }
 
-    // BLAKE3 (Chunk-Store) + MD5 (Part-ETag / Multipart-Regel).
+    // BLAKE3 (chunk store) + MD5 (part ETag / multipart rule).
     let mut md5 = Md5::new();
     md5.update(&buf);
     let md5_bytes: [u8; 16] = md5.finalize().into();
@@ -450,7 +446,7 @@ pub async fn stage_part(
     hasher.update(&buf);
     let hash = *hasher.finalize().as_bytes();
 
-    // Platzierung + r-fache Replikation (leerer Part: kein Chunk).
+    // Placement + r-fold replication (empty part: no chunk).
     let mut owners: Vec<NodeId> = Vec::new();
     if !buf.is_empty() {
         let pkey = part_chunk_key(bucket, key, upload_id, part_number);
@@ -461,8 +457,8 @@ pub async fn stage_part(
             .collect();
         let client = deps.meta.raft_client();
         if let Err(e) = replicate_to_owners(client, &deps.ring, &hash, &buf, &owners).await {
-            // Controller-Ruling (Task 5): Abandon statt DELETE — der
-            // Waisen-GC (Task 7) holt nicht referierte Part-Chunks ein.
+            // Controller ruling (Task 5): abandon instead of DELETE — the
+            // orphan GC (Task 7) collects unreferenced part chunks.
             return Err(UploadError::ReplicaUnavailable(format!(
                 "part {part_number}: {e}"
             )));
@@ -481,10 +477,10 @@ pub async fn stage_part(
     })
 }
 
-/// Part in die Session-Zeile einfuegen: gleiche PartNumber ueberschreibt
-/// (S3), sonst anhaengen; Offsets neu berechnen. Geteilt zwischen der
-/// Pipeline (`upload_part`) und der Leader-Route `/v1/object/session-part`
-/// (Task 13 — atomarer Merge paralleler Parts).
+/// Insert a part into the session row: same part number overwrites
+/// (S3), otherwise append; recompute offsets. Shared between the pipeline
+/// (`upload_part`) and the leader route `/v1/object/session-part`
+/// (Task 13 — atomic merge of parallel parts).
 pub fn apply_part_to_session(row: &mut SessionRow, part: &PartMeta) {
     match row
         .parts
@@ -497,10 +493,10 @@ pub fn apply_part_to_session(row: &mut SessionRow, part: &PartMeta) {
     recompute_offsets(&mut row.parts);
 }
 
-/// ListParts: die Session-Zeile (nur open — fehlend/aborted/completed ->
-/// NoSuchUpload, S3-Semantik). Die Parts sind sortiert (recompute_offsets
-/// sortiert bei jedem Update; hier zusaetzlich defensive Sortierung fuer
-/// die Antwort).
+/// ListParts: the session row (only open — missing/aborted/completed ->
+/// NoSuchUpload, S3 semantics). The parts are sorted (recompute_offsets
+/// sorts on every update; here additionally a defensive sort for the
+/// answer).
 pub async fn list_parts(
     deps: &WriteDeps,
     bucket: &str,
@@ -515,8 +511,8 @@ pub async fn list_parts(
     list_parts_with_session(row)
 }
 
-/// Wie `list_parts`, aber mit bereits gelesener Session-Zeile (Task 13 —
-/// Read-Forwarding; synchron, keine weiteren Reads).
+/// Like `list_parts`, but with an already-read session row (Task 13 —
+/// read forwarding; synchronous, no further reads).
 pub fn list_parts_with_session(row: SessionRow) -> Result<SessionRow, UploadError> {
     if row.phase != SessionPhase::Open {
         return Err(UploadError::NoSuchUpload);
@@ -526,25 +522,25 @@ pub fn list_parts_with_session(row: SessionRow) -> Result<SessionRow, UploadErro
     Ok(row)
 }
 
-/// Complete-Request gegen die Session pruefen: nicht leer, part_number
-/// streng aufsteigend, Anzahl + Nummern + ETags genau wie die Session
-/// (ETag-Vergleich case-insensitive gegen das gespeicherte Part-MD5).
+/// Check the Complete request against the session: not empty, part_number
+/// strictly ascending, count + numbers + ETags exactly like the session
+/// (ETag comparison case-insensitive against the stored part MD5).
 fn validate_complete_request(row: &SessionRow, parts: &[PartRequest]) -> Result<(), UploadError> {
     if parts.is_empty() {
         return Err(UploadError::InvalidPart(
-            "leere part-liste (mindestens ein part)".into(),
+            "empty part list (at least one part)".into(),
         ));
     }
     for w in parts.windows(2) {
         if w[0].part_number >= w[1].part_number {
             return Err(UploadError::InvalidPart(
-                "part-nummern nicht streng aufsteigend".into(),
+                "part numbers not strictly ascending".into(),
             ));
         }
     }
     if parts.len() != row.parts.len() {
         return Err(UploadError::InvalidPart(format!(
-            "part-anzahl {} != session {}",
+            "part count {} != session {}",
             parts.len(),
             row.parts.len()
         )));
@@ -552,13 +548,13 @@ fn validate_complete_request(row: &SessionRow, parts: &[PartRequest]) -> Result<
     for (req, meta) in parts.iter().zip(row.parts.iter()) {
         if req.part_number != meta.part_number {
             return Err(UploadError::InvalidPart(format!(
-                "part {} fehlt in der session",
+                "part {} missing from the session",
                 req.part_number
             )));
         }
         if !req.etag.eq_ignore_ascii_case(&md5_digest_hex(&meta.md5)) {
             return Err(UploadError::InvalidPart(format!(
-                "etag von part {} stimmt nicht mit der session ueberein",
+                "etag of part {} does not match the session",
                 req.part_number
             )));
         }
@@ -566,14 +562,14 @@ fn validate_complete_request(row: &SessionRow, parts: &[PartRequest]) -> Result<
     Ok(())
 }
 
-/// Part-Chunk ueber die Owner holen und BLAKE3 gegen das Session-Hash
-/// verifizieren (geteilt mit der Lese-Pipeline). Ein BLAKE3-Abweichler ist
-/// Korruption (`Corrupt`, 500); Unerreichbarkeit bleibt retryable
-/// (`ReplicaUnavailable`, 503) — die Fehlermeldung von `fetch_chunk` traegt
-/// die Unterschied in beiden Faellen ("BLAKE3-Abweichung" vs. HTTP/Fehler).
+/// Fetch the part chunk from the owners and verify BLAKE3 against the
+/// session hash (shared with the read pipeline). A BLAKE3 deviant is
+/// corruption (`Corrupt`, 500); unreachability stays retryable
+/// (`ReplicaUnavailable`, 503) — the error message from `fetch_chunk`
+/// carries the difference in both cases ("BLAKE3 mismatch" vs. HTTP/error).
 async fn fetch_part_chunk(deps: &WriteDeps, part: &PartMeta) -> Result<Vec<u8>, UploadError> {
     if part.len == 0 {
-        return Ok(Vec::new()); // Leerer Part: kein Chunk.
+        return Ok(Vec::new()); // Empty part: no chunk.
     }
     let client = deps.meta.raft_client();
     match fetch_chunk(client, &deps.ring, &part.hash, &part.hash, &part.owners).await {
@@ -589,11 +585,11 @@ async fn fetch_part_chunk(deps: &WriteDeps, part: &PartMeta) -> Result<Vec<u8>, 
     }
 }
 
-/// CompleteMultipartUpload: Session lesen -> Parts pruefen (Anzahl/Nummern/
-/// ETags + 5-MiB-Regel fuer Nicht-letztere) -> jeden Part-Chunk verifizieren
-/// -> Manifest aus den Parts bauen -> Manifest r-fach replizieren -> EIN
-/// Register-Commit (ETag `md5(concat)-N`) -> Session-Zeile loeschen.
-/// `replication`: Bucket-FAKTOR (Manifest-Platzierung, Ledger H2).
+/// CompleteMultipartUpload: read session -> check parts (count/numbers/
+/// ETags + 5-MiB rule for non-final) -> verify every part chunk -> build
+/// the manifest from the parts -> replicate the manifest r-fold -> ONE
+/// register commit (ETag `md5(concat)-N`) -> delete the session row.
+/// `replication`: bucket FACTOR (manifest placement, ledger H2).
 pub async fn complete_upload(
     deps: &WriteDeps,
     bucket: &str,
@@ -604,8 +600,8 @@ pub async fn complete_upload(
 ) -> Result<CompleteResult, UploadError> {
     validate(bucket, key, upload_id)?;
     let row = match read_session(deps, bucket, key, upload_id).await? {
-        // Idempotenz (dokumentiert): Zeile weg oder completed -> das
-        // Register ist die Wahrheit.
+        // Idempotence (documented): row gone or completed -> the register
+        // is the truth.
         None => return idempotent_result(deps, bucket, key).await,
         Some(r) if r.phase == SessionPhase::Completed => {
             return idempotent_result(deps, bucket, key).await
@@ -616,10 +612,9 @@ pub async fn complete_upload(
     complete_upload_with_session(deps, row, bucket, key, upload_id, parts, replication).await
 }
 
-/// Wie `complete_upload`, aber mit bereits gelesener Session-Zeile (Task 13
-/// — Read-Forwarding). Die Zeile muss `Open` sein: verschwunden/completed
-/// mappt der Wrapper auf die idempotente Register-Antwort, aborted auf
-/// NoSuchUpload.
+/// Like `complete_upload`, but with an already-read session row (Task 13
+/// — read forwarding). The row must be `Open`: vanished/completed maps the
+/// wrapper to the idempotent register answer, aborted to NoSuchUpload.
 pub async fn complete_upload_with_session(
     deps: &WriteDeps,
     mut row: SessionRow,
@@ -633,9 +628,9 @@ pub async fn complete_upload_with_session(
         return Err(UploadError::NoSuchUpload);
     }
 
-    // (1) Request gegen die Session pruefen + 5-MiB-Regel (S3: am Complete).
-    // Defensive Sortierung: unsere Schreibpfade sortieren bei jedem Update,
-    // aber die Validierung vergleicht streng aufsteigende Requests.
+    // (1) Check the request against the session + 5-MiB rule (S3: at
+    // Complete). Defensive sort: our write paths sort on every update, but
+    // the validation compares strictly ascending requests.
     row.parts.sort_by_key(|p| p.part_number);
     validate_complete_request(&row, parts)?;
     let non_final = row.parts.len().saturating_sub(1);
@@ -645,14 +640,14 @@ pub async fn complete_upload_with_session(
         }
     }
 
-    // (2) Jeden Part-Chunk verifizieren (BLAKE3 gegen das Session-Hash) —
-    // gewaehlte Variante: Hash gegen Chunk-Store pruefen (statt den
-    // Session-Hash blind zu trauen).
+    // (2) Verify every part chunk (BLAKE3 against the session hash) —
+    // chosen variant: check the hash against the chunk store (instead of
+    // blindly trusting the session hash).
     for p in &row.parts {
         let frag = fetch_part_chunk(deps, p).await?;
         if frag.len() as u64 != p.len {
             return Err(UploadError::Corrupt(format!(
-                "part {}: laenge {} != session {}",
+                "part {}: length {} != session {}",
                 p.part_number,
                 frag.len(),
                 p.len
@@ -660,10 +655,10 @@ pub async fn complete_upload_with_session(
         }
     }
 
-    // (3) Manifest aus den Parts bauen (Offset kumuliert, sortiert nach
-    // part_number — die Zeile traegt die Offsets schon). Leere Parts haben
-    // keine Bytes: kein Manifest-Eintrag (ein Leser holt sonst einen
-    // nicht existierenden Chunk).
+    // (3) Build the manifest from the parts (offset accumulated, sorted by
+    // part_number — the row already carries the offsets). Empty parts have
+    // no bytes: no manifest entry (a reader would otherwise fetch a
+    // non-existent chunk).
     let entries: Vec<ManifestEntry> = row
         .parts
         .iter()
@@ -699,8 +694,8 @@ pub async fn complete_upload_with_session(
     .await
     .map_err(|e| UploadError::ReplicaUnavailable(format!("manifest-chunk: {e}")))?;
 
-    // (4) ETag = md5(concat der Part-MD5-Digests)-N (S3-Regel; N = Anzahl
-    // der Parts der Session, leere Parts zaehlen mit).
+    // (4) ETag = md5(concat of the part MD5 digests)-N (S3 rule; N = count
+    // of the parts of the session, empty parts count too).
     let mut md5 = Md5::new();
     for p in &row.parts {
         md5.update(p.md5);
@@ -721,8 +716,8 @@ pub async fn complete_upload_with_session(
         mtime_ms: register.mtime_ms,
     };
 
-    // (5) EIN Register-Commit (T9-Muster) — das Objekt wird erst hier
-    // sichtbar.
+    // (5) ONE register commit (T9 pattern) — the object becomes visible
+    // only here.
     let cmd = MetaCmd::Put {
         key: object_key(bucket, key),
         value: register_bytes(&register),
@@ -741,12 +736,12 @@ pub async fn complete_upload_with_session(
     };
     result.version = commit.version;
 
-    // (6) Session-Zeile loeschen — das Register ist die Wahrheit. Schlaegt
-    // der Loescher fehl (Meta), bleibt die Zeile open: ein Replay laeuft
-    // erneut durch und committet das Register erneut — idempotent im
-    // RESULTAT (gleicher Inhalt/ETag; mtime_ms weicht auf die Replay-Zeit —
-    // register_bytes traegt `mtime_ms = jetzt`) — der Residuen-Pfad ist der
-    // Sweeper (gc_chunks, completed-Residuen).
+    // (6) Delete the session row — the register is the truth. If the
+    // deleter fails (meta), the row stays open: a replay runs through again
+    // and commits the register again — idempotent in the RESULT (same
+    // content/ETag; mtime_ms deviates to the replay time — register_bytes
+    // carries `mtime_ms = now`) — the residue path is the sweeper
+    // (gc_chunks, completed residues).
     let del = MetaCmd::Delete {
         key: session_key(bucket, key, upload_id),
     };
@@ -759,26 +754,24 @@ pub async fn complete_upload_with_session(
             result: FollowerResult::Complete(result),
         }),
         Err(e) => {
-            // Register steht (Wahrheit); nur der Zeilen-Loescher haengt —
-            // kein Fehler fuer den Client, der Sweep raeumt das Residuum.
+            // Register stands (truth); only the row deleter hangs — no
+            // error for the client, the sweep clears the residue.
             tracing::warn!(
-                "multipart: session-zeile nach register-commit nicht geloescht ({e}) — sweep raeumt das residuum"
+                "multipart: session row not deleted after register commit ({e}) — the sweep clears the residue"
             );
             Ok(result)
         }
     }
 }
 
-/// AbortMultipartUpload: offene Session -> NUR die Zeile loeschen. Die
-/// Part-Chunks werden NICHT hier getilgt (Ledger H1 — der Store ist
-/// content-addressed, ein Chunk identischen Inhalts kann von einem anderen
-/// lebenden Objekt referenziert werden; der einzige sichere Chunk-Loescher
-/// ist die referenzgepruefte Waisen-GC, Task 7): nach dem Zeilen-Loescher
-/// zaehlt die Session nicht mehr als Referenz, die Parts fallen als Waisen
-/// und der GC holt sie nach der Grace ein.
-/// Fehlende/completed/aborted-Zeile -> `Gone` (S3-Schicht: 404
-/// NoSuchUpload — dokumentierte Wahl statt 409: die Session ist nicht
-/// mehr abortierbar).
+/// AbortMultipartUpload: open session -> delete ONLY the row. The part
+/// chunks are NOT deleted here (ledger H1 — the store is content-addressed,
+/// a chunk of identical content can be referenced by another living object;
+/// the only safe chunk deleter is the reference-checked orphan GC, Task 7):
+/// after the row deleter the session no longer counts as a reference, the
+/// parts fall as orphans and the GC collects them after the grace.
+/// Missing/completed/aborted row -> `Gone` (S3 layer: 404 NoSuchUpload —
+/// documented choice instead of 409: the session is no longer abortable).
 pub async fn abort_upload(
     deps: &WriteDeps,
     bucket: &str,
@@ -793,8 +786,8 @@ pub async fn abort_upload(
     abort_upload_with_session(deps, row, bucket, key, upload_id).await
 }
 
-/// Wie `abort_upload`, aber mit bereits gelesener Session-Zeile (Task 13 —
-/// Read-Forwarding); `None` (Zeile weg) mappt der Wrapper auf `Gone`.
+/// Like `abort_upload`, but with an already-read session row (Task 13 —
+/// read forwarding); `None` (row gone) maps the wrapper to `Gone`.
 pub async fn abort_upload_with_session(
     deps: &WriteDeps,
     row: SessionRow,
@@ -803,16 +796,16 @@ pub async fn abort_upload_with_session(
     upload_id: &str,
 ) -> Result<AbortOutcome, UploadError> {
     if row.phase != SessionPhase::Open {
-        // Residuum (completed/aborted-Zeile ueberlebt): nur die Zeile weg —
-        // die Parts referenziert das Objekt (completed) bzw. sind schon weg.
+        // Residue (completed/aborted row survived): only the row goes —
+        // the parts are referenced by the object (completed) or already gone.
         delete_row_best_effort(deps, bucket, key, upload_id).await;
         return Ok(AbortOutcome::Gone);
     }
 
-    // Zeile loeschen (das Ende der Session) — die einzige Aktion. Follower
-    // wird PROPAGIERT: auf einem Follow muss die oeffentliche Schicht die
-    // Zeile an den Leader forwarden — ein bloes Best-Effort liesse die
-    // Session dort open ueberleben (und wuerde sie wiedererstehen).
+    // Delete the row (the end of the session) — the only action. Follower
+    // is PROPAGATED: on a follower the public layer must forward the row to
+    // the leader — a mere best effort would let the session survive open
+    // there (and it would come back to life).
     let del = MetaCmd::Delete {
         key: session_key(bucket, key, upload_id),
     };
@@ -825,28 +818,26 @@ pub async fn abort_upload_with_session(
             result: FollowerResult::Aborted,
         }),
         Err(e) => {
-            // Selten (Gruppe nicht lokal): Kein Fehler fuer den Client —
-            // der Sweeper raeumt die Zeile nach der Frist auf.
+            // Rare (group not local): no error for the client — the
+            // sweeper cleans up the row after the deadline.
             tracing::warn!(
-                "multipart: session-zeile nicht geloescht ({e}) — sweeper raeumt das residuum auf"
+                "multipart: session row not deleted ({e}) — the sweeper clears the residue"
             );
             Ok(AbortOutcome::Aborted)
         }
     }
 }
 
-/// Zeilen-Loescher fuer Abort/Residuen: Follower -> strukturiert (die
-/// oeffentliche Schicht forwardet); Meta-Fehler nur protokolliert (der
-/// Sweeper raeumt Residuen nach der Frist auf — ein Abort-Scheitern waer
-/// fuer den Client ein 503, obwohl die Session inhaltlich tot ist).
+/// Row deleter for abort/residues: follower -> structured (the public
+/// layer forwards); meta errors only logged (the sweeper cleans up residues
+/// after the deadline — an abort failure would be a 503 for the client,
+/// although the session is content-wise dead).
 async fn delete_row_best_effort(deps: &WriteDeps, bucket: &str, key: &str, upload_id: &str) {
     let cmd = MetaCmd::Delete {
         key: session_key(bucket, key, upload_id),
     };
     if let Err(e) = commit_register(&deps.meta, cmd).await {
-        tracing::warn!(
-            "multipart: session-zeile nicht geloescht ({e}) — sweeper raeumt das residuum auf"
-        );
+        tracing::warn!("multipart: session row not deleted ({e}) — the sweeper clears the residue");
     }
 }
 
@@ -854,18 +845,18 @@ async fn delete_row_best_effort(deps: &WriteDeps, bucket: &str, key: &str, uploa
 mod tests {
     use super::*;
 
-    /// Part-Groessen-Konstanten (S3-Regel + Fragment-Breite).
+    /// Part size constants (S3 rule + fragment width).
     #[test]
-    fn part_grenzen() {
+    fn part_size_limits() {
         assert_eq!(PART_MAX_SIZE, 16 * 1024 * 1024);
         assert_eq!(PART_MIN_SIZE, 5 * 1024 * 1024);
         assert_eq!((PART_NUMBER_MIN, PART_NUMBER_MAX), (1, 10000));
     }
 
-    /// Offsets: sortiert nach part_number, kumulativ — auch wenn die Parts
-    /// ausser der Reihenfolge in der Zeile liegen (Replay-Upload).
+    /// Offsets: sorted by part_number, cumulative — also when the parts
+    /// lie out of order in the row (replay upload).
     #[test]
-    fn recompute_offsets_sortiert_kumulativ() {
+    fn recompute_offsets_sorted_cumulative() {
         let mut parts = vec![
             PartMeta {
                 part_number: 3,
@@ -899,13 +890,13 @@ mod tests {
         let order: Vec<u32> = parts.iter().map(|p| p.part_number).collect();
         assert_eq!(order, vec![1, 2, 3]);
         let offsets: Vec<u64> = parts.iter().map(|p| p.offset).collect();
-        assert_eq!(offsets, vec![0, 10, 10], " leerer Part verschiebt nichts");
+        assert_eq!(offsets, vec![0, 10, 10], "empty part shifts nothing");
     }
 
-    /// apply_part_to_session (Task 13): neuer Part wird angehaengt, gleiche
-    /// PartNumber ueberschreibt (S3) — Offsets bleiben kumulativ sortiert.
+    /// apply_part_to_session (Task 13): a new part is appended, the same
+    /// part number overwrites (S3) — offsets stay cumulatively sorted.
     #[test]
-    fn apply_part_to_session_anhaengen_und_ueberschreiben() {
+    fn apply_part_to_session_append_and_overwrite() {
         let mut row = SessionRow {
             phase: SessionPhase::Open,
             created_at_ms: 0,
@@ -932,8 +923,8 @@ mod tests {
         apply_part_to_session(&mut row, &p1);
         apply_part_to_session(&mut row, &p2);
         assert_eq!(row.parts.len(), 2);
-        assert_eq!(row.parts[1].offset, 10, "kumulativer Offset");
-        // Gleiche Nummer ueberschreibt (Laege bleibt, Inhalt neu).
+        assert_eq!(row.parts[1].offset, 10, "cumulative offset");
+        // Same number overwrites (position stays, content new).
         let p1b = PartMeta {
             part_number: 1,
             offset: 0,
@@ -944,16 +935,16 @@ mod tests {
             owners: vec![],
         };
         apply_part_to_session(&mut row, &p1b);
-        assert_eq!(row.parts.len(), 2, "Ueberschreiben, kein Anhaengen");
+        assert_eq!(row.parts.len(), 2, "overwrite, not append");
         assert_eq!(row.parts[0].md5, [3; 16]);
         let offsets: Vec<u64> = row.parts.iter().map(|p| p.offset).collect();
-        assert_eq!(offsets, vec![0, 7], "Offsets nach Ueberschreibung neu");
+        assert_eq!(offsets, vec![0, 7], "offsets recomputed after overwrite");
     }
 
-    /// Kanten-Validierung: NUL in bucket/key, leere uploadId, '/' oder NUL
-    /// in der uploadId -> InvalidKey; normale Werte passen.
+    /// Edge validation: NUL in bucket/key, empty uploadId, '/' or NUL in
+    /// the uploadId -> InvalidKey; normal values pass.
     #[test]
-    fn validate_ablehnt_nul_und_slash() {
+    fn validate_rejects_nul_and_slash() {
         assert!(validate("b", "k", "0123456789abcdef").is_ok());
         assert!(matches!(
             validate("b\0", "k", "id"),
@@ -977,10 +968,10 @@ mod tests {
         ));
     }
 
-    /// Complete-Request-Validierung: leer, nicht aufsteigend, Anzahl/Muster/
-    /// ETag-Abweichung -> InvalidPart; exakte Übereinstimmung geht durch.
+    /// Complete request validation: empty, not ascending, count/pattern/
+    /// ETag deviation -> InvalidPart; exact match passes.
     #[test]
-    fn validate_complete_request_prueft_session() {
+    fn validate_complete_request_checks_session() {
         let row = SessionRow {
             phase: SessionPhase::Open,
             created_at_ms: 0,
@@ -1017,7 +1008,7 @@ mod tests {
                 etag: "cd".repeat(16)
             },
         ]));
-        // Case-insensitive (S3-ETags sind lowercase; Clients koessen Grossbuchstaben).
+        // Case-insensitive (S3 ETags are lowercase; clients may use uppercase).
         assert!(ok(vec![
             PartRequest {
                 part_number: 1,
@@ -1028,7 +1019,7 @@ mod tests {
                 etag: "CD".repeat(16)
             },
         ]));
-        assert!(bad(vec![]), "leere liste");
+        assert!(bad(vec![]), "empty list");
         assert!(
             bad(vec![
                 PartRequest {
@@ -1040,7 +1031,7 @@ mod tests {
                     etag: "ab".repeat(16)
                 },
             ]),
-            "nicht aufsteigend"
+            "not ascending"
         );
         assert!(
             bad(vec![
@@ -1053,14 +1044,14 @@ mod tests {
                     etag: "ab".repeat(16)
                 },
             ]),
-            "doppelte nummer"
+            "duplicate number"
         );
         assert!(
             bad(vec![PartRequest {
                 part_number: 1,
                 etag: "ab".repeat(16)
             }]),
-            "anzahl"
+            "count"
         );
         assert!(
             bad(vec![
@@ -1073,7 +1064,7 @@ mod tests {
                     etag: "cd".repeat(16)
                 },
             ]),
-            "etag-weichung"
+            "etag deviation"
         );
         assert!(
             bad(vec![
@@ -1086,7 +1077,7 @@ mod tests {
                     etag: "cd".repeat(16)
                 },
             ]),
-            " fremde nummer"
+            "foreign number"
         );
     }
 }

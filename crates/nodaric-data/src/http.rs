@@ -1,52 +1,50 @@
-//! Interne Chunk-HTTP-Routen der Datenbene (Plan 3, Task 2): POST/GET/DELETE
-//! von Content-Addressed-Chunks plus Inventory-Scan, alle hinter dem
-//! Cluster-Secret (G1-Doktrin: der Header wird vor jedem Store-Kontakt
-//! konstant verglichen — Muster wie die `dispatch`-Prologue in
-//! `nodaric-raftbase::http` und `g1_denied` in `nodaric-meta::api`).
+//! Internal chunk HTTP routes of the data plane (Plan 3, Task 2):
+//! POST/GET/DELETE of content-addressed chunks plus inventory scan, all
+//! behind the cluster secret (G1 doctrine: the header is compared in
+//! constant time before every store contact — pattern like the `dispatch`
+//! prologue in `nodaric-raftbase::http` and `g1_denied` in
+//! `nodaric-meta::api`).
 //!
-//! Vertrauensdominanz (Ledger-Entscheidung Task 2): die Daten-Routen
-//! wiederverwenden das Raft-Secret — EINE Vertrauensdominanz fuer das interne
-//! Cluster-Netz, kein zweites Daten-Secret. Der Header-Name ist derselbe wie
-//! bei den Raft-Routen (`x-nodar-raft`); das Crate haelt die Konstante hier
-//! bewusst eigenstaendig (keine Abhaengigkeit auf nodaric-raftbase), der Wert
-//! muss identisch bleiben.
+//! Trust domain (ledger decision Task 2): the data routes reuse the raft
+//! secret — ONE trust domain for the internal cluster network, no second
+//! data secret. The header name is the same as on the raft routes
+//! (`x-nodar-raft`); the crate keeps the constant here deliberately on its
+//! own (no dependency on nodaric-raftbase), the value must stay identical.
 //!
-//! Routen (Vertraege fuer Task 5/15):
-//! - `POST /v1/data/chunk/{hash}`: Body = rohe Chunk-Bytes, optional
-//!   `?size=<u64>` (bekannt gemeldete Groesse; Abweichung -> 400 VOR dem
-//!   Store-Kontakt). Erfolg: 200 + JSON `{"size": <tatsaechliche Groesse>}`.
-//!   Hash-Abweichung (Store prueft BLAKE3 inkrementell) -> 400, es wird
-//!   nichts abgelegt.
-//! - `GET /v1/data/chunk/{hash}`: 200 + rohe Bytes + Header
-//!   `X-Nodar-Chunk-Size`; fehlt der Chunk -> 404.
-//! - `POST /v1/data/chunk/{hash}/complete` (Task 15 — Ziel-Bestaetigung):
-//!   Read-Back am Ziel-Knoten — der Rebuild-Worker bestaetert nach dem
-//!   Chunk-POST, dass der Knoten den Chunk haelt. 200 + `{"size": n}` wenn
-//!   er haelt; 404 wenn nicht. Die Ownership-Migration zeigt Leser nie auf
-//!   einen Knoten ohne Chunk.
-//! - `DELETE /v1/data/chunk/{hash}`: idempotent — IMMER 200 (nie 404),
-//!   JSON `{"existed": <war der Chunk da>, "deleted": <ist er jetzt weg>}`.
-//!   Optional `?max_age_ms=<u64>` (Task 7 GC): die Grace wird AM ORT der
-//!   Loeschung geprueft — ein Chunk, der juenger als `max_age_ms` ist,
-//!   bleibt stehen (`deleted: false`), statt einen zwischenzeitlich
-//!   neu geschriebenen Chunk (In-Flight-Put) zerstoeren zu loeschen.
-//! - `GET /v1/data/inventory`: 200 + JSON-Array der 64-stelligen
-//!   Kleinbuchstaben-Hex-Hashes, aufsteigend sortiert.
-//! - `GET /v1/data/inventory/stats` (Task 7): wie `inventory`, aber als
-//!   Objekt-Array `[{hash, size, mtime_ms}]` — die Per-Chunk-Stats, die
-//!   die Waisen-GC fuer Grace (Datei-Alter) und Buchhaltung (Groesse)
-//!   braucht.
+//! Routes (contracts for Task 5/15):
+//! - `POST /v1/data/chunk/{hash}`: body = raw chunk bytes, optional
+//!   `?size=<u64>` (known reported size; deviation -> 400 BEFORE the
+//!   store contact). Success: 200 + JSON `{"size": <actual size>}`.
+//!   Hash deviation (store checks BLAKE3 incrementally) -> 400, nothing
+//!   is stored.
+//! - `GET /v1/data/chunk/{hash}`: 200 + raw bytes + header
+//!   `X-Nodar-Chunk-Size`; missing chunk -> 404.
+//! - `POST /v1/data/chunk/{hash}/complete` (Task 15 — target confirmation):
+//!   read-back at the target node — the rebuild worker confirms after the
+//!   chunk POST that the node holds the chunk. 200 + `{"size": n}` if it
+//!   holds it; 404 if not. The ownership migration never points readers at
+//!   a node without the chunk.
+//! - `DELETE /v1/data/chunk/{hash}`: idempotent — ALWAYS 200 (never 404),
+//!   JSON `{"existed": <was the chunk there>, "deleted": <is it gone now>}`.
+//!   Optional `?max_age_ms=<u64>` (Task 7 GC): the grace is checked AT THE
+//!   PLACE of the deletion — a chunk younger than `max_age_ms` stays
+//!   (`deleted: false`), instead of deleting a chunk rewritten in the
+//!   meantime (in-flight put).
+//! - `GET /v1/data/inventory`: 200 + JSON array of the 64-digit
+//!   lowercase-hex hashes, sorted ascending.
+//! - `GET /v1/data/inventory/stats` (Task 7): like `inventory`, but as an
+//!   object array `[{hash, size, mtime_ms}]` — the per-chunk stats the
+//!   orphan GC needs for grace (file age) and accounting (size).
 //!
-//! Vorwaertskompatibilitaet Inventory (Ledger-Hinweis Task 1): das Store-
-//! Inventory liefert HASHES OHNE Mtime/Size; die Route antwortet mit einem
-//! reinen Hash-Array. spaetere Per-Chunk-Stats reiten daher als
-//! Schwester-Route (`inventory/stats`, Task 7) daneben — ein Top-Level-
-//! Array kann keine zusaetzlichen Felder tragen, ohne Konsumenten zu
-//! brechen.
+//! Forward compatibility of the inventory (ledger note Task 1): the store
+//! inventory delivers HASHES WITHOUT mtime/size; the route answers with a
+//! pure hash array. Later per-chunk stats therefore ride alongside as a
+//! sister route (`inventory/stats`, Task 7) — a top-level array cannot
+//! carry additional fields without breaking consumers.
 //!
-//! Body-Limit: Chunks sind Fragmente bis 16 MiB; der Router hebt axum's
-//! Default (2 MiB) auf 32 MiB (Margin), sonst waere ein gueltiger Chunk-POST
-//! ein 413.
+//! Body limit: chunks are fragments up to 16 MiB; the router raises axum's
+//! default (2 MiB) to 32 MiB (margin), otherwise a valid chunk POST would
+//! be a 413.
 
 use std::io;
 use std::sync::Arc;
@@ -62,47 +60,47 @@ use serde::Deserialize;
 
 use crate::{hash_from_hex, hash_hex, ChunkStore};
 
-/// Cluster-Secret-Header (G1) — Wert wie `RAFT_AUTH_HEADER` in
-/// nodaric-raftbase (eine Vertrauensdominanz, Ledger-Entscheidung Task 2).
+/// Cluster secret header (G1) — value like `RAFT_AUTH_HEADER` in
+/// nodaric-raftbase (one trust domain, ledger decision Task 2).
 pub const AUTH_HEADER: &str = "x-nodar-raft";
 
-/// Groessen-Header der GET-Antwort: Byte-Zahl des Chunk-Inhalts.
+/// Size header of the GET answer: byte count of the chunk content.
 pub const CHUNK_SIZE_HEADER: &str = "x-nodar-chunk-size";
 
-/// Body-Obergrenze der Chunk-Routen: Fragment-Grösse bis 16 MiB plus Margin
-/// (shortcut: Groesse der Spec-Aenderungen folgen — dann hier nachziehen).
+/// Body upper bound of the chunk routes: fragment size up to 16 MiB plus
+/// margin (shortcut: sizes of upcoming spec changes — then adjust here).
 const MAX_BODY: usize = 32 * 1024 * 1024;
 
-/// Router-State: der geteilte ChunkStore plus das kanonische Secret-Hex.
-/// Es gibt keinen Weg, einen unauthentifizierten Daten-Router zu bauen — das
-/// Secret wird beim Bau gesetzt (wie `RaftHttpState` in raftbase).
+/// Router state: the shared ChunkStore plus the canonical secret hex.
+/// There is no way to build an unauthenticated data router — the secret
+/// is set at build time (like `RaftHttpState` in raftbase).
 #[derive(Clone)]
 pub struct DataState {
     store: Arc<ChunkStore>,
     secret_hex: String,
 }
 
-/// Query-Form von `POST /v1/data/chunk/{hash}`: die optionale deklarierte
-/// Groesse; ein nicht-zahliger Wert lehnt axum's Query-Extraktor mit 400 ab.
+/// Query form of `POST /v1/data/chunk/{hash}`: the optional declared
+/// size; a non-numeric value is rejected by axum's query extractor with 400.
 #[derive(Debug, Deserialize)]
 pub struct ChunkQuery {
     #[serde(default)]
     size: Option<u64>,
 }
 
-/// Query-Form von `DELETE /v1/data/chunk/{hash}` (Task 7): die optionale
-/// Grace in Millisekunden — der Store loescht nur, wenn der Chunk mindestens
-/// so alt ist. Ohne Parameter gilt der bedingungslose T2-Vertrag.
+/// Query form of `DELETE /v1/data/chunk/{hash}` (Task 7): the optional
+/// grace in milliseconds — the store deletes only if the chunk is at least
+/// that old. Without the parameter the unconditional T2 contract applies.
 #[derive(Debug, Deserialize)]
 pub struct DeleteQuery {
     #[serde(default)]
     max_age_ms: Option<u64>,
 }
 
-/// Mountet die internen Daten-Routen. `secret` ist das kanonische
-/// Kleinbuchstaben-Hex des Cluster-Secrets (wie `raft_secret_hex`); alle
-/// Routen pruefen den `x-nodar-raft`-Header in konstanter Zeit VOR jedem
-/// Store-Kontakt (401 sonst).
+/// Mounts the internal data routes. `secret` is the canonical lowercase
+/// hex of the cluster secret (like `raft_secret_hex`); all routes check
+/// the `x-nodar-raft` header in constant time BEFORE every store contact
+/// (401 otherwise).
 pub fn data_router(store: Arc<ChunkStore>, secret: String) -> Router {
     let state = DataState {
         store,
@@ -120,8 +118,8 @@ pub fn data_router(store: Arc<ChunkStore>, secret: String) -> Router {
         .layer(DefaultBodyLimit::max(MAX_BODY))
 }
 
-/// POST /v1/data/chunk/{hash}: legt den Chunk ab. G1 zuerst, dann Hash und
-/// deklarierte Groesse pruefen, dann erst der Store.
+/// POST /v1/data/chunk/{hash}: stores the chunk. G1 first, then check
+/// hash and declared size, then the store.
 async fn put_chunk(
     State(state): State<DataState>,
     Path(hash): Path<String>,
@@ -136,16 +134,16 @@ async fn put_chunk(
         Ok(h) => h,
         Err(e) => return bad_request(e),
     };
-    // Deklarierte Groesse gegen die reale Body-Laenge pruefen, BEVOR der
-    // Store angefasst wird (der Chunk ist ohnehin erst nach dem Hash-Check
-    // ablagefaehig — ein Luegen-Client soll keinen Durchlauf bekommen).
+    // Check the declared size against the real body length BEFORE the
+    // store is touched (the chunk is only storable after the hash check
+    // anyway — a lying client should not get a run).
     if let Some(declared) = q.size {
         if declared != body.len() as u64 {
-            return bad_request(format!("size {declared} != reale Groesse {}", body.len()));
+            return bad_request(format!("size {declared} != real size {}", body.len()));
         }
     }
-    // Rohe Bytes in den Store: BLAKE3-Pruefung passiert inkrementell beim
-    // Schreiben (Stream-Form wie beim Store-Test); Abweichung -> InvalidData.
+    // Raw bytes into the store: the BLAKE3 check happens incrementally
+    // while writing (stream form like in the store test); deviation -> InvalidData.
     match state.store.put(&hash, &body[..]).await {
         Ok(size) => (StatusCode::OK, Json(serde_json::json!({ "size": size }))).into_response(),
         Err(e) if e.kind() == io::ErrorKind::InvalidData => bad_request(e),
@@ -153,7 +151,7 @@ async fn put_chunk(
     }
 }
 
-/// GET /v1/data/chunk/{hash}: liefert die rohen Bytes plus Groessen-Header.
+/// GET /v1/data/chunk/{hash}: delivers the raw bytes plus size header.
 async fn get_chunk(
     State(state): State<DataState>,
     Path(hash): Path<String>,
@@ -176,12 +174,12 @@ async fn get_chunk(
     }
 }
 
-/// POST /v1/data/chunk/{hash}/complete (Task 15 — Ziel-Bestaetigung):
-/// Read-Back am Ziel-Knoten. Der Rebuild-Worker bestaetert nach dem
-/// Chunk-POST, dass dieser Knoten den Chunk haelt (fsync-Ack des POST plus
-/// die Existenzpruefung hier), bevor die Ownership-Migration Leser auf ihn
-/// zeigt. G1 wie alle T2-Routen (401 vor jedem Store-Kontakt). 200 +
-/// `{"size": n}` wenn der Chunk da ist; 404 wenn nicht.
+/// POST /v1/data/chunk/{hash}/complete (Task 15 — target confirmation):
+/// read-back at the target node. The rebuild worker confirms after the
+/// chunk POST that this node holds the chunk (fsync ack of the POST plus
+/// the existence check here), before the ownership migration points
+/// readers at it. G1 like all T2 routes (401 before every store contact).
+/// 200 + `{"size": n}` if the chunk is there; 404 if not.
 async fn chunk_complete(
     State(state): State<DataState>,
     Path(hash): Path<String>,
@@ -205,12 +203,12 @@ async fn chunk_complete(
     }
 }
 
-/// DELETE /v1/data/chunk/{hash}: idempotent — immer 200, ein fehlender Chunk
-/// ist kein Fehler (`existed`/`deleted` stehen im JSON-Body). Optional
-/// `?max_age_ms=` (Task 7): die Grace wird hier AM ORT der Loeschung
-/// geprueft — ein juengerer Chunk bleibt stehen (`deleted: false`), damit
-/// ein zwischen Inventory-Scan und DELETE neu geschriebener Chunk (In-
-/// Flight-Put) nie zerstoert wird.
+/// DELETE /v1/data/chunk/{hash}: idempotent — always 200, a missing chunk
+/// is not an error (`existed`/`deleted` are in the JSON body). Optional
+/// `?max_age_ms=` (Task 7): the grace is checked here AT THE PLACE of the
+/// deletion — a younger chunk stays (`deleted: false`), so a chunk
+/// rewritten between inventory scan and DELETE (in-flight put) is never
+/// destroyed.
 async fn delete_chunk(
     State(state): State<DataState>,
     Path(hash): Path<String>,
@@ -234,7 +232,7 @@ async fn delete_chunk(
     }
 }
 
-/// GET /v1/data/inventory: aufsteigend sortierte Hashes als Hex-Array.
+/// GET /v1/data/inventory: ascending sorted hashes as hex array.
 async fn inventory(State(state): State<DataState>, headers: HeaderMap) -> Response {
     if g1_denied(&state, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -248,9 +246,9 @@ async fn inventory(State(state): State<DataState>, headers: HeaderMap) -> Respon
     }
 }
 
-/// GET /v1/data/inventory/stats (Task 7): Per-Chunk-Stats als Objekt-Array
-/// `[{hash, size, mtime_ms}]`, aufsteigend nach Hash — die Grace-Quelle der
-/// Waisen-GC (Datei-Alter) plus Groessen-Buchhaltung.
+/// GET /v1/data/inventory/stats (Task 7): per-chunk stats as object array
+/// `[{hash, size, mtime_ms}]`, ascending by hash — the grace source of the
+/// orphan GC (file age) plus size accounting.
 async fn inventory_stats(State(state): State<DataState>, headers: HeaderMap) -> Response {
     if g1_denied(&state, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -273,9 +271,9 @@ async fn inventory_stats(State(state): State<DataState>, headers: HeaderMap) -> 
     }
 }
 
-/// G1-Prologue (Muster raftbase `dispatch` / meta `g1_denied`): der Header
-/// wird VOR jedem Store-Kontakt konstant verglichen; 401 erreicht nie den
-/// Handler-Koerper.
+/// G1 prologue (pattern raftbase `dispatch` / meta `g1_denied`): the
+/// header is compared in constant time BEFORE every store contact; 401
+/// never reaches the handler body.
 fn g1_denied(state: &DataState, headers: &HeaderMap) -> bool {
     let given = headers
         .get(AUTH_HEADER)
@@ -284,7 +282,7 @@ fn g1_denied(state: &DataState, headers: &HeaderMap) -> bool {
     !constant_time_eq(given.as_bytes(), state.secret_hex.as_bytes())
 }
 
-/// Vergleich ohne Early-Exit auf die erste Abweichung (Längen sind hier fix).
+/// Compare without early exit on the first difference (lengths are fixed here).
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -296,9 +294,9 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// 64-stelliges Hex-Pfadsegment -> Hash; sonst 400.
+/// 64-digit hex path segment -> hash; otherwise 400.
 fn parse_hash(s: &str) -> Result<[u8; 32], String> {
-    hash_from_hex(s).ok_or_else(|| "hash muss 64-stelliges Hex sein".to_string())
+    hash_from_hex(s).ok_or_else(|| "hash must be 64-digit hex".to_string())
 }
 
 fn bad_request(msg: impl std::fmt::Display) -> Response {
@@ -316,8 +314,8 @@ mod tests {
     const TEST_SECRET: &str = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a";
     const WRONG_SECRET: &str = "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b";
 
-    /// Echter Router auf einem echten Listener + echter ChunkStore in einem
-    /// Temp-Verzeichnis (Muster raftbase-Tests); gibt Base-URL zurueck.
+    /// Real router on a real listener + real ChunkStore in a temp
+    /// directory (pattern raftbase tests); returns the base URL.
     async fn serve(name: &str) -> (tempfile::TempDir, Arc<ChunkStore>, String) {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(ChunkStore::open(&dir.path().join(name)).unwrap());
@@ -342,28 +340,28 @@ mod tests {
         hash_hex(bytes)
     }
 
-    /// G1 am Daten-Router: ohne/falsches Secret 401 — und der Store wird nie
-    /// angefasst (Muell-Body mit gueltigem Format wäre mit korrektem Secret
-    /// ein 400 wegen Hash-Abweichung; 401 beweist die Reihenfolge).
+    /// G1 on the data router: without/wrong secret 401 — and the store is
+    /// never touched (junk body with valid format would be a 400 for hash
+    /// deviation with the correct secret; 401 proves the order).
     #[tokio::test]
     async fn data_routes_require_secret() {
         let (_dir, store, base) = serve("chunks").await;
         let client = reqwest::Client::new();
 
-        // POST mit Muell-Body: ohne Header und mit falschem Secret -> 401
-        // (nicht 400 — der Handler/Store wurde nie erreicht).
+        // POST with junk body: without header and with wrong secret -> 401
+        // (not 400 — the handler/store was never reached).
         for secret in [None, Some(WRONG_SECRET)] {
             let mut req = client.post(format!("{base}/v1/data/chunk/{}", "ab".repeat(32)));
             if let Some(s) = secret {
                 req = req.header(AUTH_HEADER, s);
             }
-            let res = req.body("muell").send().await.unwrap();
+            let res = req.body("junk").send().await.unwrap();
             assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
         }
-        // Kontaktbeweis: kein Chunk wurde abgelegt.
+        // Contact proof: no chunk was stored.
         assert!(store.inventory().unwrap().is_empty());
 
-        // GET/DELETE/Inventory ohne Header -> 401.
+        // GET/DELETE/inventory without header -> 401.
         for url in [
             format!("{base}/v1/data/chunk/{}", "ab".repeat(32)),
             format!("{base}/v1/data/inventory"),
@@ -379,42 +377,40 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 
-        // T2-M3 (Ledger): UNGUELTIGES Hash-Segment + OHNE Secret -> 401 —
-        // der G1-Vergleich laeuft VOR der Hash-Dekodierung (Status-Reihenfolge
-        // beweist: mit korrektem Secret waere dasselbe Segment ein 400).
+        // T2-M3 (ledger): INVALID hash segment + WITHOUT secret -> 401 —
+        // the G1 comparison runs BEFORE the hash decoding (status order
+        // proves it: with the correct secret the same segment would be a
+        // 400).
         let res = client
-            .post(format!("{base}/v1/data/chunk/nicht-ein-hash"))
-            .body("muell")
+            .post(format!("{base}/v1/data/chunk/not-a-hash"))
+            .body("junk")
             .send()
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 
-        // Korrektes Secret kommt durch bis zum Handler: Muell-Body unter
-        // gueltigem Hash -> 400 (Hash-Abweichung aus dem Store).
+        // Correct secret comes through to the handler: junk body under a
+        // valid hash -> 400 (hash deviation from the store).
         let res = client
             .post(format!("{base}/v1/data/chunk/{}", "ab".repeat(32)))
             .header(AUTH_HEADER, TEST_SECRET)
-            .body("muell")
+            .body("junk")
             .send()
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
-        assert!(
-            store.inventory().unwrap().is_empty(),
-            "Muell legte nichts ab"
-        );
+        assert!(store.inventory().unwrap().is_empty(), "junk stored nothing");
     }
 
-    /// POST -> GET Identitaet, inklusive eines 17-MiB-Koerpers (Fragment-
-    /// Limit 16 MiB, Router-Limit 32 MiB); dazu Hash-/Size-Ablehnung.
+    /// POST -> GET identity, including a 17-MiB body (fragment limit
+    /// 16 MiB, router limit 32 MiB); plus hash/size rejection.
     #[tokio::test]
     async fn put_chunk_http_roundtrip() {
         let (_dir, _store, base) = serve("chunks").await;
         let client = reqwest::Client::new();
 
-        // Kleiner Roundtrip.
-        let content = b"nodaric chunk inhalt".to_vec();
+        // Small roundtrip.
+        let content = b"nodaric chunk content".to_vec();
         let hash = hash_of(&content);
         let res = client
             .post(format!(
@@ -445,7 +441,7 @@ mod tests {
         );
         assert_eq!(res.bytes().await.unwrap(), content.as_slice());
 
-        // 17 MiB: ueber dem 2-MiB-Default, unter dem 32-MiB-Limit.
+        // 17 MiB: above the 2-MiB default, below the 32-MiB limit.
         let big: Vec<u8> = vec![7u8; 17 * 1024 * 1024];
         let big_hash = hash_of(&big);
         let res = client
@@ -470,17 +466,17 @@ mod tests {
         assert_eq!(back.len(), big.len());
         assert_eq!(back, big.as_slice());
 
-        // Hash-Abweichung: 400, es wird nichts abgelegt.
+        // Hash deviation: 400, nothing is stored.
         let res = client
             .post(format!("{base}/v1/data/chunk/{}", hex(&big_hash)))
             .header(AUTH_HEADER, TEST_SECRET)
-            .body(b"falscher Inhalt".to_vec())
+            .body(b"wrong content".to_vec())
             .send()
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 
-        // Size-Ablehnung VOR dem Store: deklarierte Laenge falsch -> 400.
+        // Size rejection BEFORE the store: declared length wrong -> 400.
         let res = client
             .post(format!(
                 "{}/v1/data/chunk/{}?size=999",
@@ -494,9 +490,9 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 
-        // Muelliges Hash-Segment -> 400.
+        // Junky hash segment -> 400.
         let res = client
-            .post(format!("{base}/v1/data/chunk/nicht-ein-hash"))
+            .post(format!("{base}/v1/data/chunk/not-a-hash"))
             .header(AUTH_HEADER, TEST_SECRET)
             .body(b"x".to_vec())
             .send()
@@ -505,16 +501,17 @@ mod tests {
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     }
 
-    /// Task 15: `POST /v1/data/chunk/{hash}/complete` — Ziel-Bestaetigung
-    /// (Read-Back): G1 zuerst (401 vor jedem Store-Kontakt), dann 200 +
-    /// size wenn der Chunk da ist, 404 wenn nicht; Muell-Hash -> 400.
+    /// Task 15: `POST /v1/data/chunk/{hash}/complete` — target
+    /// confirmation (read-back): G1 first (401 before every store
+    /// contact), then 200 + size if the chunk is there, 404 if not;
+    /// junk hash -> 400.
     #[tokio::test]
     async fn chunk_complete_route() {
         let (_dir, store, base) = serve("complete").await;
         let client = reqwest::Client::new();
         let url = format!("{base}/v1/data/chunk/{}/complete", "ab".repeat(32));
 
-        // G1: ohne/falsches Secret -> 401 (der Store wird nie angefasst).
+        // G1: without/wrong secret -> 401 (the store is never touched).
         for secret in [None, Some(WRONG_SECRET)] {
             let mut req = client.post(&url);
             if let Some(s) = secret {
@@ -524,8 +521,8 @@ mod tests {
             assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
         }
 
-        // Chunk fehlt -> 404.
-        let hash = hash_of(b"nodaric chunk inhalt");
+        // Chunk missing -> 404.
+        let hash = hash_of(b"nodaric chunk content");
         let res = client
             .post(format!("{base}/v1/data/chunk/{}/complete", hex(&hash)))
             .header(AUTH_HEADER, TEST_SECRET)
@@ -534,8 +531,8 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
 
-        // Chunk da -> 200 + size-Echo.
-        let content = b"nodaric chunk inhalt".to_vec();
+        // Chunk there -> 200 + size echo.
+        let content = b"nodaric chunk content".to_vec();
         client
             .post(format!(
                 "{}/v1/data/chunk/{}?size={}",
@@ -560,12 +557,12 @@ mod tests {
         assert_eq!(
             store.inventory().unwrap().len(),
             1,
-            "complete legt nichts ab"
+            "complete stores nothing"
         );
 
-        // Muelliges Hash-Segment + korrektes Secret -> 400.
+        // Junky hash segment + correct secret -> 400.
         let res = client
-            .post(format!("{base}/v1/data/chunk/nicht-ein-hash/complete"))
+            .post(format!("{base}/v1/data/chunk/not-a-hash/complete"))
             .header(AUTH_HEADER, TEST_SECRET)
             .send()
             .await
@@ -573,13 +570,13 @@ mod tests {
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     }
 
-    /// DELETE ist idempotent: erst true, dann false — beide male 200, nie 404.
+    /// DELETE is idempotent: first true, then false — both times 200, never 404.
     #[tokio::test]
     async fn delete_chunk_idempotent() {
         let (_dir, _store, base) = serve("chunks").await;
         let client = reqwest::Client::new();
 
-        let content = b"weg damit".to_vec();
+        let content = b"gone with it".to_vec();
         let hash = hash_of(&content);
         client
             .post(format!("{base}/v1/data/chunk/{}", hex(&hash)))
@@ -599,7 +596,7 @@ mod tests {
         let body: serde_json::Value = res.json().await.unwrap();
         assert_eq!(body["existed"], true);
 
-        // Zweites Delete: immer noch 200, existed=false.
+        // Second delete: still 200, existed=false.
         let res = client
             .delete(format!("{base}/v1/data/chunk/{}", hex(&hash)))
             .header(AUTH_HEADER, TEST_SECRET)
@@ -610,7 +607,7 @@ mod tests {
         let body: serde_json::Value = res.json().await.unwrap();
         assert_eq!(body["existed"], false);
 
-        // Danach 404 beim GET.
+        // Then 404 on GET.
         let res = authed(&client, format!("{base}/v1/data/chunk/{}", hex(&hash)))
             .send()
             .await
@@ -618,7 +615,7 @@ mod tests {
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
 
-    /// Inventory: leer -> [], dann sortierte Hex-Liste; Delete wirkt sich aus.
+    /// Inventory: empty -> [], then sorted hex list; delete shows up.
     #[tokio::test]
     async fn inventory_route() {
         let (_dir, store, base) = serve("chunks").await;
@@ -634,9 +631,9 @@ mod tests {
             serde_json::json!([])
         );
 
-        // Absichtlich unsortiert ablegen.
+        // Store deliberately unsorted.
         let mut hashes = Vec::new();
-        for content in [b"zulu".to_vec(), b"alpha".to_vec(), b"miete".to_vec()] {
+        for content in [b"zulu".to_vec(), b"alpha".to_vec(), b"zeta".to_vec()] {
             let hash = hash_of(&content);
             client
                 .post(format!("{base}/v1/data/chunk/{}", hex(&hash)))
@@ -659,9 +656,9 @@ mod tests {
         assert_eq!(store.inventory().unwrap().len(), 3);
     }
 
-    /// Task 7: `inventory/stats` — leeres Inventory -> []; nachputs liefern
-    /// `[{hash, size, mtime_ms}]` aufsteigend nach Hash; die Hashes
-    /// deckungsgleich mit der reinen Hash-Route.
+    /// Task 7: `inventory/stats` — empty inventory -> []; after puts
+    /// delivers `[{hash, size, mtime_ms}]` ascending by hash; the hashes
+    /// identical to the pure hash route.
     #[tokio::test]
     async fn inventory_stats_route() {
         let (_dir, _store, base) = serve("chunks").await;
@@ -677,9 +674,9 @@ mod tests {
             serde_json::json!([])
         );
 
-        // Absichtlich unsortiert ablegen.
+        // Store deliberately unsorted.
         let mut expected = Vec::new();
-        for content in [b"zulu".to_vec(), b"alpha".to_vec(), b"miete".to_vec()] {
+        for content in [b"zulu".to_vec(), b"alpha".to_vec(), b"zeta".to_vec()] {
             let hash = hash_of(&content);
             let res = client
                 .post(format!(
@@ -705,7 +702,7 @@ mod tests {
         let got = res.json::<serde_json::Value>().await.unwrap();
         let entries = got.as_array().expect("array");
         assert_eq!(entries.len(), 3);
-        // Aufsteigend nach Hash + Deckungsgleichheit mit der Hash-Route.
+        // Ascending by hash + identity with the hash route.
         let got_hashes: Vec<String> = entries
             .iter()
             .map(|e| e["hash"].as_str().expect("hash").to_string())
@@ -718,31 +715,32 @@ mod tests {
             let e = entries
                 .iter()
                 .find(|e| e["hash"].as_str() == Some(want_hash.as_str()))
-                .expect("eintrag zum hash");
+                .expect("entry for hash");
             assert_eq!(
                 e["size"].as_u64().expect("size"),
                 *want_size,
-                "groesse je hash"
+                "size per hash"
             );
             assert!(
                 e["mtime_ms"].as_u64().expect("mtime_ms") > 1_700_000_000_000,
-                "mtime_ms = Millisekunden seit der Epoch"
+                "mtime_ms = milliseconds since the epoch"
             );
         }
     }
 
-    /// Task 7: DELETE mit `?max_age_ms=` — die Grace am Ort der Loeschung.
-    /// Ein frischer Chunk bleibt stehen (`deleted: false`), Grace 0 loescht
-    /// bedingungslos; ohne Parameter gilt der unveraenderte T2-Vertrag.
+    /// Task 7: DELETE with `?max_age_ms=` — the grace at the place of the
+    /// deletion. A fresh chunk stays (`deleted: false`), grace 0 deletes
+    /// unconditionally; without the parameter the unchanged T2 contract
+    /// applies.
     #[tokio::test]
     async fn delete_chunk_max_age_grace() {
         let (_dir, _store, base) = serve("chunks").await;
         let client = reqwest::Client::new();
 
-        let content = b"grace-am-ort".to_vec();
+        let content = b"grace-at-delete".to_vec();
         let hash = hex(&hash_of(&content));
 
-        // Chunk ablegen (er ist damit brandneu — genau der Grace-Fall).
+        // Store the chunk (it is thus brand new — exactly the grace case).
         let res = client
             .post(format!(
                 "{base}/v1/data/chunk/{hash}?size={}",
@@ -755,7 +753,7 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
 
-        // Riesige Grace: Chunk ist zu frisch -> bleibt stehen.
+        // Huge grace: chunk is too fresh -> stays.
         let res = client
             .delete(format!("{base}/v1/data/chunk/{hash}?max_age_ms=3600000"))
             .header(AUTH_HEADER, TEST_SECRET)
@@ -765,14 +763,14 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let body: serde_json::Value = res.json().await.unwrap();
         assert_eq!(body["existed"], true);
-        assert_eq!(body["deleted"], false, "frischer Chunk: Grace-Schutz");
+        assert_eq!(body["deleted"], false, "fresh chunk: grace protection");
         let res = authed(&client, format!("{base}/v1/data/chunk/{hash}"))
             .send()
             .await
             .unwrap();
-        assert_eq!(res.status(), StatusCode::OK, "Chunk ist noch da");
+        assert_eq!(res.status(), StatusCode::OK, "chunk is still there");
 
-        // Grace 0: bedingungslos weg.
+        // Grace 0: gone unconditionally.
         let res = client
             .delete(format!("{base}/v1/data/chunk/{hash}?max_age_ms=0"))
             .header(AUTH_HEADER, TEST_SECRET)
@@ -789,7 +787,7 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
 
-        // Ohne Parameter: unveraendelter Vertrag — fehlender Chunk ->
+        // Without parameter: unchanged contract — missing chunk ->
         // 200, existed=false, deleted=false (idempotent).
         let res = client
             .delete(format!("{base}/v1/data/chunk/{hash}"))
