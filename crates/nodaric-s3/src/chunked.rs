@@ -41,6 +41,32 @@ pub(crate) fn is_aws_chunked(headers: &axum::http::HeaderMap) -> bool {
         .is_some_and(|v| v.eq_ignore_ascii_case("aws-chunked"))
 }
 
+/// Prefix der Streaming-Signatur-Algorithmen (AWS-Spec; Werte von
+/// `x-amz-content-sha256`).
+const STREAMING_PAYLOAD_PREFIX: &str = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD";
+
+/// Streaming-Signatur-Form ohne Header (Plan 5, Task 1 — restic-Akzeptanz):
+/// minio-go (restic 0.18.1) sendet PutObject/UploadPart-Koerper als
+/// aws-chunked, meldet das aber NUR ueber `x-amz-content-sha256:
+/// STREAMING-AWS4-HMAC-SHA256-PAYLOAD` (bzw. `...-PAYLOAD-TRAILER`) — ein
+/// `Content-Encoding`-Header geht nicht ueber die Wire (Go
+/// `TransferEncoding`-Feld wird nicht serialisiert). Wer nur den Header
+/// prüft, haelt die Framing-Bytes fuer Objektdaten und committet Muell.
+/// Die chunk-signature-Werte bleiben unverifiziert (Task-8-Regel: die
+/// Request-Signatur steht ueber dem Whole-Request, Integritaet aus
+/// BLAKE3/Manifest).
+pub(crate) fn is_streaming_payload(headers: &axum::http::HeaderMap) -> bool {
+    let Some(v) = headers
+        .get("x-amz-content-sha256")
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let v = v.trim();
+    v.len() >= STREAMING_PAYLOAD_PREFIX.len()
+        && v[..STREAMING_PAYLOAD_PREFIX.len()].eq_ignore_ascii_case(STREAMING_PAYLOAD_PREFIX)
+}
+
 // ---------------------------------------------------------------------------
 // Decoder-Stream
 // ---------------------------------------------------------------------------
@@ -224,6 +250,54 @@ fn chunk_size(line: &str) -> Result<usize, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Header-Map aus (Name, Wert)-Paaren bauen (Test-Helfer fuer die
+    /// Streaming-Erkennung).
+    fn headers_from(pairs: &[(&'static str, &'static str)]) -> axum::http::HeaderMap {
+        let mut h = axum::http::HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(
+                axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                axum::http::HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        h
+    }
+
+    /// Streaming-Erkennung ueber x-amz-content-sha256 (Plan 5, Task 1):
+    /// PAYLOAD- und PAYLOAD-TRAILER-Form (auch klein geschrieben) sind
+    /// aws-chunked; echte Hashes, Leerwerte und fremde Werte sind es nicht.
+    #[test]
+    fn streaming_payload_erkennung() {
+        let yes =
+            |pairs: &[(&'static str, &'static str)]| is_streaming_payload(&headers_from(pairs));
+        let no =
+            |pairs: &[(&'static str, &'static str)]| !is_streaming_payload(&headers_from(pairs));
+        assert!(yes(&[(
+            "x-amz-content-sha256",
+            "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"
+        )]));
+        assert!(yes(&[(
+            "x-amz-content-sha256",
+            "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER"
+        )]));
+        // Gross-/Kleinschreibung egal (HTTP-Form) + Whitespace um den Wert.
+        assert!(yes(&[(
+            "x-amz-content-sha256",
+            "  streaming-aws4-hmac-sha256-payload  "
+        )]));
+        // Kein Streaming: echter Payload-Hash, UNSIGNED-PAYLOAD, leer, fehlt.
+        assert!(no(&[("x-amz-content-sha256", "e3b0c44298fc1c14")]));
+        assert!(no(&[("x-amz-content-sha256", "UNSIGNED-PAYLOAD")]));
+        assert!(no(&[("x-amz-content-sha256", "")]));
+        assert!(no(&[("x-amz-content-sha256", "STREAMING")]));
+        assert!(no(&[]));
+        // Ein anderer Header heisst nicht Streaming (Namen case-insensitiv).
+        assert!(no(&[(
+            "x-amz-decoded-content-length",
+            "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"
+        )]));
+    }
 
     /// chunk_size: Hex vor ';' und die Form ohne ';'.
     #[test]

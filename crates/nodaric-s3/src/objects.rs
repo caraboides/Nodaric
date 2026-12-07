@@ -150,7 +150,10 @@ pub(crate) async fn object_put(
     // Pipeline (auch der UploadPart-Zweig) die reinen Objekt-Bytes sieht.
     // Die SigV4-Verifikation bleibt heilig — sie signiert den angemeldeten
     // STREAMING-Wert von x-amz-content-sha256 als deklarierten Payload-Hash.
-    let body = if chunked::is_aws_chunked(&headers) {
+    // Zwei Wire-Formen (Plan 5, Task 1): der Header-Form (`Content-Encoding:
+    // aws-chunked`, botocore) und der Streaming-Form ohne Header
+    // (`x-amz-content-sha256: STREAMING-...`, minio-go/restic).
+    let body = if chunked::is_aws_chunked(&headers) || chunked::is_streaming_payload(&headers) {
         chunked::decode_aws_chunked(body)
     } else {
         body
