@@ -1,14 +1,14 @@
-//! Die Shard-State-Machine: Objekt-Metadaten als redb-Zeilen unter dem
-//! Gruppen-Präfix, konsens-geführt über eine eigene OpenRaft-Gruppe pro Shard.
+//! The shard state machine: object metadata as redb rows under the
+//! group prefix, consensus-led via one own OpenRaft group per shard.
 //!
-//! Zeilenlayout (geteilte `SM_TABLE`): Schluessel = Gruppe (8 B BE) ++ MetaKey,
-//! Wert = Version (8 B BE, = Index des committeten Log-Eintrags) ++ Objektbytes.
-//! Der angewandte Zeiger (`last_applied`, `last_membership`) liegt als
-//! Mini-JSON in einer eigenen Tabelle (`SM_STATE_TABLE`, Schluessel = reines
-//! Gruppen-Präfix), damit die Datenbereich-Iteration (Snapshot, `list`) nur
-//! Objektzeilen sieht. Haltbarkeit wie überall im Plan: alle Zeilen-Änderungen
-//! EINER apply-Batch + Marker in EINEM `redb`-Tx; `tx.commit()` (fsync) vor der
-//! Antwort an den Client.
+//! Row layout (shared `SM_TABLE`): key = group (8 B BE) ++ MetaKey,
+//! value = version (8 B BE, = index of the committed log entry) ++ object
+//! bytes. The applied pointer (`last_applied`, `last_membership`) lives
+//! as mini-JSON in its own table (`SM_STATE_TABLE`, key = pure group
+//! prefix), so the data-area iteration (snapshot, `list`) only sees
+//! object rows. Durability like everywhere in the plan: all row changes
+//! of ONE apply batch + marker in ONE `redb` tx; `tx.commit()` (fsync)
+//! before the answer to the client.
 
 use std::fmt;
 use std::io;
@@ -27,7 +27,7 @@ use redb::{ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 
 openraft::declare_raft_types!(
-    /// Eine Meta-Shard-Gruppe: 16-Byte-`NodeId`, Kommando = Put/Delete.
+    /// One meta shard group: 16-byte `NodeId`, command = Put/Delete.
     pub MetaTypeConfig:
         NodeId = NodeId,
         Node = NodeInfo,
@@ -35,16 +35,16 @@ openraft::declare_raft_types!(
         R = MetaResp,
 );
 
-/// `Raft`-Alias dieser Gruppe (Form wie `ConfigRaft` in nodaric-config).
+/// `Raft` alias of this group (form like `ConfigRaft` in nodaric-config).
 pub type MetaRaft = Raft<MetaTypeConfig, MetaStateMachine>;
 
-/// Marker-Zeile pro Gruppe: die JSON {last_applied, last_membership, counters}
-/// -Zeile, die der State-Machine beim Start liest (Analogon zur `STATE`-Zeile
-/// der Config-Gruppe, aber eigene Tabelle, damit `SM_TABLE` reine Daten enthält).
+/// Marker row per group: the JSON {last_applied, last_membership, counters}
+/// row that the state machine reads at start (analogue to the `STATE` row
+/// of the config group, but own table, so `SM_TABLE` holds pure data).
 pub const SM_STATE_TABLE: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("meta_sm_state");
 
-/// Kommando einer Meta-Shard-Gruppe. Der Schlüssel ist das kodierte MetaKey
-/// (`bucket ++ [0] ++ pfad`, Task 9); für die SM ist es opakes Material.
+/// Command of a meta shard group. The key is the encoded MetaKey
+/// (`bucket ++ [0] ++ path`, Task 9); for the SM it is opaque material.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub enum MetaCmd {
     #[error("Put({})", String::from_utf8_lossy(key))]
@@ -53,9 +53,10 @@ pub enum MetaCmd {
     Delete { key: Vec<u8> },
 }
 
-/// Antwort auf jeden client_write: `version` = Index des angewandten Log-Eintrags
-/// (Konvention wie in nodaric-config: Log-Index als Versionsnummer), `existed` =
-/// ob der Schlüssel vorher vorhanden war (Put: ersetzt, Delete: wirklich geloescht).
+/// Answer to every client_write: `version` = index of the applied log
+/// entry (convention like in nodaric-config: log index as version
+/// number), `existed` = whether the key was present before (Put:
+/// replaced, Delete: really deleted).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetaResp {
     pub version: u64,
@@ -77,14 +78,14 @@ impl fmt::Display for MetaResp {
     }
 }
 
-/// Gelesener Objekt-Wert: Versions-Index plus Nutzbytes.
+/// Read object value: version index plus payload bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetaValue {
     pub version: u64,
     pub value: Vec<u8>,
 }
 
-/// Ein Treffer aus `list` (Schlüssel + Wert mit Version).
+/// One hit from `list` (key + value with version).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListEntry {
     pub key: Vec<u8>,
@@ -96,22 +97,22 @@ pub struct ListEntry {
 struct SmInner {
     last_applied: Option<LogIdOf<MetaTypeConfig>>,
     last_membership: StoredMembershipOf<MetaTypeConfig>,
-    /// Zähler dieser Gruppe (Task 12); wird im selben Apply-Tx wie die
-    /// Datenzeilen in der Marker-Zeile haltbar.
+    /// Counters of this group (Task 12); made durable in the same apply
+    /// tx as the data rows in the marker row.
     counters: SmCounters,
-    /// Zuletzt gebaut/instalierte Snapshot-Daten (RAM-Cache). Nach Restart ist
-    /// er leer; `get_current_snapshot` baut den Snapshot dann faul aus redb
-    /// nach (kein persistierter Snapshot-Zeiger — fuer Task 13/18 genuegt der
-    /// Nachbau, sonst auf Dateiablage hochziehen).
+    /// Last built/installed snapshot data (RAM cache). After restart it
+    /// is empty; `get_current_snapshot` then lazily rebuilds the
+    /// snapshot from redb (no persisted snapshot pointer — for Task
+    /// 13/18 the rebuild suffices, otherwise pull up to file storage).
     snapshot: Option<(SnapshotMetaOf<MetaTypeConfig>, Vec<u8>)>,
 }
 
-/// Gruppen-Zaehler fuer den Planner (Task 12, Spec §6 Auto-Split-Eingaben).
-/// Haltbarkeit: dieselbe Marker-Zeile wie `last_applied` (ein Tx pro Batch),
-/// Replikationsgleichheit: alle Replikate wenden dieselben Entries an, der
-/// Stand auf allen ist identisch. `size_bytes` ist die AKTUELLE Speichergroesse
-/// (Summe key.len()+value.len() ueber die Zeilen), `writes_total` die
-/// kumulative Zahl angewandter Put+Delete-Kommandos.
+/// Group counters for the planner (Task 12, spec §6 auto-split
+/// inputs). Durability: the same marker row as `last_applied` (one tx
+/// per batch), replication equality: all replicas apply the same
+/// entries, the state on all is identical. `size_bytes` is the CURRENT
+/// storage size (sum of key.len()+value.len() over the rows),
+/// `writes_total` the cumulative number of applied Put+Delete commands.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmCounters {
     #[serde(default)]
@@ -120,7 +121,7 @@ pub struct SmCounters {
     pub size_bytes: u64,
 }
 
-/// Persistierte Marker-Zeile des angewandten Zustands.
+/// Persisted marker row of the applied state.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(bound = "")]
 struct SmPersist {
@@ -130,45 +131,45 @@ struct SmPersist {
     counters: SmCounters,
 }
 
-/// Die persistierte State-Machine einer Meta-Shard-Gruppe.
+/// The persisted state machine of a meta shard group.
 #[derive(Clone)]
 pub struct MetaStateMachine {
     store: Arc<Store>,
     group: GroupId,
     inner: Arc<tokio::sync::Mutex<SmInner>>,
-    /// Quiesce-Gate (Task 13, Split Teil A).
+    /// Quiesce gate (Task 13, split part A).
     gate: QuiesceGate,
 }
 
-/// Quiesce-Gate einer Gruppe (Task 13): `Some((w, expires))` parkt am Apply-Kopf
-/// jeden Batch, dessen ERSTER Eintrag ueber `w` liegt — Batches, die schon
-/// laufen oder bei `<= w` starten, laufen ganz durch (straddle: der
-/// applied-Zeiger darf ueber den Watermark hinausschiessen; die rechte Gruppe
-/// wird spaeter aus dem Snapshot am stabilen applied-Punkt geimpft, nicht aus
-/// der Watermark-Zahl). `None` = offen. Das Parken geschieht OHNE inneres
-/// Mutex und OHNE Writer-Tx, deshalb laufen Reads (`get`/`list`), Stats und
-/// Snapshot-Bau waehrend des Quiesce weiter. Geteilte Klemme: der Clone der
-/// SM (und damit die Route auf jedem Knoten, der die Gruppe hostet) schaltet
-/// dasselbe Gate — Quiesce muss auf ALLEN Replikaten gesetzt werden, damit
-/// bei Fuehrungswechsel im Fenster kein ungegatester Nachfolger acken kann.
+/// Quiesce gate of a group (Task 13): `Some((w, expires))` parks at
+/// the apply head every batch whose FIRST entry lies above `w` —
+/// batches that already run or start at `<= w` run fully through
+/// (straddle: the applied pointer may shoot past the watermark; the
+/// right group is later inoculated from the snapshot at the stable
+/// applied point, not from the watermark number). `None` = open. The
+/// parking happens WITHOUT inner mutex and WITHOUT writer tx, so reads
+/// (`get`/`list`), stats and snapshot build keep running during the
+/// quiesce. Shared clamp: the clone of the SM (and thus the route on
+/// every node that hosts the group) switches the same gate — quiesce
+/// must be set on ALL replicas, so that on a leadership change inside
+/// the window no un-gated successor can ack.
 ///
-/// Task 14 (Haertung gegen den T13-Rest „rollback-POST-Fehler -> Gate bleibt
-/// zu"): das Gate traegt eine ABLAUFFRIST. Laeuft sie ab, entlaesst sich das
-/// Gate selbst (warn) und die Writes fliessen weiter — ein Quiesce war nie
-/// dafuer gedacht, einen lebenden Treiber zu ueberleben. Sicherheit: die
-/// Auto-Entlassung oeffnet das Crash-Fenster erneut, aber der Witness-Check
-/// des Commits (`applied > stable => re-prepare`, split.rs) schliesst es vor
-/// jedem Map-COMMIT wieder — eine geackte Schreibung ueber dem Impfpunkt wird
-/// nie blind committet.
+/// Task 14 (hardening against the T13 residue "rollback-POST error ->
+/// gate stays closed"): the gate carries an EXPIRY. When it expires,
+/// the gate releases itself (warn) and the writes flow on — a quiesce
+/// was never meant to survive a living driver. Safety: the auto
+/// release opens the crash window again, but the witness check of the
+/// commit (`applied > stable => re-prepare`, split.rs) closes it again
+/// before every map COMMIT — an acked write above the inoculation
+/// point is never committed blind.
 #[derive(Clone)]
 pub struct QuiesceGate {
     tx: Arc<tokio::sync::watch::Sender<Option<(u64, tokio::time::Instant)>>>,
 }
 
-/// Standard-Ablauffrist eines Gates (Task 14 Backstop). Deutlich ueber einem
-/// normalen Prepare+Commit-Durchlauf (~2–6 s), weit unter menschlicher
-/// Reaktionszeit — ein hängengebliebener Treiber blockiert die Gruppe nicht
-/// dauerhaft.
+/// Standard expiry of a gate (Task 14 backstop). Clearly above a
+/// normal prepare+commit run (~2–6 s), far below human reaction time —
+/// a stuck driver does not block the group for good.
 pub const GATE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl Default for QuiesceGate {
@@ -180,20 +181,21 @@ impl Default for QuiesceGate {
 }
 
 impl QuiesceGate {
-    /// Gate schliessen: neue Batches mit Start > `watermark` parken bis zum
-    /// Release oder bis die Standard-TTL ablaeuft (Auto-Release mit warn).
+    /// Close gate: new batches with start > `watermark` park until
+    /// the release or until the standard TTL expires (auto-release with
+    /// warn).
     pub fn quiesce(&self, watermark: u64) {
         self.quiesce_ttl(watermark, GATE_TTL);
     }
 
-    /// Gate mit ausdruecklicher Frist schliessen (Test-Seam der
-    /// Quiesce-Route: `ttl_ms`; der Treiber nutzt die Standard-TTL).
+    /// Close gate with explicit deadline (test seam of the quiesce
+    /// route: `ttl_ms`; the driver uses the standard TTL).
     pub fn quiesce_ttl(&self, watermark: u64, ttl: std::time::Duration) {
         let expires = tokio::time::Instant::now() + ttl;
         self.tx.send_replace(Some((watermark, expires)));
     }
 
-    /// Gate oeffnen: geparkte Batches laufen in Order ab.
+    /// Open gate: parked batches run in order.
     pub fn resume(&self) {
         self.tx.send_replace(None);
     }
@@ -217,7 +219,7 @@ fn invalid_data(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
-/// Oeffnet eine Lesetabelle; eine fehlende Tabelle (frische DB) bedeutet leer.
+/// Opens a read table; a missing table (fresh DB) means empty.
 type ReadOnlyRows = redb::ReadOnlyTable<&'static [u8], &'static [u8]>;
 
 fn read_table(
@@ -231,7 +233,7 @@ fn read_table(
     }
 }
 
-/// Wertbytes einer Zeile: Version (8 B BE) ++ Objektbytes.
+/// Value bytes of a row: version (8 B BE) ++ object bytes.
 fn encode_row_value(version: u64, value: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + value.len());
     out.extend_from_slice(&version.to_be_bytes());
@@ -243,14 +245,14 @@ fn decode_row_value(bytes: &[u8]) -> Result<MetaValue, io::Error> {
     let version = bytes
         .get(..8)
         .and_then(|b| TryInto::<[u8; 8]>::try_into(b).ok())
-        .ok_or_else(|| invalid_data("SM-Zeile zu kurz fuer Versions-Präfix"))?;
+        .ok_or_else(|| invalid_data("SM row too short for version prefix"))?;
     Ok(MetaValue {
         version: u64::from_be_bytes(version),
         value: bytes[8..].to_vec(),
     })
 }
 
-/// (start inklusiv, ende exklusiv) einer Gruppe als redb-Reichweite.
+/// (start inclusive, end exclusive) of a group as redb range.
 fn group_bounds_ref<'a>(
     start: &'a [u8],
     end: &'a Option<Vec<u8>>,
@@ -265,8 +267,8 @@ fn group_bounds_ref<'a>(
 }
 
 impl MetaStateMachine {
-    /// Oeffnet die SM über die geteilte Datenbank und liest den persistierten
-    /// angewandten Zeiger (fehlende Marker-Zeile = frische Gruppe).
+    /// Opens the SM via the shared database and reads the persisted
+    /// applied pointer (missing marker row = fresh group).
     pub fn open(store: Arc<Store>, group: GroupId) -> Result<Self, io::Error> {
         let inner = load_persisted(&store, group)?;
         Ok(Self {
@@ -277,12 +279,13 @@ impl MetaStateMachine {
         })
     }
 
-    /// Das Quiesce-Gate dieser Gruppe (Task 13): teilen alle Klone dieser SM.
+    /// The quiesce gate of this group (Task 13): all clones of this SM
+    /// share it.
     pub fn gate(&self) -> QuiesceGate {
         self.gate.clone()
     }
 
-    /// Punkt-Lesehilfe (Task 9): aktueller Wert + Version eines Schlüssels.
+    /// Point read helper (Task 9): current value + version of a key.
     pub fn get(&self, key: &[u8]) -> Result<Option<MetaValue>, io::Error> {
         let rx = self.store.reader().map_err(io_err)?;
         let Some(table) = read_table(&rx, SM_TABLE)? else {
@@ -295,10 +298,10 @@ impl MetaStateMachine {
         }
     }
 
-    /// Sortierter Präfix-Scan (Task 10): Schlüssel mit `prefix`, streng nach
-    /// `start_after`, hoechstens `limit` Treffer (Limit am Scan, nicht danach).
-    /// Die SM bleibt roh — Delimiter/Cursor-Semantik sitzen im API-Merge
-    /// (`api::merge_list`), nicht hier.
+    /// Sorted prefix scan (Task 10): keys with `prefix`, strictly after
+    /// `start_after`, at most `limit` hits (limit at the scan, not
+    /// after). The SM stays raw — delimiter/cursor semantics sit in the
+    /// API merge (`api::merge_list`), not here.
     pub fn list(
         &self,
         prefix: &[u8],
@@ -310,7 +313,8 @@ impl MetaStateMachine {
             return Ok(Vec::new());
         };
         let (_gstart, gend) = group_bounds(self.group.0);
-        // Cursor: start_after exklusiv, aber nie unterhalb des Präfix-Anfangs.
+        // Cursor: start_after exclusive, but never below the prefix
+        // start.
         let lo_key = match start_after {
             Some(after) if after >= prefix => group_key(self.group.0, after),
             _ => group_key(self.group.0, prefix),
@@ -329,11 +333,11 @@ impl MetaStateMachine {
         let mut iter = table.range::<&[u8]>((low, high)).map_err(io_err)?;
         while let Some((k, v)) = iter.next().transpose().map_err(io_err)? {
             if out.len() >= limit {
-                break; // Limit am Scan, nicht nachtraeglich
+                break; // Limit at the scan, not afterwards
             }
             let inner_key = &k.value()[8..];
             if !inner_key.starts_with(prefix) {
-                break; // sortiert: Präfix-Fenster verlassen
+                break; // sorted: prefix window left
             }
             let value = decode_row_value(v.value())?;
             out.push(ListEntry {
@@ -345,13 +349,14 @@ impl MetaStateMachine {
         Ok(out)
     }
 
-    /// Wendet ein Kommando auf eine offene Schreibtransaktion an und liefert die
-    /// Antwort (Versionsnummer = Log-Index). Ein Batch-`apply` und die Tests
-    /// nutzen genau diesen Schritt. Die Zaehler (Task 12) laufen HIER mit —
-    /// derselbe Tx wie die Zeilen, also dauerhaft mit der Schreibung verwurzelt.
-    /// Exaktheit: `size_bytes` bleibt stets die Summe `key.len()+value.len()`
-    /// ueber die vorhandenen Zeilen — beim Ueberschreiben werden die ALTEN
-    /// Wertbytes abgezogen, ein Delete mindert nur bei vorhandener Zeile.
+    /// Applies one command to an open write transaction and returns
+    /// the answer (version number = log index). A batch `apply` and the
+    /// tests use exactly this step. The counters (Task 12) run HERE —
+    /// same tx as the rows, so durably rooted with the write.
+    /// Exactness: `size_bytes` always stays the sum
+    /// `key.len()+value.len()` over the present rows — on overwrite the
+    /// OLD value bytes are subtracted, a delete only reduces if the row
+    /// exists.
     fn exec(
         tx: &mut redb::WriteTransaction,
         group: GroupId,
@@ -364,8 +369,9 @@ impl MetaStateMachine {
         match cmd {
             MetaCmd::Put { key, value } => {
                 let row_key = group_key(group.0, key);
-                // Alte Wertlaenge (ohne Versions-Praefix) holen; das Guard
-                // faellt am Ende des Ausdrucks, ehe `insert` mutable braucht.
+                // Get old value length (without version prefix); the
+                // guard falls at the end of the expression, before
+                // `insert` needs mutability.
                 let old = table
                     .get(&row_key[..])
                     .map_err(io_err)?
@@ -405,8 +411,9 @@ impl MetaStateMachine {
         }
     }
 
-    /// Schreibt die Marker-Zeile (last_applied + last_membership + Zaehler) in
-    /// eine offene Transaktion; Commit (fsync) uebernimmt der Aufrufer.
+    /// Writes the marker row (last_applied + last_membership + counters)
+    /// into an open transaction; commit (fsync) is taken over by the
+    /// caller.
     fn write_marker(
         tx: &mut redb::WriteTransaction,
         group: GroupId,
@@ -424,22 +431,23 @@ impl MetaStateMachine {
         Ok(())
     }
 
-    /// Zählerstand dieser Gruppe von Platte (Marker-Zeile) — Lesequelle der
-    /// Stats-Route (Task 12); fehlt die Zeile (nie angewandt): Nullen.
+    /// Counter state of this group from disk (marker row) — read source
+    /// of the stats route (Task 12); missing row (never applied):
+    /// zeros.
     pub fn counters(&self) -> Result<SmCounters, io::Error> {
         read_counters(&self.store, self.group)
     }
 
-    /// Snapshot des aktuellen persistierten Stands als (Meta, Datenbytes).
-    /// Task 13: angebbar am SM-Klon DIREKT (Split-Snapshot-Route), weil der
-    /// Apply-Worker waehrend des Quiesce geparkt ist und der
-    /// `with_state_machine`-Kanal dahinter haengt. Holt sich das innere Mutex
-    /// kurz — der parked `apply` haelt es nicht.
+    /// Snapshot of the current persisted state as (meta, data bytes).
+    /// Task 13: specifiable DIRECTLY at the SM clone (split snapshot
+    /// route), because the apply worker is parked during the quiesce
+    /// and the `with_state_machine` channel hangs behind it. Takes the
+    /// inner mutex briefly — the parked `apply` does not hold it.
     pub async fn snapshot_now(
         &self,
     ) -> Result<(SnapshotMetaOf<MetaTypeConfig>, Vec<u8>), io::Error> {
         let mut inner = self.inner.lock().await;
-        // Datenstand = zuletzt committeter (und fsyncter) Apply-Durchlauf.
+        // Data state = last committed (and fsynced) apply run.
         let rx = self.store.reader().map_err(io_err)?;
         let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         if let Some(table) = read_table(&rx, SM_TABLE)? {
@@ -466,11 +474,11 @@ impl MetaStateMachine {
         Ok((meta, data))
     }
 
-    /// Split-Filter (Task 13, Spec §5): Mutter-Snapshot streng parsen (T7-
-    /// Regel — defekt => `InvalidData`, nie ein halbes Bild), Zeilen
-    /// `>= split_key` behalten, Format unveraendert (gleiche Trailler) neu
-    /// kodieren. Reine Funktion ohne Zustandsaenderung; die Atomaritaet des
-    /// Installs traegt der gestrenge Parse-vor-Schreib in `install_snapshot`.
+    /// Split filter (Task 13, spec §5): parse mother snapshot strictly
+    /// (T7 rule — defect => `InvalidData`, never a half image), keep
+    /// rows `>= split_key`, re-encode format unchanged (same trailer).
+    /// Pure function without state change; the atomizity of the install
+    /// is carried by the strict parse-before-write in `install_snapshot`.
     pub fn filter_snapshot(data: &[u8], split_key: &[u8]) -> Result<Vec<u8>, io::Error> {
         let (rows, trailer_applied, writes_total) = parse_snapshot(data)?;
         let kept: Vec<(Vec<u8>, Vec<u8>)> = rows
@@ -480,26 +488,25 @@ impl MetaStateMachine {
         encode_snapshot(&kept, trailer_applied, writes_total)
     }
 
-    /// Median-Split-Key (Task 16, Spec §6): der EXAKTE Schluessel-Median
-    /// dieser Gruppe innerhalb der Shard-Range `[start, end)` — zwei Paelle
-    /// ueber den sortierten Scan (Werte werden nie entkodiert, O(1)
-    /// Rueckhalt): Pass 1 zaehlt, Pass 2 behaelt nur den Schluessel am Index
-    /// `count / 2` (bei gerader Zahl die OBERE Mitte — Contract wie bisher:
-    /// n=5 -> Index 2, n=6 -> Index 3). Beide Kinder sind nicht-leer und der
-    /// Schnitt ist balanciert, egal wie die Zeilen ueber die Range liegen
-    /// (Review I1: ein first-N-Fenster hätte bei KB-Zeilen schon bei ~10k
-    /// Zeilen — laengst unter 64 MiB — einen linksschiefen Median geliefert).
-    /// Unter zwei verschiedenen Schluesseln in der Range -> `None`
-    /// (degeneriert: ein Kind waere leer — der Planner darf nicht splitten).
-    /// Die Range-Grenze haelt Mutter-Residuen jenseits der committeten Range
-    /// (T14-Superset) aussen vor: ein Split-Key aus dem Residuum
-    /// waere ausserhalb `[start, end)` und von `compute_plan` verworfen.
+    /// Median split key (Task 16, spec §6): the EXACT key median of
+    /// this group within the shard range `[start, end)` — two passes
+    /// over the sorted scan (values are never decoded, O(1) memory):
+    /// pass 1 counts, pass 2 keeps only the key at index `count / 2`
+    /// (on an even number the UPPER middle — contract as before: n=5 ->
+    /// index 2, n=6 -> index 3). Both children are non-empty and the cut
+    /// is balanced, however the rows lie over the range (review I1: a
+    /// first-N window would have delivered a left-skewed median at ~10k
+    /// rows — long below 64 MiB — with KB rows). Under two different
+    /// keys in the range -> `None` (degenerate: one child would be
+    /// empty — the planner must not split). The range border keeps
+    /// mother residues beyond the committed range (T14 superset) out:
+    /// a split key from the residue would be outside `[start, end)` and
+    /// discarded by `compute_plan`.
     ///
-    /// shortcut: O(2n) Schluessel-Iterationen je Split-Entscheidung, der
-    /// Speicher waechst nicht mit n — fuer Shards bis zur Groessenschwelle
-    /// (~64 MiB, bei KB-Zeilen bis ~64k Schluessel) billig; erst bei
-    /// deutlich groesseren Gruppen auf persistenten Zaehler oder
-    /// Counter-Suche hochziehen.
+    /// shortcut: O(2n) key iterations per split decision, the memory
+    /// does not grow with n — cheap for shards up to the size threshold
+    /// (~64 MiB, with KB rows up to ~64k keys); only at clearly larger
+    /// groups pull up to a persistent counter or counter search.
     pub fn median_key(
         &self,
         start: &[u8],
@@ -515,8 +522,8 @@ impl MetaStateMachine {
             None => Bound::Unbounded,
         };
         let range = (Bound::Included(gstart.as_slice()), high);
-        // Pass 1: nur zaehlen — Range-Semantik wie im Einzelscan zuvor
-        // (sortiert, Abbruch am Range-Ende).
+        // Pass 1: count only — range semantics like in the single scan
+        // before (sorted, break at range end).
         let mut count = 0usize;
         {
             let mut iter = table.range::<&[u8]>(range).map_err(io_err)?;
@@ -526,7 +533,7 @@ impl MetaStateMachine {
                     continue;
                 }
                 if end.is_some_and(|e| inner >= e) {
-                    break; // sortiert: Range verlassen
+                    break; // sorted: range left
                 }
                 count += 1;
             }
@@ -534,8 +541,8 @@ impl MetaStateMachine {
         if count < 2 {
             return Ok(None);
         }
-        // Pass 2: nur der mittlere Schluessel. Ein `None` am Ende ist
-        // unerreichbar (der Zaehler hat Index count/2 garantiert passiert).
+        // Pass 2: only the middle key. A `None` at the end is
+        // unreachable (the counter guaranteed to pass index count/2).
         let want = count / 2;
         let mut seen = 0usize;
         let mut iter = table.range::<&[u8]>(range).map_err(io_err)?;
@@ -556,7 +563,7 @@ impl MetaStateMachine {
     }
 }
 
-/// Die Marker-Zeile einer Gruppe lesen (None = nie angewandt).
+/// Read the marker row of a group (None = never applied).
 fn load_persist_row(store: &Store, group: GroupId) -> Result<Option<SmPersist>, io::Error> {
     let rx = store.reader().map_err(io_err)?;
     let Some(table) = read_table(&rx, SM_STATE_TABLE)? else {
@@ -573,7 +580,7 @@ fn load_persist_row(store: &Store, group: GroupId) -> Result<Option<SmPersist>, 
     Ok(Some(serde_json::from_slice(&json).map_err(io_err)?))
 }
 
-/// Zählerstand einer Gruppe direkt von Platte (Marker-Zeile, Task 12).
+/// Counter state of a group directly from disk (marker row, Task 12).
 pub fn read_counters(store: &Store, group: GroupId) -> Result<SmCounters, io::Error> {
     Ok(load_persist_row(store, group)?
         .map(|p| p.counters)
@@ -592,11 +599,12 @@ fn load_persisted(store: &Store, group: GroupId) -> Result<SmInner, io::Error> {
     })
 }
 
-/// Snapshot-Kodierung: u64 BE Anzahl, dann je (u32 BE klen, key, u32 BE vlen,
-/// wertbytes inkl. Versions-Präfix), Abschluss u64 BE last_applied (Index)
-/// ++ u64 BE writes_total (Task-12-Zaehler — nach Log-Purge gibt es keine
-/// Replay-Quelle mehr, also muss der Snapshot ihn traegen; size_bytes wird am
-/// Install aus den Zeilen nachgerechnet und ist damit immer exakt).
+/// Snapshot encoding: u64 BE count, then per (u32 BE klen, key, u32 BE
+/// vlen, value bytes incl. version prefix), ending u64 BE last_applied
+/// (index) ++ u64 BE writes_total (Task-12 counters — after log purge
+/// there is no replay source left, so the snapshot must carry it;
+/// size_bytes is recomputed from the rows at install and is thus always
+/// exact).
 fn encode_snapshot(
     rows: &[(Vec<u8>, Vec<u8>)],
     last_applied: u64,
@@ -617,10 +625,11 @@ fn encode_snapshot(
     Ok(out)
 }
 
-/// Strenger Parser: jeder Strukturen-Fehler (abgeschnitten, muell, Anhang) wird
-/// `InvalidData`, BEOR das Ziel angefasst wird. Die Trailler-Last-Applied wird
-/// gelesen (Format), der massgebliche Zeiger kommt aus der Snapshot-Metazeile.
-/// Rueckgabe: (Zeilen, Trailler-Last-Applied, writes_total aus dem Trailler).
+/// Strict parser: every structural error (truncated, junk, trailing)
+/// becomes `InvalidData`, BEFORE the target is touched. The trailer
+/// last-applied is read (format), the decisive pointer comes from the
+/// snapshot meta row. Return: (rows, trailer last-applied, writes_total
+/// from the trailer).
 type SnapshotRows = Vec<(Vec<u8>, Vec<u8>)>;
 
 fn parse_snapshot(data: &[u8]) -> Result<(SnapshotRows, u64, u64), io::Error> {
@@ -635,7 +644,7 @@ fn parse_snapshot(data: &[u8]) -> Result<(SnapshotRows, u64, u64), io::Error> {
     let trailer_applied = cur.u64()?;
     let writes_total = cur.u64()?;
     if !cur.done() {
-        return Err(invalid_data("Snapshot: Anhang nach Trailler"));
+        return Err(invalid_data("snapshot: trailing bytes after trailer"));
     }
     Ok((rows, trailer_applied, writes_total))
 }
@@ -655,7 +664,7 @@ impl<'a> SnapshotCursor<'a> {
             .pos
             .checked_add(n)
             .filter(|e| *e <= self.data.len())
-            .ok_or_else(|| invalid_data("Snapshot abgeschnitten"))?;
+            .ok_or_else(|| invalid_data("snapshot truncated"))?;
         let out = &self.data[self.pos..end];
         self.pos = end;
         Ok(out)
@@ -718,36 +727,37 @@ impl RaftStateMachine<MetaTypeConfig> for MetaStateMachine {
             + Unpin
             + OptionalSend,
     {
-        // Quiesce-Gate VOR Mutex und Writer-Tx (Task 13): der erste Eintrag
-        // entscheidet. Batches mit Start <= Watermark laufen ganz durch
-        // (straddle — applied darf ueber den Watermark schiessen; geimpft wird
-        // die rechte Gruppe aus dem Snapshot am stabilen Punkt, nicht aus der
-        // Watermark-Zahl). Batches mit Start > Watermark parken hier, bis das
-        // Gate sich oeffnet: ohne Mutex, ohne Tx — Reads, Stats und
-        // Snapshot-Bau bleiben moeglich, und der Worker haelt die Entries im
-        // Aufruf (nichts geht verloren, der Nachlauf bleibt in Order, weil
-        // openraft die Apply-Kommandos sequenziell speist). Task 14: die
-        // Park-Schleife respektiert die Gate-TTL — Ablauf => Auto-Release mit
-        // warn (der Witness-Check des Commits haelt die Korrektur bereit).
+        // Quiesce gate BEFORE mutex and writer tx (Task 13): the first
+        // entry decides. Batches with start <= watermark run fully
+        // through (straddle — applied may shoot past the watermark;
+        // the right group is inoculated from the snapshot at the stable
+        // point, not from the watermark number). Batches with start >
+        // watermark park here until the gate opens: without mutex,
+        // without tx — reads, stats and snapshot build stay possible,
+        // and the worker holds the entries in the call (nothing is lost,
+        // the follow-up stays in order, because openraft feeds the apply
+        // commands sequentially). Task 14: the park loop respects the
+        // gate TTL — expiry => auto-release with warn (the witness check
+        // of the commit keeps the correction ready).
         let mut rx = self.gate.subscribe();
         let mut head: Vec<EntryResponder<MetaTypeConfig>> = Vec::new();
         loop {
             let Some((watermark, expires)) = *rx.borrow_and_update() else {
-                break; // offen
+                break; // open
             };
             if head.is_empty() {
                 match entries.try_next().await? {
-                    None => break, // leerer Batch: nichts zu tun
+                    None => break, // empty batch: nothing to do
                     Some(pair) => head.push(pair),
                 }
             }
             if head[0].0.log_id().index() <= watermark {
-                break; // straddle- oder unterhalb: Batch laeuft komplett
+                break; // straddle or below: batch runs fully
             }
             let now = tokio::time::Instant::now();
             if now >= expires {
                 tracing::warn!(
-                    "quiesce-gate {}: TTL abgelaufen — auto-release (wasser {watermark})",
+                    "quiesce-gate {}: TTL expired — auto-release (watermark {watermark})",
                     self.group.0
                 );
                 self.gate.resume();
@@ -756,7 +766,7 @@ impl RaftStateMachine<MetaTypeConfig> for MetaStateMachine {
             tokio::select! {
                 changed = rx.changed() => {
                     if changed.is_err() {
-                        break; // Absender gefallen: nicht fuer immer blockieren
+                        break; // sender gone: do not block forever
                     }
                 }
                 _ = tokio::time::sleep_until(expires) => {}
@@ -765,7 +775,8 @@ impl RaftStateMachine<MetaTypeConfig> for MetaStateMachine {
         let batch = futures::stream::iter(head.into_iter().map(Ok)).chain(entries);
         let mut entries = Box::pin(batch);
         let mut inner = self.inner.lock().await;
-        // Ein Tx pro Batch: alle Zeilen-Änderungen + Marker, fsync vor Antwort.
+        // One tx per batch: all row changes + marker, fsync before
+        // answer.
         let mut tx = self.store.writer().map_err(io_err)?;
         let mut responders = Vec::new();
         while let Some((entry, responder)) = entries.try_next().await? {
@@ -788,7 +799,8 @@ impl RaftStateMachine<MetaTypeConfig> for MetaStateMachine {
             responders.push((responder, resp));
         }
         MetaStateMachine::write_marker(&mut tx, self.group, &inner)?;
-        // fsync-before-reply: erst Commit (redb synct), dann den Client antworten.
+        // fsync-before-reply: first commit (redb syncs), then answer
+        // the client.
         tx.commit().map_err(io_err)?;
         for (responder, resp) in responders {
             if let Some(responder) = responder {
@@ -804,12 +816,13 @@ impl RaftStateMachine<MetaTypeConfig> for MetaStateMachine {
         snapshot: SnapshotData,
     ) -> Result<(), io::Error> {
         let data = snapshot.into_inner();
-        // Streng parsen, BEV etwas geschrieben wird: defekter Snapshot = Fehler,
-        // der bestehende Zustand bleibt unangetastet.
+        // Parse strictly, BEFORE anything is written: defective
+        // snapshot = error, the existing state stays untouched.
         let (rows, _trailer_applied, writes_total) = parse_snapshot(&data)?;
-        // Task 12: size_bytes am Install aus den Zeilen nachgerechnet — exakt,
-        // auch nach Log-Purge (keine Replay-Quelle). writes_total kommt aus dem
-        // Trailler (Stand des Build-Knotens; identische Entries, also korrekt).
+        // Task 12: size_bytes recomputed from the rows at install —
+        // exact, also after log purge (no replay source). writes_total
+        // comes in the trailer (state of the build node; identical
+        // entries, so correct).
         let size_bytes = rows.iter().fold(0u64, |acc, (k, v)| {
             acc + k.len() as u64 + v.len().saturating_sub(8) as u64
         });
@@ -817,7 +830,7 @@ impl RaftStateMachine<MetaTypeConfig> for MetaStateMachine {
         let mut tx = self.store.writer().map_err(io_err)?;
         {
             let mut table = tx.open_table(SM_TABLE).map_err(io_err)?;
-            // ERSETZE den Gruppenbereich: alte Zeilen raus, Snapshot-Zeilen rein.
+            // REPLACE the group area: old rows out, snapshot rows in.
             let (start, end) = group_bounds(self.group.0);
             let stale: Vec<Vec<u8>> = table
                 .range::<&[u8]>(group_bounds_ref(&start, &end))
@@ -856,11 +869,12 @@ impl RaftStateMachine<MetaTypeConfig> for MetaStateMachine {
                 snapshot: SnapshotBytes::new(data),
             }));
         }
-        // Cache-Fehlanzeige (Restart: RAM-Cache leer) -> faul aus redb nachbauen.
-        // Ein None waere hier giftig: openraft 0.10.2 waehlt einen zurueckgebliebe-
-        // nen Follower ohne Snapshot und ohne Log mit StorageError->Fatal aus dem
-        // Haupt-Loop — die Gruppe waere tot. Kein verschachtelter Lock: das obere
-        // Guard ist gefallen, ehe build_snapshot (wie ueblich) selbst lockt.
+        // Cache miss (restart: RAM cache empty) -> lazily rebuild from
+        // redb. A None here would be poison: openraft 0.10.2 takes a
+        // left-behind follower without snapshot and without log with
+        // StorageError->Fatal out of the main loop — the group would be
+        // dead. No nested lock: the upper guard is gone, before
+        // build_snapshot (as usual) locks itself.
         self.build_snapshot().await.map(Some)
     }
 
@@ -932,36 +946,38 @@ mod tests {
         )
         .await;
 
-        // Version = Log-Index, monoton; die letzte Schreibung gewinnt.
-        assert_eq!(sm.get(b"a").unwrap(), None, "Delete hat a entfernt");
-        let b = sm.get(b"b").unwrap().expect("b vorhanden");
+        // Version = log index, monotone; the last write wins.
+        assert_eq!(sm.get(b"a").unwrap(), None, "Delete removed a");
+        let b = sm.get(b"b").unwrap().expect("b present");
         assert_eq!((b.version, b.value.as_slice()), (3, &b"w"[..]));
         assert_eq!(
             sm.applied_state().await.unwrap().0.as_ref(),
             Some(&log_id(1, 4)),
-            "applied-Zeiger = letzter Eintrag"
+            "applied pointer = last entry"
         );
 
-        // existed-Semantik am reinen Apply-Schritt (uncommittet, eigene Tx).
+        // existed semantics at the pure apply step (uncommitted, own
+        // tx).
         let mut tx = store.writer().unwrap();
         let mut c = SmCounters::default();
         let r = MetaStateMachine::exec(&mut tx, GroupId(1), 5, &put(b"c", b"x"), &mut c).unwrap();
-        assert_eq!((r.version, r.existed), (5, false), "neuer Schluessel");
+        assert_eq!((r.version, r.existed), (5, false), "new key");
         let r = MetaStateMachine::exec(&mut tx, GroupId(1), 6, &put(b"c", b"y"), &mut c).unwrap();
-        assert_eq!((r.version, r.existed), (6, true), "Ueberschreiben");
+        assert_eq!((r.version, r.existed), (6, true), "overwrite");
         let r = MetaStateMachine::exec(&mut tx, GroupId(1), 7, &del(b"c"), &mut c).unwrap();
-        assert_eq!((r.version, r.existed), (7, true), "Delete vorhanden");
+        assert_eq!((r.version, r.existed), (7, true), "Delete present");
         let r = MetaStateMachine::exec(&mut tx, GroupId(1), 8, &del(b"c"), &mut c).unwrap();
-        assert_eq!((r.version, r.existed), (8, false), "Delete fehlend");
-        // Zaehler am selben Schritt: 4 Writes, Groesse endet bei 0 (alle raus).
-        assert_eq!((c.writes_total, c.size_bytes), (4, 0), "delta am exec");
+        assert_eq!((r.version, r.existed), (8, false), "Delete missing");
+        // Counters at the same step: 4 writes, size ends at 0 (all
+        // out).
+        assert_eq!((c.writes_total, c.size_bytes), (4, 0), "delta at exec");
         tx.abort().unwrap();
     }
 
-    /// Task 12: die Zaehler laufen exakt mit — Put, Ueberschreiben (alte
-    /// Zeilenbytes ABZIEHEN, nicht doppelt zaehlen), Delete vorhanden (Groesse
-    /// schwindet), Delete fehlend (unveraendert, zaehlt trotzdem als Write) —
-    /// und sie ueberleben einen Neustart ueber die Marker-Zeile.
+    /// Task 12: the counters run exactly — Put, overwrite (OLD row
+    /// bytes SUBTRACTED, not counted twice), Delete present (size
+    /// shrinks), Delete missing (unchanged, still counts as write) —
+    /// and they survive a restart via the marker row.
     #[tokio::test(flavor = "multi_thread")]
     async fn counters_exact_through_put_delete_and_reload() {
         let dir = TempDir::new().unwrap();
@@ -973,10 +989,10 @@ mod tests {
             1,
             &[
                 (1, put(b"a", b"v1")),   // + (1+2) = 3
-                (2, put(b"a", b"")),     // ueberschreibt: alte 2 Wertbytes raus -> 1
+                (2, put(b"a", b"")),     // overwrites: old 2 value bytes out -> 1
                 (3, put(b"bb", b"xyz")), // + (2+3) = 6
                 (4, del(b"a")),          // - (1+0) = 5
-                (5, del(b"missing")),    // keine Groessen-Aenderung, Zaehlung +1
+                (5, del(b"missing")),    // no size change, count +1
             ],
         )
         .await;
@@ -984,11 +1000,11 @@ mod tests {
         assert_eq!(
             (c.size_bytes, c.writes_total),
             (5, 5),
-            "size = Summe ueber Zeilen (bb: 2+3), writes = Put+Delete angewandt"
+            "size = sum over rows (bb: 2+3), writes = Put+Delete applied"
         );
 
-        // Neustart: die Marker-Zeile traegt die Zaehler (derselbe Tx wie die
-        // Datenzeilen), read_counters liest sie direkt von Platte.
+        // Restart: the marker row carries the counters (same tx as the
+        // data rows), read_counters reads them directly from disk.
         drop(sm);
         drop(store);
         let store = Arc::new(Store::open(&path).unwrap());
@@ -998,23 +1014,24 @@ mod tests {
                 writes_total: 5,
                 size_bytes: 5
             },
-            "Marker-Reload traegt die Zaehler exakt"
+            "marker reload carries the counters exactly"
         );
         let sm = MetaStateMachine::open(store.clone(), GroupId(1)).unwrap();
         assert_eq!(sm.counters().unwrap().size_bytes, 5);
 
-        // Gruppe ohne Marker-Zeile (nie angewandt) = Null, kein Fehler.
+        // Group without marker row (never applied) = zero, no error.
         assert_eq!(
             read_counters(&store, GroupId(9)).unwrap(),
             SmCounters::default()
         );
     }
 
-    /// Task 12: Snapshot-Bau/-Install traegt die Zaehler — `size_bytes` wird am
-    /// Install aus den Zeilen EXAKT nachgerechnet (nach Log-Purge gibt es keine
-    /// Replay-Quelle mehr), `writes_total` kommt im Trailler mit. Ein Install
-    /// UEBERSCHREIBT eigene Zaehler des Ziels (wie die Zeilen), und die
-    /// Zielgruppe zehlt danach ab dem Snapshot-Stand weiter.
+    /// Task 12: snapshot build/install carries the counters —
+    /// `size_bytes` is recomputed EXACTLY from the rows at install
+    /// (after log purge there is no replay source left), `writes_total`
+    /// comes in the trailer. An install OVERWRITES own counters of the
+    /// target (like the rows), and the target group counts on from the
+    /// snapshot state afterwards.
     #[tokio::test(flavor = "multi_thread")]
     async fn snapshot_install_carries_counters() {
         let dir = TempDir::new().unwrap();
@@ -1034,13 +1051,10 @@ mod tests {
         apply_batch(
             &mut b,
             7,
-            &[(100, put(b"old", b"junk")), (101, put(b"muell", b"xx"))],
+            &[(100, put(b"old", b"junk")), (101, put(b"junk", b"xx"))],
         )
         .await;
-        assert!(
-            b.counters().unwrap().size_bytes > 3,
-            "Muell zaehlt vorher mit"
-        );
+        assert!(b.counters().unwrap().size_bytes > 3, "junk counts before");
         b.install_snapshot(&snap.meta, snap.snapshot.clone())
             .await
             .unwrap();
@@ -1048,15 +1062,15 @@ mod tests {
         assert_eq!(
             (cb.size_bytes, cb.writes_total),
             (3, 3),
-            "Install: size aus Snapshot-Zeilen exakt, writes aus dem Trailler"
+            "install: size from snapshot rows exact, writes from the trailer"
         );
 
-        // Weiterzaehlen ab Snapshot-Stand.
+        // Count on from snapshot state.
         apply_batch(&mut b, 7, &[(200, put(b"z", b"abc"))]).await;
         let cb = b.counters().unwrap();
         assert_eq!((cb.size_bytes, cb.writes_total), (7, 4));
 
-        // Und der Stand liegt auf Platte (Marker im Install-/Apply-Tx):
+        // And the state lies on disk (marker in install/apply tx):
         let sm = MetaStateMachine::open(store.clone(), GroupId(13)).unwrap();
         assert_eq!(
             (
@@ -1064,7 +1078,7 @@ mod tests {
                 sm.counters().unwrap().writes_total
             ),
             (7, 4),
-            "Zaehler nach Reload persistent"
+            "counters persistent after reload"
         );
     }
 
@@ -1089,7 +1103,7 @@ mod tests {
         let data = snap.snapshot.clone().into_inner();
 
         let mut b = MetaStateMachine::open(store.clone(), GroupId(11)).unwrap();
-        // B mit eigenem Muell fuellen — ein Install muss ihn ERSETZEN.
+        // Fill B with own junk — an install must REPLACE it.
         apply_batch(&mut b, 7, &[(100, put(b"old", b"junk"))]).await;
         b.install_snapshot(&snap.meta, SnapshotBytes::new(data.clone()))
             .await
@@ -1099,35 +1113,28 @@ mod tests {
             assert_eq!(
                 b.get(key).unwrap(),
                 a.get(key).unwrap(),
-                "Snapshot-Schluessel gleich: {key:?}"
+                "snapshot key equal: {key:?}"
             );
         }
-        assert_eq!(
-            b.get(b"bucket\x00key1").unwrap(),
-            None,
-            "geloescht bleibt draussen"
-        );
-        assert_eq!(b.get(b"old").unwrap(), None, "Install ersetzt Zielzeilen");
+        assert_eq!(b.get(b"bucket\x00key1").unwrap(), None, "deleted stays out");
+        assert_eq!(b.get(b"old").unwrap(), None, "install replaces target rows");
         assert_eq!(b.list(b"", None, 100).unwrap().len(), 3);
         assert_eq!(
             b.applied_state().await.unwrap().0,
             snap.meta.last_log_id,
-            "applied-Zeiger aus Snapshot-Meta"
+            "applied pointer from snapshot meta"
         );
 
-        // Defekter Snapshot (letztes Byte fehlt) -> Fehler, Zielzustand unangetastet.
+        // Defective snapshot (last byte missing) -> error, target state
+        // untouched.
         let mut truncated = data.clone();
         truncated.pop();
         let err = b
             .install_snapshot(&snap.meta, SnapshotBytes::new(truncated))
             .await
-            .expect_err("abgeschnittener Snapshot muss ablehnen");
+            .expect_err("truncated snapshot must reject");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert_eq!(
-            b.list(b"", None, 100).unwrap().len(),
-            3,
-            "Zeilen bleiben stehen"
-        );
+        assert_eq!(b.list(b"", None, 100).unwrap().len(), 3, "rows stay");
         assert_eq!(b.applied_state().await.unwrap().0, snap.meta.last_log_id);
     }
 
@@ -1135,7 +1142,8 @@ mod tests {
     async fn snapshot_roundtrip_empty_and_single_key() {
         let dir = TempDir::new().unwrap();
         let store = test_store(&dir);
-        // Leerer Zustand: nur Anzahl + Trailler (last_applied, writes_total).
+        // Empty state: only count + trailer (last_applied,
+        // writes_total).
         let mut a = MetaStateMachine::open(store.clone(), GroupId(20)).unwrap();
         let snap = a.build_snapshot().await.unwrap();
         assert_eq!(snap.snapshot.clone().into_inner().len(), 24);
@@ -1146,13 +1154,13 @@ mod tests {
         assert!(b.list(b"", None, 10).unwrap().is_empty());
         assert_eq!(b.applied_state().await.unwrap().0, None);
 
-        // Einzelschluessel mit leerem Wert.
+        // Single key with empty value.
         apply_batch(&mut a, 2, &[(1, put(b"k", b""))]).await;
         let snap2 = a.build_snapshot().await.unwrap();
         b.install_snapshot(&snap2.meta, snap2.snapshot.clone())
             .await
             .unwrap();
-        let v = b.get(b"k").unwrap().expect("k vorhanden");
+        let v = b.get(b"k").unwrap().expect("k present");
         assert_eq!((v.version, v.value.as_slice()), (1, &b""[..]));
     }
 
@@ -1165,8 +1173,8 @@ mod tests {
             let mut sm = MetaStateMachine::open(store.clone(), GroupId(3)).unwrap();
             let mut log = LogStore::<MetaTypeConfig>::new(store.clone(), GroupId(3));
             let entries: Vec<EntryOf<MetaTypeConfig>> = [
-                (1u64, put(b"k1", b"eins")),
-                (2, put(b"k2", b"zwei")),
+                (1u64, put(b"k1", b"one")),
+                (2, put(b"k2", b"two")),
                 (3, del(b"k1")),
             ]
             .into_iter()
@@ -1178,30 +1186,30 @@ mod tests {
                 &mut sm,
                 1,
                 &[
-                    (1, put(b"k1", b"eins")),
-                    (2, put(b"k2", b"zwei")),
+                    (1, put(b"k1", b"one")),
+                    (2, put(b"k2", b"two")),
                     (3, del(b"k1")),
                 ],
             )
             .await;
         }
-        // Neustart: frische Store-Instanz auf derselben Datei.
+        // Restart: fresh store instance on the same file.
         let store = Arc::new(Store::open(&path).unwrap());
         let mut sm = MetaStateMachine::open(store.clone(), GroupId(3)).unwrap();
         assert_eq!(
             sm.applied_state().await.unwrap().0.as_ref(),
             Some(&log_id(1, 3)),
-            "applied-Zeiger aus Marker-Zeile wiederhergestellt"
+            "applied pointer restored from marker row"
         );
-        // LogStore sieht dieselbe Datei und denselben committed-Stand: Raft
-        // wuerde nur Entries > applied replayen (hier: keine).
+        // LogStore sees the same file and the same committed state:
+        // Raft would only replay entries > applied (here: none).
         let mut log = LogStore::<MetaTypeConfig>::new(store.clone(), GroupId(3));
         assert_eq!(
             log.read_committed().await.unwrap().as_ref(),
             Some(&log_id(1, 3))
         );
         assert_eq!(log.try_get_log_entries(0..10).await.unwrap().len(), 3);
-        // Angewandte Werte sind unveraendert lesbar.
+        // Applied values are readable unchanged.
         assert_eq!(sm.get(b"k1").unwrap(), None);
         assert_eq!(sm.get(b"k2").unwrap().map(|v| v.version), Some(2));
     }
@@ -1218,39 +1226,40 @@ mod tests {
                 &mut a,
                 1,
                 &[
-                    (1, put(b"k1", b"eins")),
-                    (2, put(b"k2", b"zwei")),
+                    (1, put(b"k1", b"one")),
+                    (2, put(b"k2", b"two")),
                     (3, del(b"k1")),
                 ],
             )
             .await;
             before = a.build_snapshot().await.unwrap();
         }
-        // Neustart: RAM-Cache leer — get_current_snapshot muss faul aus redb
-        // nachbauen (None waere fuer nachziehende Follower ein Gruppen-Konter).
+        // Restart: RAM cache empty — get_current_snapshot must lazily
+        // rebuild from redb (None would be a group killer for
+        // catching-up followers).
         let store = Arc::new(Store::open(&path).unwrap());
         let mut a = MetaStateMachine::open(store.clone(), GroupId(30)).unwrap();
         let after = a
             .get_current_snapshot()
             .await
             .unwrap()
-            .expect("Snapshot wird nach Restart nachgebaut");
+            .expect("snapshot is rebuilt after restart");
         assert_eq!(after.meta.last_log_id, before.meta.last_log_id);
         let rebuilt = after.snapshot.into_inner();
         assert_eq!(
             rebuilt,
             before.snapshot.clone().into_inner(),
-            "Nachbau ist inhaltsgleich (Schluessel+Versionen)"
+            "rebuild is content-identical (keys+versions)"
         );
         let rows = parse_snapshot(&rebuilt).unwrap().0;
         assert_eq!(
             rows.iter().map(|(k, _)| k.as_slice()).collect::<Vec<_>>(),
             vec![b"k2"],
-            "k1 blieb geloescht, k2 mit Version aus Log-Index"
+            "k1 stayed deleted, k2 with version from log index"
         );
         assert_eq!(a.get(b"k2").unwrap().map(|v| v.version), Some(2));
-        // Nach dem Nachbau laufen Apply + erneuter Build weiter wie ueblich.
-        apply_batch(&mut a, 2, &[(4, put(b"k3", b"drei"))]).await;
+        // After the rebuild, apply + new build run on as usual.
+        apply_batch(&mut a, 2, &[(4, put(b"k3", b"three"))]).await;
         let next = a.build_snapshot().await.unwrap();
         assert_eq!(next.meta.last_log_id.as_ref(), Some(&log_id(2, 4)));
         assert_eq!(
@@ -1269,7 +1278,7 @@ mod tests {
         apply_batch(
             &mut b,
             1,
-            &[(1, put(b"anderer", b"in-b")), (2, put(b"zweite", b"marke"))],
+            &[(1, put(b"other", b"in-b")), (2, put(b"second", b"mark"))],
         )
         .await;
 
@@ -1280,40 +1289,41 @@ mod tests {
         assert_eq!(
             b.get(b"k").unwrap(),
             None,
-            "Gruppe 2 sieht Gruppe-1-Zeile nicht"
+            "group 2 does not see the group-1 row"
         );
-        assert_eq!(a.get(b"anderer").unwrap(), None);
+        assert_eq!(a.get(b"other").unwrap(), None);
         assert_eq!(a.list(b"", None, 10).unwrap().len(), 1);
         assert_eq!(b.list(b"k", None, 10).unwrap().len(), 0);
 
-        // Auch Snapshots bleiben gruppendicht.
+        // Snapshots also stay group-dense.
         let snap = a.build_snapshot().await.unwrap().snapshot.into_inner();
         assert!(snap.windows(4).any(|w| w == b"in-a"));
         let snap_b = b.build_snapshot().await.unwrap().snapshot.into_inner();
         assert!(!snap_b.windows(4).any(|w| w == b"in-a"));
 
-        // Marker-Zeilen (SM_STATE_TABLE) bleiben getrennt: B stehen zwei
-        // Eintraege zu, A einer — gleiche Praefix-Laenge, unterschiedlicher Inhalt.
+        // Marker rows (SM_STATE_TABLE) stay separate: B has two entries
+        // due, A one — same prefix length, different content.
         assert_eq!(
             b.applied_state().await.unwrap().0.as_ref(),
             Some(&log_id(1, 2)),
-            "Marker der Gruppe 2 = deren eigener letzter Eintrag"
+            "marker of group 2 = its own last entry"
         );
         assert_eq!(
             a.applied_state().await.unwrap().0.as_ref(),
             Some(&log_id(1, 1)),
-            "Marker der Gruppe 1 von Gruppe-2-Anwendung unberuehrt"
+            "marker of group 1 untouched by group-2 apply"
         );
     }
 
-    /// Task 13: das Quiesce-Gate parkt Batches, deren erster Eintrag über dem
-    /// Watermark liegt, am Apply-Kopf — OHNE inneres Mutex oder Writer-Tx zu
-    /// halten (Reads, Stats und Snapshot-Bau laufen weiter) — und lässt sie nach
-    /// Release in Order durch (kein Verlust, kein Duplikat: der Worker speist
-    /// sequenziell, die geparkten Entries leben im Aufruf selbst). Ein straddle-
-    ///nder Batch (Start <= Watermark) läuft ganz durch: der applied-Zeiger darf
-    /// über den Watermark hinausschiessen — die rechte Gruppe wird aus dem
-    /// Snapshot am STA BILEN applied-Punkt geimpft, nicht aus der Watermark-Zahl.
+    /// Task 13: the quiesce gate parks batches whose first entry lies
+    /// above the watermark, at the apply head — WITHOUT holding inner
+    /// mutex or writer tx (reads, stats and snapshot build keep running)
+    /// — and lets them run in order after release (no loss, no
+    /// duplicate: the worker feeds sequentially, the parked entries live
+    /// in the call itself). A straddling batch (start <= watermark)
+    /// runs fully through: the applied pointer may shoot past the
+    /// watermark — the right group is inoculated from the snapshot at
+    /// the STABLE applied point, not from the watermark number.
     #[tokio::test(flavor = "multi_thread")]
     async fn quiesce_gate_parks_batches_and_drains_in_order() {
         let dir = TempDir::new().unwrap();
@@ -1321,7 +1331,7 @@ mod tests {
         let mut sm = MetaStateMachine::open(store.clone(), GroupId(7)).unwrap();
         let gate = sm.gate();
 
-        // Gate zu (Watermark 0): der Batch [1,2] parkt am Kopf.
+        // Gate closed (watermark 0): batch [1,2] parks at the head.
         gate.quiesce(0);
         let mut parked = sm.clone();
         let h = tokio::spawn(async move {
@@ -1333,23 +1343,23 @@ mod tests {
             .await;
         });
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        assert_eq!(sm.applied_state().await.unwrap().0, None, "batch parkt");
-        assert_eq!(sm.get(b"a").unwrap(), None, "kein halber Apply");
-        assert!(!h.is_finished(), "apply bleibt geparkt");
-        // Reads und Snapshot-Bau funktionieren waehrend des Parks (kein Lock).
+        assert_eq!(sm.applied_state().await.unwrap().0, None, "batch parks");
+        assert_eq!(sm.get(b"a").unwrap(), None, "no half apply");
+        assert!(!h.is_finished(), "apply stays parked");
+        // Reads and snapshot build work during the park (no lock).
         assert_eq!(sm.list(b"", None, 10).unwrap().len(), 0);
         let mut snapper = sm.clone();
         snapper
             .build_snapshot()
             .await
-            .expect("snapshot-bau haengt nicht am gate");
+            .expect("snapshot build does not hang on the gate");
 
-        // Release: der geparkte Batch laeuft in Order durch.
+        // Release: the parked batch runs through in order.
         gate.resume();
         tokio::time::timeout(std::time::Duration::from_secs(5), h)
             .await
-            .expect("release weckt den Worker")
-            .expect("apply-task ohne Panic");
+            .expect("release wakes the worker")
+            .expect("apply task without panic");
         assert_eq!(
             sm.applied_state().await.unwrap().0.as_ref(),
             Some(&log_id(1, 2)),
@@ -1358,31 +1368,32 @@ mod tests {
         assert_eq!(sm.get(b"a").unwrap().map(|v| v.version), Some(1));
         assert_eq!(sm.get(b"b").unwrap().map(|v| v.version), Some(2));
 
-        // Straddle: Gate bei Watermark 3 — der Batch [3,4] startet <= 3 und
-        // laeuft komplett (applied schoesst auf 4 ueber den Watermark hinaus).
+        // Straddle: gate at watermark 3 — batch [3,4] starts <= 3 and
+        // runs fully (applied shoots to 4 past the watermark).
         gate.quiesce(3);
         apply_batch(&mut sm, 1, &[(3, put(b"c", b"3")), (4, put(b"d", b"4"))]).await;
         assert_eq!(
             sm.applied_state().await.unwrap().0.as_ref(),
             Some(&log_id(1, 4)),
-            "overshoot ist erlaubt und dokumentiert"
+            "overshoot is allowed and documented"
         );
 
-        // Naechster Batch [5] startet > 3 -> parkt erneut; Release drained.
+        // Next batch [5] starts > 3 -> parks again; release drains.
         let mut parked2 = sm.clone();
         let h2 = tokio::spawn(async move {
             apply_batch(&mut parked2, 1, &[(5, put(b"e", b"5"))]).await;
         });
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        assert_eq!(sm.get(b"e").unwrap(), None, "ueber dem watermark parkt");
+        assert_eq!(sm.get(b"e").unwrap(), None, "parks above the watermark");
         gate.resume();
         tokio::time::timeout(std::time::Duration::from_secs(5), h2)
             .await
             .expect("release")
-            .expect("kein Panic");
+            .expect("no panic");
         assert_eq!(sm.get(b"e").unwrap().map(|v| v.version), Some(5));
 
-        // Kein Verlust, kein Duplikat: genau a..e je einmal, Version = Log-Index.
+        // No loss, no duplicate: exactly a..e once each, version = log
+        // index.
         let got: Vec<(Vec<u8>, u64)> = sm
             .list(b"", None, 100)
             .unwrap()
@@ -1401,14 +1412,15 @@ mod tests {
         );
     }
 
-    /// Task 14 (Haertung 5b): die Gate-TTL entlaesst ein vergessenes Gate.
-    /// Ein geparkter Batch laeuft nach Fristablauf automatisch ab (warn),
-    /// ohne dass jemand `resume` ruft — writes fliessen wieder. Bewusst kurz
-    /// getaktet (ttl_ms-Seam), damit der Test nicht auf der 10-s-Standardfrist
-    /// sitzt. Sicherheit begruendet die Gate-Doku: der Commit-Witness-Check
-    /// (split.rs) faengt die wiedereroeffnete Differenz beim naechsten Mal ab.
+    /// Task 14 (hardening 5b): the gate TTL releases a forgotten
+    /// gate. A parked batch runs off automatically after expiry (warn),
+    /// without anyone calling `resume` — writes flow again. Deliberately
+    /// short ticked (ttl_ms seam), so the test does not sit on the 10-s
+    /// standard deadline. Safety justified in the gate docs: the commit
+    /// witness check (split.rs) catches the re-opened difference next
+    /// time.
     #[tokio::test(flavor = "multi_thread")]
-    async fn gate_ttl_entlaesst_parkenden_batch_auto() {
+    async fn gate_ttl_releases_parked_batch_auto() {
         let dir = TempDir::new().unwrap();
         let store = test_store(&dir);
         let mut sm = MetaStateMachine::open(store.clone(), GroupId(8)).unwrap();
@@ -1419,25 +1431,26 @@ mod tests {
             apply_batch(&mut parked, 1, &[(1, put(b"a", b"1"))]).await;
         });
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        assert!(gate.is_gated(), "vor der Frist noch zu");
-        assert_eq!(sm.get(b"a").unwrap(), None, "batch parkt noch");
-        // Auto-Release: der Worker entlaesst sich selbst nach TTL.
+        assert!(gate.is_gated(), "still closed before the deadline");
+        assert_eq!(sm.get(b"a").unwrap(), None, "batch still parks");
+        // Auto-release: the worker releases itself after TTL.
         tokio::time::timeout(std::time::Duration::from_secs(5), h)
             .await
-            .expect("TTL entlaesst den Worker ohne resume")
-            .expect("kein Panic");
+            .expect("TTL releases the worker without resume")
+            .expect("no panic");
         assert_eq!(sm.get(b"a").unwrap().map(|v| v.version), Some(1));
-        assert!(!gate.is_gated(), "Gate ist nach Auto-Release offen");
-        // Nach dem Release: weiterer Write laeuft sofort durch (writes fliessen).
+        assert!(!gate.is_gated(), "gate is open after auto-release");
+        // After the release: further write runs through immediately
+        // (writes flow).
         apply_batch(&mut sm, 1, &[(2, put(b"b", b"2"))]).await;
         assert_eq!(sm.get(b"b").unwrap().map(|v| v.version), Some(2));
     }
 
-    /// Task 13: der Split-Filter auf dem Mutter-Snapshot — Zeilen >= split_key
-    /// bleiben, der Trailler (last_applied, writes_total) ueberlebt unveraendert;
-    /// defekter Input wird streng abgelehnt (T7-Regel). Der Install des gefilterten
-    /// Bildes ersetzt die Zielzeilen atomar: ein abgelehnter Install laesst den
-    /// Zustand unangetastet.
+    /// Task 13: the split filter on the mother snapshot — rows >=
+    /// split_key stay, the trailer (last_applied, writes_total) survives
+    /// unchanged; defective input is strictly rejected (T7 rule). The
+    /// install of the filtered image replaces the target rows atomically:
+    /// a rejected install leaves the state untouched.
     #[tokio::test(flavor = "multi_thread")]
     async fn split_filter_keeps_right_range_and_rejects_garbage() {
         let dir = TempDir::new().unwrap();
@@ -1462,28 +1475,29 @@ mod tests {
         assert_eq!(
             rows.iter().map(|(k, _)| k.as_slice()).collect::<Vec<_>>(),
             vec![&b"k\x00m"[..], b"k\x00z"],
-            "nur Zeilen >= split_key"
+            "only rows >= split_key"
         );
         assert_eq!(
             (trailer_applied, writes),
             (13, 4),
-            "trailler bleibt beim filtern stehen"
+            "trailer stays when filtering"
         );
 
-        // Grenzen: Schluessel unter allen Zeilen = volle Kopie, ueber allen = leer.
+        // Borders: key below all rows = full copy, above all = empty.
         let all = MetaStateMachine::filter_snapshot(&snap, b"").unwrap();
         assert_eq!(parse_snapshot(&all).unwrap().0.len(), 4);
         let none = MetaStateMachine::filter_snapshot(&snap, b"k\xff").unwrap();
         assert!(parse_snapshot(&none).unwrap().0.is_empty());
 
-        // Defekter Input -> InvalidData, nie ein halbes Bild.
+        // Defective input -> InvalidData, never a half image.
         let mut broken = snap.clone();
         broken.pop();
         let err = MetaStateMachine::filter_snapshot(&broken, b"k\x00m").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
-        // Install des gefilterten Bildes in die rechte Gruppe; der abgelehnte
-        // defekte Install laesst den Zielzustand unberuehrt (T7-Muster).
+        // Install of the filtered image into the right group; the
+        // rejected defective install leaves the target state untouched
+        // (T7 pattern).
         let mut right = MetaStateMachine::open(store.clone(), GroupId(41)).unwrap();
         right
             .install_snapshot(&built.meta, SnapshotBytes::new(kept.clone()))
@@ -1499,12 +1513,12 @@ mod tests {
         assert_eq!(
             right.applied_state().await.unwrap().0,
             built.meta.last_log_id,
-            "applied-Zeiger aus der Snapshot-Metazeile"
+            "applied pointer from the snapshot meta row"
         );
         let err = right
             .install_snapshot(&built.meta, SnapshotBytes::new(broken))
             .await
-            .expect_err("defekter Snapshot muss ablehnen");
+            .expect_err("defective snapshot must reject");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         let keys_after: Vec<Vec<u8>> = right
             .list(b"", None, 10)
@@ -1512,7 +1526,7 @@ mod tests {
             .into_iter()
             .map(|e| e.key)
             .collect();
-        assert_eq!(keys_after, keys, "abgelehnter Install aendert nichts");
+        assert_eq!(keys_after, keys, "rejected install changes nothing");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1548,31 +1562,32 @@ mod tests {
             lim.iter().map(|e| e.key.clone()).collect::<Vec<_>>(),
             vec![b"b\x00b"]
         );
-        // Cursor lexikalisch UNTERHALB des Praefix: Scan beginnt am Praefix-Kopf.
+        // Cursor lexicographically BELOW the prefix: scan starts at the
+        // prefix head.
         let below = a.list(b"c\x00", Some(b"b\x00b"), 10).unwrap();
         assert_eq!(
             below.iter().map(|e| e.key.clone()).collect::<Vec<_>>(),
             vec![b"c\x00a"],
-            "Cursor unterhalb des Praefix wird ignoriert (Praefixkopf gewinnt)"
+            "cursor below the prefix is ignored (prefix head wins)"
         );
-        assert!(a.list(b"", None, 0).unwrap().is_empty(), "limit 0 = leer");
+        assert!(a.list(b"", None, 0).unwrap().is_empty(), "limit 0 = empty");
     }
 
-    /// Task 16: Median-Split-Key (Zweipass, exakt). Ungerade (5 keys -> Mitte
-    /// = Index 2) und gerade (Index n/2 = OBERE Mitte) Anzahl, beide Kinder
-    /// nicht-leer; degeneriert (0/1 Schluessel) -> None; Range-Grenze
-    /// schliesst Residuen ausserhalb `[start, end)` aus dem Median aus.
+    /// Task 16: median split key (two-pass, exact). Odd (5 keys ->
+    /// middle = index 2) and even (index n/2 = UPPER middle) count,
+    /// both children non-empty; degenerate (0/1 keys) -> None; range
+    /// border excludes residues outside `[start, end)` from the median.
     #[tokio::test(flavor = "multi_thread")]
-    async fn median_key_wahlt_mitte_und_verwirft_degeneriert() {
+    async fn median_key_picks_middle_and_rejects_degenerate() {
         let dir = TempDir::new().unwrap();
         let store = test_store(&dir);
         let mut sm = MetaStateMachine::open(store.clone(), GroupId(60)).unwrap();
-        // Leere Gruppe: kein Split-Key moeglich.
+        // Empty group: no split key possible.
         assert_eq!(sm.median_key(b"", None).unwrap(), None);
-        // Ein Schluessel: degeneriert (ein Kind waere leer).
+        // One key: degenerate (one child would be empty).
         apply_batch(&mut sm, 1, &[(1, put(b"k1", b"v"))]).await;
         assert_eq!(sm.median_key(b"", None).unwrap(), None);
-        // 5 keys (ungerade): Mitte = Index 2 -> "k3". Beide Seiten belegt.
+        // 5 keys (odd): middle = index 2 -> "k3". Both sides filled.
         apply_batch(
             &mut sm,
             1,
@@ -1588,20 +1603,22 @@ mod tests {
             sm.median_key(b"", None).unwrap().as_deref(),
             Some(&b"k3"[..])
         );
-        // 4 keys im Bereich (Range [k1, k5) laesst k5 weg -> n=4): Index 2 = "k3".
+        // 4 keys in range (range [k1, k5) drops k5 -> n=4): index 2 =
+        // "k3".
         assert_eq!(
             sm.median_key(b"", Some(b"k5")).unwrap().as_deref(),
             Some(&b"k3"[..]),
-            "gerade Zahl im gefilterten Bereich"
+            "even number in the filtered range"
         );
-        // Range-Grenze: Residuen >= end zaehlen nicht mit — [k4, ∞) sieht nur
-        // {k4, k5} -> Median "k5" (links k4, rechts k5: beide nicht-leer).
+        // Range border: residues >= end do not count — [k4, ∞) sees
+        // only {k4, k5} -> median "k5" (left k4, right k5: both
+        // non-empty).
         assert_eq!(
             sm.median_key(b"k4", None).unwrap().as_deref(),
             Some(&b"k5"[..])
         );
-        // Geloeschte Schluessel sind raus: alle fuenf loeschen bis auf zwei ->
-        // Median der verbleibenden {a, d} = "d".
+        // Deleted keys are out: delete all five down to two -> median
+        // of the remaining {a, d} = "d".
         let mut sm2 = MetaStateMachine::open(store.clone(), GroupId(61)).unwrap();
         apply_batch(
             &mut sm2,
@@ -1620,19 +1637,19 @@ mod tests {
             sm2.median_key(b"", None).unwrap().as_deref(),
             Some(&b"d"[..])
         );
-        // Nachbargruppe sieht die Zeilen nicht (Gruppen-Praefix-Isolation).
-        let nachbar = MetaStateMachine::open(store.clone(), GroupId(62)).unwrap();
-        assert_eq!(nachbar.median_key(b"", None).unwrap(), None);
+        // Neighbor group does not see the rows (group prefix isolation).
+        let neighbor = MetaStateMachine::open(store.clone(), GroupId(62)).unwrap();
+        assert_eq!(neighbor.median_key(b"", None).unwrap(), None);
     }
 
-    /// Task 16 Review I1: der Zaehler-Median ist EXAKT, auch jenseits eines
-    /// frueheren 10k-Fensters. 12_001 Schluessel -> true Median Index 6000 =
-    /// "k06000"; ein first-10k-Sampling haette "k05000" (Mitte des Fensters)
-    /// geliefert und das linke Kind auf ~40% der Zeilen verhungern lassen
-    /// (linearer Split-Walk statt log2). Range-Vorschnitt verschiebt den
-    /// Median entsprechend mit (Count ueber den GEFILTERTEN Bereich).
+    /// Task 16 review I1: the counter median is EXACT, also beyond an
+    /// earlier 10k window. 12_001 keys -> true median index 6000 =
+    /// "k06000"; a first-10k sampling would have delivered "k05000"
+    /// (middle of the window) and starved the left child to ~40% of the
+    /// rows (linear split walk instead of log2). Range pre-cut shifts
+    /// the median accordingly (count over the FILTERED range).
     #[tokio::test(flavor = "multi_thread")]
-    async fn median_key_balanciert_grosse_und_schiefe_bereiche() {
+    async fn median_key_balances_large_and_skewed_ranges() {
         let dir = TempDir::new().unwrap();
         let store = test_store(&dir);
         let mut sm = MetaStateMachine::open(store.clone(), GroupId(63)).unwrap();
@@ -1643,17 +1660,18 @@ mod tests {
         assert_eq!(
             sm.median_key(b"", None).unwrap().as_deref(),
             Some(&b"k06000"[..]),
-            "true count-median ueber 12001 keys (nicht Fenstermitte k05000)"
+            "true count-median over 12001 keys (not window middle k05000)"
         );
-        // Schiefer Bereich: nur [k10000, ∞) sieht 2001 keys -> Median "k11000".
+        // Skewed range: only [k10000, ∞) sees 2001 keys -> median
+        // "k11000".
         assert_eq!(
             sm.median_key(b"k10000", None).unwrap().as_deref(),
             Some(&b"k11000"[..]),
-            "median folgt dem gefilterten Bereich, nicht der Gesamtzahl"
+            "median follows the filtered range, not the total count"
         );
-        // Und der Report-Fall: ein KB-schwerer Ausreisser am oberen Rand
-        // verschiebt den Zaehler-Median nur um eine Position (n=12002 ->
-        // obere Mitte Index 6001), NICHT um die halbe Datenmenge.
+        // And the report case: a KB-heavy outlier at the upper edge
+        // shifts the counter median by only one position (n=12002 ->
+        // upper middle index 6001), NOT by half the data volume.
         apply_batch(
             &mut sm,
             1,
@@ -1663,7 +1681,7 @@ mod tests {
         assert_eq!(
             sm.median_key(b"", None).unwrap().as_deref(),
             Some(&b"k06001"[..]),
-            "obere Mitte bei gerader Zahl, Ausreisser zaehlt als ein key"
+            "upper middle on even number, outlier counts as one key"
         );
     }
 }

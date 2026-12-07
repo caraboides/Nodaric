@@ -1,24 +1,25 @@
-//! Multipart-Operationen der S3-Oberflaeche (Plan 3, Task 12):
+//! Multipart operations of the S3 surface (Plan 3, Task 12):
 //! CreateMultipartUpload (POST ?uploads), UploadPart (PUT
 //! ?partNumber=N&uploadId=), ListParts (GET ?uploadId=),
-//! CompleteMultipartUpload (POST ?uploadId= mit XML-Koerper) und
-//! AbortMultipartUpload (DELETE ?uploadId=) — gegengecheckt an denselben
-//! Objekt-Routen wie die Task-11-Operationen (dieselbe SigV4-Middleware,
-//! `Extension<AuthUser>`; der Dispatch sitzt in den Objektor-Handlern).
+//! CompleteMultipartUpload (POST ?uploadId= with XML body) and
+//! AbortMultipartUpload (DELETE ?uploadId=) — cross-checked on the same
+//! object routes as the Task-11 operations (same SigV4 middleware,
+//! `Extension<AuthUser>`; the dispatch sits in the object handlers).
 //!
-//! Backend-Naht: die fünf Methoden von [`crate::buckets::S3Backend`]
-//! implementiert der Knoten (nodaric-node) gegen die Task-12-Pipeline
-//! (`nodaric_data::multipart`) — Session-Zeile unter `!uploads/...` (Meta-
-//! SM, interner Schreibpfad), Part-Chunks ueber die T2-Routen, Manifest-
-//! Montage + Register-Commit beim Complete. Der Bucket-FAKTOR geht dort als
-//! `replication` in die Pipeline (Ledger H2 — auch fuer die Part-Platzierung).
+//! Backend seam: the five methods of [`crate::buckets::S3Backend`]
+//! are implemented by the node (nodaric-node) against the Task-12
+//! pipeline (`nodaric_data::multipart`) — session row under `!uploads/...`
+//! (meta SM, internal write path), part chunks over the T2 routes,
+//! manifest assembly + register commit at complete. The bucket FACTOR
+//! goes into the pipeline there as `replication`
+//! (Ledger H2 — also for the part placement).
 //!
-//! Wire-Formen: UploadId = 16 Hex (OS-Zufall, hier erzeugt); Part-ETag =
-//! MD5 des Parts (gequotet); Multipart-ETag = `md5(concat der Part-MD5s)-N`
-//! (S3-Regel — rechnet der Knoten, hier nur gerendert). Das
-//! CompleteMultipartUpload-XML wird ohne XML-Crate geparst (String-Suche,
-//! Haus-Muster wie SigV4 — kein XML-Crate im Workspace): missgebildetes XML
-//! -> 400 MalformedXML.
+//! Wire forms: UploadId = 16 hex (OS randomness, generated here); part
+//! ETag = MD5 of the part (quoted); multipart ETag =
+//! `md5(concat of the part MD5s)-N` (S3 rule — the node computes it,
+//! here only rendered). The CompleteMultipartUpload XML is parsed
+//! without an XML crate (string search, house pattern like SigV4 —
+//! no XML crate in the workspace): malformed XML -> 400 MalformedXML.
 
 use std::sync::Arc;
 
@@ -35,78 +36,78 @@ use crate::routes::{has_param, valid_bucket_name, valid_object_key, AuthUser, S3
 use crate::xml::S3Error;
 
 // ---------------------------------------------------------------------------
-// Backend-Vertragstypen (Projectionen fuer die S3-Schicht — der Knoten
-// uebersetzt sie von seinen Pipeline-Typen).
+// Backend contract types (projections for the S3 layer — the node
+// translates them from its pipeline types).
 // ---------------------------------------------------------------------------
 
-/// Ergebnis von UploadPart: der Part-ETag (MD5-Hex des Parts, ohne Quotes —
-/// der Handler quotet fuer den Header).
+/// Result of UploadPart: the part ETag (MD5 hex of the part, without
+/// quotes — the handler quotes them for the header).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartPut {
     pub etag: String,
 }
 
-/// Ein gelisteter Part (ListParts).
+/// One listed part (ListParts).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartInfo {
     pub part_number: u32,
     pub size: u64,
-    /// MD5-Hex des Parts (ohne Quotes).
+    /// MD5 hex of the part (without quotes).
     pub etag: String,
 }
 
-/// Ergebnis von ListParts: die Session-Parts (sortiert nach part_number)
-/// plus den Session-Zeitstempel (LastModified je Part — die Session-Zeile
-/// traegt keinen Zeitstempel je Part; dokumentiert im Report).
+/// Result of ListParts: the session parts (sorted by part_number)
+/// plus the session timestamp (LastModified per part — the session row
+/// carries no per-part timestamp; documented in the report).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartsList {
-    /// Erstellungszeit der Session in ms seit der Epoch.
+    /// Creation time of the session in ms since the epoch.
     pub created_at_ms: u64,
     pub parts: Vec<PartInfo>,
 }
 
-/// Eine Part-Angabe aus dem Complete-Request (XML geparst, Quotes
-/// gestrippt).
+/// One part spec from the complete request (XML parsed, quotes
+/// stripped).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompletePart {
     pub part_number: u32,
     pub etag: String,
 }
 
-/// Ergebnis von CompleteMultipartUpload.
+/// Result of CompleteMultipartUpload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompleteOut {
-    /// Multipart-ETag `md5-N` (ohne Quotes).
+    /// Multipart ETag `md5-N` (without quotes).
     pub etag: String,
     pub size: u64,
 }
 
 // ---------------------------------------------------------------------------
-// UploadId + Validierung
+// UploadId + validation
 // ---------------------------------------------------------------------------
 
-/// ZufallsUploadId: 8 OS-Zufallsbytes als 16 Hex (gleicher Pfad wie
-/// `xml::request_id` — getrandom; die uploadId ist ein opaque Token, das
-/// Schema verlangt nur Eindeutigkeit + Key-Tauglichkeit: kein `/`, kein
-/// NUL, nicht leer).
+/// Random uploadId: 8 OS random bytes as 16 hex (same path as
+/// `xml::request_id` — getrandom; the uploadId is an opaque token, the
+/// schema only demands uniqueness + key fitness: no `/`, no
+/// NUL, not empty).
 pub fn random_upload_id() -> String {
     let mut bytes = [0u8; 8];
-    getrandom::fill(&mut bytes).expect("kein Zufallsgenerator verfügbar");
+    getrandom::fill(&mut bytes).expect("no random generator available");
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// UploadId an der Kante: nicht leer, max. 64 Zeichen, kein `/`
-/// (Key-Segment-Trenner der Session-Zeile) und kein NUL.
+/// UploadId at the edge: not empty, max 64 chars, no `/`
+/// (key segment separator of the session row) and no NUL.
 fn valid_upload_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && !id.contains('/') && !id.contains('\0')
 }
 
 // ---------------------------------------------------------------------------
-// Handler (Dispatch sitzt in objects.rs / routes.rs)
+// Handlers (dispatch sits in objects.rs / routes.rs)
 // ---------------------------------------------------------------------------
 
-/// POST /v1/s3/{bucket}/{key} — `?uploads` (CreateMultipartUpload) oder
-/// `?uploadId=` (CompleteMultipartUpload); beides/neins -> 400.
+/// POST /v1/s3/{bucket}/{key} — `?uploads` (CreateMultipartUpload) or
+/// `?uploadId=` (CompleteMultipartUpload); both/neither -> 400.
 pub(crate) async fn object_post(
     State(state): State<S3State>,
     Extension(_auth): Extension<AuthUser>,
@@ -125,21 +126,22 @@ pub(crate) async fn object_post(
         Err(()) => return S3Error::InvalidRequest.to_response(),
     };
     if has_param(q.as_deref(), "uploads") {
-        // ?uploads + uploadId waere mehrdeutig; ?uploads allein = Initiate.
+        // ?uploads + uploadId would be ambiguous; ?uploads alone = initiate.
         if upload_id.is_some() {
             return S3Error::InvalidRequest.to_response();
         }
         return initiate(&backend, &bucket, &key).await;
     }
     let Some(upload_id) = upload_id else {
-        // POST auf einem Objektpfad ohne Multipart-Query: kein S3-Operation.
+        // POST on an object path without multipart query: not an S3
+        // operation.
         return S3Error::InvalidRequest.to_response();
     };
     if !valid_upload_id(&upload_id) {
         return S3Error::InvalidArgument.to_response();
     }
-    // Complete: XML-Koerper parsen (Kappe 4 MiB — 10000 Parts zu ~100 Bytes
-    // passen mit Kopf).
+    // Complete: parse XML body (cap 4 MiB — 10000 parts at ~100 bytes
+    // fit with headroom).
     let bytes = match axum::body::to_bytes(body, 4 * 1024 * 1024).await {
         Ok(b) => b,
         Err(_) => return S3Error::InternalError.to_response(),
@@ -151,8 +153,8 @@ pub(crate) async fn object_post(
     complete(&backend, &bucket, &key, &upload_id, parts).await
 }
 
-/// CreateMultipartUpload: UploadId hier erzeugen (16 Hex), Zeile schreibt
-/// der Knoten. 200 + InitiateMultipartUploadResult-XML.
+/// CreateMultipartUpload: generate UploadId here (16 hex), the node
+/// writes the row. 200 + InitiateMultipartUploadResult XML.
 async fn initiate(backend: &Arc<dyn S3Backend>, bucket: &str, key: &str) -> Response {
     let upload_id = random_upload_id();
     match backend
@@ -164,9 +166,9 @@ async fn initiate(backend: &Arc<dyn S3Backend>, bucket: &str, key: &str) -> Resp
     }
 }
 
-/// UploadPart: 200 + ETag-Header (Part-MD5, gequotet). UploadId/PartNumber
-/// werden hier an der Kante geprueft (InvalidArgument — die Pipeline
-/// validiert zusaetzlich, aber die S3-Codes sitzen hier).
+/// UploadPart: 200 + ETag header (part MD5, quoted). UploadId/PartNumber
+/// are checked here at the edge (InvalidArgument — the pipeline
+/// validates additionally, but the S3 codes sit here).
 pub(crate) async fn upload_part(
     backend: &Arc<dyn S3Backend>,
     bucket: &str,
@@ -201,12 +203,12 @@ pub(crate) async fn upload_part(
     }
 }
 
-/// Part-Nummer-Bereich (S3-Spec; gespiegelt aus der Pipeline — die
-/// Kante antwortet InvalidArgument, die Pipeline InvalidPart).
+/// Part number range (S3 spec; mirrored from the pipeline — the
+/// edge answers InvalidArgument, the pipeline InvalidPart).
 const PART_NUMBER_MIN: u32 = 1;
 const PART_NUMBER_MAX: u32 = 10000;
 
-/// ListParts: 200 + ListPartsResult-XML (Parts sortiert).
+/// ListParts: 200 + ListPartsResult XML (parts sorted).
 pub(crate) async fn list_parts(
     backend: &Arc<dyn S3Backend>,
     bucket: &str,
@@ -225,7 +227,7 @@ pub(crate) async fn list_parts(
     }
 }
 
-/// CompleteMultipartUpload: 200 + CompleteMultipartUploadResult-XML.
+/// CompleteMultipartUpload: 200 + CompleteMultipartUploadResult XML.
 async fn complete(
     backend: &Arc<dyn S3Backend>,
     bucket: &str,
@@ -247,9 +249,9 @@ async fn complete(
     }
 }
 
-/// AbortMultipartUpload: 204 (abgebrochen) oder 404 NoSuchUpload (Zeile
-/// fehlte/tot — die Session ist nicht mehr abortierbar; dokumentierte Wahl
-/// statt 409).
+/// AbortMultipartUpload: 204 (aborted) or 404 NoSuchUpload (row
+/// missing/dead — the session is no longer abortable; documented choice
+/// instead of 409).
 pub(crate) async fn abort(
     backend: &Arc<dyn S3Backend>,
     bucket: &str,
@@ -270,12 +272,12 @@ pub(crate) async fn abort(
 }
 
 // ---------------------------------------------------------------------------
-// Antwort-XML-Formen
+// Response XML forms
 // ---------------------------------------------------------------------------
 
-/// InitiateMultipartUploadResult-XML (S3-Spec; bewusst minimal —
-/// Initiator/Owner weglassen: Clients brauchen UploadId/Bucket/Key, und
-/// weniger Felder sind weniger Escape-Flaeche; dokumentiert im Report).
+/// InitiateMultipartUploadResult XML (S3 spec; deliberately minimal —
+/// initiator/owner omitted: clients need UploadId/Bucket/Key, and
+/// fewer fields are less escape surface; documented in the report).
 pub fn initiate_multipart_xml(bucket: &str, key: &str, upload_id: &str) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<InitiateMultipartUploadResult>\n  <Bucket>{}</Bucket>\n  <Key>{}</Key>\n  <UploadId>{}</UploadId>\n</InitiateMultipartUploadResult>\n",
@@ -285,10 +287,10 @@ pub fn initiate_multipart_xml(bucket: &str, key: &str, upload_id: &str) -> Strin
     )
 }
 
-/// ListPartsResult-XML (S3-Spec-Form; Pagination-Felder stehen auf den
-/// V1-Werten — alle Parts werden geliefert, IsTruncated false;
-/// part-number-marker/max-keys sind kein Plan-3-Thema). LastModified je
-/// Part = Session-Zeitstempel (die Zeile traegt keinen je Part).
+/// ListPartsResult XML (S3 spec form; pagination fields sit on the
+/// V1 values — all parts are delivered, IsTruncated false;
+/// part-number marker/max-keys are not a Plan-3 topic). LastModified per
+/// part = session timestamp (the row carries none per part).
 pub fn list_parts_xml(bucket: &str, key: &str, upload_id: &str, list: &PartsList) -> String {
     let mut s = String::new();
     s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -320,8 +322,8 @@ pub fn list_parts_xml(bucket: &str, key: &str, upload_id: &str, list: &PartsList
     s
 }
 
-/// CompleteMultipartUploadResult-XML (S3-Spec-Form; Location = Pfad-Form
-/// `/{bucket}/{key}` — der Root-Mount ist Task 13's Entscheidung).
+/// CompleteMultipartUploadResult XML (S3 spec form; Location = path form
+/// `/{bucket}/{key}` — the root mount is Task 13's decision).
 pub fn complete_multipart_xml(bucket: &str, key: &str, etag: &str) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<CompleteMultipartUploadResult>\n  <Location>/{}/{}</Location>\n  <Bucket>{}</Bucket>\n  <Key>{}</Key>\n  <ETag>\"{}\"</ETag>\n</CompleteMultipartUploadResult>\n",
@@ -333,7 +335,7 @@ pub fn complete_multipart_xml(bucket: &str, key: &str, etag: &str) -> String {
     )
 }
 
-/// XML-Antwort mit application/xml.
+/// XML response with application/xml.
 fn xml_response(body: String) -> Response {
     (
         StatusCode::OK,
@@ -344,12 +346,12 @@ fn xml_response(body: String) -> Response {
 }
 
 // ---------------------------------------------------------------------------
-// CompleteMultipartUpload-XML-Parse (hand-gerastert, kein XML-Crate im
-// Workspace — Haus-Muster wie SigV4)
+// CompleteMultipartUpload XML parse (hand-rastered, no XML crate in the
+// workspace — house pattern like SigV4)
 // ---------------------------------------------------------------------------
 
-/// Ein `<Tag>Inhalt</Tag>`-Wert aus einem Textblock (erste Stelle).
-/// pub(crate) seit Task 13 (DeleteObjects-Body-Parse in `objects`).
+/// One `<Tag>content</Tag>` value from a text block (first occurrence).
+/// pub(crate) since Task 13 (DeleteObjects body parse in `objects`).
 pub(crate) fn extract_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
     let open = format!("<{tag}>");
     let start = text.find(&open)? + open.len();
@@ -358,12 +360,12 @@ pub(crate) fn extract_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
     Some(&text[start..start + end])
 }
 
-/// Inhalt eines Root-Elements (Task 13): das Oeffnungs-Tag darf Attribute
-/// tragen — botocore sendet die S3-Namespace am Root-Element
-/// (`<Delete xmlns="...">`, `<CompleteMultipartUpload xmlns="...">`); das
-/// Schliess-Tag hat keine Attribute. Der Buchstabe nach dem Tag-Namen
-/// muessen '>' oder Whitespace sein — sonst ist es ein anderes Tag
-/// (z. B. `<DeleteFoo>` oder `<Deleted>`). `None` = Root fehlt/missgebildet.
+/// Content of a root element (Task 13): the opening tag may carry
+/// attributes — botocore sends the S3 namespace on the root element
+/// (`<Delete xmlns="...">`, `<CompleteMultipartUpload xmlns="...">`); the
+/// closing tag has no attributes. The character after the tag name
+/// must be '>' or whitespace — otherwise it is a different tag
+/// (e.g. `<DeleteFoo>` or `<Deleted>`). `None` = root missing/malformed.
 pub(crate) fn root_body<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
     let open = format!("<{tag}");
     let start = text.find(&open)? + open.len();
@@ -378,14 +380,14 @@ pub(crate) fn root_body<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
     Some(&rest[..end])
 }
 
-/// CompleteMultipartUpload-XML parsen: Wurzel + mindestens ein `<Part>`
-/// mit `<PartNumber>` (Zahl) und `<ETag>` (Quotes werden gestrippt).
-/// Muell/fehlende Felder/leere Liste -> `Err(())` (400 MalformedXML). Die
-/// Reihenfolge/Eindeutigkeit der Nummern prueft die Pipeline gegen die
-/// Session (InvalidPart — dort fehlt der Session-Vergleich).
+/// Parse CompleteMultipartUpload XML: root + at least one `<Part>`
+/// with `<PartNumber>` (number) and `<ETag>` (quotes are stripped).
+/// Junk/missing fields/empty list -> `Err(())` (400 MalformedXML). The
+/// order/uniqueness of the numbers is checked by the pipeline against
+/// the session (InvalidPart — there the session comparison is missing).
 pub(crate) fn parse_complete_body(bytes: &[u8]) -> Result<Vec<CompletePart>, ()> {
     let text = std::str::from_utf8(bytes).map_err(|_| ())?;
-    // Root toleriert das xmlns-Attribut von botocore (Task 13 — root_body).
+    // Root tolerates the xmlns attribute from botocore (Task 13 — root_body).
     let body = root_body(text, "CompleteMultipartUpload").ok_or(())?;
     let mut parts = Vec::new();
     let mut rest = body;
@@ -422,10 +424,10 @@ pub(crate) fn parse_complete_body(bytes: &[u8]) -> Result<Vec<CompletePart>, ()>
 mod tests {
     use super::*;
 
-    /// UploadId-Form: 16 Kleinhex, Zufall (50 Ziehungen ohne Kollision —
-    /// wie request_id_zufaellig).
+    /// UploadId form: 16 lower hex, random (50 draws without collision —
+    /// like request_id_random).
     #[test]
-    fn upload_id_form_und_zufaellig() {
+    fn upload_id_form_and_random() {
         let mut ids = std::collections::BTreeSet::new();
         for _ in 0..50 {
             let id = random_upload_id();
@@ -433,15 +435,15 @@ mod tests {
             assert!(id.bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
             assert!(
                 ids.insert(id),
-                "UploadId-Kollision nach {} Ziehungen",
+                "UploadId collision after {} draws",
                 ids.len()
             );
         }
     }
 
-    /// UploadId-Kantengrenze: leer/`/`/NUL/zu-lang -> invalid; Hex passt.
+    /// UploadId edge limit: empty/`/`/NUL/too long -> invalid; hex passes.
     #[test]
-    fn upload_id_grenzen() {
+    fn upload_id_limits() {
         assert!(valid_upload_id("0123456789abcdef"));
         assert!(!valid_upload_id(""));
         assert!(!valid_upload_id("a/b"));
@@ -450,7 +452,7 @@ mod tests {
         assert!(valid_upload_id(&"x".repeat(64)));
     }
 
-    /// Initiate-XML: Wurzel + Bucket/Key/UploadId + Escape.
+    /// Initiate XML: root + Bucket/Key/UploadId + escape.
     #[test]
     fn initiate_xml_form() {
         let xml = initiate_multipart_xml("b<c", "dir/&x.bin", "0123456789abcdef");
@@ -463,8 +465,8 @@ mod tests {
         );
     }
 
-    /// ListParts-XML: Wurzel + Pagination-Felder + Parts (Nummer/
-    /// LastModified/quoted ETag/Groesse); leere Liste -> keine Part-Bloecke.
+    /// ListParts XML: root + pagination fields + parts (number/
+    /// LastModified/quoted ETag/size); empty list -> no part blocks.
     #[test]
     fn list_parts_xml_form() {
         let list = PartsList {
@@ -482,7 +484,7 @@ mod tests {
                 },
             ],
         };
-        let xml = list_parts_xml("medien", "x.bin", "0123456789abcdef", &list);
+        let xml = list_parts_xml("media", "x.bin", "0123456789abcdef", &list);
         assert!(xml.contains("<ListPartsResult>"), "{xml}");
         assert!(
             xml.contains("<NextPartNumberMarker>3</NextPartNumberMarker>"),
@@ -515,17 +517,17 @@ mod tests {
         );
     }
 
-    /// Complete-XML: Wurzel + Location/Bucket/Key + quoted ETag.
+    /// Complete XML: root + Location/Bucket/Key + quoted ETag.
     #[test]
     fn complete_xml_form() {
-        let xml = complete_multipart_xml("medien", "x.bin", "abc123-2");
+        let xml = complete_multipart_xml("media", "x.bin", "abc123-2");
         assert!(xml.contains("<CompleteMultipartUploadResult>"), "{xml}");
-        assert!(xml.contains("<Location>/medien/x.bin</Location>"), "{xml}");
+        assert!(xml.contains("<Location>/media/x.bin</Location>"), "{xml}");
         assert!(xml.contains("<ETag>\"abc123-2\"</ETag>"), "{xml}");
     }
 
-    /// Complete-Body-Parse: gueltige Parts (Quotes weg), Muell-Formen ->
-    /// Err (leere Liste, fehlende Wurzel, offener Part, Muell-Nummer).
+    /// Complete body parse: valid parts (quotes off), junk forms ->
+    /// Err (empty list, missing root, open part, junk number).
     #[test]
     fn complete_body_parse() {
         let ok = b"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"aa\"</ETag></Part><Part><PartNumber>2</PartNumber><ETag>bb</ETag></Part></CompleteMultipartUpload>".to_vec();
@@ -546,7 +548,7 @@ mod tests {
             }
         );
 
-        // Whitespace/Rundum-Parse: Numbers + ETags mit Leerzeichen.
+        // Whitespace/loose parse: numbers + ETags with spaces.
         let spaced = b"<CompleteMultipartUpload>\n  <Part>\n    <PartNumber> 7 </PartNumber>\n    <ETag> \"cc\" </ETag>\n  </Part>\n</CompleteMultipartUpload>".to_vec();
         let parts = parse_complete_body(&spaced).unwrap();
         assert_eq!(
@@ -557,51 +559,52 @@ mod tests {
             }]
         );
 
-        // Fehlende/leere Parts.
+        // Missing/empty parts.
         assert!(
             parse_complete_body(b"<CompleteMultipartUpload></CompleteMultipartUpload>").is_err()
         );
-        // Fehlende Wurzel.
+        // Missing root.
         assert!(
             parse_complete_body(b"<Part><PartNumber>1</PartNumber><ETag>x</ETag></Part>").is_err()
         );
-        // Offener Part-Block.
+        // Open part block.
         assert!(parse_complete_body(
             b"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber></CompleteMultipartUpload>"
         )
         .is_err());
-        // Muell-Nummer / fehlender ETag.
+        // Junk number / missing ETag.
         assert!(parse_complete_body(b"<CompleteMultipartUpload><Part><PartNumber>x</PartNumber><ETag>a</ETag></Part></CompleteMultipartUpload>").is_err());
         assert!(parse_complete_body(b"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber></Part></CompleteMultipartUpload>").is_err());
-        // Leerer ETag.
+        // Empty ETag.
         assert!(parse_complete_body(b"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag></ETag></Part></CompleteMultipartUpload>").is_err());
-        // Nicht-UTF8.
+        // Non-UTF8.
         assert!(parse_complete_body(&[0xff, 0xfe]).is_err());
     }
 
-    /// Root-Tag mit xmlns-Attribut (botocore-Sendeverhalten, Task 13):
-    /// parsed wie die kahle Form; ein fremdes Root-Tag geht nicht durch.
+    /// Root tag with xmlns attribute (botocore send behavior, Task 13):
+    /// parsed like the bare form; a foreign root tag does not pass.
     #[test]
-    fn complete_body_mit_namespace() {
+    fn complete_body_with_namespace() {
         let ns = b"<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Part><PartNumber>1</PartNumber><ETag>\"aa\"</ETag></Part></CompleteMultipartUpload>".to_vec();
         let parts = parse_complete_body(&ns).unwrap();
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0].part_number, 1);
-        // Ein Root, der nur wie der richtige beginnt, zaehlt nicht.
+        // A root that only starts like the right one does not count.
         assert!(parse_complete_body(
             b"<CompleteMultipartUploadResult><Part/></CompleteMultipartUploadResult>"
         )
         .is_err());
     }
 
-    /// root_body: Attribute am Root-Tag tolerated; Schliess-Tag ohne
-    /// Attribute; ein Root, der nur wie der richtige beginnt, zaehlt nicht.
+    /// root_body: attributes on the root tag tolerated; closing tag
+    /// without attributes; a root that only starts like the right one
+    /// does not count.
     #[test]
     fn root_body_attribute_tolerant() {
-        assert_eq!(root_body("<A x=\"1\">inhalt</A>", "A"), Some("inhalt"));
-        assert_eq!(root_body("<A>inhalt</A>", "A"), Some("inhalt"));
-        assert_eq!(root_body("<AB>inhalt</AB>", "A"), None);
+        assert_eq!(root_body("<A x=\"1\">content</A>", "A"), Some("content"));
+        assert_eq!(root_body("<A>content</A>", "A"), Some("content"));
+        assert_eq!(root_body("<AB>content</AB>", "A"), None);
         assert_eq!(root_body("<A", "A"), None);
-        assert_eq!(root_body("<A>ohne Ende", "A"), None);
+        assert_eq!(root_body("<A>no end", "A"), None);
     }
 }

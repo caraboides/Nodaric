@@ -1,42 +1,46 @@
-//! Task 15 — Gruppen-GC: die Muellhalde, die Split und Member-Replace hinterlassen.
+//! Task 15 — group GC: the junk pile that splits and member replace
+//! leave behind.
 //!
-//! Der Treiber raeumt auf seinen NORMALPFADEN selbst (split.rs Rollback-Trichter,
-//! replace.rs), aber drei Residuenklassen bleiben, wenn er STIRBT oder eine
-//! Aenderung ausserhalb seiner Reichfaelle laeuft (Ledger T14 Notiz C, Spec §5
-//! Crash-Punkt 1). Der GC-Pass laeuft periodisch pro Node gegen die
-//! AUTHORITATIVE committete Config-Map (`ConfigRole::local_shard_map`, Apply-Lag
-//! Millisekunden — Muster aus T14 Fix 832a8ff, nie die <=2-s-Watcher-Kopie):
+//! The driver cleans up on its NORMAL paths itself (split.rs rollback
+//! funnel, replace.rs), but three residue classes remain when it DIES or
+//! a change runs outside its jurisdiction (Ledger T14 note C, spec §5
+//! crash point 1). The GC pass runs periodically per node against the
+//! AUTHORITATIVE committed config map (`ConfigRole::local_shard_map`,
+//! apply lag milliseconds — pattern from T14 fix 832a8ff, never the
+//! <=2-s watcher copy):
 //!
-//! 1. **Orphan-Waisen.** Ein lokal vorhandener Gruppenpraefix, den die committete
-//!    Map NICHT nennt, nach einer Karenzzeit `grace` (Standard 60 s) → Gruppe
-//!    stoppen (Raft-Core + Apply-Task), ihre redb-Spuren tilgen (`purge_group`)
-//!    UND ihren Handle aus der `RaftHttpState`-Registry entfernen (neues
-//!    raftbase-`unregister` — schliesst den in Task 8 geparkten Leak: ein
-//!    beendeter Core liess seinen toten Handle, `/raft/{g}/applied` meldete
-//!    weiter). Die Karenz schuetzt einen Treiber, der gerade committet, aber die
-//!    Map-Propagagation noch laeuft: erst die ERSTSICHT als Waise zaehlt, dann
-//!    erst ein spaeterer Pass tilgt (Buchhaltung in [`MetaService::orphan_matured`]).
+//! 1. **Orphan waifs.** A locally present group prefix the committed
+//!    map does NOT name, after a grace period `grace` (default 60 s) →
+//!    stop the group (raft core + apply task), delete its redb traces
+//!    (`purge_group`) AND remove its handle from the `RaftHttpState`
+//!    registry (new raftbase `unregister` — closes the leak parked in
+//!    Task 8: a finished core left its dead handle, `/raft/{g}/applied`
+//!    kept answering). The grace protects a driver that is just
+//!    committing while the map propagation is still running: only the
+//!    FIRST SIGHT as an orphan counts, then only a later pass deletes
+//!    (accounting in [`MetaService::orphan_matured`]).
 //!
-//! 2. **Mutter-Residuen.** Zeilen einer LEBENDEN Muttergruppe, die ausserhalb
-//!    ihrer committeten Range `[start, end)` liegen — das Rechts-Key-Residuum
-//!    eines committeten Splits (die Mutter laesst es, weil ihr SM keinen
-//!    Drop-Mechanismus hat, T13). Geloescht werden NUR Meta-Zeilen, gebunden pro
-//!    Pass (Regel A, Ledger T14): ein Object-Layer-GC ist Plan 3 und haengt an
-//!    der LEBENDEN Map-Owner-Shard, niemals an einem Pro-Gruppen-Scan. Der Pass
-//!    ueberspringt eine Mutter, die gerade GATED ist oder deren rechtes Kind
-//!    noch vorgemerkt ist (kein Wettlauf mit dem Treiber-Drain).
+//! 2. **Mother residues.** Rows of a LIVING mother group that lie
+//!    outside its committed range `[start, end)` — the right-key residue
+//!    of a committed split (the mother keeps it because its SM has no
+//!    drop mechanism, T13). ONLY meta rows are deleted, bounded per
+//!    pass (rule A, ledger T14): an object-layer GC is Plan 3 and hangs
+//!    on the LIVING map owner shard, never on a per-group scan. The
+//!    pass skips a mother that is currently GATED or whose right child
+//!    is still reserved (no race with the driver drain).
 //!
-//! 3. **Feststeckende Learner.** Learner einer LEBENDEN, UNGEQUIETEN Gruppe ohne
-//!    laufendes Split — die Nachzuege eines fehlgeschlagenen Learner-Rueckzugs
-//!    ( Fuehrungswechsel im Raeumen-Fenster, T13/T14). Ihr `change_membership
-//!    RemoveNodes(retain=true)`-Rueckzug ist die T13-Befund-API; Voters bleiben
-//!    unangetastet. In der 3er-Geometrie (alle Rechts-Nodes sind Mutter-Voters)
-//!    sind Learner ohnehin die leere Menge — der Schritt ist dann ein wohlgeformter
-//!    No-op.
+//! 3. **Stuck learners.** Learners of a LIVING, UN-QUIESCED group
+//!    without a running split — the catch-ups of a failed learner
+//!    pull-back (leadership change inside the cleanup window,
+//!    T13/T14). Their `change_membership RemoveNodes(retain=true)`
+//!    pull-back is the T13-finding API; voters stay untouched. In the
+//!    3-node geometry (all right nodes are mother voters) learners are
+//!    the empty set anyway — the step is then a well-formed no-op.
 //!
-//! Ein-Flug-Annahme (Ledger Regel B): Planner/CLI fahren nie zwei Prepare
-//! gleichzeitig fuer dieselbe Range; der GC verlaesst sich darauf und prueft nur
-//! die gate-/pending-Signale der jeweiligen Gruppe, keine globale Treiber-Tabelle.
+//! One-flight assumption (ledger rule B): planner/CLI never run two
+//! prepares for the same range at the same time; the GC relies on that
+//! and checks only the gate/pending signals of the respective group, no
+//! global driver table.
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -52,32 +56,32 @@ use crate::meta_group_key;
 use crate::service::MetaService;
 use crate::sm::SM_STATE_TABLE;
 
-/// Standard-Karenzzeit, ehe eine lokal gehostete, aber map-fremde Gruppe als
-/// Waise eingesammelt wird. Deutlich ueber Watcher-Takt (2 s) UND einem
-/// normalen Prepare+Commit (<= ~10 s), damit der GC einem lebenden Treiber nie
-/// ins Wort faellt; weit unter menschlicher Reaktionszeit.
+/// Standard grace period before a locally hosted but map-foreign group
+/// is collected as an orphan. Clearly above the watcher tick (2 s) AND
+/// a normal prepare+commit (<= ~10 s), so the GC never interrupts a
+/// living driver; far below human reaction time.
 pub const ORPHAN_GRACE: Duration = Duration::from_secs(60);
 
-/// Obergrenze der Mutter-Residuen-Zeilen, die ein einzelner Pass tilgt. Bindet
-/// die Pass-Laufzeit gegen ein grosses Rechts-Residuum (ein Split kann viele
-/// Zeilen beschattet haben); der Rest faellt dem naechsten Takt.
+/// Upper bound of mother residue rows one single pass deletes. Bounds
+/// the pass runtime against a large right residue (one split can have
+/// shaded many rows); the rest falls to the next tick.
 pub const RESIDUE_LIMIT: usize = 4096;
 
-/// Ergebnis eines GC-Passes — fuer Protokoll und Tests.
+/// Result of one GC pass — for logging and tests.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct GcReport {
-    /// Waisen, die gestoppt, gepurged und deregistriert wurden.
+    /// Orphans that were stopped, purged and deregistered.
     pub orphans: Vec<nodaric_raftbase::GroupId>,
-    /// Mutter-Residuen-Zeilen, die geloescht wurden (Summe ueber Gruppen).
+    /// Mother residue rows that were deleted (sum over groups).
     pub residue_rows: u64,
-    /// Learner-Knoten, die zurueckgezogen wurden (Gruppe, Node).
+    /// Learner nodes that were pulled back (group, node).
     pub learners: Vec<(nodaric_raftbase::GroupId, nodaric_raftbase::NodeId)>,
 }
 
-/// Alle Gruppen-IDs, deren Marker-Zeile (`SM_STATE_TABLE`) in `store` liegt —
-/// die physisch lokal vorhandenen Gruppen (auch eine nie wieder gestartete
-/// Waise hinterlaesst genau diese Zeile). Schluessel ist das reine
-/// Gruppen-Praefix (8 B BE), also direkt zuruecklesbar.
+/// All group IDs whose marker row (`SM_STATE_TABLE`) lies in `store` —
+/// the physically locally present groups (even a never-restarted orphan
+/// leaves exactly this row behind). The key is the pure group prefix
+/// (8 B BE), so directly readable back.
 fn local_group_ids(store: &Store) -> Vec<nodaric_raftbase::GroupId> {
     let rx = match store.reader() {
         Ok(r) => r,
@@ -85,15 +89,16 @@ fn local_group_ids(store: &Store) -> Vec<nodaric_raftbase::GroupId> {
     };
     let table = match rx.open_table(SM_STATE_TABLE) {
         Ok(t) => t,
-        // Frische DB: noch keine Marker-Zeile, keine Gruppe.
+        // Fresh DB: no marker row yet, no group.
         Err(redb::TableError::TableDoesNotExist(_)) => return Vec::new(),
         Err(_) => return Vec::new(),
     };
     let mut out = Vec::new();
-    // Die Marker-Zeile (SM_STATE_TABLE) schreibt JEDE Meta-Gruppe — bei Apply
-    // UND bei Snapshot-Install (sm.rs install_snapshot → write_marker). Ein
-    // lokal vorhandener Gruppenpraefix ohne Map-Eintrag hat also genau hier eine
-    // unsichtbare Spur. Rein, ein Key pro Gruppe, kein voller Datentabellen-Scan.
+    // The marker row (SM_STATE_TABLE) is written by EVERY meta group —
+    // at apply AND at snapshot install (sm.rs install_snapshot →
+    // write_marker). A locally present group prefix without a map entry
+    // therefore has exactly one invisible trace here. Pure, one key per
+    // group, no full data-table scan.
     if let Ok(iter) = table.iter() {
         for r in iter.flatten() {
             let (k, _) = r;
@@ -109,14 +114,15 @@ fn local_group_ids(store: &Store) -> Vec<nodaric_raftbase::GroupId> {
 }
 
 impl MetaService {
-    /// Der GC-Pass. `committed` = die authoritative committete Map (aufrufend
-    /// von `ConfigRole::local_shard_map()`); `grace` = Waisen-Karenz (Test kann
-    /// sie verkleinern); `now` = Taktuhr seit Dienststart (Test kann sie
-    /// vorziehen, statt zu sleepen); `fresh_authority` = ein Re-Read der
-    /// committeten Map, den der Pass DIREKT VOR jeder Waisen-Tilgung huelt
-    /// (Minor 8): schliesst das Rennen, in dem ein Split/Replace genau
-    /// zwischen Pass-Map-Lesung und stop_group die Gruppe (wieder) in die Map
-    /// gesetzt haette — die Tilgung wird dann uebersprungen.
+    /// The GC pass. `committed` = the authoritative committed map
+    /// (called from `ConfigRole::local_shard_map()`); `grace` = orphan
+    /// grace (tests can shrink it); `now` = tick clock since service
+    /// start (tests can move it forward instead of sleeping);
+    /// `fresh_authority` = a re-read of the committed map the pass takes
+    /// DIRECTLY BEFORE every orphan deletion (Minor 8): closes the race
+    /// in which a split/replace would have put the group (again) into
+    /// the map exactly between pass-map read and stop_group — the
+    /// deletion is then skipped.
     pub async fn gc_pass<F, Fut>(
         &self,
         committed: &ShardMap,
@@ -130,10 +136,10 @@ impl MetaService {
     {
         let mut rep = GcReport::default();
 
-        // 1) Orphan-Waisen: lokal vorhanden (Handle oder redb-Zeile), aber nicht
-        //    in der committeten Map, und nicht split-vorgemerkt (die Vormerkung
-        //    ist der Treiber-Schutzwall — keine Waise, sondern ein laufendes
-        //    Projekt).
+        // 1) Orphan waifs: locally present (handle or redb row), but
+        //    not in the committed map, and not split-reserved (the
+        //    reservation is the driver protection wall — not an orphan,
+        //    but a running project).
         let running: BTreeSet<_> = self.groups().await.keys().copied().collect();
         let mut disk = local_group_ids(self.store());
         for gid in &running {
@@ -142,10 +148,11 @@ impl MetaService {
             }
         }
         for gid in disk {
-            // Nie die Config-Gruppe anfasst: im Node teilt sie sich die
-            // `meta.redb` (STATE-/SM-Praefix sichtbar), ist aber KEIN
-            // Range-Shard der Map — ohne diesen Filter waere sie ein falsch
-            // positiver Waise und der Pass wuerde das Cluster zerstoeren.
+            // Never touch the config group: in the node it shares the
+            // `meta.redb` (STATE/SM prefixes visible), but is NOT a
+            // range shard of the map — without this filter it would be
+            // a false-positive orphan and the pass would destroy the
+            // cluster.
             if gid == config_group() {
                 continue;
             }
@@ -159,48 +166,49 @@ impl MetaService {
             if !self.orphan_matured(gid, grace, now).await {
                 continue;
             }
-            // Minor 8: Re-Read der Authoritaet unmittelbar vor der Tilgung —
-            // haette ein Commit die Gruppe seit der Pass-Map-Lesung (wieder)
-            // legitimiert, ist sie keine Waise mehr und bleibt stehen.
+            // Minor 8: re-read the authority immediately before the
+            // deletion — if a commit (re-)legitimized the group since
+            // the pass-map read, it is no longer an orphan and stays.
             if fresh_authority(gid).await {
                 self.orphan_forget(gid).await;
                 continue;
             }
-            // Reifer Orphan: Instanz stoppen (falls laufend), Spuren tilgen,
-            // Registry-Handle entfernen. stop_group deckt die Vormerkung mit ab.
+            // Ripe orphan: stop instance (if running), delete traces,
+            // remove registry handle. stop_group covers the reservation
+            // too.
             self.stop_group(gid).await;
             if let Err(e) = self.purge_group(gid).await {
                 tracing::warn!("gc: purge {gid:?}: {e}");
             }
             let removed = self.http_state().unregister(&meta_group_key(gid));
-            tracing::info!("gc: Waise {gid:?} getilgt (registry-handle: {removed})");
+            tracing::info!("gc: orphan {gid:?} deleted (registry-handle: {removed})");
             rep.orphans.push(gid);
         }
 
-        // 2) Mutter-Residuen: lebende, lokal gehostete Gruppen mit Rechts-Key-
-        //    Zeilen ausserhalb ihrer committeten Range.
+        // 2) Mother residues: living, locally hosted groups with
+        //    right-key rows outside their committed range.
         let pending_any = self.any_split_pending().await;
         for shard in committed.shards.values() {
             if !shard.replicas.contains(&self.node()) {
                 continue;
             }
             let Some(handle) = self.handle(shard.id).await else {
-                continue; // laeuft hier nicht — nichts zu Raeumen.
+                continue; // not running here — nothing to clean.
             };
-            // Kein Wettlauf mit dem Treiber: gequietete Mutter (Drain laeuft)
-            // oder ein Split-Projekt ist irgendwo vorgemerkt → dieses Mal aus.
+            // No race with the driver: quiesced mother (drain running)
+            // or a split project reserved somewhere → skip this time.
             if handle.sm.gate().is_gated() || pending_any {
                 continue;
             }
             if shard.end.is_empty() {
-                continue; // offene Range, kein Rechts-Residuum moeglich.
+                continue; // open range, no right residue possible.
             }
             match self
                 .purge_out_of_range(shard.id, &shard.start, &shard.end, RESIDUE_LIMIT)
                 .await
             {
                 Ok(n) if n > 0 => {
-                    tracing::info!("gc: {n} Mutter-Residuen-Zeilen in {:?} getilgt", shard.id);
+                    tracing::info!("gc: {n} mother residue rows deleted in {:?}", shard.id);
                     rep.residue_rows += n;
                 }
                 Err(e) => tracing::warn!("gc: residue {:?}: {e}", shard.id),
@@ -208,14 +216,14 @@ impl MetaService {
             }
         }
 
-        // 3) Feststeckende Learner auf lebenden, UNGEQUIETEN Gruppen ohne
-        //    laufendes Split (Vormerkung leer): Nachzuege eines fehlgeschlagenen
-        //    Learner-Rueckzugs. Nur der Fuehrende kann membership aendern.
-        //    Karenz-Reife (I1): ein Learner muss ueber >=2 Paelaenge hinweg
-        //    (> grace) als uberfluessig gesehen werden, ehe er faellt. Damit
-        //    trifft der 10-s-Takt NIEMALS einen Replace-Learner im Catch-up
-        //    (60 s Karenz > 20 s Catch-up-Frist). Nur so weit entfernte, echte
-        //    Abbruch-Rest learners werden gezogen.
+        // 3) Stuck learners on living, UN-QUIESCED groups without a
+        //    running split (reservation empty): catch-ups of a failed
+        //    learner pull-back. Only the leader can change membership.
+        //    Grace ripeness (I1): a learner must be seen as surplus
+        //    over >=2 passes (> grace) before it falls. So the 10-s
+        //    tick NEVER hits a replace learner mid catch-up
+        //    (60 s grace > 20 s catch-up deadline). Only such distant,
+        //    real abort-remainder learners are pulled.
         if !pending_any {
             for shard in committed.shards.values() {
                 let Some(handle) = self.handle(shard.id).await else {
@@ -230,17 +238,17 @@ impl MetaService {
                 let m = handle.raft.metrics().borrow_watched().clone();
                 let mem = m.membership_config.membership();
                 let voters: BTreeSet<_> = mem.voter_ids().collect();
-                // Learner = bekannter Knoten, der in KEINER Voter-Config steht
-                // (T13-Befund; openraft 0.10 heisst das non_write_voter).
+                // Learner = known node that stands in NO voter config
+                // (T13 finding; openraft 0.10 calls it non_write_voter).
                 let current: BTreeSet<_> = mem
                     .nodes()
                     .map(|(id, _)| *id)
                     .filter(|id| !voters.contains(id))
                     .collect();
-                // Buchhaltung bereinigen: Knoten, die nicht mehr Learner sind
-                // (beendet, befoerdert), fallen aus der Karenz-Tabelle.
+                // Clean up accounting: nodes that are no longer learners
+                // (stopped, promoted) fall out of the grace table.
                 self.learner_prune(shard.id, &current).await;
-                // Reife Kandidaten: > grace seit Erstsicht beobachtet.
+                // Ripe candidates: observed > grace since first sight.
                 let mut victims: BTreeSet<_> = BTreeSet::new();
                 for id in &current {
                     if self.learner_matured(shard.id, *id, grace, now).await {
@@ -257,14 +265,11 @@ impl MetaService {
                 {
                     Ok(_) => {
                         for n in &victims {
-                            tracing::info!(
-                                "gc: feststeckender learner {n} von {:?} abgezogen",
-                                shard.id
-                            );
+                            tracing::info!("gc: stuck learner {n} pulled from {:?}", shard.id);
                             rep.learners.push((shard.id, *n));
                         }
                     }
-                    Err(e) => tracing::warn!("gc: learner-rueckzug {:?}: {e}", shard.id),
+                    Err(e) => tracing::warn!("gc: learner pull-back {:?}: {e}", shard.id),
                 }
             }
         }
@@ -289,9 +294,10 @@ mod tests {
         Arc::new(Store::open(&dir.join("meta.redb")).unwrap())
     }
 
-    /// Eine lokal vorhandene, aber map-fremde Gruppe wird nach der Karenz
-    /// gestoppt, gepurged UND aus der Registry entfernt. Vor der Karenz bleibt
-    /// sie unangetastet (Treiber-Schutz). Das ist die Brief-Stufe-1-Assertion.
+    /// A locally present but map-foreign group is stopped, purged AND
+    /// removed from the registry after the grace. Before the grace it
+    /// stays untouched (driver protection). This is the brief level-1
+    /// assertion.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn orphan_group_gc_after_ttl() {
         let dir = tempfile::tempdir().unwrap();
@@ -304,16 +310,18 @@ mod tests {
             [7u8; 32],
         );
 
-        // Waise: lokal via split-start hochgezogen (Handle + Registry + Marker),
-        // aber in KEINER Map und nicht vorgemerkt (Vormerkung manuell entfernt).
+        // Orphan: locally brought up via split-start (handle + registry
+        // + marker), but in NO map and not reserved (reservation removed
+        // manually).
         let orphan = GroupId(707_001);
         svc.start_group_local(orphan).await.unwrap();
-        // Vormerkung loesen, damit der GC sie als Waise sieht (Crash-Simulation:
-        // Treiber tot, split_pending RAM-only verloren).
+        // Clear the reservation so the GC sees it as an orphan (crash
+        // simulation: driver dead, split_pending RAM-only lost).
         svc.forget_split_pending(orphan).await;
         let key = meta_group_key(orphan);
 
-        // Registry-Leben: vor dem GC meldet die Route (toter Handle, der T8-Leak).
+        // Registry life: before the GC the route answers (dead handle,
+        // the T8 leak).
         let http = svc.http_state();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -331,11 +339,11 @@ mod tests {
         assert_eq!(
             applied.status(),
             200,
-            "vor GC lebt die Route als toter Handle (der Leak)"
+            "before GC the route lives as a dead handle (the leak)"
         );
 
         let empty = ShardMap::default();
-        // Erster Pass: Karenz noch nicht abgelaufen — Waise bleibt.
+        // First pass: grace not expired yet — orphan stays.
         let r1 = svc
             .gc_pass(
                 &empty,
@@ -344,10 +352,10 @@ mod tests {
                 |_| async { false },
             )
             .await;
-        assert!(r1.orphans.is_empty(), "frische Waise bleibt (Karenz)");
+        assert!(r1.orphans.is_empty(), "fresh orphan stays (grace)");
         assert!(svc.handle(orphan).await.is_some() || store_has(&store, orphan));
 
-        // Zweiter Pass, Uhr 61 s vor der Karenz: reif → stop + purge + unregister.
+        // Second pass, clock 61 s past the grace: ripe → stop + purge + unregister.
         let r2 = svc
             .gc_pass(
                 &empty,
@@ -356,19 +364,23 @@ mod tests {
                 |_| async { false },
             )
             .await;
-        assert_eq!(r2.orphans, vec![orphan], "reife Waise wird getilgt");
-        assert!(!store_has(&store, orphan), "redb-Zeilen der Waise sind weg");
-        // Registry-Handle weg: Route antwortet 404 — der T8-Leak ist geschlossen.
+        assert_eq!(r2.orphans, vec![orphan], "ripe orphan is deleted");
+        assert!(
+            !store_has(&store, orphan),
+            "redb rows of the orphan are gone"
+        );
+        // Registry handle gone: route answers 404 — the T8 leak is closed.
         let after = client
             .get(format!("{base}/raft/{key}/applied"))
             .send()
             .await
             .unwrap();
-        assert_eq!(after.status(), 404, "Registry bereinigt");
+        assert_eq!(after.status(), 404, "registry cleaned");
 
-        // Minor 6: die gleiche Gruppe darf danach wieder legitim laufen —
-        // sync_from mit ihr in der Map startet Instanz + Route neu, die
-        // Registry-Antwort ist wieder 200 (GC tilgt nur Waisen, nie Dauerzustand).
+        // Minor 6: the same group may run legitimately again afterwards —
+        // sync_from with it in the map restarts instance + route, the
+        // registry answer is 200 again (GC deletes only orphans, never
+        // a permanent state).
         let mut again = ShardMap::default();
         again.shards.insert(
             orphan,
@@ -389,16 +401,16 @@ mod tests {
         assert_eq!(
             back.status(),
             200,
-            "re-add ueber sync_from: Route lebt wieder"
+            "re-add via sync_from: route lives again"
         );
 
         svc.shutdown().await;
     }
 
-    /// Lebende Gruppe in der Map bleibt UNANGETASTET (kein false positive), und
-    /// eine Waise innerhalb der Karenz bleibt ebenfalls stehen.
+    /// A living group in the map stays UNTOUCHED (no false positive),
+    /// and an orphan within the grace also stays.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn gc_schont_lebende_gruppe() {
+    async fn gc_spares_living_group() {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path());
         let me = nid(1);
@@ -429,16 +441,16 @@ mod tests {
                 |_| async { false },
             )
             .await;
-        assert!(r.orphans.is_empty(), "Map-Lebende ist keine Waise");
-        assert!(svc.handle(gid).await.is_some(), "Gruppe laeuft weiter");
+        assert!(r.orphans.is_empty(), "map-living is no orphan");
+        assert!(svc.handle(gid).await.is_some(), "group keeps running");
         svc.shutdown().await;
     }
 
-    /// Mutter-Residuum: Zeilen einer lebenden Gruppe ausserhalb ihrer committeten
-    /// Range werden getilgt; Inhaber-seitig (hier: die Range-Zeilen selbst)
-    /// bleibt alles lesbar. Kein Split vorgemerkt, Gruppe ungequiet.
+    /// Mother residue: rows of a living group outside its committed
+    /// range are deleted; owner-side (here: the range rows themselves)
+    /// everything stays readable. No split reserved, group un-quiesced.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn mother_residue_gc_loescht_nur_out_of_range() {
+    async fn mother_residue_gc_deletes_only_out_of_range() {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path());
         let me = nid(1);
@@ -450,7 +462,7 @@ mod tests {
         );
         let gid = group_id_for_range(b"");
         let mut map = ShardMap::default();
-        // Range [b"", b"m"): Rechts-Key-Zeilen >= "m" sind Residuen.
+        // Range [b"", b"m"): right-key rows >= "m" are residues.
         map.shards.insert(
             gid,
             ShardWire {
@@ -462,7 +474,8 @@ mod tests {
             },
         );
         svc.sync_from(&map).await.unwrap();
-        // Zeilen direkt unter die Mutter schreiben (links wie rechts der Grenze).
+        // Write rows directly under the mother (left like right of the
+        // border).
         {
             let tx = store.writer().unwrap();
             {
@@ -482,27 +495,27 @@ mod tests {
                 |_| async { false },
             )
             .await;
-        assert_eq!(r.residue_rows, 1, "genau die Rechts-Zeile >= 'm' faellt");
+        assert_eq!(r.residue_rows, 1, "exactly the right row >= 'm' falls");
         let rx = store.reader().unwrap();
         let t = rx.open_table(SM_TABLE).unwrap();
         assert!(
             t.get(&nodaric_store::group_key(gid.0, b"a")[..])
                 .unwrap()
                 .is_some(),
-            "Inhaber-Zeile (links) bleibt"
+            "owner row (left) stays"
         );
         assert!(
             t.get(&nodaric_store::group_key(gid.0, b"z")[..])
                 .unwrap()
                 .is_none(),
-            "Residuum (rechts) ist weg"
+            "residue (right) is gone"
         );
         svc.shutdown().await;
     }
 
-    /// Eine gequietete Mutter (Treiber-Drain laeuft) wird NICHT angefasst.
+    /// A quiesced mother (driver drain running) is NOT touched.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn residue_gc_ueberspringt_gequietete_mutter() {
+    async fn residue_gc_skips_quiesced_mother() {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path());
         let me = nid(1);
@@ -544,17 +557,17 @@ mod tests {
                 |_| async { false },
             )
             .await;
-        assert_eq!(r.residue_rows, 0, "gequietete Mutter bleibt verschont");
+        assert_eq!(r.residue_rows, 0, "quiesced mother stays spared");
         h.sm.gate().resume();
         svc.shutdown().await;
     }
 
-    /// I1: ein Learner wird erst nach Karenz-Reife (>=2 Paelaenge > grace)
-    /// entfernt. Ein Pass sieht ihn einmal — er bleibt. Ein zweiter Pass (Uhr
-    /// > grace) zieht ihn ab. Ein Replace-Learner im Catch-up (<20 s) faellt so
-    /// nie dem 10-s-Takt zum Opfer.
+    /// I1: a learner is removed only after grace ripeness (>=2 passes
+    /// > grace). One pass sees it once — it stays. A second pass (clock
+    /// > grace) pulls it. A replace learner in catch-up (<20 s) thus
+    /// never falls victim to the 10-s tick.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn learner_gc_erst_nach_karenz_reife() {
+    async fn learner_gc_only_after_grace_ripeness() {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path());
         let me = nid(1);
@@ -579,12 +592,12 @@ mod tests {
         svc.sync_from(&map).await.unwrap();
         let raft = svc.group(gid).await.unwrap();
 
-        // Fuehrung abwarten, dann einen fremden Learner anhaengen.
+        // Wait for leadership, then attach a foreign learner.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while raft.current_leader().await != Some(me) && std::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        assert_eq!(raft.current_leader().await, Some(me), "einwaehler fuehrt");
+        assert_eq!(raft.current_leader().await, Some(me), "elector leads");
         let learner = nid(0xab);
         raft.add_learner(
             learner,
@@ -594,9 +607,9 @@ mod tests {
             false,
         )
         .await
-        .expect("learner angehaengt");
+        .expect("learner attached");
 
-        // Pass 1 (Uhr 0): Erstsicht — Learner bleibt, keine Entfernung.
+        // Pass 1 (clock 0): first sight — learner stays, no removal.
         let r1 = svc
             .gc_pass(
                 &map,
@@ -605,17 +618,17 @@ mod tests {
                 |_| async { false },
             )
             .await;
-        assert!(r1.learners.is_empty(), "frischer learner ueberlebt pass 1");
+        assert!(r1.learners.is_empty(), "fresh learner survives pass 1");
         let m = raft.metrics().borrow_watched().clone();
         assert!(
             m.membership_config
                 .membership()
                 .get_node(&learner)
                 .is_some(),
-            "learner noch da"
+            "learner still there"
         );
 
-        // Pass 2 (Uhr 61 s > grace): reif — change_membershipRemoveNodes.
+        // Pass 2 (clock 61 s > grace): ripe — change_membershipRemoveNodes.
         let r2 = svc
             .gc_pass(
                 &map,
@@ -624,34 +637,31 @@ mod tests {
                 |_| async { false },
             )
             .await;
-        assert_eq!(
-            r2.learners,
-            vec![(gid, learner)],
-            "reifer learner wird abgezogen"
-        );
+        assert_eq!(r2.learners, vec![(gid, learner)], "ripe learner is pulled");
         let m = raft.metrics().borrow_watched().clone();
         assert!(
             m.membership_config
                 .membership()
                 .get_node(&learner)
                 .is_none(),
-            "learner aus mitgliedschaft entfernt"
+            "learner removed from membership"
         );
-        // Voter (der eigene Knoten) bleibt unangetastet.
+        // Voter (the own node) stays untouched.
         assert!(
             m.membership_config
                 .membership()
                 .voter_ids()
                 .any(|v| v == me),
-            "voter bleibt (retain=true)"
+            "voter stays (retain=true)"
         );
         svc.shutdown().await;
     }
 
-    /// Minor 8: ein mid-pass Re-Add — die Map-Snapshot nennt die Gruppe nicht,
-    /// der Re-Read (fresh_authority) aber schon — ueberspringt die Tilgung.
+    /// Minor 8: a mid-pass re-add — the map snapshot does not name the
+    /// group, but the re-read (fresh_authority) does — skips the
+    /// deletion.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn gc_recheck_ueberspringt_wiederkehrende_gruppe() {
+    async fn gc_recheck_skips_returning_group() {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path());
         let me = nid(1);
@@ -665,8 +675,9 @@ mod tests {
         svc.start_group_local(gid).await.unwrap();
         svc.forget_split_pending(gid).await;
         let empty = ShardMap::default();
-        // Karenz abgelaufen (Uhr weit vor), ABER der Re-Read meldet die Gruppe
-        // als in-der-Map (simuliert den Commit zwischen Lese- und Tilgezeitpunkt).
+        // Grace expired (clock far ahead), BUT the re-read reports the
+        // group as in-the-map (simulates the commit between read and
+        // deletion time).
         let r = svc
             .gc_pass(
                 &empty,
@@ -675,8 +686,8 @@ mod tests {
                 |g| async move { g == gid },
             )
             .await;
-        assert!(r.orphans.is_empty(), "re-read legitimiert → keine tilgung");
-        assert!(svc.handle(gid).await.is_some(), "gruppe laeuft weiter");
+        assert!(r.orphans.is_empty(), "re-read legitimizes → no deletion");
+        assert!(svc.handle(gid).await.is_some(), "group keeps running");
         svc.shutdown().await;
     }
 
@@ -689,12 +700,13 @@ mod tests {
         t.get(&gid.0.to_be_bytes()[..]).unwrap().is_some()
     }
 
-    /// Regression (kritisch): die Config-Gruppe teilt sich im Node die
-    /// `meta.redb`, ist aber KEIN Map-Shard. Ein naiver Waisen-Scan wuerde sie
-    /// als Orphan ansehen und das Cluster zerstoeren. Der Pass muss sie
-    /// ausnahmslos verschonen — auch mit abgelaufener Karenz und leerer Map.
+    /// Regression (critical): the config group shares the `meta.redb`
+    /// in the node, but is NOT a map shard. A naive orphan scan would
+    /// view it as an orphan and destroy the cluster. The pass must
+    /// spare it without exception — even with expired grace and empty
+    /// map.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn gc_vergisst_die_config_gruppe_nie() {
+    async fn gc_never_forgets_the_config_group() {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path());
         let me = nid(1);
@@ -704,8 +716,9 @@ mod tests {
             store.clone(),
             [7u8; 32],
         );
-        // Config-Marker direkt in die geteilte DB schreiben (Simulation des
-        // Node-Shares), ohne die Config-Rolle zu starten.
+        // Write the config marker directly into the shared DB
+        // (simulation of the node share), without starting the config
+        // role.
         {
             let tx = store.writer().unwrap();
             {
@@ -726,12 +739,12 @@ mod tests {
             .await;
         assert!(
             r.orphans.is_empty(),
-            "config-gruppe ist keine waise: {:?}",
+            "config group is no orphan: {:?}",
             r.orphans
         );
         assert!(
             store_has(&store, config_group()),
-            "config-marker bleibt unangetastet"
+            "config marker stays untouched"
         );
         svc.shutdown().await;
     }

@@ -1,14 +1,14 @@
-//! S3-Oberflachen-Router (Plan 3, Task 10): SigV4-Middleware + Bucket-Routen,
-//! gemountet auf den dedizierten `[s3]`-Port (runtime.rs — Entscheidung im
-//! task-10-report: dev-cluster-Konvention reserviert 9001..9003, SigV4 ist
-//! die Auth dieser Public-Flaeche, daher KEIN G1-Secret).
+//! S3 surface router (Plan 3, Task 10): SigV4 middleware + bucket routes,
+//! mounted on the dedicated `[s3]` port (runtime.rs — decision in the
+//! task-10 report: dev-cluster convention reserves 9001..9003, SigV4 is
+//! the auth of this public surface, therefore NO G1 secret).
 //!
-//! Middleware-Vertrag fuer Tasks 11-13: `sigv4_auth` verifiziert jeden
-//! Request gegen das Benutzerregister und steckt den authentifizierten
-//! Access-Key als [`AuthUser`]-Extension; Handler ziehen sie per
-//! `Extension<AuthUser>`. Ein Fehler ist die Antwort (S3-XML, 403/400) —
-//! der Handler wird nie ohne Extension erreicht. Nodes ohne `[raft]`
-//! (`backend == None`) antworten 503 auf ALLE Routen (dokumentiert).
+//! Middleware contract for Tasks 11-13: `sigv4_auth` verifies every
+//! request against the user register and inserts the authenticated
+//! access key as an [`AuthUser`] extension; handlers pull it via
+//! `Extension<AuthUser>`. An error is the response (S3 XML, 403/400) —
+//! the handler is never reached without the extension. Nodes without `[raft]`
+//! (`backend == None`) answer 503 on ALL routes (documented).
 
 use std::sync::Arc;
 
@@ -23,59 +23,59 @@ use crate::sigv4::{parse_authorization, verify_sigv4, RequestParts, SigV4Error};
 use crate::users::lookup;
 use crate::xml::S3Error;
 
-/// Router-State: Backend des Knotens (`None` = ohne `[raft]`-Ebene -> 503).
+/// Router state: backend of the node (`None` = without `[raft]` layer -> 503).
 #[derive(Clone)]
 pub struct S3State {
     backend: Option<Arc<dyn S3Backend>>,
 }
 
 impl S3State {
-    /// Backend-Klon fuer die Handler (Objekt-Routen in `objects.rs` und
-    /// der List-Zweig von `bucket_get`).
+    /// Backend clone for the handlers (object routes in `objects.rs` and
+    /// the list branch of `bucket_get`).
     pub(crate) fn backend(&self) -> Option<Arc<dyn S3Backend>> {
         self.backend.clone()
     }
 }
 
-/// Authentifizierter Anrufer — von [`sigv4_auth`] eingesteckt, owner-Kontext
-/// fuer CreateBucket und ListBuckets-Owner-Feld.
+/// Authenticated caller — inserted by [`sigv4_auth`], owner context
+/// for CreateBucket and the ListBuckets owner field.
 #[derive(Debug, Clone)]
 pub struct AuthUser {
     pub access_key: String,
 }
 
-/// Der S3-Router (Task 13 — Wire-Form): Root-Mount (`/` = ListBuckets,
-/// `/{bucket}` = Bucket-Operationen inkl. POST `?delete` = DeleteObjects,
-/// `/{bucket}/{*key}` = Objekt-Operationen + Multipart) ist die Form, die
-/// echte Clients (aws-cli/rclone/s3fs) senden — path-style, SigV4 signiert
-/// den REALLEN Request-Pfad. Der fruehere `/v1/s3`-Praefix bleibt als flache
-/// zweite Route-Tabelle erhalten (Task-10/11/12-e2e-Vertrag): gleiche
-/// Handler, dieselbe Middleware — die Verifikation prueft die Wire-Pfad des
-/// Requests, beide Mounts signen daher fuer Clients identisch.
+/// The S3 router (Task 13 — wire form): root mount (`/` = ListBuckets,
+/// `/{bucket}` = bucket operations incl. POST `?delete` = DeleteObjects,
+/// `/{bucket}/{*key}` = object operations + multipart) is the form
+/// real clients (aws-cli/rclone/s3fs) send — path-style, SigV4 signs
+/// the REAL request path. The earlier `/v1/s3` prefix stays as a flat
+/// second route table (Task-10/11/12-e2e contract): same
+/// handlers, same middleware — the verification checks the wire path of
+/// the request, both mounts therefore sign identically for clients.
 pub fn s3_router(backend: Option<Arc<dyn S3Backend>>) -> Router {
     let state = S3State { backend };
     Router::new()
         .merge(s3_routes())
-        // Der alte Pfad-Praefix als FLACHE Route-Tabelle (nicht `nest` —
-        // matchit normalisiert den nest-Pfad, und "/v1/s3/" mit
-        // Trailingslash fiel sonst durchs Root-Catch-All). Statische
-        // Segmente gewinnen gegen "{bucket}" — Task-10/11/12-e2e-Vertrag
-        // bleibt 1:1 erhalten.
+        // The old path prefix as a FLAT route table (not `nest` —
+        // matchit normalizes the nest path, and "/v1/s3/" with
+        // trailing slash would otherwise fall through the root catch-all).
+        // Static segments win against "{bucket}" — the Task-10/11/12-e2e
+        // contract stays 1:1.
         .merge(s3_prefixed_routes())
-        // Reihenfolge laut axum-Doku: Routen zuerst, dann Layer (wirkt nur
-        // auf bestehende Routen).
+        // Order per axum docs: routes first, then layers (they only
+        // act on existing routes).
         .layer(middleware::from_fn_with_state(state.clone(), sigv4_auth))
         .with_state(state)
 }
 
-/// Das Root-Route-Set (Task 13): ListBuckets auf `/`, Bucket-Operationen auf
-/// `/{bucket}` (inkl. POST `?delete` = DeleteObjects), Objekt-Operationen +
-/// Multipart auf `/{bucket}/{*key}`.
+/// The root route set (Task 13): ListBuckets on `/`, bucket operations on
+/// `/{bucket}` (incl. POST `?delete` = DeleteObjects), object operations +
+/// multipart on `/{bucket}/{*key}`.
 ///
-/// Trailingslash-Form `/{bucket}/`: s3fs sendet CheckBucket/List als
-/// `GET /{bucket}/?list-type=2` — matchit behandelt "/{bucket}" und
-/// "/{bucket}/" als verschiedene Patterns, deshalb explizit gemappt
-/// (gleiche Handler).
+/// Trailing-slash form `/{bucket}/`: s3fs sends CheckBucket/List as
+/// `GET /{bucket}/?list-type=2` — matchit treats "/{bucket}" and
+/// "/{bucket}/" as different patterns, hence explicitly mapped
+/// (same handlers).
 fn s3_routes() -> Router<S3State> {
     Router::new()
         .route("/", get(list_buckets))
@@ -84,8 +84,8 @@ fn s3_routes() -> Router<S3State> {
         .route("/{bucket}/{*key}", object_methods())
 }
 
-/// Der fruehere `/v1/s3`-Praefix — dieselben Handler, flach gemappt
-/// (Task-10/11/12-e2e-Vertrag).
+/// The earlier `/v1/s3` prefix — same handlers, mapped flat
+/// (Task-10/11/12-e2e contract).
 fn s3_prefixed_routes() -> Router<S3State> {
     Router::new()
         .route("/v1/s3/", get(list_buckets))
@@ -94,44 +94,44 @@ fn s3_prefixed_routes() -> Router<S3State> {
         .route("/v1/s3/{bucket}/{*key}", object_methods())
 }
 
-/// Bucket-Method-Set (GET/HEAD/PUT/DELETE/POST) — von den drei
-/// Bucket-Pfad-Formen geteilt.
+/// Bucket method set (GET/HEAD/PUT/DELETE/POST) — shared by the three
+/// bucket path forms.
 fn bucket_methods() -> axum::routing::MethodRouter<S3State> {
     get(bucket_get)
         .head(bucket_head)
         .put(bucket_create)
         .delete(bucket_delete)
-        // Task 13: POST = DeleteObjects (?delete); sonst 400.
+        // Task 13: POST = DeleteObjects (?delete); otherwise 400.
         .post(bucket_post)
 }
 
-/// Objekt-Method-Set (GET/HEAD/PUT/DELETE/POST=Multipart) — geteilt von
-/// Root- und Praefix-Mount.
+/// Object method set (GET/HEAD/PUT/DELETE/POST=multipart) — shared by
+/// root and prefix mount.
 fn object_methods() -> axum::routing::MethodRouter<S3State> {
     get(crate::objects::object_get)
         .head(crate::objects::object_head)
         .put(crate::objects::object_put)
         .delete(crate::objects::object_delete)
-        // Task 12: POST = Multipart (Create ?uploads / Complete
-        // ?uploadId=); der Handler dispatcht selbst.
+        // Task 12: POST = multipart (Create ?uploads / Complete
+        // ?uploadId=); the handler dispatches itself.
         .post(crate::multipart::object_post)
 }
 
-/// SigV4-Middleware: Authorization + x-amz-date/x-amz-content-sha256 + host
-/// -> RequestParts -> Verifikation gegen den Benutzer aus dem Backend.
-/// Fehler als S3-XML (Tabelle im task-10-report); Erfolg -> Extension.
+/// SigV4 middleware: Authorization + x-amz-date/x-amz-content-sha256 + host
+/// -> RequestParts -> verification against the user from the backend.
+/// Errors as S3 XML (table in the task-10 report); success -> extension.
 async fn sigv4_auth(
     State(state): State<S3State>,
     mut req: axum::extract::Request,
     next: middleware::Next,
 ) -> Response {
     let Some(backend) = state.backend.clone() else {
-        // Ohne [raft]-Ebene: kein Benutzerregister, keine Bucket-Register —
-        // die ganze S3-Flaeche ist nicht bedienbar (dokumentiert).
+        // Without [raft] layer: no user register, no bucket registers —
+        // the whole S3 surface is not serviceable (documented).
         return S3Error::ServiceUnavailable.to_response();
     };
-    // Header wie gesendet sammeln (Namen klein — HeaderName normalisiert);
-    // verify_sigv4 vergleicht case-insensitiv.
+    // Collect headers as sent (names lowercase — HeaderName normalizes);
+    // verify_sigv4 compares case-insensitively.
     let headers: Vec<(&str, &str)> = req
         .headers()
         .iter()
@@ -143,8 +143,8 @@ async fn sigv4_auth(
         query: req.uri().query().unwrap_or(""),
         headers: &headers,
     };
-    // Access-Key aus dem Credential ziehen, Benutzer im Register suchen,
-    // dann verifizieren (Reihenfolge wie im Task-8-Report).
+    // Pull the access key from the credential, look the user up in the
+    // register, then verify (order like in the Task-8 report).
     let auth = headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
@@ -169,10 +169,10 @@ async fn sigv4_auth(
     next.run(req).await
 }
 
-/// SigV4Error -> S3-Fehler (Tabelle im task-10-report): fehlender Header /
-/// fremdes Credential -> AccessDenied, missgebildete Daten -> InvalidRequest,
-/// Signatur -> SignatureDoesNotMatch, Uhr-Drift -> RequestTimeTooSkewed
-/// (Plan 5, Task 9: ±15-Minuten-Fenster).
+/// SigV4Error -> S3 error (table in the task-10 report): missing header /
+/// foreign credential -> AccessDenied, malformed data -> InvalidRequest,
+/// signature -> SignatureDoesNotMatch, clock drift -> RequestTimeTooSkewed
+/// (Plan 5, Task 9: ±15-minute window).
 fn sigv4_error_response(e: &SigV4Error) -> Response {
     match e {
         SigV4Error::MissingHeader(_) | SigV4Error::CredentialMismatch => {
@@ -184,8 +184,8 @@ fn sigv4_error_response(e: &SigV4Error) -> Response {
     }
 }
 
-/// GET / (Root-Mount; alt: GET /v1/s3/) — ListBuckets-XML (Owner =
-/// aufrufender Access-Key).
+/// GET / (root mount; old: GET /v1/s3/) — ListBuckets XML (owner =
+/// calling access key).
 async fn list_buckets(
     State(state): State<S3State>,
     Extension(auth): Extension<AuthUser>,
@@ -198,10 +198,10 @@ async fn list_buckets(
 }
 
 /// GET /{bucket} — `?location` (GetBucketLocation), `?uploads`
-/// (ListMultipartUploads — nicht implementiert: explizites 501, Fixwave C1)
-/// oder `?list-type=2` (ListObjectsV2, Task 11); OHNE list-type: ListObjects
-/// V1 (Task 13 — S3-Default fuer GET-Bucket; rclone/s3fs listen standard-
-/// maessig mit V1).
+/// (ListMultipartUploads — not implemented: explicit 501, fixwave C1)
+/// or `?list-type=2` (ListObjectsV2, Task 11); WITHOUT list-type:
+/// ListObjects V1 (Task 13 — S3 default for GET bucket; rclone/s3fs list
+/// with V1 by default).
 async fn bucket_get(
     State(state): State<S3State>,
     Extension(_auth): Extension<AuthUser>,
@@ -220,21 +220,21 @@ async fn bucket_get(
         }
         return xml_response(location_xml());
     }
-    // Fixwave C1: GET /{bucket}?uploads = ListMultipartUploads (eine
-    // definierte S3-Operation): nicht implementiert — explizites 501 statt
-    // ListObjects V1 als Fall-Through (falsche Form; Runbook-Zusage).
+    // Fixwave C1: GET /{bucket}?uploads = ListMultipartUploads (one
+    // defined S3 operation): not implemented — explicit 501 instead
+    // of ListObjects V1 as fall-through (wrong form; runbook promise).
     if has_param(uri.query(), "uploads") {
         return S3Error::NotImplemented.to_response();
     }
     if is_list_type_2(uri.query()) {
         return crate::objects::list_objects_v2(&backend, &bucket, uri.query()).await;
     }
-    // ListObjects V1 (S3-Default fuer GET-Bucket ohne list-type; Task 13).
+    // ListObjects V1 (S3 default for GET bucket without list-type; Task 13).
     crate::objects::list_objects_v1(&backend, &bucket, uri.query()).await
 }
 
-/// HEAD /{bucket} — 200 oder 404 (HEAD-Body ist fuer Clients blind;
-/// die XML-Form taugt trotzdem als Dokumentation).
+/// HEAD /{bucket} — 200 or 404 (HEAD body is blind for clients;
+/// the XML form still serves as documentation).
 async fn bucket_head(
     State(state): State<S3State>,
     Extension(_auth): Extension<AuthUser>,
@@ -250,8 +250,8 @@ async fn bucket_head(
     }
 }
 
-/// PUT /{bucket} — CreateBucket (Faktor Default 3, Owner = aufrufender
-/// Access-Key — Ledger H-b).
+/// PUT /{bucket} — CreateBucket (factor default 3, owner = calling
+/// access key — Ledger H-b).
 async fn bucket_create(
     State(state): State<S3State>,
     Extension(auth): Extension<AuthUser>,
@@ -269,7 +269,7 @@ async fn bucket_create(
     }
 }
 
-/// DELETE /{bucket} — Leere-Check + RemoveBucket im Backend (H-a).
+/// DELETE /{bucket} — emptiness check + RemoveBucket in the backend (H-a).
 async fn bucket_delete(
     State(state): State<S3State>,
     Extension(_auth): Extension<AuthUser>,
@@ -287,9 +287,9 @@ async fn bucket_delete(
     }
 }
 
-/// POST /{bucket}?delete — DeleteObjects-Batch (Task 13, rclone-Bulk-Delete):
-/// jeder Key geht durch die Task-6-Pipeline. POST ohne `?delete` ist keine
-/// S3-Operation -> 400 InvalidRequest.
+/// POST /{bucket}?delete — DeleteObjects batch (Task 13, rclone bulk
+/// delete): every key goes through the Task-6 pipeline. POST without
+/// `?delete` is not an S3 operation -> 400 InvalidRequest.
 async fn bucket_post(
     State(state): State<S3State>,
     Extension(_auth): Extension<AuthUser>,
@@ -309,7 +309,7 @@ async fn bucket_post(
     S3Error::InvalidRequest.to_response()
 }
 
-/// XML-Antwort mit application/xml (ListBuckets und Location).
+/// XML response with application/xml (ListBuckets and Location).
 fn xml_response(body: String) -> Response {
     (
         StatusCode::OK,
@@ -319,9 +319,9 @@ fn xml_response(body: String) -> Response {
         .into_response()
 }
 
-/// Query-Parameter vorhanden? (`?location`, `?location=` und Misch-Queries
-/// zaehlen; rohe Paare wie beim Signieren — keine Dekodierung noetig fuer
-/// diesen Namen.) pub(crate) seit Task 12 (Multipart-Dispatch: `?uploads`).
+/// Query parameter present? (`?location`, `?location=` and mixed queries
+/// count; raw pairs like when signing — no decoding needed for
+/// this name.) pub(crate) since Task 12 (multipart dispatch: `?uploads`).
 pub(crate) fn has_param(query: Option<&str>, name: &str) -> bool {
     query.is_some_and(|q| {
         q.split('&').any(|pair| match pair.split_once('=') {
@@ -331,22 +331,21 @@ pub(crate) fn has_param(query: Option<&str>, name: &str) -> bool {
     })
 }
 
-/// Bucket-Name an der Kante: nicht leer, kein NUL-Byte (NUL wuerde die
-/// Meta-Key-Kodierung `bucket\0pfad` verschmelzen lassen — gleiche Grenze
-/// wie die Meta-API).
+/// Bucket name at the edge: not empty, no NUL byte (NUL would merge
+/// the meta key encoding `bucket\0path` — same limit as the meta API).
 pub(crate) fn valid_bucket_name(name: &str) -> bool {
     !name.is_empty() && !name.contains('\0')
 }
 
-/// Objekt-Key an der Kante: nicht leer, kein NUL-Byte (gleiche
-/// Verschmelzungs-Grenze wie der Bucket-Name; leerer Key = nur
-/// Trailingslash — 400).
+/// Object key at the edge: not empty, no NUL byte (same
+/// merge limit as the bucket name; empty key = trailing
+/// slash only — 400).
 pub(crate) fn valid_object_key(key: &str) -> bool {
     !key.is_empty() && !key.contains('\0')
 }
 
-/// `?list-type=2` vorhanden? (rohes Paar — gleiche Regel wie `has_param`;
-/// nur der Wert `2` zaehlt, andere list-type-Werte bleiben 501.)
+/// `?list-type=2` present? (raw pair — same rule as `has_param`;
+/// only the value `2` counts, other list-type values stay 501.)
 fn is_list_type_2(query: Option<&str>) -> bool {
     query.is_some_and(|q| q.split('&').any(|pair| pair == "list-type=2"))
 }
@@ -355,10 +354,10 @@ fn is_list_type_2(query: Option<&str>) -> bool {
 mod tests {
     use super::*;
 
-    /// has_param: `?location`, `?location=` und Misch-Queries; leer/falsch
+    /// has_param: `?location`, `?location=` and mixed queries; empty/wrong
     /// -> false.
     #[test]
-    fn query_param_findung() {
+    fn query_param_finding() {
         assert!(has_param(Some("location"), "location"));
         assert!(has_param(Some("location="), "location"));
         assert!(has_param(Some("a=1&location=2"), "location"));
@@ -368,19 +367,19 @@ mod tests {
         assert!(!has_param(None, "location"));
     }
 
-    /// Bucket-Namen-Grenze: leer und NUL sind 400-Material, normal passt.
+    /// Bucket name limit: empty and NUL are 400 material, normal passes.
     #[test]
-    fn bucket_name_grenzen() {
-        assert!(valid_bucket_name("medien"));
+    fn bucket_name_limits() {
+        assert!(valid_bucket_name("media"));
         assert!(valid_bucket_name("a-b.c_d"));
         assert!(!valid_bucket_name(""));
         assert!(!valid_bucket_name("b\0ucket"));
     }
 
-    /// list-type=2-Findung: das rohe Paar `list-type=2` zaehlt; andere
-    /// Werte/fehlend -> false (501-Pfad bleibt).
+    /// list-type=2 finding: the raw pair `list-type=2` counts; other
+    /// values/missing -> false (501 path stays).
     #[test]
-    fn list_type_zwei_findung() {
+    fn list_type_two_finding() {
         assert!(is_list_type_2(Some("list-type=2")));
         assert!(is_list_type_2(Some("prefix=a&list-type=2")));
         assert!(!is_list_type_2(Some("list-type=1")));
@@ -389,11 +388,11 @@ mod tests {
         assert!(!is_list_type_2(None));
     }
 
-    /// Objekt-Key-Grenze: leer (nur Trailingslash) und NUL sind 400-
-    /// Material, normal (auch mit Slashes) passt.
+    /// Object key limit: empty (trailing slash only) and NUL are 400
+    /// material, normal (also with slashes) passes.
     #[test]
-    fn objekt_key_grenzen() {
-        assert!(valid_object_key("dir/hallo.txt"));
+    fn object_key_limits() {
+        assert!(valid_object_key("dir/hello.txt"));
         assert!(valid_object_key("a"));
         assert!(!valid_object_key(""));
         assert!(!valid_object_key("s\0ssel"));

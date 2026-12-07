@@ -1,73 +1,73 @@
-//! S3-Fehlerformat (Plan 3, Task 10): `<Error><Code/><Message/><RequestId/></Error>`
-//! mit der HTTP-Status-Mapping der S3-Spec. Die Code-Namen sind die
-//! S3-Spec-Namen (aws-cli/botocore/s3fs parsen genau diese); die vollstaendige
-//! Tabelle Config-Code -> S3-Code steht im task-10-report.
+//! S3 error format (Plan 3, Task 10): `<Error><Code/><Message/><RequestId/></Error>`
+//! with the HTTP status mapping of the S3 spec. The code names are the
+//! S3 spec names (aws-cli/botocore/s3fs parse exactly these); the full
+//! table config code -> S3 code lives in the task-10 report.
 //!
-//! RequestId: Zufalls-Hex pro Fehlerantwort (OS-Zufall wie `users.rs`).
+//! RequestId: random hex per error response (OS randomness like `users.rs`).
 
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 
-/// S3-Fehlercodes dieser Oberflaeche mit ihrem HTTP-Status (S3-Spec).
-/// Jede Variante ist eine Zeile der Mapping-Tabelle im task-10-report.
+/// S3 error codes of this surface with their HTTP status (S3 spec).
+/// Each variant is one row of the mapping table in the task-10 report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum S3Error {
-    /// 404 — Bucket existiert nicht (Config-Code `not_found`).
+    /// 404 — bucket does not exist (config code `not_found`).
     NoSuchBucket,
-    /// 404 — Objekt-Key existiert nicht (Task 11: GET/HEAD/Copy-Quelle).
-    /// DELETE bleibt bewusst immer 204 (S3-Idempotenz).
+    /// 404 — object key does not exist (Task 11: GET/HEAD/copy source).
+    /// DELETE stays deliberately always 204 (S3 idempotency).
     NoSuchKey,
-    /// 404 — Upload-Session existiert nicht (oder ist abgeschlossen/
-    /// abgebrochen — Task 12: ListParts/UploadPart/Complete/Abort auf
-    /// unbekannter oder toter uploadId).
+    /// 404 — upload session does not exist (or is completed/
+    /// aborted — Task 12: ListParts/UploadPart/Complete/Abort on
+    /// unknown or dead uploadId).
     NoSuchUpload,
-    /// 409 — Bucket existiert bereits (Config-Code `already_exists`).
+    /// 409 — bucket already exists (config code `already_exists`).
     BucketAlreadyExists,
-    /// 409 — Bucket ist nicht leer (Leere-Regel, Ledger H-a: DeleteBucket
-    /// listet das Objektregister bevor RemoveBucket committet).
+    /// 409 — bucket is not empty (emptiness rule, Ledger H-a: DeleteBucket
+    /// lists the object register before RemoveBucket commits).
     BucketNotEmpty,
-    /// 403 — Request unsigniert oder Credential passt nicht zum Benutzer.
+    /// 403 — request unsigned or credential does not match the user.
     AccessDenied,
-    /// 403 — Access-Key steht nicht im Benutzerregister.
+    /// 403 — access key is not in the user register.
     InvalidAccessKeyId,
-    /// 403 — Signaturpruefung fehlgeschlagen (falsches Secret).
+    /// 403 — signature check failed (wrong secret).
     SignatureDoesNotMatch,
-    /// 403 — x-amz-date ausserhalb des ±15-Minuten-Fensters (Plan 5,
-    /// Task 9: Skew-/Replay-Grenz der LAN-Oberflaeche).
+    /// 403 — x-amz-date outside the ±15-minute window (Plan 5,
+    /// Task 9: skew/replay bound of the LAN surface).
     RequestTimeTooSkewed,
-    /// 400 — missgebildeter Request: missgebildete SigV4-Daten, leerer Name,
-    /// Config-Code `invalid_factor`/`invalid`; Task 11: missgebildene
-    /// List-Parameter (delimiter/max-keys/NUL im prefix/token); Task 12:
-    /// missgebildete Multipart-Query (uploadId/partNumber).
+    /// 400 — malformed request: malformed SigV4 data, empty name,
+    /// config code `invalid_factor`/`invalid`; Task 11: malformed
+    /// list parameters (delimiter/max-keys/NUL in prefix/token); Task 12:
+    /// malformed multipart query (uploadId/partNumber).
     InvalidRequest,
-    /// 400 — ungueltiger Argumentwert (Task 12: partNumber ausserhalb
-    /// 1..=10000, uploadId mit `/`/NUL/leer).
+    /// 400 — invalid argument value (Task 12: partNumber outside
+    /// 1..=10000, uploadId with `/`/NUL/empty).
     InvalidArgument,
-    /// 400 — Part-Angabe im Complete-Request passt nicht zur Session
-    /// (Nummer/ETag/Reihenfolge/Anzahl — Task 12).
+    /// 400 — part spec in the complete request does not match the session
+    /// (number/ETag/order/count — Task 12).
     InvalidPart,
-    /// 400 — nicht-letzter Part unter 5 MiB (S3-Regel, am Complete
-    /// geprueft — Task 12).
+    /// 400 — non-last part under 5 MiB (S3 rule, checked at complete
+    /// — Task 12).
     EntityTooSmall,
-    /// 400 — Part groesser als 16 MiB (ein Part = ein Fragment — Task 12).
+    /// 400 — part larger than 16 MiB (one part = one fragment — Task 12).
     EntityTooLarge,
-    /// 400 — missgebildetes CompleteMultipartUpload-XML (Task 12).
+    /// 400 — malformed CompleteMultipartUpload XML (Task 12).
     MalformedXML,
-    /// 416 — Range nicht erfuellbar (Task 11: GET mit ungueltiger Range).
+    /// 416 — range not satisfiable (Task 11: GET with invalid range).
     InvalidRange,
-    /// 503 — wiederholbar: kein Leader, Shard nicht lokal repliziert, oder
-    /// Nodes ohne `[raft]`-Ebene (S3-Flaeche ohne Config-Plane).
+    /// 503 — retryable: no leader, shard not locally replicated, or
+    /// nodes without `[raft]` layer (S3 surface without config plane).
     ServiceUnavailable,
-    /// 500 — innerer Fehler.
+    /// 500 — internal error.
     InternalError,
-    /// 501 — Operation noch nicht implementiert (GET-Bucket `?uploads` =
-    /// ListMultipartUploads; Fixwave C1 — vorhin fiel der Request durch zu
+    /// 501 — operation not yet implemented (GET bucket `?uploads` =
+    /// ListMultipartUploads; fixwave C1 — earlier the request fell through to
     /// ListObjects V1).
     NotImplemented,
 }
 
 impl S3Error {
-    /// Code-Name nach S3-Spec (XML-`<Code>`-Wert).
+    /// Code name per S3 spec (XML `<Code>` value).
     pub fn code(self) -> &'static str {
         match self {
             S3Error::NoSuchBucket => "NoSuchBucket",
@@ -92,7 +92,7 @@ impl S3Error {
         }
     }
 
-    /// HTTP-Status nach S3-Spec.
+    /// HTTP status per S3 spec.
     pub fn status(self) -> StatusCode {
         match self {
             S3Error::NoSuchBucket | S3Error::NoSuchKey | S3Error::NoSuchUpload => {
@@ -116,8 +116,8 @@ impl S3Error {
         }
     }
 
-    /// Menschentext (XML-`<Message>`). Bewusst statisch: interne Details
-    /// leaken nie — gleiche Regel wie bei den Config-Rejections.
+    /// Human text (XML `<Message>`). Deliberately static: internal details
+    /// never leak — same rule as the config rejections.
     pub fn message(self) -> &'static str {
         match self {
             S3Error::NoSuchBucket => "The specified bucket does not exist",
@@ -158,7 +158,7 @@ impl S3Error {
         }
     }
 
-    /// XML-Koerper (ohne Response-Wrapper) — fuer Tests und Wiederverwendung.
+    /// XML body (without response wrapper) — for tests and reuse.
     pub fn to_body(self) -> String {
         format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error>\n  <Code>{}</Code>\n  <Message>{}</Message>\n  <RequestId>{}</RequestId>\n</Error>\n",
@@ -168,7 +168,7 @@ impl S3Error {
         )
     }
 
-    /// Vollstaendige XML-Antwort mit frischem RequestId.
+    /// Full XML response with fresh RequestId.
     pub fn to_response(self) -> Response {
         (
             self.status(),
@@ -179,13 +179,13 @@ impl S3Error {
     }
 }
 
-/// Zufalls-Request-ID (16 Hex-Zeichen): OS-Zufall ueber `getrandom` —
-/// derselbe Pfad wie `users.rs::generate_user`.
+/// Random request ID (16 hex chars): OS randomness via `getrandom` —
+/// same path as `users.rs::generate_user`.
 pub fn request_id() -> String {
     let mut bytes = [0u8; 8];
-    // getrandom 0.4: schreibt in den Puffer, panic nur bei Systemversagen
-    // (wie in users.rs dokumentiert).
-    getrandom::fill(&mut bytes).expect("kein Zufallsgenerator verfügbar");
+    // getrandom 0.4: writes into the buffer, panics only on system failure
+    // (as documented in users.rs).
+    getrandom::fill(&mut bytes).expect("no random generator available");
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -193,10 +193,10 @@ pub fn request_id() -> String {
 mod tests {
     use super::*;
 
-    /// Die Status-Mapping-Tabelle ist der Vertrag (task-10-report): jede
-    /// Variante auf ihren S3-Spec-Status + Code-Name.
+    /// The status mapping table is the contract (task-10 report): every
+    /// variant on its S3 spec status + code name.
     #[test]
-    fn code_und_status_tabelle() {
+    fn code_and_status_table() {
         let table = [
             (S3Error::NoSuchBucket, 404u16, "NoSuchBucket"),
             (S3Error::NoSuchKey, 404, "NoSuchKey"),
@@ -219,12 +219,12 @@ mod tests {
             (S3Error::NotImplemented, 501, "NotImplemented"),
         ];
         for (err, status, code) in table {
-            assert_eq!(err.status().as_u16(), status, "{code}: HTTP-Status");
-            assert_eq!(err.code(), code, "Code-Name");
+            assert_eq!(err.status().as_u16(), status, "{code}: HTTP status");
+            assert_eq!(err.code(), code, "code name");
         }
     }
 
-    /// Fehler-XML-Form: Error-Wurzel, Code/Message/RequestId, 16-Hex-RequestId.
+    /// Error XML form: Error root, Code/Message/RequestId, 16-hex RequestId.
     #[test]
     fn to_body_form() {
         let body = S3Error::BucketAlreadyExists.to_body();
@@ -242,30 +242,31 @@ mod tests {
             .split("</RequestId>")
             .next()
             .unwrap();
-        assert_eq!(id.len(), 16, "RequestId = 16 Hex: {id}");
+        assert_eq!(id.len(), 16, "RequestId = 16 hex: {id}");
         assert!(id.bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
     }
 
-    /// RequestId ist Zufall: 50 Ziehungen ohne Kollision (Chance 2^-64 —
-    /// eine Gleichheit waere ein Zufalls-Defekt).
+    /// RequestId is random: 50 draws without collision (chance 2^-64 —
+    /// one equality would be a randomness defect).
     #[test]
-    fn request_id_zufaellig() {
+    fn request_id_random() {
         let mut ids = std::collections::BTreeSet::new();
         for _ in 0..50 {
             let id = request_id();
             assert_eq!(id.len(), 16);
             assert!(
                 ids.insert(id),
-                "RequestId-Kollision nach {} Ziehungen",
+                "RequestId collision after {} draws",
                 ids.len()
             );
         }
     }
 
-    /// to_response traegt Status + Content-Type (Kern der Antwort; der
-    /// Koerper ist to_body — ohne async-Body-Extraktion im Leaf-Crate pruefbar).
+    /// to_response carries status + content type (core of the response; the
+    /// body is to_body — without async body extraction in the leaf crate
+    /// checkable).
     #[test]
-    fn to_response_status_und_content_type() {
+    fn to_response_status_and_content_type() {
         let res = S3Error::NoSuchBucket.to_response();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
         assert_eq!(

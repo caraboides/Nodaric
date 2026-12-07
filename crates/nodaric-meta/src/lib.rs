@@ -1,21 +1,20 @@
-//! `nodaric-meta` — die Metadaten-Ebene: pro Range-Shard eine eigene
-//! OpenRaft-Gruppe, deren State-Machine Objekt-Einträge (`MetaKey -> Version,
-//! Wert`) in den geteilten redb-Tabellen von `nodaric-store` hält.
+//! `nodaric-meta` — the metadata layer: one OpenRaft group per range shard,
+//! whose state machine keeps object entries (`MetaKey -> version, value`)
+//! in the shared redb tables of `nodaric-store`.
 //!
-//! Task 7 liefert Typ-Basis (`MetaTypeConfig`, `MetaCmd`, `MetaResp`) und die
-//! persistierte State-Machine (`MetaStateMachine`) mit Snapshot-Bau/-Install
-//! sowie den Lesehelfern `get`/`list` für die Meta-API (Task 9) und das
-//! Prefix-Listing (Task 10). Task 8 ergänzt den Gruppen-Lebenszyklus
-//! (`MetaService`). Task 4 (Plan 3) liefert die Objekt-Schemata
-//! (`ObjectRegister`, `Manifest`, JSON-Codecs, `object_key`) und das
-//! reservierte Upload-Praefix (`UPLOADS_PREFIX` — die oeffentliche API
-//! sperrt `!`). Task 7 (Plan 3) liefert `gc_chunks`: den koordinators-
-//! gesteuerten Waisen-Sweep der Datenbene (Referenz-Scan ueber alle
-//! Register-Gruppen + Grace — Details am Modul). Task 12 (Plan 3) liefert
-//! `uploads`: die Session-Zeilen-Codecs unter `!uploads/` (Multipart-Upload)
-//! und die Sweeper-Erweiterung in `gc_chunks` (Session-Expiry — die
-//! Task-7-Blocker-Bedingung: eine Session-Zeile darf den GC nicht
-//! dauerhaft einfrieren).
+//! Task 7 provides the type basis (`MetaTypeConfig`, `MetaCmd`, `MetaResp`)
+//! and the persisted state machine (`MetaStateMachine`) with snapshot
+//! build/install, plus the read helpers `get`/`list` for the meta API
+//! (Task 9) and prefix listing (Task 10). Task 8 adds the group lifecycle
+//! (`MetaService`). Task 4 (Plan 3) provides the object schemas
+//! (`ObjectRegister`, `Manifest`, JSON codecs, `object_key`) and the
+//! reserved upload prefix (`UPLOADS_PREFIX` — the public API blocks `!`).
+//! Task 7 (Plan 3) provides `gc_chunks`: the coordinator-driven orphan
+//! sweep of the data layer (reference scan over all register groups +
+//! grace — details in the module). Task 12 (Plan 3) provides `uploads`:
+//! the session-row codecs under `!uploads/` (multipart upload) and the
+//! sweeper extension in `gc_chunks` (session expiry — the Task-7 blocker
+//! condition: a session row must not freeze the GC for good).
 
 pub mod api;
 pub mod gc_chunks;

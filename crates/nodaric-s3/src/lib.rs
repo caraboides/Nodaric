@@ -1,20 +1,20 @@
-//! S3-Oberflaeche (Plan 3): SigV4-Authentiksschicht, S3-Benutzerverwaltung
-//! (Task 8), die client-facing Bucket-Routen mit XML-Fehlerformat (Task 10)
-//! und die Objekt-Operationen Put/Get(+Range)/Head/Delete/Copy +
-//! ListObjectsV2 (Task 11 — [`objects`], am selben Router/gegene dieselbe
-//! Middleware). Task 12 liefert die Multipart-Operationen
-//! (Create/UploadPart/ListParts/Complete/Abort — [`multipart`], gegengecheckt
-//! an denselben Objekt-Routen). Task 13 baut die Client-Akzeptanz: Root-Mount
-//! (`/` + Path-Style) fuer echte aws-cli/rclone/s3fs, aws-chunked-Dekodierung
-//! ([`chunked`]) und DeleteObjects-Batch.
+//! S3 surface (Plan 3): SigV4 auth layer, S3 user management (Task 8),
+//! client-facing bucket routes with XML error format (Task 10), and the
+//! object operations Put/Get(+Range)/Head/Delete/Copy + ListObjectsV2
+//! (Task 11 — [`objects`], same router / same middleware). Task 12 provides
+//! the multipart operations (Create/UploadPart/ListParts/Complete/Abort —
+//! [`multipart`], cross-checked on the same object routes). Task 13 builds
+//! client acceptance: root mount (`/` + path style) for real aws-cli/rclone/
+//! s3fs, aws-chunked decoding ([`chunked`]) and DeleteObjects batch.
 //!
-//! Vertrauensdomaene: das Secret liegt im Klartext im Config-State-Manager —
-//! wie das raft-secret eine interne Cluster-Adresse; IAM/Policy ist ein
-//! dokumentiertes Non-Goal. Kein Secret in Logs oder Status (Ledger-Regel).
+//! Trust domain: the secret sits in plaintext in the config state manager —
+//! like the raft secret, an internal cluster address; IAM/policy is a
+//! documented non-goal. No secret in logs or status (ledger rule).
 //!
-//! Schicht-Regel: dieses Crate kennt `nodaric-config`/`nodaric-meta` NICHT
-//! (Zyklus ueber `S3User` in nodaric-config). Die Knoten-Welt verdrahtet
-//! [`buckets::S3Backend`] (Config-Rolle + MetaService) an [`routes::s3_router`].
+//! Layer rule: this crate does NOT know `nodaric-config`/`nodaric-meta`
+//! (cycle via `S3User` in nodaric-config). The node world wires
+//! [`buckets::S3Backend`] (config role + MetaService) into
+//! [`routes::s3_router`].
 
 pub mod buckets;
 pub mod chunked;

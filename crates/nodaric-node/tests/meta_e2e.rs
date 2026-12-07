@@ -2174,7 +2174,7 @@ async fn split_reset_refuses_map_live_group() {
             body["error"]
                 .as_str()
                 .unwrap_or("")
-                .contains("committeten map"),
+                .contains("in the committed map"),
             "grund nennt die committete map: {body}"
         );
         let (c, _b) = g1_post(h, &format!("/raft/{rkey}/split-drop"), &json!({})).await;
@@ -2276,7 +2276,7 @@ async fn second_prepare_after_commit_aborts_not_purges() {
         body["error"]
             .as_str()
             .unwrap_or("")
-            .contains("in der committeten map"),
+            .contains("in the committed map"),
         "grund: rechte gruppe ist map-aktiv: {body}"
     );
 

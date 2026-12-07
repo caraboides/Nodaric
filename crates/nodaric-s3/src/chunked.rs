@@ -1,39 +1,40 @@
-//! aws-chunked-Dekodierung (Plan 3, Task 13): Clients wie aws-cli (botocore)
-//! senden PutObject/UploadPart-Koerper als `Content-Encoding: aws-chunked` —
-//! Hex-Chunk-Groessen-Framing (`<size-hex>;chunk-signature=<hex>\r\n<data>\r\n`
-//! bis `0;...`) plus optionale Trailer. Die Dekodierung hier reicht der
-//! Pipeline die reinen Objekt-Bytes; das Framing landet nie als Inhalt.
+//! aws-chunked decoding (Plan 3, Task 13): clients like aws-cli (botocore)
+//! send PutObject/UploadPart bodies as `Content-Encoding: aws-chunked` —
+//! hex chunk-size framing (`<size-hex>;chunk-signature=<hex>\r\n<data>\r\n`
+//! up to `0;...`) plus optional trailers. The decoding here hands the
+//! pipeline the pure object bytes; the framing never lands as content.
 //!
-//! Vertrauens-Regel (Task-8-Entscheidung): die `chunk-signature`-Werte werden
-//! NICHT verifiziert — die Request-Signatur steht ueber dem Whole-Request
-//! (x-amz-content-sha256 traegt den STREAMING-Wert als angemeldeten Hash),
-//! inhaltliche Integritaet kommt aus BLAKE3/Manifest. Trailer-Checksummen
-//! (x-amz-checksum-*) werden verworfen wie ueberall sonst.
+//! Trust rule (Task-8 decision): the `chunk-signature` values are
+//! NOT verified — the request signature stands over the whole request
+//! (x-amz-content-sha256 carries the STREAMING value as the declared
+//! hash), content integrity comes from BLAKE3/manifest. Trailer checksums
+//! (x-amz-checksum-*) are discarded like everywhere else.
 //!
-//! Formfehler (unvollstaendige Chunk-Zeile, abgebrochener Daten-Chunk,
-//! Chunk-Groesse ueber [`MAX_CHUNK`]) sind Stream-Fehler — die Pipeline mappt
-//! sie auf 500; erreicht werden sie nur durch signierte Requests, deren
-//! Framing selbst defekt ist (dokumentierter Shortcut im task-13-report).
+//! Form errors (incomplete chunk line, aborted data chunk,
+//! chunk size over [`MAX_CHUNK`]) are stream errors — the pipeline maps
+//! them to 500; they are only reached through signed requests whose
+//! framing itself is defective (documented shortcut in the task-13 report).
 
 use axum::body::{Body, Bytes};
 use axum::Error;
 
-/// Ein Chunk darf nicht groesser sein als das groesste Fragment der Pipeline
-/// (16 MiB) — ein defensives Limit gegen Riesen-Allokationen durch ein
-/// single Framing-Header.
+/// A chunk must not be larger than the largest fragment of the pipeline
+/// (16 MiB) — a defensive limit against giant allocations through a
+/// single framing header.
 const MAX_CHUNK: usize = 16 * 1024 * 1024;
 
-/// Chunk-Groessen-Zeile darf laenger sein als `<hex>;chunk-signature=<64>` —
-/// 256 Bytes reichen allem, was Clients senden; laenger ist Frame-Muell.
+/// Chunk-size line may be longer than `<hex>;chunk-signature=<64>` —
+/// 256 bytes cover everything clients send; longer is frame junk.
 const MAX_HEADER_LINE: usize = 256;
 
-/// Dekodiert einen aws-chunked-Koerper: ersetzt den Body durch einen Strom,
-/// der nur die decodierten Objekt-Bytes liefert (Trailer verworfen).
+/// Decodes an aws-chunked body: replaces the body with a stream
+/// that only yields the decoded object bytes (trailers discarded).
 pub(crate) fn decode_aws_chunked(body: Body) -> Body {
     Body::from_stream(ChunkedDecoder::new(body.into_data_stream()))
 }
 
-/// `Content-Encoding: aws-chunked`? (Gross-/Kleinschreibung egal — HTTP-Form.)
+/// `Content-Encoding: aws-chunked`? (upper/lower case irrelevant — HTTP
+/// form.)
 pub(crate) fn is_aws_chunked(headers: &axum::http::HeaderMap) -> bool {
     headers
         .get(axum::http::header::CONTENT_ENCODING)
@@ -41,20 +42,20 @@ pub(crate) fn is_aws_chunked(headers: &axum::http::HeaderMap) -> bool {
         .is_some_and(|v| v.eq_ignore_ascii_case("aws-chunked"))
 }
 
-/// Prefix der Streaming-Signatur-Algorithmen (AWS-Spec; Werte von
+/// Prefix of the streaming signature algorithms (AWS spec; values from
 /// `x-amz-content-sha256`).
 const STREAMING_PAYLOAD_PREFIX: &str = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD";
 
-/// Streaming-Signatur-Form ohne Header (Plan 5, Task 1 — restic-Akzeptanz):
-/// minio-go (restic 0.18.1) sendet PutObject/UploadPart-Koerper als
-/// aws-chunked, meldet das aber NUR ueber `x-amz-content-sha256:
-/// STREAMING-AWS4-HMAC-SHA256-PAYLOAD` (bzw. `...-PAYLOAD-TRAILER`) — ein
-/// `Content-Encoding`-Header geht nicht ueber die Wire (Go
-/// `TransferEncoding`-Feld wird nicht serialisiert). Wer nur den Header
-/// prüft, haelt die Framing-Bytes fuer Objektdaten und committet Muell.
-/// Die chunk-signature-Werte bleiben unverifiziert (Task-8-Regel: die
-/// Request-Signatur steht ueber dem Whole-Request, Integritaet aus
-/// BLAKE3/Manifest).
+/// Streaming signature form without header (Plan 5, Task 1 — restic
+/// acceptance): minio-go (restic 0.18.1) sends PutObject/UploadPart
+/// bodies as aws-chunked, but reports it ONLY via `x-amz-content-sha256:
+/// STREAMING-AWS4-HMAC-SHA256-PAYLOAD` (or `...-PAYLOAD-TRAILER`) — a
+/// `Content-Encoding` header does not go over the wire (Go
+/// `TransferEncoding` field is not serialized). Whoever only checks the
+/// header takes the framing bytes for object data and commits junk.
+/// The chunk-signature values stay unverified (Task-8 rule: the
+/// request signature stands over the whole request, integrity from
+/// BLAKE3/manifest).
 pub(crate) fn is_streaming_payload(headers: &axum::http::HeaderMap) -> bool {
     let Some(v) = headers
         .get("x-amz-content-sha256")
@@ -63,41 +64,41 @@ pub(crate) fn is_streaming_payload(headers: &axum::http::HeaderMap) -> bool {
         return false;
     };
     let v = v.trim();
-    // .get(..) statt Fest-Index-Slice (Haus-Muster sigv4.rs: .get(..8)):
-    // ein Wert mit Multi-Byte-Zeichen ueber Index 34 panickte den Slice.
-    // Der to_str-Guard oben filtert Nicht-ASCII aktuell schon heraus
-    // (http 1.6), der Fix haelt die Funktion aber bedingungslos
-    // panikfrei — egal wie sich das crates-Verhalten aendert.
+    // .get(..) instead of fixed index slice (house pattern sigv4.rs:
+    // .get(..8)): a value with multi-byte chars over index 34 panicked
+    // the slice. The to_str guard above already filters non-ASCII for
+    // now (http 1.6), but the fix keeps the function unconditionally
+    // panic-free — however the crates behavior changes.
     v.get(..STREAMING_PAYLOAD_PREFIX.len())
         .is_some_and(|p| p.eq_ignore_ascii_case(STREAMING_PAYLOAD_PREFIX))
 }
 
 // ---------------------------------------------------------------------------
-// Decoder-Stream
+// Decoder stream
 // ---------------------------------------------------------------------------
 
-/// Wo im Framing stehen wir gerade?
+/// Where in the framing are we right now?
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
-    /// Chunk-Groessen-Zeile lesen (bis CRLF).
+    /// Read chunk-size line (until CRLF).
     Header,
-    /// Daten-Bytes der aktuellen Chunk-Groesse liefern.
+    /// Yield data bytes of the current chunk size.
     Data,
-    /// Die zwei CRLF-Bytes nach den Chunk-Daten absichern.
+    /// Secure the two CRLF bytes after the chunk data.
     DataCrlf,
-    /// Trailer-Zeilen nach dem Null-Chunk verwerfen (leere Zeile oder EOF
-    /// beendet den Strom).
+    /// Discard trailer lines after the null chunk (empty line or EOF
+    /// ends the stream).
     Trailers,
 }
 
-/// Stream-Adapter: aws-chunked-Framing -> reine Objekt-Bytes. Puffert nie
-/// mehr als einen ankommenden Chuck plus die aktuelle Chunk-Groesse (die
-/// Pipeline liest schliesslich ohnehin in 16-MiB-Fragmenten).
+/// Stream adapter: aws-chunked framing -> pure object bytes. Buffers never
+/// more than one incoming chunk plus the current chunk size (the
+/// pipeline reads in 16-MiB fragments anyway).
 pub(crate) struct ChunkedDecoder {
     inner: axum::body::BodyDataStream,
     buf: Vec<u8>,
     state: State,
-    /// Rest-Bytes der aktuellen Chunk-Groesse (State::Data).
+    /// Remaining bytes of the current chunk size (State::Data).
     remaining: usize,
     done: bool,
 }
@@ -113,7 +114,7 @@ impl ChunkedDecoder {
         }
     }
 
-    /// Ein Fehler mit Grund (Frame-Verletzung).
+    /// One error with reason (frame violation).
     fn err(why: &str) -> axum::Error {
         Error::new(std::io::Error::other(format!("aws-chunked: {why}")))
     }
@@ -144,23 +145,23 @@ impl futures::Stream for ChunkedDecoder {
                         self.remaining -= take;
                         return Poll::Ready(Some(Ok(out)));
                     }
-                    // Daten-Bytes kommen noch — unten nachladen.
+                    // Data bytes not here yet — refill below.
                 }
                 State::DataCrlf => {
                     if self.buf.len() >= 2 {
                         if &self.buf[..2] != b"\r\n" {
-                            return Poll::Ready(Some(Err(Self::err("Chunk-Daten ohne CRLF"))));
+                            return Poll::Ready(Some(Err(Self::err("chunk data without CRLF"))));
                         }
                         self.buf.drain(..2);
                         self.state = State::Header;
                         continue;
                     }
-                    // CRLF kommt noch — nachladen.
+                    // CRLF not here yet — refill.
                 }
                 State::Header => {
                     if let Some(pos) = find_crlf(&self.buf) {
                         if pos > MAX_HEADER_LINE {
-                            return Poll::Ready(Some(Err(Self::err("Chunk-Zeile zu lang"))));
+                            return Poll::Ready(Some(Err(Self::err("chunk line too long"))));
                         }
                         let line = String::from_utf8_lossy(&self.buf[..pos]).into_owned();
                         self.buf.drain(..pos + 2);
@@ -175,35 +176,33 @@ impl futures::Stream for ChunkedDecoder {
                                 continue;
                             }
                             Ok(_) => {
-                                return Poll::Ready(Some(Err(Self::err(
-                                    "Chunk-Groesse ueber Limit",
-                                ))));
+                                return Poll::Ready(Some(Err(Self::err("chunk size over limit"))));
                             }
                             Err(_) => {
-                                return Poll::Ready(Some(Err(Self::err(
-                                    "Chunk-Zeile missgebildet",
-                                ))));
+                                return Poll::Ready(Some(Err(Self::err("chunk line malformed"))));
                             }
                         }
                     } else if self.buf.len() > MAX_HEADER_LINE {
-                        return Poll::Ready(Some(Err(Self::err("Chunk-Zeile ohne CRLF zu lang"))));
+                        return Poll::Ready(Some(Err(Self::err(
+                            "chunk line without CRLF too long",
+                        ))));
                     }
                 }
                 State::Trailers => {
                     if let Some(pos) = find_crlf(&self.buf) {
                         if pos == 0 {
-                            // Leere Zeile: Trailer-Ende.
+                            // Empty line: trailer end.
                             self.done = true;
                             continue;
                         }
-                        // Trailer-Zeile verwerfen (Checksummen siehe Doku).
+                        // Discard trailer line (checksums see docs).
                         self.buf.drain(..pos + 2);
                         continue;
                     }
-                    // Weitere Trailer oder EOF — nachladen.
+                    // More trailers or EOF — refill.
                 }
             }
-            // Nachladen vom inneren Strom.
+            // Refill from the inner stream.
             match std::pin::Pin::new(&mut self.inner).poll_next(cx) {
                 Poll::Ready(Some(Ok(chunk))) => {
                     if !chunk.is_empty() {
@@ -215,13 +214,14 @@ impl futures::Stream for ChunkedDecoder {
                     return Poll::Ready(Some(Err(e)));
                 }
                 Poll::Ready(None) => {
-                    // EOF nur am Ende erlaubt: nach dem Null-Chunk (Trailers)
-                    // oder bei einem voellig leeren Koerper. Ein abgebrochener
-                    // Chunk ist ein Fehler, nie stille Content-Korruption.
-                    let sauber = self.state == State::Trailers
+                    // EOF only allowed at the end: after the null chunk
+                    // (trailers) or with a completely empty body. An
+                    // aborted chunk is an error, never silent content
+                    // corruption.
+                    let clean = self.state == State::Trailers
                         || (self.state == State::Header && self.buf.is_empty());
-                    if !sauber {
-                        return Poll::Ready(Some(Err(Self::err("Strom endet mitten im Framing"))));
+                    if !clean {
+                        return Poll::Ready(Some(Err(Self::err("stream ends mid-framing"))));
                     }
                     self.done = true;
                     return Poll::Ready(None);
@@ -233,17 +233,17 @@ impl futures::Stream for ChunkedDecoder {
 }
 
 // ---------------------------------------------------------------------------
-// Hilfsfunktionen (auch unit-testbar ohne Stream)
+// Helper functions (also unit-testable without stream)
 // ---------------------------------------------------------------------------
 
-/// Position des naechsten CRLF in `buf` (der Decoder laedt bei Bedarf nach —
-/// keine Suche ueber Puffer-Grenzen hinaus noetig).
+/// Position of the next CRLF in `buf` (the decoder refills on demand —
+/// no search beyond buffer boundaries needed).
 fn find_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(2).position(|w| w == b"\r\n")
 }
 
-/// Chunk-Groesse einer Framing-Zeile: Hex vor dem ersten ';' (oder die ganze
-/// Zeile, wenn kein ';' dasteht).
+/// Chunk size of a framing line: hex before the first ';' (or the whole
+/// line, if no ';' is present).
 fn chunk_size(line: &str) -> Result<usize, ()> {
     let head = line.split(';').next().unwrap_or_default().trim();
     if head.is_empty() {
@@ -256,10 +256,11 @@ fn chunk_size(line: &str) -> Result<usize, ()> {
 mod tests {
     use super::*;
 
-    /// Header-Map aus (Name, Wert)-Paaren bauen (Test-Helfer fuer die
-    /// Streaming-Erkennung). `from_bytes` statt `from_str`: die Wire-Form
-    /// darf auch opakte Oktette tragen (hyper baut HeaderValues aus
-    /// httparse-Bytes ohne Validierung) — `from_str` wuerde sie abweisen.
+    /// Build a header map from (name, value) pairs (test helper for the
+    /// streaming detection). `from_bytes` instead of `from_str`: the
+    /// wire form may carry opaque octets too (hyper builds HeaderValues
+    /// from httparse bytes without validation) — `from_str` would
+    /// reject them.
     fn headers_from(pairs: &[(&'static str, &'static str)]) -> axum::http::HeaderMap {
         let mut h = axum::http::HeaderMap::new();
         for (k, v) in pairs {
@@ -271,11 +272,12 @@ mod tests {
         h
     }
 
-    /// Streaming-Erkennung ueber x-amz-content-sha256 (Plan 5, Task 1):
-    /// PAYLOAD- und PAYLOAD-TRAILER-Form (auch klein geschrieben) sind
-    /// aws-chunked; echte Hashes, Leerwerte und fremde Werte sind es nicht.
+    /// Streaming detection via x-amz-content-sha256 (Plan 5, Task 1):
+    /// PAYLOAD and PAYLOAD-TRAILER forms (also lowercase) are
+    /// aws-chunked; real hashes, empty values and foreign values are
+    /// not.
     #[test]
-    fn streaming_payload_erkennung() {
+    fn streaming_payload_detection() {
         let yes =
             |pairs: &[(&'static str, &'static str)]| is_streaming_payload(&headers_from(pairs));
         let no =
@@ -288,34 +290,37 @@ mod tests {
             "x-amz-content-sha256",
             "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER"
         )]));
-        // Gross-/Kleinschreibung egal (HTTP-Form) + Whitespace um den Wert.
+        // Upper/lower case irrelevant (HTTP form) + whitespace around
+        // the value.
         assert!(yes(&[(
             "x-amz-content-sha256",
             "  streaming-aws4-hmac-sha256-payload  "
         )]));
-        // Kein Streaming: echter Payload-Hash, UNSIGNED-PAYLOAD, leer, fehlt.
+        // No streaming: real payload hash, UNSIGNED-PAYLOAD, empty,
+        // missing.
         assert!(no(&[("x-amz-content-sha256", "e3b0c44298fc1c14")]));
         assert!(no(&[("x-amz-content-sha256", "UNSIGNED-PAYLOAD")]));
         assert!(no(&[("x-amz-content-sha256", "")]));
         assert!(no(&[("x-amz-content-sha256", "STREAMING")]));
         assert!(no(&[]));
-        // Regression (Review): Wire-Form mit Multi-Byte-Zeichen ueber Byte-
-        // Index 34 darf die Erkennung weder panicken noch fuer Streaming
-        // halten (Slice-Grenze mitten im Zeichen; to_str filtert den Wert).
+        // Regression (review): wire form with multi-byte chars over byte
+        // index 34 must neither panic the detection nor treat it as
+        // streaming (slice boundary mid-char; to_str filters the value).
         assert!(no(&[(
             "x-amz-content-sha256",
             "STREAMING-AWS4-HMAC-SHA256-PAYLO\u{20AC}"
         )]));
-        // Ein anderer Header heisst nicht Streaming (Namen case-insensitiv).
+        // A different header does not mean streaming (names
+        // case-insensitive).
         assert!(no(&[(
             "x-amz-decoded-content-length",
             "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"
         )]));
     }
 
-    /// chunk_size: Hex vor ';' und die Form ohne ';'.
+    /// chunk_size: hex before ';' and the form without ';'.
     #[test]
-    fn chunk_groesse_parse() {
+    fn chunk_size_parse() {
         assert_eq!(chunk_size("a;chunk-signature=abc").unwrap(), 10);
         assert_eq!(chunk_size("0;chunk-signature=abc").unwrap(), 0);
         assert_eq!(chunk_size("FF").unwrap(), 255);
@@ -324,16 +329,16 @@ mod tests {
         assert!(chunk_size(";chunk-signature=a").is_err());
     }
 
-    /// find_crlf: erste CRLF-Position, sonst keine.
+    /// find_crlf: first CRLF position, otherwise none.
     #[test]
-    fn crlf_findung() {
+    fn crlf_finding() {
         assert_eq!(find_crlf(b"ab\r\ncd"), Some(2));
         assert_eq!(find_crlf(b"\r\nx"), Some(0));
         assert_eq!(find_crlf(b"abc"), None);
     }
 
-    /// Test-Helfer: `BodyDataStream` aus einem simplen Strom (der Decoder
-    /// nimmt genau diesen Typ an).
+    /// Test helper: `BodyDataStream` from a simple stream (the decoder
+    /// takes exactly this type).
     fn test_stream<S>(stream: S) -> axum::body::BodyDataStream
     where
         S: futures::Stream<Item = Result<Bytes, Error>> + Send + 'static,
@@ -341,16 +346,16 @@ mod tests {
         axum::body::Body::from_stream(stream).into_data_stream()
     }
 
-    /// Strom zu decodierten Bytes sammeln (Test-Kern).
+    /// Collect stream into decoded bytes (test core).
     async fn decode_all(stream: axum::body::BodyDataStream) -> Result<Vec<u8>, axum::Error> {
         use futures::TryStreamExt;
         let chunks: Vec<Bytes> = ChunkedDecoder::new(stream).try_collect().await?;
         Ok(chunks.into_iter().flat_map(|b| b.to_vec()).collect())
     }
 
-    /// Der Dekodierer ueber einen Strom: Framing -> reine Bytes.
+    /// The decoder over a stream: framing -> pure bytes.
     #[test]
-    fn decoder_reicht_objekt_bytes() {
+    fn decoder_yields_object_bytes() {
         let framed =
             b"4;chunk-signature=aa\r\nabcd\r\n5;chunk-signature=bb\r\nefghi\r\n0;chunk-signature=cc\r\n";
         let stream = futures::stream::iter(vec![Ok::<_, Error>(Bytes::from_static(framed))]);
@@ -358,20 +363,20 @@ mod tests {
         assert_eq!(decoded, b"abcdefghi");
     }
 
-    /// Trailer-Variante (botocore TRAILER): Null-Chunk + Trailer-Zeilen +
-    /// leere Zeile -> nur Objekt-Bytes.
+    /// Trailer variant (botocore TRAILER): null chunk + trailer lines +
+    /// empty line -> only object bytes.
     #[test]
-    fn decoder_verwirft_trailer() {
+    fn decoder_discards_trailers() {
         let framed = b"3;chunk-signature=aa\r\nabc\r\n0;chunk-signature=bb\r\nx-amz-checksum-crc32:xyz\r\n\r\n";
         let stream = futures::stream::iter(vec![Ok::<_, Error>(Bytes::from_static(framed))]);
         let decoded = futures::executor::block_on(decode_all(test_stream(stream))).unwrap();
         assert_eq!(decoded, b"abc");
     }
 
-    /// Chunk ueber Chuck-Grenzen hinweg (zwei incoming chunks): der Decoder
-    /// zaehlt ueber die Grenzen.
+    /// Chunk across chunk boundaries (two incoming chunks): the decoder
+    /// counts over the boundaries.
     #[test]
-    fn decoder_ueber_chunk_grenzen() {
+    fn decoder_over_chunk_limits() {
         let parts = vec![
             Ok::<_, Error>(Bytes::from_static(b"4;chunk-signature=aa\r\nab")),
             Ok(Bytes::from_static(b"cd\r\n0;chunk-signature=bb\r\n")),
@@ -381,9 +386,9 @@ mod tests {
         assert_eq!(decoded, b"abcd");
     }
 
-    /// Leerer Koerper (nur der Null-Chunk) -> leere Objekt-Bytes.
+    /// Empty body (only the null chunk) -> empty object bytes.
     #[test]
-    fn decoder_null_chunk_allein() {
+    fn decoder_null_chunk_alone() {
         let stream = futures::stream::iter(vec![Ok::<_, Error>(Bytes::from_static(
             b"0;chunk-signature=aa\r\n",
         ))]);
@@ -391,21 +396,21 @@ mod tests {
         assert_eq!(decoded, b"");
     }
 
-    /// Formfehler: Daten-Chunk abbricht -> Stream-Fehler (nie stille
-    /// Content-Korruption).
+    /// Form error: data chunk aborts -> stream error (never silent
+    /// content corruption).
     #[test]
-    fn decoder_abbruch_ist_fehler() {
+    fn decoder_abort_is_error() {
         let stream = futures::stream::iter(vec![Ok::<_, Error>(Bytes::from_static(
             b"9;chunk-signature=aa\r\nab",
         ))]);
         assert!(futures::executor::block_on(decode_all(test_stream(stream))).is_err());
     }
 
-    /// Missgebildete Chunk-Zeile (kein Hex) -> Fehler.
+    /// Malformed chunk line (no hex) -> error.
     #[test]
-    fn decoder_missgebildete_zeile() {
+    fn decoder_malformed_line() {
         let stream = futures::stream::iter(vec![Ok::<_, Error>(Bytes::from_static(
-            b"muell;chunk-signature=aa\r\n",
+            b"junk;chunk-signature=aa\r\n",
         ))]);
         assert!(futures::executor::block_on(decode_all(test_stream(stream))).is_err());
     }

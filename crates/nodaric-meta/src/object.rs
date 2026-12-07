@@ -1,102 +1,102 @@
-//! Objekt-Register und Manifest-Schemata (Plan 3 §A): das Objekt-Register
-//! liegt als JSON-Zeile in der Meta-SM unter `object_key(bucket, key)`; das
-//! Manifest ist ein unveränderlicher Content-Chunk, dessen kanonische Bytes
-//! den `manifest_hash` des Registers bilden (BLAKE3 rechnet der Caller ueber
-//! `manifest_bytes`). Upload-Session-Zeilen (Task 12) tragen das reservierte
-//! Präfix `UPLOADS_PREFIX` — die oeffentliche Meta-API sperrt `!`-Praefixe
-//! (api.rs, Test `reserved_prefix_blocked`).
+//! Object register and manifest schemas (Plan 3 §A): the object register
+//! lives as a JSON row in the meta SM under `object_key(bucket, key)`; the
+//! manifest is an immutable content chunk whose canonical bytes form the
+//! `manifest_hash` of the register (the caller computes BLAKE3 via
+//! `manifest_bytes`). Upload session rows (Task 12) carry the reserved
+//! prefix `UPLOADS_PREFIX` — the public meta API blocks `!` prefixes
+//! (api.rs, test `reserved_prefix_blocked`).
 //!
-//! Codec-Vertrag: kanonische JSON-Bytes (serde_json; Feldreihenfolge =
-//! Deklarationsreihenfolge, damit derselbe Wert immer dieselben Bytes ergibt).
-//! Parser streng wie der Snapshot-Parser (T7): angehaengte Bytes,
-//! abgeschnittene Objekte und Muell -> Err.
+//! Codec contract: canonical JSON bytes (serde_json; field order =
+//! declaration order, so the same value always yields the same bytes).
+//! Parser strict like the snapshot parser (T7): trailing bytes,
+//! truncated objects and junk -> Err.
 
 use nodaric_raftbase::NodeId;
 use serde::{Deserialize, Serialize};
 
-/// Reserviertes Präfix der Upload-Session-Zeilen in der Meta-SM (Task 12):
-/// Key-Form `!uploads/{bucket}/{key}/{uploadId}`. Die oeffentliche Meta-API
-/// lehnt prefix/path mit fuehrendem `!` mit 400 ab (api.rs).
+/// Reserved prefix of the upload session rows in the meta SM (Task 12):
+/// key form `!uploads/{bucket}/{key}/{uploadId}`. The public meta API
+/// rejects prefix/path with a leading `!` with 400 (api.rs).
 pub const UPLOADS_PREFIX: &[u8] = b"!uploads/";
 
-/// Objekt-Register-Zeile (Wert der Meta-SM unter `object_key(bucket, key)`):
-/// die einzige Wahrheit ueber ein Objekt (Plan 3 §A). JSON-Kanonik:
-/// `content_type` darf fehlen oder null sein — beide Formen parsen.
+/// Object register row (value of the meta SM under `object_key(bucket, key)`):
+/// the single truth about an object (Plan 3 §A). JSON canon:
+/// `content_type` may be missing or null — both forms parse.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjectRegister {
-    /// Gesamtgroesse des Objekts in Bytes.
+    /// Total size of the object in bytes.
     pub size: u64,
-    /// S3-ETag (einteilig: MD5 des Inhalts; Multipart: `md5-N`).
+    /// S3 ETag (single part: MD5 of the content; multipart: `md5-N`).
     pub etag: String,
-    /// BLAKE3 ueber die kanonischen Manifest-Bytes (`manifest_bytes`).
+    /// BLAKE3 over the canonical manifest bytes (`manifest_bytes`).
     pub manifest_hash: [u8; 32],
-    /// Erstellungs-/Überschreibzeit in ms seit der Epoch.
+    /// Creation/overwrite time in ms since the epoch.
     pub mtime_ms: u64,
-    /// Optionaler Content-Type (s3fs-Attribut-Caching); fehlt = unbekannt.
+    /// Optional content type (s3fs attribute caching); missing = unknown.
     #[serde(default)]
     pub content_type: Option<String>,
 }
 
-/// Ein Manifest-Eintrag: ein Fragment mit festen Besitzern — bei Platzierung
-/// festgehalten (E13), nicht zur Laufzeit aus dem Ring berechnet.
+/// One manifest entry: a fragment with fixed owners — held at placement
+/// (E13), not computed from the ring at runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestEntry {
-    /// Start-Offset des Fragments im Objekt.
+    /// Start offset of the fragment in the object.
     pub offset: u64,
-    /// Laenge des Fragments in Bytes.
+    /// Length of the fragment in bytes.
     pub len: u64,
-    /// BLAKE3 ueber die Fragment-Bytes.
+    /// BLAKE3 over the fragment bytes.
     pub hash: [u8; 32],
-    /// Besitzer-Knoten (raftbase-NodeId, serde = 32-stelliges Hex); die 16
-    /// Bytes sind byte-identisch zu `nodaric_data::placement::NodeId`.
+    /// Owner nodes (raftbase NodeId, serde = 32-digit hex); the 16
+    /// bytes are byte-identical to `nodaric_data::placement::NodeId`.
     pub owners: Vec<NodeId>,
 }
 
-/// Unveränderliches Manifest eines Objekts. V1: `version = 1`, `prev = None`.
-/// Ein V2-Manifest (Rebuild-Owner-Wechsel) referenziert seinen Vorgaenger
-/// ueber `prev` (Hash seiner Bytes).
+/// Immutable manifest of an object. V1: `version = 1`, `prev = None`.
+/// A V2 manifest (rebuild owner change) references its predecessor
+/// via `prev` (hash of its bytes).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
-    /// Schemaversion (aktuell V1 = 1).
+    /// Schema version (currently V1 = 1).
     pub version: u8,
-    /// Hash des Vorgaenger-Manifests (V1 = None).
+    /// Hash of the predecessor manifest (V1 = None).
     #[serde(default)]
     pub prev: Option<[u8; 32]>,
-    /// Fragmente, sortiert nach `offset` (Schreibpfad-Vertrag, Task 5).
+    /// Fragments, sorted by `offset` (write-path contract, Task 5).
     pub entries: Vec<ManifestEntry>,
 }
 
-/// Kanonische JSON-Bytes eines Manifests. Der BLAKE3 dieser Bytes ist das
-/// `manifest_hash` im Objekt-Register.
+/// Canonical JSON bytes of a manifest. The BLAKE3 of these bytes is the
+/// `manifest_hash` in the object register.
 pub fn manifest_bytes(m: &Manifest) -> Vec<u8> {
-    serde_json::to_vec(m).expect("Manifest ist serialisierbar")
+    serde_json::to_vec(m).expect("manifest is serializable")
 }
 
-/// Strenger Gegenstueck zu `manifest_bytes` (T7-Muster): Muell, Anhang oder
-/// abgeschnittene Bytes -> Err.
+/// Strict counterpart to `manifest_bytes` (T7 pattern): junk, trailing
+/// bytes or truncated bytes -> Err.
 pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, serde_json::Error> {
     serde_json::from_slice(bytes)
 }
 
-/// Kanonische JSON-Bytes des Objekt-Registers (Wert-Zeile der Meta-SM).
+/// Canonical JSON bytes of the object register (value row of the meta SM).
 pub fn register_bytes(r: &ObjectRegister) -> Vec<u8> {
-    serde_json::to_vec(r).expect("ObjectRegister ist serialisierbar")
+    serde_json::to_vec(r).expect("ObjectRegister is serializable")
 }
 
-/// Strenger Parser fuer `register_bytes` (gleiche Strictness wie
-/// `parse_manifest`). Auch Discriminator der Keyspace-Sperre in api.rs
-/// (Plan 5 Task 3): was hier strict parst, gehoert dem Datenpfad — die
-/// oeffentliche Meta-API liest/schreibt/loescht/listet solche Zeilen nicht.
+/// Strict parser for `register_bytes` (same strictness as
+/// `parse_manifest`). Also the discriminator of the keyspace lock in api.rs
+/// (Plan 5 Task 3): whatever parses strict here belongs to the data path —
+/// the public meta API does not read/write/delete/list such rows.
 pub fn parse_register(bytes: &[u8]) -> Result<ObjectRegister, serde_json::Error> {
     serde_json::from_slice(bytes)
 }
 
-/// SM-Schluessel des Objekt-Registers: `bucket ++ [0x00] ++ key` — gleiche
-/// Kodierung wie `MetaKey::encode` (api.rs). NUL-Regeln wie dort: bucket und
-/// key duerfen kein NUL-Byte enthalten — die oeffentliche API lehnt solche
-/// Eingaben mit 400 ab, ehe diese Funktion erreicht wird; wer direkt in die
-/// SM schreibt, prueft selbst (zwei NUL-tragende Paare ergaben sonst
-/// denselben Bytestring und liessen Buckets im Praefix-Raum verschmelzen).
+/// SM key of the object register: `bucket ++ [0x00] ++ key` — same
+/// encoding as `MetaKey::encode` (api.rs). NUL rules as there: bucket and
+/// key must not contain a NUL byte — the public API rejects such
+/// input with 400 before this function is reached; whoever writes directly
+/// into the SM checks themselves (two NUL-carrying pairs would otherwise
+/// yield the same byte string and let buckets merge in the prefix space).
 pub fn object_key(bucket: &str, key: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(bucket.len() + 1 + key.len());
     out.extend_from_slice(bucket.as_bytes());
@@ -113,11 +113,11 @@ mod tests {
         NodeId([b; 16])
     }
 
-    /// Brief Step 1: Roundtrip inkl. leerer entries und binärer Hashes;
-    /// Strictness wie der T7-Snapshot-Parser (Anhang/Muell/Abbruch -> Err).
+    /// Brief Step 1: roundtrip incl. empty entries and binary hashes;
+    /// strictness like the T7 snapshot parser (trailing/junk/truncated -> Err).
     #[test]
     fn manifest_roundtrip() {
-        // V1-Form: version=1, prev=None, leere entries.
+        // V1 form: version=1, prev=None, empty entries.
         let empty = Manifest {
             version: 1,
             prev: None,
@@ -126,7 +126,7 @@ mod tests {
         let bytes = manifest_bytes(&empty);
         assert_eq!(parse_manifest(&bytes).unwrap(), empty);
 
-        // Alle Felder: prev-Referenz, binäre Hashes (0x00/0xFF), Owner-Sets.
+        // All fields: prev reference, binary hashes (0x00/0xFF), owner sets.
         let m = Manifest {
             version: 1,
             prev: Some([0xAB; 32]),
@@ -150,28 +150,24 @@ mod tests {
             ],
         };
         let bytes = manifest_bytes(&m);
-        assert_eq!(
-            parse_manifest(&bytes).unwrap(),
-            m,
-            "vollstaendiger Roundtrip"
-        );
-        // Kanonisch: derselbe Wert ergibt immer dieselben Bytes.
-        assert_eq!(manifest_bytes(&m), bytes, "serde_json ist deterministisch");
+        assert_eq!(parse_manifest(&bytes).unwrap(), m, "full roundtrip");
+        // Canonical: the same value always yields the same bytes.
+        assert_eq!(manifest_bytes(&m), bytes, "serde_json is deterministic");
 
-        // Streng wie T7: Anhang nach dem Wert -> Err.
+        // Strict like T7: trailing bytes after the value -> Err.
         let mut garbage = bytes.clone();
         garbage.extend_from_slice(b" {}");
-        assert!(parse_manifest(&garbage).is_err(), "Anhang wird abgelehnt");
-        // Abgeschnitten -> Err.
+        assert!(parse_manifest(&garbage).is_err(), "trailing bytes rejected");
+        // Truncated -> Err.
         let truncated = bytes[..bytes.len() - 1].to_vec();
-        assert!(parse_manifest(&truncated).is_err(), "abgeschnittenes JSON");
-        // Leerer Input und kein-Objekt -> Err.
+        assert!(parse_manifest(&truncated).is_err(), "truncated JSON");
+        // Empty input and non-object -> Err.
         assert!(parse_manifest(b"").is_err());
-        assert!(parse_manifest(b"null").is_err(), "null ist kein Manifest");
+        assert!(parse_manifest(b"null").is_err(), "null is not a manifest");
     }
 
-    /// Brief Step 1: alle Felder, content_type None (seriellisiert UND als
-    /// fehlendes Feld); Strictness wie `parse_manifest`.
+    /// Brief Step 1: all fields, content_type None (serialized AND as
+    /// missing field); strictness like `parse_manifest`.
     #[test]
     fn register_roundtrip() {
         let r = ObjectRegister {
@@ -183,9 +179,9 @@ mod tests {
         };
         let bytes = register_bytes(&r);
         assert_eq!(parse_register(&bytes).unwrap(), r);
-        assert_eq!(register_bytes(&r), bytes, "deterministisch");
+        assert_eq!(register_bytes(&r), bytes, "deterministic");
 
-        // content_type None: Roundtrip; als fehlendes Feld ebenfalls gueltig.
+        // content_type None: roundtrip; also valid as a missing field.
         let r2 = ObjectRegister {
             content_type: None,
             ..r.clone()
@@ -194,41 +190,41 @@ mod tests {
         let mut v = serde_json::to_value(&r2).unwrap();
         v.as_object_mut().unwrap().remove("content_type");
         let parsed: ObjectRegister = serde_json::from_value(v).unwrap();
-        assert_eq!(parsed, r2, "fehlendes content_type = None (serde(default))");
+        assert_eq!(parsed, r2, "missing content_type = None (serde(default))");
 
-        // Strictness: Anhang und kein-Objekt -> Err.
+        // Strictness: trailing bytes and non-object -> Err.
         let mut garbage = register_bytes(&r);
         garbage.push(b'}');
-        assert!(parse_register(&garbage).is_err(), "Anhang wird abgelehnt");
-        assert!(parse_register(b"[]").is_err(), "Liste ist kein Register");
+        assert!(parse_register(&garbage).is_err(), "trailing bytes rejected");
+        assert!(parse_register(b"[]").is_err(), "a list is not a register");
     }
 
-    /// Brief Step 1 (Muster aus T9 `meta_key_encode_und_nul_ablehnung`):
-    /// Kodierung `bucket ++ [0] ++ key`; NUL-Regeln wie `MetaKey::encode`.
+    /// Brief Step 1 (pattern from T9 `meta_key_encode_and_nul_rejection`):
+    /// encoding `bucket ++ [0] ++ key`; NUL rules like `MetaKey::encode`.
     #[test]
-    fn object_key_nul_regeln() {
-        // Gleiche Kodierung wie MetaKey::encode.
+    fn object_key_nul_rules() {
+        // Same encoding as MetaKey::encode.
         assert_eq!(object_key("b", "p"), b"b\0p".to_vec());
         assert_eq!(object_key("", ""), vec![0u8]);
-        // Byte-getreu: Gross/Kleinschreibung und Pfad-Slashes bleiben erhalten.
+        // Byte-faithful: upper/lower case and path slashes stay as they are.
         assert_eq!(
             object_key("Bucket", "a//b.txt"),
             b"Bucket\0a//b.txt".to_vec()
         );
-        // Praefix-Eindeutigkeit durch die NUL-Trennung.
+        // Prefix uniqueness through the NUL separator.
         assert_ne!(object_key("b", "p"), object_key("bp", ""));
-        // NUL-freie Eingaben: identisch zu MetaKey::encode.
+        // Inputs without NUL: identical to MetaKey::encode.
         assert_eq!(
             object_key("b", "p"),
             crate::api::MetaKey::encode("b", "p").unwrap()
         );
-        // NUL-Regeln wie MetaKey::encode: die oeffentliche API lehnt NUL mit
-        // 400 ab (encode -> None); ohne diese Grenze wuerde object_key nicht
-        // eindeutig sein — dieselbe Verschmelzung wie in T9:
+        // NUL rules like MetaKey::encode: the public API rejects NUL with
+        // 400 (encode -> None); without this limit object_key would not be
+        // unique — the same merge as in T9:
         assert_eq!(
             object_key("b\0", "p"),
             object_key("b", "\0p"),
-            "NUL in bucket oder key laesst zwei Paare verschmelzen — deshalb 400 an der API"
+            "NUL in bucket or key lets two pairs merge — hence 400 at the API"
         );
         assert_eq!(crate::api::MetaKey::encode("b\0", "p"), None);
         assert_eq!(crate::api::MetaKey::encode("b", "p\0q"), None);
