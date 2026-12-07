@@ -27,6 +27,11 @@
 //! - die Chunks eines freed Objekts (T6-Delegation) werden zurueckgefordert;
 //! - ein zweiter Sweep ist idempotent.
 //!
+//! Plan 5, Task 5: die GC-Freezer-Eskalation — ein dauerhaft verlorenes
+//! Manifest bricht jeden Pass fail-closed ab (Ursache `manifest_missing`,
+//! keine Loeschung), und der Leader-Status zeigt den Zaehler als
+//! `gc_health`.
+//!
 //! Muster: T9/T10-e2e (boot + manueller Shard-Seed via Config-Leader).
 
 mod support;
@@ -40,7 +45,7 @@ use nodaric_data::write::{
     delete_object, get_object, put_object, DeleteError, ReadError, RingInfo, RingMember, WriteDeps,
     WriteError, DEFAULT_REPLICATION, FRAGMENT_SIZE,
 };
-use nodaric_meta::gc_chunks::{orphan_sweep, SweepDeps, UPLOAD_SWEEP_AGE};
+use nodaric_meta::gc_chunks::{orphan_sweep, GcAbortCause, SweepDeps, UPLOAD_SWEEP_AGE};
 use nodaric_meta::{manifest_bytes, meta_group_key, parse_register};
 use nodaric_node::runtime::{start, NodeHandle};
 use nodaric_raftbase::{group_id_for_range, NodeId as RaftNodeId};
@@ -939,6 +944,121 @@ async fn ownership_gc_reclaims_non_owner_copy() {
     let rep2 = sweep().await;
     assert_eq!(rep2.ownership_reclaimed, 0, "idempotent");
     assert_eq!(rep2.deleted, 0, "idempotent");
+
+    for h in handles {
+        h.shutdown().await;
+    }
+}
+
+/// Direkter Chunk-DELETE an einem Knoten (G1-Header; `?max_age_ms=0` =
+/// ohne Grace) — Freezer-Simulator fuer Task 5: tilgt das Manifest eines
+/// lebenden Registers von einem Carrier.
+async fn chunk_delete(h: &NodeHandle, hex: &str) {
+    let res = reqwest::Client::new()
+        .delete(format!(
+            "http://{}/v1/data/chunk/{hex}?max_age_ms=0",
+            h.rpc_addr
+        ))
+        .header("x-nodar-raft", support::SECRET)
+        .send()
+        .await
+        .expect("node antwortet");
+    assert_eq!(res.status(), 200, "chunk {hex} an {}", h.rpc_addr);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["deleted"], json!(true), "chunk {hex} geloescht");
+}
+
+/// Plan 5, Task 5: GC-Freezer-Eskalation. Ein Register, dessen Manifest
+/// bei ALLEN Daten-Knoten fehlt (Freezer), bricht jeden Pass fail-closed
+/// ab — Null-Loeschungen, Ursachen-Klasse `manifest_missing`. Der Sweep-
+/// Loop des Config-Leaders faltet die Abbrueche in den Health-Zustand,
+/// den `GET /v1/status` als `gc_health` zeigt (Operator-Sichtstelle fuer
+/// den frueheren stillen Warn-Loop, Plan-3-T7-M1; kein Alerting).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn freezer_escalation_im_statusfeld() {
+    let (_dir, handles) = cluster_with_shard().await;
+    let ring = ring_of(&handles).await;
+    let li = meta_leader_idx(&handles).await;
+    let deps = deps_of(&handles[li], ring);
+
+    // Config-Leader: der Sweep-Loop (und damit gc_health) lebt dort
+    // (Muster meta_leader_idx: AsyncFn-Sink).
+    let found = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+    let sink = found.clone();
+    wait_until(Duration::from_secs(30), || async {
+        for (i, h) in handles.iter().enumerate() {
+            if status(h).await["config_leader"] == json!(h.node_id.to_string()) {
+                sink.store(i, std::sync::atomic::Ordering::SeqCst);
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    let leader_idx = found.load(std::sync::atomic::Ordering::SeqCst);
+    assert_ne!(leader_idx, usize::MAX, "Config-Leader gefunden");
+    let leader = &handles[leader_idx];
+
+    // (1) Status-Form im gesunden Zustand: das Feld existiert, state
+    //     healthy und der Loop hat schon einen Pass erfolgreich beendet.
+    wait_until(Duration::from_secs(15), || async {
+        let s = status(leader).await;
+        s["gc_health"]["state"] == json!("healthy") && s["gc_health"]["last_success_ms"].is_u64()
+    })
+    .await;
+
+    // (2) Freezer: Objekt mit r=3, dann das Manifest-Chunk auf ALLEN
+    //     Knoten tilgen — das Register bleibt stehen (Fail-Closed-Fall).
+    let content: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
+    put_object(
+        &deps,
+        "medien",
+        "freezer.txt",
+        content.as_slice(),
+        None,
+        DEFAULT_REPLICATION,
+    )
+    .await
+    .expect("put");
+    let obj = get_object(&deps, "medien", "freezer.txt", None, DEFAULT_REPLICATION)
+        .await
+        .expect("read");
+    let manifest_hex = blake3_hex(&manifest_bytes(&obj.manifest));
+    for h in &handles {
+        chunk_delete(h, &manifest_hex).await;
+    }
+
+    // (3) Manueller Sweep: der Pass bricht mit der Ursachen-Klasse
+    //     manifest_missing ab — KEINE Loeschung (fail-closed), der
+    //     Fehler nennt den Hash.
+    let rep = orphan_sweep(&SweepDeps {
+        role: handles[li].config_role().expect("config-Rolle"),
+        meta: &handles[li].meta_arc().expect("meta-service"),
+        grace: Duration::ZERO,
+        upload_sweep_age: UPLOAD_SWEEP_AGE,
+    })
+    .await;
+    assert_eq!(rep.deleted, 0, "fail-closed: kein Abbruch mit Loeschungen");
+    let abort = rep.aborted.expect("Pass abgebrochen (Freezer)");
+    assert_eq!(abort.cause, GcAbortCause::ManifestMissing);
+    assert!(
+        abort.error.contains(&manifest_hex),
+        "Fehler nennt den Hash: {}",
+        abort.error
+    );
+
+    // (4) Loop-Verdrahtung: der naechste Sweep-Takt des Leaders bricht
+    //     genauso ab und faltet ihn in gc_health — der Zaehler wird im
+    //     Status sichtbar. (Die frozen-Schwelle selbst ist der
+    //     gc_chunks-Unit-Test `gc_health_frozen_schwelle`.)
+    wait_until(Duration::from_secs(35), || async {
+        let s = status(leader).await;
+        s["gc_health"]["consecutive_failures"]["manifest_missing"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    })
+    .await;
 
     for h in handles {
         h.shutdown().await;

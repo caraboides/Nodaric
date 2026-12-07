@@ -71,11 +71,16 @@
 //! 4. (d) Grace bleibt Pflicht: Datei-Alter >= Grace IM PASS + `max_age_ms`
 //!    am Ort der Loeschung (TOCTOU-Schutz wie Plan 3).
 //!
-//! Owner-lose Referenzen sperren die Verwertung: `register.manifest_hash`
-//! und `manifest.prev` werden vom LESEPFAD content-addressed ueber ALLE
-//! Daten-Knoten geladen (`fetch_manifest_for_read`) — jede Kopie ist ein
-//! lebender Traeger, nie die letzte. Chunks ohne Owner-Bezug (etwa
-//! Session-only-Referenzen) bleiben ebenfalls stehen (Fail-Closed).
+//! Owner-lose Referenzen sperren die Verwertung — aus UNTERSCHIEDLICHEN
+//! Gruenden (Task-4-M1): `register.manifest_hash` wird vom LESEPFAD
+//! content-addressed ueber ALLE Daten-Knoten geladen
+//! (`fetch_manifest_for_read`), jede Kopie ist ein lebender Traeger, nie
+//! die letzte; `manifest.prev` dagegen laedt der LESEPFAD NIE (er laedt
+//! nur das aktuelle Manifest) — der Park von `prev` ist eine bewusste
+//! konservative Entscheidung (V2-Ketten-Invariante: ein V2-Commit darf
+//! das Vorgaenger-Manifest nicht zerstoeren), kein LesePFAD-Fakt. Chunks
+//! ohne Owner-Bezug (etwa Session-only-Referenzen) bleiben ebenfalls
+//! stehen (Fail-Closed).
 //!
 //! **Rebuild-Wechsel (in-flight):** der Ziel-Knoten eines laufenden
 //! Rebuilds traegt eine frische Kopie (Mtime = jetzt) — die Grace haelt
@@ -104,7 +109,12 @@
 //! aufbauen (eine Gruppe ohne erreichbaren Leader, ein Manifest bei keinem
 //! Daten-Knoten), endet er mit NULL Loeschungen — ein unvollstaendiger
 //! Referenzsatz darf nie loeschen. Unerreichbare Daten-Knoten werden
-//! einzeln uebersprungen (ihr Inventory ist dann nicht lesbar).
+//! einzeln uebersprungen (ihr Inventory ist dann nicht lesbar). Seit
+//! Task 5 ist ein Abbruch nicht mehr nur Warnung: der Sweep-Loop zaehlt
+//! ihn je Ursachen-Klasse ([`GcHealth`]) und zeigt den Stand im
+//! `gc_health`-Feld von `/v1/status` — ein dauerhafter Freezer (Manifest
+//! bei allen Carriern verloren) wird Operator-Sicht statt stillen
+//! Warn-Loops (Plan-3-T7-M1; kein Alerting).
 //!
 //! **tmp-Dateien (T1-M1):** Ein SIGKILL mitten im Put hinterlaesst
 //! `<hex>.chunk.<pid>.<seq>.tmp`, die das Inventory nie sieht. Sie werden
@@ -118,12 +128,12 @@
 //! Takt). Double-Sweeps (Fuehrungswechsel mitten im Pass) sind harmlos:
 //! DELETE ist idempotent und die Grace waechzt nach.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nodaric_config::{ConfigRole, ShardMap, ShardWire};
 use nodaric_raftbase::NodeId;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::meta_group_key;
 use crate::object::{parse_manifest, parse_register, Manifest, UPLOADS_PREFIX};
@@ -170,6 +180,41 @@ pub struct SweepDeps<'a> {
     pub upload_sweep_age: Duration,
 }
 
+/// Abbruch-Ursache eines Sweep-Passes (fail-closed) — Eskalations-Flaeche
+/// (Task 5, Plan 5). Die Ursachen-Klasse trennt den FREEZER (das Manifest
+/// eines Registers ist bei ALLEN Daten-Knoten verloren — dauerhaft,
+/// Operator-Aktion noetig) vom transienten Register-Scan-Fehlschlag (z. B.
+/// Fuehrungswechsel). Der Health-Zaehler ([`GcHealth`]) zaehlt je Klasse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GcAbortCause {
+    /// Register-Scan einer Shard-Gruppe fehlgeschlagen (kein erreichbarer
+    /// Leader ueber die Replika-Adressen).
+    RegisterScan,
+    /// Manifest eines Registers fehlt bei ALLEN Daten-Knoten — oder ist
+    /// unlesbar (Parse-Fehler). Beides friert den Pass fail-closed ein;
+    /// der klassische Freezer ist der verlorene Carrier-Stand.
+    ManifestMissing,
+}
+
+/// Abbruch-Details eines Sweep-Passes: Ursachen-Klasse + Fehlerstring
+/// (deutsch, unveraendert aus dem Warn-Log durchgereicht).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GcAbort {
+    /// Ursachen-Klasse fuer den Health-Zaehler.
+    pub cause: GcAbortCause,
+    /// Fehlerstring des Abbruchs (wie im Warn-Log des Passes).
+    pub error: String,
+}
+
+/// frozen-Schwelle (Task 5): hat eine Ursachen-Klasse seit dem letzten
+/// erfolgreichen Pass [`GC_FROZEN_AFTER`]× aufeinanderfolgend abgebrochen,
+/// ist der Sweep "frozen". Beim Sweep-Takt (10 s, `CHUNK_GC_INTERVAL` im
+/// Runtime) sind das ~30 s Dauerfehlzustand — ein einzelner transienter
+/// Ausreisser (Fuehrungswechsel) eskaliert nicht, ein dauerhafter Freezer
+/// erreicht frozen in ~30 s.
+pub const GC_FROZEN_AFTER: u64 = 3;
+
 /// Ergebnis eines Sweep-Passes — fuer Protokoll und Tests.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SweepReport {
@@ -204,6 +249,64 @@ pub struct SweepReport {
     pub session_chunks_deleted: usize,
     /// Zeilen, die kein Register parsen (MetaRecord-Form etc.).
     pub unparsed_rows: usize,
+    /// Abbruch-Grund dieses Passes (Task 5): null = der Pass ist ohne
+    /// Abbruch abgeschlossen. Bei Abbruch sind alle Zaehler dieses Reports
+    /// der Teilstand bis zum Abbruch (fail-closed: Null-Loeschungen).
+    pub aborted: Option<GcAbort>,
+}
+
+/// Health-Zustand des Waisen-Sweeps (Task 5, Plan 5) — RAM-only, pro-
+/// Knoten-Sicht: der Sweep laeuft NUR auf dem Config-Leader (Leader-Guard,
+/// `spawn_chunk_gc`), die Zaehler sind damit eine nur lokal auf dem
+/// Leader gefuehrte Sicht, die bei Node-Neustart oder Fuehrungswechsel
+/// zurueckgesetzt wird (nicht
+/// persistiert — gleiches Muster wie `meta_stats` im Status). Der
+/// Status-Endpunkt (`gc_health`-Feld) liest einen Snapshot.
+#[derive(Debug, Clone, Default)]
+pub struct GcHealth {
+    /// Anzahl aufeinanderfolgender Abbruch-Passe je Ursachen-Klasse seit
+    /// dem letzten ohne Abbruch abgeschlossenen Pass. Ein erfolgreicher
+    /// Pass resetiert ALLE Zaehler; ein Pass ANDERER Ursache laedt den
+    /// Zaehler einer anderen Klasse NICHT zurueck (sonst koennte ein
+    /// Ursachen-Wechsel einen dauerhaft frierenden Freezer unter der
+    /// Schwelle halten).
+    pub consecutive_failures: BTreeMap<GcAbortCause, u64>,
+    /// Fehlerstring des letzten Abbruchs (deutsch, unveraendert). Bleibt
+    /// auch nach Erholung stehen (Historie) — der Massstab fuer den
+    /// Zustand sind `state` (abgeleitet via [`GcHealth::is_frozen`]) +
+    /// `consecutive_failures`.
+    pub last_error: Option<String>,
+    /// Zeitstempel (Epoch-ms) des letzten ohne Abbruch abgeschlossenen
+    /// Passes; null = seit Prozessstart keiner.
+    pub last_success_ms: Option<u64>,
+}
+
+impl GcHealth {
+    /// Ein Sweep-Pass-Ergebnis in den Zustand falten (Aufrufer: der
+    /// Sweep-Loop nach jedem Takt): abgebrochener Pass -> Zaehler der
+    /// Ursachen-Klasse hoch + Fehlerstring festhalten; completed Pass
+    /// (kein Abbruch) -> alle Zaehler zuruecksetzen + Erfolg-Zeitstempel.
+    pub fn record_pass(&mut self, rep: &SweepReport, now_ms: u64) {
+        match &rep.aborted {
+            Some(abort) => {
+                *self.consecutive_failures.entry(abort.cause).or_default() += 1;
+                self.last_error = Some(abort.error.clone());
+            }
+            None => {
+                self.consecutive_failures.clear();
+                self.last_success_ms = Some(now_ms);
+            }
+        }
+    }
+
+    /// frozen, wenn eine Ursachen-Klasse die Schwelle
+    /// [`GC_FROZEN_AFTER`] erreicht hat. Abgeleitet statt gespeichert: die
+    /// Zaehler sind die einzige Wahrheitsquelle.
+    pub fn is_frozen(&self) -> bool {
+        self.consecutive_failures
+            .values()
+            .any(|n| *n >= GC_FROZEN_AFTER)
+    }
 }
 
 /// Ein Inventory-Stat-Eintrag der T2-Schwester-Route
@@ -242,9 +345,13 @@ struct OwnershipModel {
     /// Owner existieren, aber keiner ist committet (Sperre, Regel (c)).
     owner_addrs: HashMap<String, HashSet<String>>,
     /// Hashes ohne Owner-Bezug (`register.manifest_hash`, `manifest.prev`):
-    /// der LESEPFAD laedt sie content-addressed ueber ALLE Daten-Knoten
-    /// (`fetch_manifest_for_read`) — jede Kopie ist ein lebender Traeger;
-    /// nie verwerthbar.
+    /// gesperrt, aber aus unterschiedlichen Gruenden (Task-4-M1) —
+    /// `manifest_hash` laedt der LESEPFAD content-addressed ueber ALLE
+    /// Daten-Knoten (`fetch_manifest_for_read`; jede Kopie ein lebender
+    /// Traeger), `prev` laedt der LESEPFAD NIE (nur das aktuelle
+    /// Manifest); der `prev`-Park ist eine bewusste konservative
+    /// Entscheidung (V2-Ketten-Invariante), kein LesePFAD-Fakt. Nie
+    /// verwerthbar.
     ownerless: HashSet<String>,
     /// Hash (hex) -> Adressen aller Knoten, deren Inventory den Hash in
     /// DIESEM Pass nennt (nur referenzierte Hashes). Ein erfolgreiches
@@ -259,7 +366,9 @@ impl OwnershipModel {
     /// (Controller-Vorabnahme (a)-(d), bei (c) im Task verfeinert):
     /// (a) der Aufrufer fragt nur referenzierte Hashes an — der Referenz-
     /// Scan bleibt Vorrang (Ledger H1), hier ist keine Pruefung noetig;
-    /// owner-lose Referenzen sperren (LesePFAD probeiert alle Knoten);
+    /// owner-lose Referenzen sperren (`manifest_hash`: der LesePFAD
+    /// probeiert alle Knoten; `prev`: bewusster konservativer Park —
+    /// V2-Ketten-Invariante, kein LesePFAD-Fakt);
     /// (b) `node_addr` ist kein Owner (seine Adresse steht nicht in der
     /// committeten Owner-Menge des Hashes);
     /// (c) mindestens ein Owner ist ein committetes Mitglied — verifiziert:
@@ -316,10 +425,17 @@ pub async fn orphan_sweep(deps: &SweepDeps<'_>) -> SweepReport {
             Err(e) => {
                 // Fail-Closed: ein unvollstaendiger Referenzsatz darf nie
                 // loeschen — der Pass endet mit Null-Loeschungen.
-                tracing::warn!(
-                    "chunk-gc: Register-Scan von Gruppe {:?} fehlgeschlagen — Pass abgebrochen: {e}",
+                let error = format!(
+                    "Register-Scan von Gruppe {:?} fehlgeschlagen — Pass abgebrochen: {e}",
                     shard.id
                 );
+                tracing::warn!("chunk-gc: {error}");
+                // Task 5: transiente Ursachen-Klasse fuer den Health-
+                // Zaehler (Gruppe ohne erreichbaren Leader).
+                rep.aborted = Some(GcAbort {
+                    cause: GcAbortCause::RegisterScan,
+                    error,
+                });
                 return rep;
             }
         };
@@ -412,7 +528,16 @@ pub async fn orphan_sweep(deps: &SweepDeps<'_>) -> SweepReport {
                             // Wie oben: kein vollstaendiger Referenzsatz ->
                             // kein Loeschen (die Fragmente dieses Registers
                             // waeren sonst schutzlos).
-                            tracing::warn!("chunk-gc: {e} — Pass abgebrochen (fail-closed)");
+                            let error = format!("{e} — Pass abgebrochen (fail-closed)");
+                            tracing::warn!("chunk-gc: {error}");
+                            // Task 5: FREEZER-Klasse — das Manifest fehlt
+                            // bei ALLEN Daten-Knoten (oder ist unlesbar):
+                            // dauerhaft, Operator-Aktion noetig (Runbook-
+                            // Watch-Eintrag «Chunk-GC frozen»).
+                            rep.aborted = Some(GcAbort {
+                                cause: GcAbortCause::ManifestMissing,
+                                error,
+                            });
                             return rep;
                         }
                     }
@@ -1053,8 +1178,10 @@ mod tests {
     /// (2) committete Owner genannt, aber keiner traegt im Pass (kein
     ///     verifizierter Traeger — der gesweepte Knoten haelt die letzte
     ///     physische Kopie);
-    /// (3) owner-lose Referenz (Manifest-Chunk/prev): der LesePFAD
-    ///     probeiert alle Knoten — jede Kopie ist ein lebender Traeger;
+    /// (3) owner-lose Referenz: der Manifest-Chunk wird vom LesePFAD ueber
+    ///     alle Knoten probeiert (jede Kopie ein lebender Traeger); `prev`
+    ///     bleibt bewusster konservativer Park (V2-Ketten-Invariante) —
+    ///     keine der beiden Formen darf fallen;
     /// (4) kein Owner-Bezug ueberhaupt: Fail-Closed bleiben.
     #[test]
     fn safety_ohne_verifizierten_traeger_kein_loeschen() {
@@ -1175,5 +1302,89 @@ mod tests {
             !session_expired(u64::MAX, 0, age),
             "Clock-Skew (created in der Zukunft): Alter 0 -> bleibt"
         );
+    }
+    // -------------------------------------------------------------------------
+    // Task 5 (Plan 5): GC-Freezer-Eskalation — Health-Zustand des Sweeps.
+    // -------------------------------------------------------------------------
+
+    /// Abbruch-Report wie `orphan_sweep` ihn bei einem fail-closed-Abbruch
+    /// zurueckgibt (Null-Loeschungen + Abbruch-Grund).
+    fn aborted_report(cause: GcAbortCause, error: &str) -> SweepReport {
+        SweepReport {
+            aborted: Some(GcAbort {
+                cause,
+                error: error.to_string(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// Task 5: N aufeinanderfolgende Abbruch-Passe zaehlen je Ursachen-
+    /// klasse hoch; ein Pass anderer Ursache laedt den Zaehler der anderen
+    /// NICHT zurueck (nur ein erfolgreicher Pass resetiert alles) — sonst
+    /// liess ein Ursachen-Wechsel einen dauerhaft frierenden Freezer
+    /// unter der Schwelle laufen.
+    #[test]
+    fn gc_health_zaehlt_abbrueche_pro_ursache() {
+        let mut h = GcHealth::default();
+        let err_a = "manifest aa bei keinem Daten-Knoten";
+        h.record_pass(&aborted_report(GcAbortCause::ManifestMissing, err_a), 1_000);
+        h.record_pass(&aborted_report(GcAbortCause::ManifestMissing, err_a), 2_000);
+        assert_eq!(
+            h.consecutive_failures.get(&GcAbortCause::ManifestMissing),
+            Some(&2),
+            "zwei Freezer-Abbrueche zaehlen"
+        );
+        assert_eq!(h.last_error.as_deref(), Some(err_a));
+        // Andere Ursache: zaehlt separat, der Stand der ersten bleibt.
+        let err_b = "Gruppe 7: kein erreichbarer Leader";
+        h.record_pass(&aborted_report(GcAbortCause::RegisterScan, err_b), 3_000);
+        assert_eq!(
+            h.consecutive_failures.get(&GcAbortCause::RegisterScan),
+            Some(&1)
+        );
+        assert_eq!(
+            h.consecutive_failures.get(&GcAbortCause::ManifestMissing),
+            Some(&2),
+            "Ursachen-Wechsel laedt den anderen Zaehler nicht zurueck"
+        );
+        assert_eq!(
+            h.last_error.as_deref(),
+            Some(err_b),
+            "last_error = der letzte Abbruch"
+        );
+        // Ein completed Pass (kein Abbruch) resetiert ALLE Zaehler und
+        // setzt den Erfolg-Zeitstempel; last_error bleibt als Historie.
+        h.record_pass(&SweepReport::default(), 4_000);
+        assert!(
+            h.consecutive_failures.is_empty(),
+            "Erfolg resetiert alle Zaehler"
+        );
+        assert_eq!(h.last_success_ms, Some(4_000));
+        assert_eq!(h.last_error.as_deref(), Some(err_b));
+    }
+
+    /// Task 5: frozen-Schwelle — unter ihr bleibt der Zustand healthy (ein
+    /// transienter Ausreisser, z. B. Fuehrungswechsel, eskaliert nicht),
+    /// ab der Schwelle frozen; ein erfolgreicher Pass hebelt frozen wieder
+    /// aus.
+    #[test]
+    fn gc_health_frozen_schwelle() {
+        let mut h = GcHealth::default();
+        for i in 0..GC_FROZEN_AFTER - 1 {
+            h.record_pass(&aborted_report(GcAbortCause::ManifestMissing, "x"), i);
+            assert!(!h.is_frozen(), "{i} Abbruch/e: noch healthy");
+        }
+        h.record_pass(
+            &aborted_report(GcAbortCause::ManifestMissing, "x"),
+            GC_FROZEN_AFTER,
+        );
+        assert!(
+            h.is_frozen(),
+            "{GC_FROZEN_AFTER} aufeinanderfolgende Abbrueche: frozen"
+        );
+        // Erholung: ein erfolgreicher Pass resetiert -> nicht mehr frozen.
+        h.record_pass(&SweepReport::default(), GC_FROZEN_AFTER + 1);
+        assert!(!h.is_frozen());
     }
 }

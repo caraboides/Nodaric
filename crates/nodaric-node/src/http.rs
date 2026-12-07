@@ -86,6 +86,12 @@ pub struct RaftView {
     /// Config-Leader gefüllt, dort die Quelle des `meta_stats`-Statusfelds —
     /// der Endpunkt fanning-out nie selbst.
     pub(crate) meta_stats: std::sync::RwLock<Vec<nodaric_config::planner::ShardStats>>,
+    /// Health-Zustand des Chunk-GC (Task 5, Plan 5): RAM-only, pro Knoten —
+    /// der Sweep-Loop laeuft NUR auf dem Config-Leader (`spawn_chunk_gc`),
+    /// dort ist der Zaehler gefuehrt; Followern bleibt der Default
+    /// (healthy). Neustart/Fuehrungswechsel setzt zurueck (nicht
+    /// persistiert — gleiches Muster wie `meta_stats`).
+    pub(crate) gc_health: std::sync::RwLock<nodaric_meta::gc_chunks::GcHealth>,
     /// Chunk-Store der internen Daten-Routen (Plan 3, Task 2): gemountet nur
     /// im `[raft]`-Zweig — Ledger-Entscheidung: eine Vertrauensdominanz, das
     /// Daten-Secret ist bewusst nicht eigen. pub(crate) seit Task 5 (T2-Minor
@@ -125,6 +131,7 @@ impl RaftView {
             join_tx: tx,
             join_rx: tokio::sync::Mutex::new(rx),
             meta_stats: std::sync::RwLock::new(Vec::new()),
+            gc_health: std::sync::RwLock::new(nodaric_meta::gc_chunks::GcHealth::default()),
             chunks,
             secret_hex,
         }
@@ -142,6 +149,15 @@ impl RaftView {
     /// Status-Endpunkt liest nur diesen Cache, ohne eigenen HTTP-Fan-out.
     pub(crate) fn set_stats(&self, stats: &[nodaric_config::planner::ShardStats]) {
         *self.meta_stats.write().expect("RaftView stats lock") = stats.to_vec();
+    }
+
+    /// Ein Chunk-GC-Pass-Ergebnis in den Health-Zustand falten (Task 5):
+    /// der Sweep-Loop (`spawn_chunk_gc`) ist der einzige Writer, der
+    /// Status-Endpunkt der einzige Reader (Single-Writer-Muster wie
+    /// `meta_stats`). RAM-only — Fuehrungswechsel/Neustart setzt zurueck.
+    pub(crate) fn record_gc(&self, rep: &nodaric_meta::gc_chunks::SweepReport) {
+        let mut h = self.gc_health.write().expect("RaftView gc-health lock");
+        h.record_pass(rep, now_ms());
     }
 }
 
@@ -177,6 +193,31 @@ pub struct StatusResponse {
     /// Config-Leader gefuellt, weil nur dort der Planner-Loop pollt; sonst null.
     /// billiger Cache-Les, kein Fan-out im Endpunkt.
     pub meta_stats: Option<Vec<MetaStatEntry>>,
+    /// Chunk-GC-Health (Task 5, Plan 5): Eskalations-Flaeche des
+    /// Waisen-Sweeps — nur auf dem Config-Leader gefuellt (dort laeuft
+    /// der Sweep-Loop), sonst null (wie `meta_stats`). RAM-only:
+    /// Fuehrungswechsel/Neustart setzt die Zaehler zurueck. Kein
+    /// Secret-Material; deutsche Fehlerstrings gehen unveraendert durch.
+    pub gc_health: Option<GcHealthStatus>,
+}
+
+/// Snapshot des Chunk-GC-Health-Zustands (Task 5, Plan 5). `state`:
+/// "healthy" | "frozen" — frozen = eine Ursachen-Klasse steht seit
+/// mindestens `GC_FROZEN_AFTER` aufeinanderfolgenden Abbruechen
+/// (Runbook-Watch-Eintrag «Chunk-GC frozen»).
+#[derive(Debug, Serialize)]
+pub struct GcHealthStatus {
+    pub state: &'static str,
+    /// Aufeinanderfolgende Abbruch-Passe je Ursachen-Klasse seit dem
+    /// letzten erfolgreichen Pass (JSON-Keys snake_case: `register_scan`,
+    /// `manifest_missing`).
+    pub consecutive_failures: BTreeMap<nodaric_meta::gc_chunks::GcAbortCause, u64>,
+    /// Fehlerstring des letzten Abbruchs (deutsch, unveraendert); bleibt
+    /// auch nach Erholung stehen (Historie).
+    pub last_error: Option<String>,
+    /// Epoch-ms des letzten erfolgreichen Passes (null = seit Start
+    /// keiner).
+    pub last_success_ms: Option<u64>,
 }
 
 /// Ein Status-Eintrag aus dem letzten Stats-Poll (Gruppe als Zahl, wie die
@@ -301,8 +342,8 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
             data_weight: p.weights.data,
         })
         .collect();
-    let (shards, shard_map_version, config_leader, buckets) = match &state.raft {
-        None => (0, 0, None, Vec::new()),
+    let (shards, shard_map_version, config_leader, buckets, is_coordinator) = match &state.raft {
+        None => (0, 0, None, Vec::new(), false),
         Some(view) => {
             let g = view.state.read().expect("RaftView lock");
             (
@@ -319,6 +360,9 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
                         created_at: b.created_at,
                     })
                     .collect(),
+                // Task 5: gc_health fuellt nur der Config-Leader (Watcher-
+                // Sicht <= 2 s alt — dieselbe Quelle wie config_leader).
+                g.leader == Some(state.self_entry.node_id),
             )
         }
     };
@@ -336,6 +380,20 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
                 .collect()
         })
     });
+    // Task 5: gc_health — Snapshot des Health-Zustands des Sweep-Loops;
+    // nur auf dem Config-Leader (dort laeuft der Loop), sonst null.
+    let gc_health = match &state.raft {
+        Some(view) if is_coordinator => {
+            let h = view.gc_health.read().expect("RaftView gc-health lock");
+            Some(GcHealthStatus {
+                state: if h.is_frozen() { "frozen" } else { "healthy" },
+                consecutive_failures: h.consecutive_failures.clone(),
+                last_error: h.last_error.clone(),
+                last_success_ms: h.last_success_ms,
+            })
+        }
+        _ => None,
+    };
     Json(StatusResponse {
         node_id: state.self_entry.node_id.to_string(),
         cluster_id: state.config.cluster.id.clone(),
@@ -349,6 +407,7 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
         shard_map_version,
         config_leader,
         meta_stats,
+        gc_health,
     })
 }
 

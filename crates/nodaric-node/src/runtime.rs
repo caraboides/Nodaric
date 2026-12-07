@@ -1065,6 +1065,10 @@ fn data_secs(field: Option<u64>, fallback: Duration) -> Duration {
 /// versucht erneut. Shutdown: wie beim Watcher — `NodeHandle::shutdown`
 /// bricht den Task ab. Karenz/Sweep-Alter kommen aus `[data]` (Task 18);
 /// fehlt ein Feld, gilt die Runtime-Konstante (zugleich Test-Seam-Wert).
+/// Task 5 (Plan 5): jeder Pass wird in den Health-Zustand des Nodes
+/// gefaltet (`record_gc`) — Abbrueche zaehlen je Ursachen-Klasse, ein
+/// erfolgreicher Pass resetzt; sichtbar als `gc_health` im Status (nur
+/// hier auf dem Leader, RAM-only).
 fn spawn_chunk_gc(plane: Arc<RaftPlane>, data: DataSection) -> JoinHandle<()> {
     let grace = data_secs(data.orphan_grace_s, ORPHAN_GRACE);
     let upload_sweep_age = data_secs(data.upload_sweep_age_s, UPLOAD_SWEEP_AGE);
@@ -1082,6 +1086,12 @@ fn spawn_chunk_gc(plane: Arc<RaftPlane>, data: DataSection) -> JoinHandle<()> {
                 upload_sweep_age,
             })
             .await;
+            // Task 5 (Plan 5): Pass-Ergebnis in den Health-Zustand falten —
+            // Abbrueche zaehlen je Ursachen-Klasse (Freezer-Eskalation),
+            // ein erfolgreicher Pass resetzt. RAM-only; der Status-
+            // Endpunkt zeigt den Stand als `gc_health` (nur hier, auf dem
+            // Leader, wo der Loop laeuft).
+            plane.view.record_gc(&rep);
             if rep.deleted > 0 || rep.bytes_freed > 0 || rep.sessions_expired > 0 {
                 tracing::info!(
                     "chunk-gc: {} waisen-chunks getilgt, {} bytes frei, {} sessions eingesammelt (referiert {} behalten, frisch {}; davon {} ownership-verwertete Kopien)",

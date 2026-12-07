@@ -553,11 +553,14 @@ die Regel «Owner bis zum Commit» geschuetzt.
 
 **Bewusst NICHT eingesammelt (geparkt):**
 
-- **Owner-lose Manifest-Kopien** (`manifest_hash` eines Registers, `prev`
-  einer V2-Kette): der LesePFAD laedt Manifeste content-addressed ueber
-  ALLE Daten-Knoten — jede Kopie ist ein lebender Traeger, nie die letzte.
-  Prev-Ketten akkumulieren dadurch (bewusst: ein V2-Commit darf das
-  Vorgaenger-Manifest nicht zerstoeren — es bleibt als Traeger bestehen).
+- **Owner-lose Manifest-Kopien** (geparkt, aus zwei unterschiedlichen
+  Gruenden): `manifest_hash` eines Registers — der LesePFAD laedt es
+  content-addressed ueber ALLE Daten-Knoten, jede Kopie ist ein lebender
+  Traeger, nie die letzte. `prev` einer V2-Kette — der LesePFAD laedt es
+  NIE (er laedt nur das aktuelle Manifest); der `prev`-Park ist eine
+  bewusste konservative Entscheidung (V2-Ketten-Invariante: ein V2-Commit
+  darf das Vorgaenger-Manifest nicht zerstoeren — es bleibt als Traeger
+  bestehen), kein LesePFAD-Fakt. Prev-Ketten akkumulieren dadurch.
 - **Kopien auf Knoten, die die committete Map nicht mehr nennt:** der Sweep
   faehrt nur Mitglieder an — ein vollstaendig entfernter Knoten ist keine
   Sweep-Route. Seine Chunk-Dateien sind Dekommisionierungs-Reststand
@@ -565,6 +568,53 @@ die Regel «Owner bis zum Commit» geschuetzt.
   entfernen/loeschen ist Operatorsache — der GC erreicht den Knoten nicht).
 - **Zeilen-Residuen der Klasse 4** (Log/SM-Spueren auf retired Knoten an
   lebenden Gruppen): group-GC-Parkstand, siehe oben.
+
+### Chunk-GC frozen: das `gc_health`-Watchfeld (Plan 5, Task 5)
+
+Der Chunk-GC bricht jeden Pass fail-closed ab, wenn er den Referenzsatz
+nicht vollstaendig aufbauen kann: entweder scheitert der Register-Scan
+einer Shard-Gruppe (kein erreichbarer Leader — Ursache `register_scan`)
+oder das Manifest eines Registers liegt bei KEINEM Daten-Knoten
+(Ursache `manifest_missing` — der FREEZER: alle Carrier tot). Abgebrochener
+Pass = Null-Loeschungen (fail-closed), die Objekte bleiben. Vor Plan 5
+Task 5 war das nur eine Warnung alle 10 s im Leader-Log sichtbar
+(Plan-3-T7-M1); seitdem zaehlt der Sweep-Loop auf dem Config-Leader die
+Abbrueche je Ursachen-Klasse und zeigt den Stand im Status — Feld
+`gc_health` (nur auf dem Config-Leader gefuellt, sonst null — gleiches
+Muster wie `meta_stats`; RAM-only: Node-Neustart oder Fuehrungswechsel
+setzt die Zaehler zurueck):
+
+| Feld | Bedeutung |
+| --- | --- |
+| `state` | `healthy` oder `frozen` — frozen = eine Ursachen-Klasse steht seit >= 3 aufeinanderfolgenden Abbruechen (beim 10-s-Takt: ~30 s Dauerfehlzustand). Ein einzelner transienter Ausreisser (Fuehrungswechsel) eskaliert nicht. |
+| `consecutive_failures` | Aufeinanderfolgende Abbruch-Passe je Ursache seit dem letzten erfolgreichen Pass: `register_scan` oder `manifest_missing`. Ein erfolgreicher Pass resetiert alle Zaehler. |
+| `last_error` | Fehlerstring des letzten Abbruchs (deutsch, wie im Log). Bleibt auch nach Erholung stehen — der Massstab ist `state` + Zaehler. |
+| `last_success_ms` | Epoch-ms des letzten erfolgreichen Passes (null = seit Start keiner). |
+
+**Watch-Pflicht statt Auto-Alerting** (Non-Goal des Plans): `gc_health`
+bei langsamem GC nachpruefen oder `state` pollen — es gibt keinen
+automatischen Alarm.
+
+**Operator-Aktion bei `state: frozen`:**
+
+1. `last_error` lesen: `manifest_missing` nennt den Hash des fehlenden
+   Manifests — dasselbe Datenverlust-Symptom wie «Grenze: Manifest ohne
+   Carrier» oben (das Objekt ist ohnehin unlesbar; der GC kann es nicht
+   ersetzen, er friert nur ein).
+2. `register_scan`: die genannte Gruppe pruefen — ein downgegangener /
+   unerreichbarer Replikat-Knoten ohne Leader ist die Ursache; Knoten
+   wieder hochbringen, bei Dauerverlust der Replace-Weg oben.
+3. `manifest_missing`, Carrier voruebergehend weg: den Knoten wieder
+   hochbringen — traegt seine Platte das Manifest noch, holt ihn der
+   naechste Sweep-Pass wieder ein und `state` faellt zurueck auf
+   `healthy`.
+4. `manifest_missing`, Carrier endgueltig verloren: betroffenen Member
+   ersetzen (`nodaric replace`, Abschnitt oben), wenn die Mitgliedschaft
+   repariert werden muss, und das Objekt aus dem Backup wiederherstellen —
+   ein verlorenes Manifest kann der GC nicht neu erzeugen.
+5. Nach Behebung: `state` muss auf `healthy` zurueckfallen und
+   `consecutive_failures` leer werden (ein erfolgreicher Pass resetiert).
+   Bleibt frozen: Leader-Log pruefen (`chunk-gc: ... Pass abgebrochen`).
 
 ## Admin-UI: Bedeutung des Rebuild-Rings
 
@@ -833,5 +883,8 @@ aws --endpoint-url http://127.0.0.1:9001 s3 cp /tmp/smoke.bin s3://smoke/x.bin
 `GET /v1/status` (offen) liefert ueber die Plan-1-Felder hinaus: `shards`,
 `shard_map_version` (STATE-Zaehler members+shards+buckets — KEIN Log-Index,
 Ledger M2), `config_leader` (Hex-Node-ID des fuehrenden Config-Knotens,
-ansonsten null) und `meta_stats` (nur auf dem Config-Leader gefuellt —
-Quelle des Planner-Auto-Splits, Groessen- und Schreibraten-Pins).
+ansonsten null), `meta_stats` (nur auf dem Config-Leader gefuellt —
+Quelle des Planner-Auto-Splits, Groessen- und Schreibraten-Pins) und
+`gc_health` (Chunk-GC-Health, ebenfalls nur auf dem Config-Leader:
+`state` healthy/frozen + Abbruch-Zaehler je Ursache — Watch-Eintrag
+«Chunk-GC frozen» oben).
