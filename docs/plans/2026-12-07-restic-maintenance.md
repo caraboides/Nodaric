@@ -44,11 +44,11 @@
 - Consumes: dev-cluster (`scripts/dev-cluster.sh`), `nodaric bucket create`, `nodaric s3-user create`, S3-Oberfläche (Plan 3), restic 0.18.1 (apt).
 - Produces: `scripts/tests/restic_e2e.sh` (grün ×2); Gap-Liste im Report (jeder Gap: Symptom, Wurzel, Fix, Test); Part→Fragment-Modell (falls Gap 1 bestätigt).
 
-- [ ] Step 1: Skript schreiben (House-Style: `set -euo pipefail`, any-cwd, Cleanup-Trap, bounded polls, Log-Dump bei Timeout): dev-cluster fresh → Bucket + S3-User via CLI → Fixture-Erzeugung (seeded: 50k×4KiB im Baum `home/…` + 300-MiB-Datei `dump.img` in `mktemp`-Verzeichnis) → `restic init` + `backup` ×2 + `snapshots` + `restore` nach Temp → Byte-Vergleich (sha256-Listen diff) → `restic check` → **Parallel-Backup-Versuch** (Review-Focus 1).
-- [ ] Step 2: Ersterlauf gegen den gelandeten Stand → Fehlerliste Vollständig in den Report (erwartete Klassen aus Recon: `PART_MAX_SIZE=16 MiB` vs restic/SDK-Part-Wahl; aws-chunked/Checksummen-Header-Toleranz; List-Konsistenz/Forwarding auf Followern; Lock-Flow; ETag-Quoting — bestätigt/refutiert JEWEILS mit Beweis).
-- [ ] Step 3: Fix-Schleife: jeder Gap → Product-Fix MIT Test (Unit wo möglich, e2e wo HTTP-level nötig); Part-Fix-Richtung bei Bestätigung: **Part = logische Einheit, Fragment = 16-MiB-Storage-Einheit** (UploadPart fragmentiert intern; Session-Zeile: Part → Fragment-Hashes; Manifest/Complete bleiben fragment-basiert) — Spec-Call; Fragment-Grösse NICHT ändern (Plan-3-Invariante). Keine Client-Flag-Workarounds (ausser dokumentiert unvermeidbar + Runbook).
-- [ ] Step 4: `bash scripts/tests/restic_e2e.sh` grün **×2**; `cargo test --workspace --no-fail-fast` grün; `s3_clients.sh` einmal grün (Multipart-Vertrag).
-- [ ] Step 5: Runbook-Abschnitt restic (Repo-Setup, Fixture, Gap-Erklärungen/Workarounds falls nötig) + Commit `docs(plan5): restic runbook`.
+- [x] Step 1: Skript schreiben (House-Style: `set -euo pipefail`, any-cwd, Cleanup-Trap, bounded polls, Log-Dump bei Timeout): dev-cluster fresh → Bucket + S3-User via CLI → Fixture-Erzeugung (seeded: 50k×4KiB im Baum `home/…` + 300-MiB-Datei `dump.img` in `mktemp`-Verzeichnis) → `restic init` + `backup` ×2 + `snapshots` + `restore` nach Temp → Byte-Vergleich (sha256-Listen diff) → `restic check` → **Parallel-Backup-Versuch** (Review-Focus 1).
+- [x] Step 2: Ersterlauf gegen den gelandeten Stand → Fehlerliste Vollständig in den Report (erwartete Klassen aus Recon: `PART_MAX_SIZE=16 MiB` vs restic/SDK-Part-Wahl; aws-chunked/Checksummen-Header-Toleranz; List-Konsistenz/Forwarding auf Followern; Lock-Flow; ETag-Quoting — bestätigt/refutiert JEWEILS mit Beweis).
+- [x] Step 3: Fix-Schleife: jeder Gap → Product-Fix MIT Test (Unit wo möglich, e2e wo HTTP-level nötig); Part-Fix-Richtung bei Bestätigung: **Part = logische Einheit, Fragment = 16-MiB-Storage-Einheit** (UploadPart fragmentiert intern; Session-Zeile: Part → Fragment-Hashes; Manifest/Complete bleiben fragment-basiert) — Spec-Call; Fragment-Grösse NICHT ändern (Plan-3-Invariante). Keine Client-Flag-Workarounds (ausser dokumentiert unvermeidbar + Runbook).
+- [x] Step 4: `bash scripts/tests/restic_e2e.sh` grün **×2**; `cargo test --workspace --no-fail-fast` grün; `s3_clients.sh` einmal grün (Multipart-Vertrag).
+- [x] Step 5: Runbook-Abschnitt restic (Repo-Setup, Fixture, Gap-Erklärungen/Workarounds falls nötig) + Commit `docs(plan5): restic runbook`.
 
 ### Task 2: reserve_port-Harness-Härtung (Stabilitätsanker)
 
@@ -60,10 +60,10 @@
 - Consumes: bestehende e2e-Suiten (meta_e2e, data_e2e, s3_*_e2e, rebuild_e2e …).
 - Produces: stabilere `reserve_port`/Boot-Helfer für alle folgenden Tasks.
 
-- [ ] Step 1: Direction festlegen (Builder-Check hat die Gabel geklärt: **Harness-seitig**, Produktions-Startup bleibt fail-fast): reservierte Listener bis kurz vor Spawn halten ODER Boot mit Backoff-Retry — Recon im Task, Entscheidung + Begründung in den Report.
-- [ ] Step 2: Implementieren; alle bestehenden e2e-Dateien inhaltlich UNVERÄNDERT (nur Helper).
-- [ ] Step 3: Stabilitäts-Evidenz: die drei flake-anfälligsten Suiten (`meta_e2e`, `data_e2e`, `s3_bucket_e2e`) je **3×Volllauf** ohne AddrInUse — Zahlen in den Report; `cargo test --workspace` grün.
-- [ ] Step 4: Commit `test(harness): reserve port stability`
+- [x] Step 1: Direction festlegen (Builder-Check hat die Gabel geklärt: **Harness-seitig**, Produktions-Startup bleibt fail-fast): reservierte Listener bis kurz vor Spawn halten ODER Boot mit Backoff-Retry — Recon im Task, Entscheidung + Begründung in den Report.
+- [x] Step 2: Implementieren; alle bestehenden e2e-Dateien inhaltlich UNVERÄNDERT (nur Helper).
+- [x] Step 3: Stabilitäts-Evidenz: die drei flake-anfälligsten Suiten (`meta_e2e`, `data_e2e`, `s3_bucket_e2e`) je **3×Volllauf** ohne AddrInUse — Zahlen in den Report; `cargo test --workspace` grün.
+- [x] Step 4: Commit `test(harness): reserve port stability`
 
 ### Task 3: Keyspace-Trennung `/v1/meta` ↔ Objekt-Register
 
@@ -75,10 +75,10 @@
 - Consumes: Plan-3-S2-Fund (Meta-Tampering → Register-Zeilen klonen → GC-relevante Zustände); `!uploads`-Sperre als Analogon (api.rs-Präfix-Block); ObjectRegister-Codec.
 - Produces: `/v1/meta`-API kann Objekt-Register-Zeilen weder schreiben noch lesen noch löschen.
 
-- [ ] Step 1: Recon + Richtungs-Entscheidung in den Report (Controller-Vorabannahme: **Value-Level-Fence** — `/v1/meta`-Writes lehnen Values ab, die als `ObjectRegister` parsen (code `register_keyspace`), Reads/Deletes von Register-förmigen Zeilen ebenso; KEIN Key-Migration nötig, Alt-Zeilen sind sofort gefenced; falls Recon zwingt: Entscheidung + Begründung, dann umsetzen).
-- [ ] Step 2: RED: e2e/unit — `/v1/meta/put` mit Register-förmigem Value → 400 `register_keyspace`; `/v1/meta/get` auf eine Register-Zeile → 404/400 (Fence); `/v1/meta/delete` analog; Data-Plane-Put bleibt unberührt (Put→Get→Register intakt); `!uploads`-Sperre unverändert.
-- [ ] Step 3: Implementieren → grün; `bash scripts/tests/cli_meta_roundtrip.sh` grün (legitime Meta-Nutzung bricht nicht); `cargo test --workspace` grün.
-- [ ] Step 4: Commit `feat(meta): fence object register keyspace from public meta api`
+- [x] Step 1: Recon + Richtungs-Entscheidung in den Report (Controller-Vorabannahme: **Value-Level-Fence** — `/v1/meta`-Writes lehnen Values ab, die als `ObjectRegister` parsen (code `register_keyspace`), Reads/Deletes von Register-förmigen Zeilen ebenso; KEIN Key-Migration nötig, Alt-Zeilen sind sofort gefenced; falls Recon zwingt: Entscheidung + Begründung, dann umsetzen).
+- [x] Step 2: RED: e2e/unit — `/v1/meta/put` mit Register-förmigem Value → 400 `register_keyspace`; `/v1/meta/get` auf eine Register-Zeile → 404/400 (Fence); `/v1/meta/delete` analog; Data-Plane-Put bleibt unberührt (Put→Get→Register intakt); `!uploads`-Sperre unverändert.
+- [x] Step 3: Implementieren → grün; `bash scripts/tests/cli_meta_roundtrip.sh` grün (legitime Meta-Nutzung bricht nicht); `cargo test --workspace` grün.
+- [x] Step 4: Commit `feat(meta): fence object register keyspace from public meta api`
 
 ### Task 4: Ownership-aware GC (Klasse 4)
 
@@ -90,10 +90,10 @@
 - Consumes: Manifest-Owner-Sets (`entry.owners`), committete Members (`local_shard_map`), bestehender Referenz-Scan + Grace + `max_age_ms` (T7/T12/T14-Muster); Klasse-4-Doku im Runbook (runbook-dev-cluster.md:433-435).
 - Produces: GC reclaimt Kopien auf Knoten N, wenn N kein Owner des referenzierenden Chunks ist UND Sicherheitsregel erfüllt; Referenz-Scan bleibt Vorrang (H1).
 
-- [ ] Step 1: Sicherheitsregel festhalten (Vorabnahme, im Task verfeinerbar): Löschung von N's Kopie nur wenn (a) Chunk von einem lebenden Manifest referenziert wird, (b) N ∉ `entry.owners` des referenzierenden Manifests, (c) **mindestens ein Owner ∈ committete Members** (die Kopie ist also nicht die letzte erreichbare) — Grace bleibt Pflicht.
-- [ ] Step 2: RED: Unit — Nicht-Owner-Kopie auf entferntem/ersetztrem Knoten wird nach Grace reclaimt; **Safety-Test**: Owner-Set nur auf totem Knoten → KEIN Lösch-Vorschlag; Referenz-Scan bleibt Vorrang (Chunk nur auf N, N nicht Owner → bleibt).
-- [ ] Step 3: Implementieren → grün; Runbook-Klasse-4-Abschnitt aktualisieren (was jetzt eingesammelt wird); `cargo test --workspace` grün.
-- [ ] Step 4: Commit `feat(meta): ownership-aware chunk gc`
+- [x] Step 1: Sicherheitsregel festhalten (Vorabnahme, im Task verfeinerbar): Löschung von N's Kopie nur wenn (a) Chunk von einem lebenden Manifest referenziert wird, (b) N ∉ `entry.owners` des referenzierenden Manifests, (c) **mindestens ein Owner ∈ committete Members** (die Kopie ist also nicht die letzte erreichbare) — Grace bleibt Pflicht.
+- [x] Step 2: RED: Unit — Nicht-Owner-Kopie auf entferntem/ersetztrem Knoten wird nach Grace reclaimt; **Safety-Test**: Owner-Set nur auf totem Knoten → KEIN Lösch-Vorschlag; Referenz-Scan bleibt Vorrang (Chunk nur auf N, N nicht Owner → bleibt).
+- [x] Step 3: Implementieren → grün; Runbook-Klasse-4-Abschnitt aktualisieren (was jetzt eingesammelt wird); `cargo test --workspace` grün.
+- [x] Step 4: Commit `feat(meta): ownership-aware chunk gc`
 
 ### Task 5: GC-Freezer-Eskalation
 
@@ -105,9 +105,9 @@
 - Consumes: bestehender Warn-Loop bei dauerhaft verlorenem Manifest (warn alle 10 s, kein Alert — Plan-3-T7-M1); `/v1/status`-Feld-Muster.
 - Produces: `gc_health`-Feld im Status (z.B. `{consecutive_failures, last_error, frozen_since_ms?}`) + Runbook-Watch-Eintrag; kein Alerting-System.
 
-- [ ] Step 1: RED: Unit — Nfailed Sweeps → Zähler steigt; Status-Feld spiegelt Zähler + letzte Fehlerursache; Erholung nach erfolgreichem Sweep setzt Zähler.
-- [ ] Step 2: Implementieren → grün; Runbook-Watch-Zeile (Was bedeuten die Felder, was zu tun ist); `cargo test --workspace` grün.
-- [ ] Step 3: Commit `feat(meta): gc freezer escalation status`
+- [x] Step 1: RED: Unit — Nfailed Sweeps → Zähler steigt; Status-Feld spiegelt Zähler + letzte Fehlerursache; Erholung nach erfolgreichem Sweep setzt Zähler.
+- [x] Step 2: Implementieren → grün; Runbook-Watch-Zeile (Was bedeuten die Felder, was zu tun ist); `cargo test --workspace` grün.
+- [x] Step 3: Commit `feat(meta): gc freezer escalation status`
 
 ### Task 6: Session-Lock-Eviction
 
@@ -119,9 +119,9 @@
 - Consumes: bestehende Per-Session-Mutex-Map (T13-Concurrency-Fix); Session-Lebenszyklus (complete/abort/sweep aus T12).
 - Produces: Map-Eviction bei Session-Ende + Idle-TTL (Test-Seam); Eviction kann keinen laufenden Part-UploadENTfernen (Lock wird erst frei wenn kein Holder).
 
-- [ ] Step 1: RED: Unit/e2e — nach complete/abort/sweep ist der Map-Eintrag weg; Idle-TTL-Seam entfernt verwaiste Einträge; parallele UploadParts auf LIVE-Session serialisieren weiterhin (bestehende Tests grün).
-- [ ] Step 2: Implementieren → `shortcut:`-Kommentar durch echten Mechanus ersetzt; `cargo test -p nodaric-node --test s3_multipart_e2e` + workspace grün.
-- [ ] Step 3: Commit `fix(node): session lock eviction`
+- [x] Step 1: RED: Unit/e2e — nach complete/abort/sweep ist der Map-Eintrag weg; Idle-TTL-Seam entfernt verwaiste Einträge; parallele UploadParts auf LIVE-Session serialisieren weiterhin (bestehende Tests grün).
+- [x] Step 2: Implementieren → `shortcut:`-Kommentar durch echten Mechanus ersetzt; `cargo test -p nodaric-node --test s3_multipart_e2e` + workspace grün.
+- [x] Step 3: Commit `fix(node): session lock eviction`
 
 ### Task 7: Manifest-Probe-Optimierung
 
@@ -133,9 +133,9 @@
 - Consumes: `placement::place()` + `keyspace_token` (Plan-3-T3); All-Knoten-Probe (drift-tolerant, Fix-Welle-B1).
 - Produces: Ring-recomputed **nicht-authoritativer Hint** (Erstversuch) vor All-Knoten-Probe; Fallback unverändert (Spec-Call: Variante (b), Builder-Check).
 
-- [ ] Step 1: RED: Unit — Hint-Owner wird ERST geprobt (Probe-Reihenfolge pinbar via Fake-Listener/Counter); Carrier nur ausserhalb des Hints trotzdem gefunden (Fallback, existierender Drift-Test bleibt grün).
-- [ ] Step 2: Implementieren → grün; `cargo test -p nodaric-data --lib` + workspace.
-- [ ] Step 3: Commit `perf(data): manifest probe owner hint`
+- [x] Step 1: RED: Unit — Hint-Owner wird ERST geprobt (Probe-Reihenfolge pinbar via Fake-Listener/Counter); Carrier nur ausserhalb des Hints trotzdem gefunden (Fallback, existierender Drift-Test bleibt grün).
+- [x] Step 2: Implementieren → grün; `cargo test -p nodaric-data --lib` + workspace.
+- [x] Step 3: Commit `perf(data): manifest probe owner hint`
 
 ### Task 8: `_replication`-Param-Migration
 
@@ -147,9 +147,9 @@
 - Consumes: Fix-Welle-Concern 1 (API-Stabilität vs Sauberkeit).
 - Produces: aufgeräumte Signatur — Vorabnahme: **Parameter entfernen** (internes Crate, keine externen Konsumenten), falls Recon keinen echten Caller-Fund; sonst durchreichen mit Test.
 
-- [ ] Step 1: Recon (Caller grepen) → Entscheidung in den Report.
-- [ ] Step 2: Entfernen oder Durchreichen + `cargo test --workspace` grün (Verhalten unverändert — kein neuer Test nötig wenn Remove; wenn Durchreichen: Faktor-Threadings-Test).
-- [ ] Step 3: Commit `refactor(data): drop unused replication param` (oder `refactor(data): thread replication param`)
+- [x] Step 1: Recon (Caller grepen) → Entscheidung in den Report.
+- [x] Step 2: Entfernen oder Durchreichen + `cargo test --workspace` grün (Verhalten unverändert — kein neuer Test nötig wenn Remove; wenn Durchreichen: Faktor-Threadings-Test).
+- [x] Step 3: Commit `refactor(data): drop unused replication param` (oder `refactor(data): thread replication param`)
 
 ### Task 9: LAN-Revalidierung (SigV4-Skew + Key-Validierung)
 
@@ -161,9 +161,9 @@
 - Consumes: Plan-3-T8-Minors (kein Replay-Fenster; `/`-Footgun bei access_keys).
 - Produces: ±15-Minuten-Skew-Fenster für `x-amz-date` (ausserhalb → 403 `RequestTimeTooSkewed`); access_key-Zeichenvalidierung (alphanumerisch) bei create/apply; dokumentierte LAN-Trust-Grenze bleibt.
 
-- [ ] Step 1: RED: Unit — Signatur mit Datum ±16 min → 403 RequestTimeTooSkewed; ±10 min → ok; **bestehende Fix-Datum-Vektoren (20200101) auf dynamisches Datum umstellen** (Signatur-Logik unverändert — Test-Adaption, keine Schwächung, im Report begründen); access_key mit `/` → 400/Apply-Reject.
-- [ ] Step 2: Implementieren → `cargo test -p nodaric-s3` + `bash scripts/tests/s3_clients.sh` grün (aws/rclone/s3fs nutzen aktuelle Zeit — unverändert) + workspace grün.
-- [ ] Step 3: Commit `feat(s3): sigv4 skew window and key validation`
+- [x] Step 1: RED: Unit — Signatur mit Datum ±16 min → 403 RequestTimeTooSkewed; ±10 min → ok; **bestehende Fix-Datum-Vektoren (20200101) auf dynamisches Datum umstellen** (Signatur-Logik unverändert — Test-Adaption, keine Schwächung, im Report begründen); access_key mit `/` → 400/Apply-Reject.
+- [x] Step 2: Implementieren → `cargo test -p nodaric-s3` + `bash scripts/tests/s3_clients.sh` grün (aws/rclone/s3fs nutzen aktuelle Zeit — unverändert) + workspace grün.
+- [x] Step 3: Commit `feat(s3): sigv4 skew window and key validation`
 
 ### Task 10: Doku + Backlog-Abholung + Finalverifikation
 
@@ -174,9 +174,9 @@
 **Interfaces:**
 - Consumes: Tasks 1-9.
 
-- [ ] Step 1: Runbook-Wartungs-Abschnitt + Backlog-Datei aktualisieren (Jeder der 9 Punkte: erledigt-Verweis + ein Satz Was geändert wurde).
-- [ ] Step 2: Finalverifikation: `cargo test --workspace --no-fail-fast` · `bash scripts/tests/cli_meta_roundtrip.sh` · `bash scripts/tests/s3_clients.sh` · `bash scripts/tests/restic_e2e.sh` · UI-vitest · `grep -rn 'ß' crates/ ui/src scripts/ docs/runbook-dev-cluster.md docs/design.md` = 0 (Plan-/Spec-Doku ist ausserhalb des Scopes — sie zitiert die Regel selbst und duerfte daher nie an ihr scheitern; Self-Quotes im Report notieren) · `cargo fmt --all -- --check`.
-- [ ] Step 3: Alle Checkboxen dieses Plans ticken (nur gelandete Arbeit); Commit `docs(plan5): runbook, backlog done, final verification`.
+- [x] Step 1: Runbook-Wartungs-Abschnitt + Backlog-Datei aktualisieren (Jeder der 9 Punkte: erledigt-Verweis + ein Satz Was geändert wurde).
+- [x] Step 2: Finalverifikation: `cargo test --workspace --no-fail-fast` · `bash scripts/tests/cli_meta_roundtrip.sh` · `bash scripts/tests/s3_clients.sh` · `bash scripts/tests/restic_e2e.sh` · UI-vitest · `grep -rn 'ß' crates/ ui/src scripts/ docs/runbook-dev-cluster.md docs/design.md` = 0 (Plan-/Spec-Doku ist ausserhalb des Scopes — sie zitiert die Regel selbst und duerfte daher nie an ihr scheitern; Self-Quotes im Report notieren) · `cargo fmt --all -- --check`.
+- [x] Step 3: Alle Checkboxen dieses Plans ticken (nur gelandete Arbeit); Commit `docs(plan5): runbook, backlog done, final verification`.
 
 ---
 

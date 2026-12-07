@@ -144,7 +144,7 @@ Client-Flags als Workaround (ausser dokumentiert unvermeidbar). Suite muss 2× g
    (alphanumerisch) bei create/apply; dokumentierte LAN-Trust-Grenze bleibt.
 
 Jeder Task: RED-Test zuerst, wo ein Test die Änderung pinsst (States/Flakes/Zahlen), sonst
-Unit-Evidenz + Workspace-Grün. Kein Punkt vermischt sich mit Block A ausser via Re基base.
+Unit-Evidenz + Workspace-Grün. Kein Punkt vermischt sich mit Block A ausser via Rebase.
 
 ## Akzeptanz-Kette (gesamter Plan)
 
@@ -158,7 +158,7 @@ Unit-Evidenz + Workspace-Grün. Kein Punkt vermischt sich mit Block A ausser via
 ## Was dem Builder überlassen bleibt
 
 - Fixture-Generierungsdetails (Seed-Strategie, Dateinamen-Schema).
-- Ob `restic check` Teil derSuite oder manueller Runbook-Schritt ist (Vorschlag: Suite).
+- Ob `restic check` Teil der Suite oder manueller Runbook-Schritt ist (Vorschlag: Suite).
 - Reihung der Wartepunkte untereinander (Richtung oben = Risiko, Details im Plan).
 - Konkrete Lock-Verifikation (restic `--no-lock`? nein — Lock ist Kern des Backups; Verifikation
   via Parallel-Backup-Versuch im Task).
@@ -174,3 +174,9 @@ Fragment = Storage" falls Gap bestätigt · Wartungs-Reihung nach Risiko ·
 **Item 5 = Variante (b)** (Builder-Check-Fund: `ObjectRegister` trägt keine Manifest-Owner;
 Ring-recomputed Hint als Erstversuch statt Register-Format-Änderung — (a) würde die Plan-3-
 Register-Invariante brechen) · Rebase-Hinweis für Items 1/3 (Plan 4 bleibt additiv-respektiert).
+
+**Ergebnis (2026-12-07, Task 10):** alle Calls wie umgesetzt — `restic check` in der Suite ·
+Fixture-Defaults seeded (50 000 × 4 KiB + 300-MiB-Dump) · Wartungs-Reihung wie gereiht ·
+Item 5 = Variante (b) gelandet. Die Part-Fix-Richtung wurde NICHT gebraucht: Gap 2
+(`PART_MAX_SIZE` 16 MiB vs. restic-Part-Wahl) ist im Erstlauf refuted (task-1-report §Gap 2) —
+`PART_MAX_SIZE`/`FRAGMENT_SIZE` unangetastet.

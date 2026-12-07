@@ -477,6 +477,37 @@ PRNG) — die Suite erzeugt seeded Fixtures (50.000 × 4-KiB-Home-Baum +
   tauchen — restics Retry-Logik faengt das ab; nach dem Retry gilt der
   Stand der Liste.
 
+## SigV4: Skew-Fenster, Replay-Grenze und Legacy-Keys (Plan 5, Task 9)
+
+Seit Plan 5 Task 9 hat die SigV4-Flaeche die Betriebs-Grenzen unten (LAN-
+Trust bleibt: kein TLS, kein IAM — sie sind dokumentierte Wahlen, keine
+Bugs):
+
+- **Skew-Fenster ±15 min:** `x-amz-date` ausserhalb des Fensters zur
+  Server-Uhr wird mit 403 `RequestTimeTooSkewed` abgelehnt (die Grenze ist
+  INKLUSIV: genau ±15 min wird noch akzeptiert). Missgebildete Stempel
+  scheitern frueher mit 400 `Malformed`. Die Signatur-Logik selbst ist
+  unveraendert — aws/rclone/s3fs signieren mit aktueller Zeit und laufen
+  unveraendert (Anker: `s3_clients.sh`).
+- **NTP ist jetzt operationell relevant:** ein Knoten mit Uhr-Drift > 15 min
+  lehnt ALLE S3-Requests mit 403 `RequestTimeTooSkewed` ab — nicht einzelne.
+  Zeit-Sync auf den Cluster-Hosts sicherstellen (chrony/ntp); nach einer
+  Korrektur laufen S3-Clients ohne Gegenmassnahme weiter.
+- **Legacy-Keys mit `/` (nicht migriert):** ein bestehender Access-Key mit
+  `/` bleibt im Register, kann aber NIE authentifizieren —
+  `parse_authorization` zerlegt den Credential-Scope an `/` und verlangt
+  genau 5 Teile; ein solcher Key konnte schon vorher nicht authentifizieren
+  (fail-closed, wie immer). Der Loesch-Pfad hat keine Charset-Pruefung:
+  Alt-`/`-Keys bleiben loeschbar. Rotations-Pfad:
+  `nodaric s3-user delete` + `nodaric s3-user create` — neu angelegte Keys
+  muessen alphanumerisch sein (`a-z A-Z 0-9`, erzwungen an der Route und
+  beim Config-Apply).
+- **Replay-Schutz (ehrliche Grenze):** innerhalb ±15 min ist ein
+  abgefangener Request wiederverwendbar — es gibt keinen Nonce-/Replay-Cache.
+  Das Skew-Fenster begrenzt das Replay-Fenster auf 15 min; es ist KEIN
+  Replay-Schutz. Das ist die LAN-Trust-Grenze (dokumentierter Betreiber-
+  Entscheid; vor Exposure ausserhalb LAN revalidieren).
+
 ## Node-Tod: das Fenster bis zum Rebuild
 
 Ablauf (Konstanten in `crates/nodaric-node/src/runtime.rs`, Failure-Modell in
@@ -594,6 +625,14 @@ setzt die Zaehler zurueck):
 **Watch-Pflicht statt Auto-Alerting** (Non-Goal des Plans): `gc_health`
 bei langsamem GC nachpruefen oder `state` pollen — es gibt keinen
 automatischen Alarm.
+
+**Hinweis nach Fuehrungswechsel:** die Zaehler sind RAM-only — ein neuer
+Config-Leader startet bei null, `state` liest also direkt nach dem
+Fuehrungswechsel kurzfristig `healthy`. Ein PERSISTENTER Freezer (z. B.
+dauerhaft verlore Carrier) friert auf dem neuen Leader in ~30 s erneut ein
+(3 × 10-s-Takt). Ein `healthy`-Bild unmittelbar nach dem Fuehrungswechsel
+ist deshalb keine Entwarnung: der Stand muss ~30 s lang `healthy` bleiben,
+bevor die Ursache als behoben gilt.
 
 **Operator-Aktion bei `state: frozen`:**
 
@@ -857,13 +896,20 @@ aws --endpoint-url http://127.0.0.1:9001 s3 cp /tmp/smoke.bin s3://smoke/x.bin
   Node-Start (`plan_node` haelt, `raft_node_config` gibt frei — der letzte
   Helfer-Schritt vor `start()`); `ProcessCluster` folgt demselben Muster
   (halten bis kurz vor dem Spawn), die UI-Ports werden nicht mehr reserviert
-  (`:0` im Kind). In der Crash-Matrix bleibt die Gegenmassnahme: feste
-  Portbloecke 19801+/19811+/19821+ (unter dem Ephemeral-Range 32768+,
-  verschoben gegen die dev-cluster-Ports 9101–9103; bei Blockbelegung Sprung
-  um 30 auf den naechsten freien Block). Evidenz (Task 2): meta_e2e,
-  data_e2e, s3_bucket_e2e je 3× Volllauf, null AddrInUse; Workspace-Volllauf
-  380 passed. Ein AddrInUse-Fund ausserhalb der Crash-Matrix-Bloecke ist
-  seitdem eine NEUE Klasse, nicht mehr diese hier.
+  (`:0` im Kind). Neben dem gehaerteten In-Process-Pfad bleibt am
+  `ProcessCluster` ein minimales Restfenster der gleichen Klasse: zwischen
+  `drop(held)` und dem Bind im Kind liegen Spawn + Child-Boot (Zehntel-ms) —
+  dokumentierte Rest-Risiko-Klasse (Task-2-Report), kein offener Befund. In
+  der Crash-Matrix bleibt die Gegenmassnahme: feste Portbloecke
+  19801+/19811+/19821+ (unter dem Ephemeral-Range 32768+, verschoben gegen
+  die dev-cluster-Ports 9101–9103; bei Blockbelegung Sprung um 30 auf den
+  naechsten freien Block). Evidenz (Task 2): meta_e2e, data_e2e,
+  s3_bucket_e2e je 3× Volllauf, null AddrInUse; Workspace-Volllaufe seitdem
+  ohne AddrInUse-Treffer — die Suite waechst, massgeblich ist die Klasse,
+  nicht der Zaehlerstand (der einzige Ausreisser im Task-2-Lauf war der
+  Out-of-Scope-Leader-Timing-Flake `ui_deletes_e2e::vollkette`, solo gruen).
+  Ein AddrInUse-Fund ausserhalb der Crash-Matrix-Bloecke ist seitdem eine
+  NEUE Klasse, nicht mehr diese hier.
 - **Stats-Hunger:** `stats_flow_to_config_status` (meta_e2e) kann unter
   Volllast das Stats-Fenster verfehlen; solo dreimal gruen gemessen (Ledger
   T15). Die Crash-Matrix laeuft sequenziert und stoert diese Klasse nicht.
