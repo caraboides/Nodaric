@@ -200,8 +200,9 @@
 
 - [ ] Step 1: README (simple English, ≤ ~150 lines): what Nodaric is (P2P object storage, S3-compatible) · features · architecture one paragraph + crate table · quickstart (toolchain, `scripts/dev-cluster.sh`, CLI examples) · client compatibility (aws cli, rclone, restic backup/restore, s3fs — proven by suites) · testing (counts + suites) · limits (LAN trust, no TLS, single region) · license (MIT) · doc map.
 - [ ] Step 2: `git rm docs/papers/*.pdf`; grep the docs for remaining PDF-path references → all point to `references.bib` keys now.
-- [ ] Step 3: Verify: no dangling references (`grep -rn "papers/" docs/` → only historical plan-doc mentions in past tense, acceptable); workspace 400+new/0 (docs-only task — run once); README renders (markdown sanity).
-- [ ] Step 4: Commit `docs: README and papers removal (BibTeX references)`
+- [ ] Step 3: Mark the 6 backlog items ERLEDIGT in `docs/plan4-backlog.md` with task/commit pointers (house pattern from Plan 5's Task 10) — the items are done by Tasks 6–11; the file must not still list them as open.
+- [ ] Step 4: Verify: no dangling references (`grep -rn "papers/" docs/` → only historical plan-doc mentions in past tense, acceptable); workspace 400+new/0 (docs-only task — run once); README renders (markdown sanity).
+- [ ] Step 5: Commit `docs: README and papers removal (BibTeX references)`
 
 ### Task 13: Publish handoff
 
