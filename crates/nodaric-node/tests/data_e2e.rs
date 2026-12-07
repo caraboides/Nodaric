@@ -846,3 +846,101 @@ async fn orphan_chunk_gc_collects_unreferenced() {
         h.shutdown().await;
     }
 }
+
+/// Plan 5, Task 4 (Klasse 4): Ownership-Verwertung im Sweep. Eine Kopie
+/// eines REFERENZIerten Fragments auf einem Knoten, den der Eintrag nicht
+/// listet (simuliert: direkt per Route abgelegt — wie die Residuen eines
+/// ersetzten/entfernten Knotens, der weiter als committetes Mitglied
+/// gefahren wird), wird unter der Sicherheitsregel eingesammelt: der
+/// Owner traegt die Kopie im selben Pass (verifizierter Traeger), die
+/// Owner-Kopie bleibt, das owner-lose Manifest (LesePFAD probeiert alle
+/// Knoten) ueberlebt ebenfalls, das Objekt bleibt vollstaendig lesbar.
+/// Safety-Gegenstueck (Owner-Set nur tot -> kein Loeschen) ist der
+/// gc_chunks-Unit-Test `safety_ohne_verifizierten_traeger_kein_loeschen`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ownership_gc_reclaims_non_owner_copy() {
+    let (_dir, handles) = cluster_with_shard().await;
+    let ring = ring_of(&handles).await;
+    let li = meta_leader_idx(&handles).await;
+    let deps = deps_of(&handles[li], ring);
+
+    // (1) Objekt mit r=1: der Fragment-Eintrag listet genau EINEN Owner —
+    //     alle anderen Knoten sind Nicht-Owner-Kandidaten.
+    let content: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
+    put_object(&deps, "medien", "klasse4.txt", content.as_slice(), None, 1)
+        .await
+        .expect("put r=1");
+    let obj = get_object(&deps, "medien", "klasse4.txt", None, 1)
+        .await
+        .expect("read vor dem Sweep");
+    let frag_hex = blake3_hex(&content);
+    let manifest_hex = blake3_hex(&manifest_bytes(&obj.manifest));
+    let frag_owner_id = obj.manifest.entries[0].owners[0];
+    let frag_owner = handle_of(&handles, frag_owner_id);
+    // Der simulierte "entfernte/ersetzte" Knoten: committetes Mitglied,
+    // aber kein Owner des Eintrags.
+    let stale = handles
+        .iter()
+        .find(|h| RaftNodeId::from(&h.node_id) != frag_owner_id)
+        .expect("zweiter Cluster-Knoten");
+
+    // (2) Residuen auf `stale`: Fragment- UND Manifest-Kopie direkt per
+    //     Route ablegen (der Eintrag listet `stale` nicht).
+    chunk_post(stale, &frag_hex, &content).await;
+    chunk_post(stale, &manifest_hex, &manifest_bytes(&obj.manifest)).await;
+    assert!(inventory_of(stale).await.contains(&frag_hex));
+
+    // (3) Sweep mit Grace=0 (Test-Seam wie der Task-7-e2e).
+    let sweep = || async {
+        orphan_sweep(&SweepDeps {
+            role: handles[li].config_role().expect("config-Rolle"),
+            meta: &handles[li].meta_arc().expect("meta-service"),
+            grace: Duration::ZERO,
+            upload_sweep_age: UPLOAD_SWEEP_AGE,
+        })
+        .await
+    };
+    let rep = sweep().await;
+
+    // Buchhaltung: genau EINE Ownership-Verwertung (Fragment-Kopie auf
+    // stale); der Waisen-Pfad findet in diesem frischen Cluster nichts.
+    assert_eq!(
+        rep.ownership_reclaimed, 1,
+        "Nicht-Owner-Fragment-Kopie eingesammelt"
+    );
+    assert_eq!(rep.deleted, 1, "keine Waisen in diesem Cluster");
+
+    // Datei-Wahrheit: die Fragment-Kopie ist von `stale` weg; der Owner
+    // traegt sie weiter; das owner-lose Manifest ueberlebt auf `stale`.
+    let inv_stale = inventory_of(stale).await;
+    assert!(
+        !inv_stale.contains(&frag_hex),
+        "Nicht-Owner-Kopie eingesammelt von {}",
+        stale.rpc_addr
+    );
+    assert!(
+        inv_stale.contains(&manifest_hex),
+        "ownerloses Manifest ueberlebt auf {} (LesePFAD probeiert alle Knoten)",
+        stale.rpc_addr
+    );
+    assert!(
+        inventory_of(frag_owner).await.contains(&frag_hex),
+        "Owner-Kopie bleibt auf {}",
+        frag_owner.rpc_addr
+    );
+
+    // Das Objekt bleibt vollstaendig lesbar (Byte-identisch).
+    let after = get_object(&deps, "medien", "klasse4.txt", None, 1)
+        .await
+        .expect("read nach dem Sweep");
+    assert_eq!(after.bytes, content, "identische Bytes nach dem Sweep");
+
+    // (4) Idempotent: ein zweiter Sweep findet nichts mehr.
+    let rep2 = sweep().await;
+    assert_eq!(rep2.ownership_reclaimed, 0, "idempotent");
+    assert_eq!(rep2.deleted, 0, "idempotent");
+
+    for h in handles {
+        h.shutdown().await;
+    }
+}

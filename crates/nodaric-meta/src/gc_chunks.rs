@@ -45,6 +45,49 @@
 //!    shortcut: Ein kuenftiges Zeilenformat, das Chunks referenziert, muss
 //!    hier explizit abgedeckt werden, sonst zaehlt es als Referenzlos.
 //!
+//! **Ownership-Verwertung (Task 4, Plan 5 — Klasse 4):** Hash-basiertes
+//! Behalten laesst Kopien referenzierter Chunks auf Knoten liegen, die der
+//! referenzierende Eintrag NICHT listet — nach Member-Replace oder
+//! Node-Entfernung haelt der alte Knoten seine Kopien (bis ein Rebuild die
+//! Owner-Sets migriert), und sie werden nie wieder eingesammelt. Der Sweep
+//! verwertet diese Nicht-Owner-Kopien jetzt, aber nur unter der
+//! Sicherheitsregel (Controller-Vorabnahme (a)-(d), bei (c) im Task
+//! verfeinert — [`OwnershipModel::can_reclaim`]):
+//!
+//! 1. (a) Der Chunk ist von einem lebenden Register/Manifest referenziert
+//!    — der Referenz-Scan bleibt Vorrang (Ledger H1); unreferenzierte
+//!    Chunks laufen weiter ueber den Waisen-Pfad.
+//! 2. (b) Der gesweepte Knoten ist KEIN Owner: seine Adresse steht nicht in
+//!    der Owner-Adressmenge des Hashes (Union ueber alle Manifest-Eintraege
+//!    + Part-Owner lebender Upload-Sessions, die ihn listen).
+//! 3. (c) mindestens ein Owner ist ein committetes Mitglied — VERFEINERT zu
+//!    einem verifizierten Traeger: ein committeter Owner nennt den Hash im
+//!    Inventory DIESES Passes. Ein erfolgreiches Inventory ist der Beweis —
+//!    der Knoten war bei der Entscheidung erreichbar und traeg den Chunk.
+//!    Damit ist die Kopie bewiesen nicht die letzte erreichbare; kein
+//!    Proxy-Argument (committet != traegt — ein Owner kann seine Kopie
+//!    verloren haben, dann bleibt die Nicht-Owner-Kopie als letzte
+//!    physische Kopie stehen).
+//! 4. (d) Grace bleibt Pflicht: Datei-Alter >= Grace IM PASS + `max_age_ms`
+//!    am Ort der Loeschung (TOCTOU-Schutz wie Plan 3).
+//!
+//! Owner-lose Referenzen sperren die Verwertung: `register.manifest_hash`
+//! und `manifest.prev` werden vom LESEPFAD content-addressed ueber ALLE
+//! Daten-Knoten geladen (`fetch_manifest_for_read`) — jede Kopie ist ein
+//! lebender Traeger, nie die letzte. Chunks ohne Owner-Bezug (etwa
+//! Session-only-Referenzen) bleiben ebenfalls stehen (Fail-Closed).
+//!
+//! **Rebuild-Wechsel (in-flight):** der Ziel-Knoten eines laufenden
+//! Rebuilds traegt eine frische Kopie (Mtime = jetzt) — die Grace haelt
+//! sie, bis der Job fertig ist oder der Takt geraeumt hat. Ein alter Owner
+//! bleibt bis zum V2-Commit im Owner-Set (seine Kopie ist eine Owner-Kopie
+//! -> bleibt); nach dem Commit ist er kein Owner mehr und seine Kopie faellt
+//! nach Grace — das ist der Klasse-4-Nachweis. Ein Zwischen-Loeschen der
+//! Ziel-Kopie vor dem Commit waere ueberlebt (Worker bestaetert am Ziel +
+//! migriert erst danach; eine geloeschte Kopie laesst die Bestaetigung
+//! scheitern -> Job retryt aus den Quellen), wird aber nie gebraucht: die
+//! Grace deckt das Fenster ab.
+//!
 //! **Grace (In-Flight-Schutz):** Ein unreferenzierter Chunk faellt nur,
 //! wenn sein Datei-Alter (Mtime ueber `GET /v1/data/inventory/stats`,
 //! T2-Schwester-Route) >= `grace` ist. Zusaetzlich traegt das DELETE
@@ -75,7 +118,7 @@
 //! Takt). Double-Sweeps (Fuehrungswechsel mitten im Pass) sind harmlos:
 //! DELETE ist idempotent und die Grace waechzt nach.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nodaric_config::{ConfigRole, ShardMap, ShardWire};
@@ -131,8 +174,14 @@ pub struct SweepDeps<'a> {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SweepReport {
     /// Tatsaechlich geloeschte Chunks (Summe ueber alle Daten-Knoten; ein
-    /// Chunk auf r Knoten zaehlt r-fach).
+    /// Chunk auf r Knoten zaehlt r-fach). Umfasst den Waisen-Pfad UND die
+    /// Ownership-Verwertung ([`SweepReport::ownership_reclaimed`]).
     pub deleted: usize,
+    /// Referenzierte Nicht-Owner-Kopien, die die Ownership-Verwertung
+    /// (Task 4, Klasse 4) unter der Sicherheitsregel + Grace eingesammelt
+    /// hat — Teil von `deleted` (echte Loeschungen), ausgewiesen fuer
+    /// Betriebs-Sicht und Tests.
+    pub ownership_reclaimed: usize,
     /// Summe der Groessen der geloeschten Chunks (aus dem Stats-Scan).
     pub bytes_freed: u64,
     /// Inventory-Eintraege, die die Referenzmenge nennt und bleiben.
@@ -180,6 +229,66 @@ struct LeaderListResp {
     entries: Vec<RawHitWire>,
 }
 
+/// Ownership-/Traeger-Modell eines Passes (Task 4): aus dem Referenz-Scan
+/// (Phase 1: Owner-Sets der Manifest-Eintraege + lebender Session-Parts;
+/// owner-lose Referenzen) und dem Inventory-Scan (Phase 2: Traeger-Karte)
+/// abgeleitet — die Grundlage der [`OwnershipModel::can_reclaim`]-
+/// Entscheidung fuer referenzierte Nicht-Owner-Kopien (Klasse 4).
+#[derive(Debug, Default)]
+struct OwnershipModel {
+    /// Hash (hex) -> Adressen der committeten Owner (Union ueber alle
+    /// Manifest-Eintraege + Part-Owner lebender Upload-Sessions, die den
+    /// Hash listen). Vorhanden = der Hash hat Owner-Bezug; LEERE Menge =
+    /// Owner existieren, aber keiner ist committet (Sperre, Regel (c)).
+    owner_addrs: HashMap<String, HashSet<String>>,
+    /// Hashes ohne Owner-Bezug (`register.manifest_hash`, `manifest.prev`):
+    /// der LESEPFAD laedt sie content-addressed ueber ALLE Daten-Knoten
+    /// (`fetch_manifest_for_read`) — jede Kopie ist ein lebender Traeger;
+    /// nie verwerthbar.
+    ownerless: HashSet<String>,
+    /// Hash (hex) -> Adressen aller Knoten, deren Inventory den Hash in
+    /// DIESEM Pass nennt (nur referenzierte Hashes). Ein erfolgreiches
+    /// Inventory ist der Beweis: der Knoten war bei der Entscheidung
+    /// erreichbar und traeg den Chunk (verifizierter Traeger statt
+    /// Owner-Proxy).
+    carriers: HashMap<String, HashSet<String>>,
+}
+
+impl OwnershipModel {
+    /// Darf die Kopie auf `node_addr` fallen (Task 4)? Sicherheitsregel
+    /// (Controller-Vorabnahme (a)-(d), bei (c) im Task verfeinert):
+    /// (a) der Aufrufer fragt nur referenzierte Hashes an — der Referenz-
+    /// Scan bleibt Vorrang (Ledger H1), hier ist keine Pruefung noetig;
+    /// owner-lose Referenzen sperren (LesePFAD probeiert alle Knoten);
+    /// (b) `node_addr` ist kein Owner (seine Adresse steht nicht in der
+    /// committeten Owner-Menge des Hashes);
+    /// (c) mindestens ein Owner ist ein committetes Mitglied — verifiziert:
+    /// ein committeter Owner nennt den Hash im Inventory DIESES Passes
+    /// (Traeger-Karte). Damit ist die Kopie bewiesen nicht die letzte
+    /// erreichbare (der Traeger war bei der Entscheidung erreichbar);
+    /// (d) Grace prueft der Aufrufer (Datei-Alter + `?max_age_ms=` am Ort).
+    /// Fail-Closed: kein Owner-Bezug, kein committeter Owner oder kein
+    /// verifizierter Traeger -> `false` (die Kopie bleibt stehen).
+    fn can_reclaim(&self, hash_hex: &str, node_addr: &str) -> bool {
+        if self.ownerless.contains(hash_hex) {
+            return false;
+        }
+        let Some(committed) = self.owner_addrs.get(hash_hex) else {
+            return false; // kein Owner-Bezug (z. B. Session-only) — bleiben.
+        };
+        if committed.is_empty() {
+            return false; // (c): Owner genannt, keiner committet.
+        }
+        if committed.contains(node_addr) {
+            return false; // (b): Owner-Kopie — Referenz-Scan hat Vorrang.
+        }
+        // (c') verifizierter Traeger: ein committeter Owner traegt im Pass.
+        self.carriers
+            .get(hash_hex)
+            .is_some_and(|cs| cs.iter().any(|addr| committed.contains(addr)))
+    }
+}
+
 /// Ein Sweep-Pass auf dem Config-Leader — siehe Modul-Doku: Referenz-Scan
 /// (fail-closed), dann pro Daten-Knoten Inventory -> unreferenzerte, reife
 /// Chunks loeschen (Grace am Ort via `?max_age_ms=`).
@@ -191,6 +300,12 @@ pub async fn orphan_sweep(deps: &SweepDeps<'_>) -> SweepReport {
 
     // Phase 1: Referenz-Scan ueber ALLE Shard-Gruppen der committeten Map.
     let mut referenced: HashSet<String> = HashSet::new();
+    // Task 4 (Klasse 4): Ownership-Modell — Owner-Adressen je Hash (Union
+    // ueber Manifest-Eintraege + Part-Owner lebender Sessions) und
+    // owner-lose Referenzen (manifest_hash/prev). Die Traeger-Karte folgt
+    // in Phase 2 (erst der Inventory-Scan beweist, wer traegt).
+    let mut owner_addrs: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut ownerless: HashSet<String> = HashSet::new();
     // Reife Session-Zeilen (Task 12): (Zeilen-Key, Zeile) — open/aborted
     // verlieren Zeile + unreferenzerte Part-Chunks; completed nur die Zeile.
     let mut expired: Vec<(Vec<u8>, SessionRow)> = Vec::new();
@@ -233,10 +348,21 @@ pub async fn orphan_sweep(deps: &SweepDeps<'_>) -> SweepReport {
                         } else {
                             // Lebende Session: ihre Parts sind Referenzen
                             // (In-Flight-Schutz — ein laufender Upload
-                            // verliert keine Parts).
+                            // verliert keine Parts). Task 4: die Part-Owner
+                            // zaehlen mit (Union ins Ownership-Modell) —
+                            // eine Kopie auf einem Part-Owner ist eine
+                            // Owner-Kopie; Nicht-Owner-Kopien folgen der
+                            // gleichen Sicherheitsregel wie Eintraege.
                             for part in &row.parts {
                                 if part.len > 0 {
-                                    referenced.insert(hex32(&part.hash));
+                                    let hex = hex32(&part.hash);
+                                    referenced.insert(hex.clone());
+                                    let owners = owner_addrs.entry(hex).or_default();
+                                    for o in &part.owners {
+                                        if let Some(addr) = member_addr(&map, *o) {
+                                            owners.insert(addr.to_string());
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -249,7 +375,11 @@ pub async fn orphan_sweep(deps: &SweepDeps<'_>) -> SweepReport {
                 Ok(register) => {
                     rep.registers_scanned += 1;
                     // Der Manifest-Chunk selbst: Storage-Key = manifest_hash.
-                    referenced.insert(hex32(&register.manifest_hash));
+                    // Task 4: owner-los (der LesePFAD probeiert alle Knoten —
+                    // jede Kopie ist ein lebender Traeger).
+                    let mh = hex32(&register.manifest_hash);
+                    referenced.insert(mh.clone());
+                    ownerless.insert(mh);
                     match fetch_manifest(
                         deps.meta.raft_client(),
                         &data_addrs,
@@ -259,10 +389,23 @@ pub async fn orphan_sweep(deps: &SweepDeps<'_>) -> SweepReport {
                     {
                         Ok(manifest) => {
                             if let Some(prev) = manifest.prev {
-                                referenced.insert(hex32(&prev));
+                                let ph = hex32(&prev);
+                                referenced.insert(ph.clone());
+                                ownerless.insert(ph);
                             }
                             for entry in &manifest.entries {
-                                referenced.insert(hex32(&entry.hash));
+                                let hex = hex32(&entry.hash);
+                                referenced.insert(hex.clone());
+                                // Task 4: Owner-Adressen je Hash (Union ueber
+                                // alle Manifeste, die den Hash listen); ein
+                                // nicht committeter Owner liefert keine
+                                // Adresse (member_addr -> None).
+                                let owners = owner_addrs.entry(hex).or_default();
+                                for o in &entry.owners {
+                                    if let Some(addr) = member_addr(&map, *o) {
+                                        owners.insert(addr.to_string());
+                                    }
+                                }
                             }
                         }
                         Err(e) => {
@@ -341,21 +484,51 @@ pub async fn orphan_sweep(deps: &SweepDeps<'_>) -> SweepReport {
         }
     }
 
-    // Phase 2: pro Daten-Knoten Inventory -> unreferenzerte, reife Chunks.
+    // Phase 2, Schritt 1: Inventories einsammeln + Traeger-Karte (Task 4:
+    // die Ownership-Verwertung braucht das Wissen, wer den referenzierten
+    // Chunk in DIESEM Pass traegt — verifizierte Traeger statt Owner-
+    // Proxy). Ein erfolgreiches Inventory beweist: der Knoten war erreichbar
+    // und traeg den Chunk.
+    let mut scanned: Vec<(String, Vec<ChunkStatWire>)> = Vec::new();
+    let mut carriers: HashMap<String, HashSet<String>> = HashMap::new();
     for addr in &data_addrs {
         let stats = match fetch_inventory_stats(deps.meta.raft_client(), addr).await {
             Ok(stats) => stats,
             Err(e) => {
                 // Unerreichbarer Knoten: uebersprungen (sein Inventory ist
                 // nicht lesbar); die uebrigen werden weiterhin gefahren.
+                // Fuer die Ownership-Regel ist er KEIN Traeger (er hat
+                // sein Inventory nicht gemeldet) — Fail-Closed Richtung.
                 tracing::warn!(
                     "chunk-gc: Inventory von {addr} nicht erreichbar — Knoten uebersprungen: {e}"
                 );
                 continue;
             }
         };
+        // Traeger-Karte nur fuer referenzierte Hashes (die Verwertung
+        // betrifft nur sie; der Waisen-Pfad braucht keine Traeger).
+        for stat in &stats {
+            if referenced.contains(&stat.hash) {
+                carriers
+                    .entry(stat.hash.clone())
+                    .or_default()
+                    .insert(addr.clone());
+            }
+        }
+        scanned.push((addr.clone(), stats));
+    }
+    let ownership = OwnershipModel {
+        owner_addrs,
+        ownerless,
+        carriers,
+    };
+
+    // Phase 2, Schritt 2: pro Knoten Inventory -> unreferenzerte, reife
+    // Chunks (Waisen-Pfad) + Ownership-Verwertung referenzierter
+    // Nicht-Owner-Kopien (Task 4). Grace am Ort via `?max_age_ms=`.
+    for (addr, stats) in &scanned {
         let (doomed, kept_ref, kept_fresh) =
-            plan_deletions(&referenced, &stats, deps.grace, now_ms);
+            plan_deletions(&referenced, &ownership, addr, stats, deps.grace, now_ms);
         rep.kept_referenced += kept_ref;
         rep.kept_fresh += kept_fresh;
         for (hash, size) in doomed {
@@ -363,6 +536,11 @@ pub async fn orphan_sweep(deps: &SweepDeps<'_>) -> SweepReport {
                 Ok(true) => {
                     rep.deleted += 1;
                     rep.bytes_freed += size;
+                    if referenced.contains(&hash) {
+                        // Referenziert + doomed = Ownership-Verwertung
+                        // (der Waisen-Pfad loescht nur Unreferenziertes).
+                        rep.ownership_reclaimed += 1;
+                    }
                 }
                 // Die Grace am Ort hat abgelehnt: zwischen Inventory-Scan
                 // und DELETE wurde der Chunk neu geschrieben (Re-Put) —
@@ -378,11 +556,22 @@ pub async fn orphan_sweep(deps: &SweepDeps<'_>) -> SweepReport {
 }
 
 /// Reine Entscheidung (Unit-Test-Fundament, Muster `Planner::plan_split`):
-/// aus einem Inventory-Scan eines Daten-Knotens + Referenzmenge + Grace ->
-/// welche Chunks darf dieser Pass loeschen. Referenz gewinnt immer; ein
-/// Chunk juenger als die Grace bleibt (In-Flight-Schutz); der Rest ist reif.
+/// aus einem Inventory-Scan eines Daten-Knotens + Referenzmenge +
+/// Ownership-Modell + Grace -> welche Chunks dieser Pass loeschen darf.
+///
+/// Zwei Pfade:
+/// - Waisen-Pfad (unveraendert seit Task 7): ein UNreferenzierter Chunk
+///   faellt, sobald sein Alter die Grace erreicht; juengere bleibt (In-
+///   Flight-Schutz).
+/// - Ownership-Verwertung (Task 4): ein REFERENZIERter Chunk faellt auf
+///   einem Nicht-Owner-Knoten, wenn [`OwnershipModel::can_reclaim`] die
+///   Sicherheitsregel erfuellt und das Alter die Grace erreicht. Der
+///   Referenz-Scan bleibt Vorrang (Ledger H1): referenziert + keine
+///   Regel erfuellt -> bleibt.
 fn plan_deletions(
     referenced: &HashSet<String>,
+    ownership: &OwnershipModel,
+    node_addr: &str,
     stats: &[ChunkStatWire],
     grace: Duration,
     now_ms: u64,
@@ -392,15 +581,20 @@ fn plan_deletions(
     let mut kept_referenced = 0usize;
     let mut kept_fresh = 0usize;
     for stat in stats {
-        if referenced.contains(&stat.hash) {
+        let ripe = now_ms.saturating_sub(stat.mtime_ms) >= grace_ms;
+        if !referenced.contains(&stat.hash) {
+            if ripe {
+                doomed.push((stat.hash.clone(), stat.size));
+            } else {
+                kept_fresh += 1;
+            }
+            continue;
+        }
+        if ripe && ownership.can_reclaim(&stat.hash, node_addr) {
+            doomed.push((stat.hash.clone(), stat.size));
+        } else {
             kept_referenced += 1;
-            continue;
         }
-        if now_ms.saturating_sub(stat.mtime_ms) < grace_ms {
-            kept_fresh += 1;
-            continue;
-        }
-        doomed.push((stat.hash.clone(), stat.size));
     }
     (doomed, kept_referenced, kept_fresh)
 }
@@ -694,8 +888,14 @@ mod tests {
         let hex = "ab".repeat(32);
         let referenced = HashSet::from([hex.clone()]);
         let stats = [stat(&hex, 10, 0)]; // Mtime 0 = "uraeltester" Fall.
-        let (doomed, kept_ref, kept_fresh) =
-            plan_deletions(&referenced, &stats, Duration::from_secs(3600), u64::MAX);
+        let (doomed, kept_ref, kept_fresh) = plan_deletions(
+            &referenced,
+            &OwnershipModel::default(),
+            "n:1",
+            &stats,
+            Duration::from_secs(3600),
+            u64::MAX,
+        );
         assert!(doomed.is_empty(), "referiert bleibt immer");
         assert_eq!(kept_ref, 1);
         assert_eq!(kept_fresh, 0);
@@ -710,12 +910,25 @@ mod tests {
         let grace = Duration::from_secs(3600);
         // Alter genau 3600 s -> reif.
         let stats = [stat(&hex, 7, 1_000)];
-        let (doomed, kept_ref, kept_fresh) =
-            plan_deletions(&referenced, &stats, grace, 1_000 + 3_600_000);
+        let (doomed, kept_ref, kept_fresh) = plan_deletions(
+            &referenced,
+            &OwnershipModel::default(),
+            "n:1",
+            &stats,
+            grace,
+            1_000 + 3_600_000,
+        );
         assert_eq!(doomed, vec![(hex.clone(), 7)], "reif nach Grace");
         assert_eq!((kept_ref, kept_fresh), (0, 0));
         // Alter 3599 s -> noch nicht reif.
-        let (doomed, _, kept_fresh) = plan_deletions(&referenced, &stats, grace, 1_000 + 3_599_000);
+        let (doomed, _, kept_fresh) = plan_deletions(
+            &referenced,
+            &OwnershipModel::default(),
+            "n:1",
+            &stats,
+            grace,
+            1_000 + 3_599_000,
+        );
         assert!(doomed.is_empty(), "3599 s < 3600 s Grace");
         assert_eq!(kept_fresh, 1);
     }
@@ -727,14 +940,26 @@ mod tests {
         let hex = "ef".repeat(32);
         let referenced = HashSet::new();
         let stats = [stat(&hex, 3, 5_000)];
-        let (doomed, kept_ref, kept_fresh) =
-            plan_deletions(&referenced, &stats, Duration::from_secs(3600), 6_000);
+        let (doomed, kept_ref, kept_fresh) = plan_deletions(
+            &referenced,
+            &OwnershipModel::default(),
+            "n:1",
+            &stats,
+            Duration::from_secs(3600),
+            6_000,
+        );
         assert!(doomed.is_empty(), "1 s alt < 3600 s Grace");
         assert_eq!(kept_fresh, 1);
         assert_eq!(kept_ref, 0);
         // Zukuenftiges Mtime (Clock-Skew): Alter saettigt auf 0 -> bleibt.
-        let (doomed, _, kept_fresh) =
-            plan_deletions(&referenced, &stats, Duration::from_secs(3600), 1_000);
+        let (doomed, _, kept_fresh) = plan_deletions(
+            &referenced,
+            &OwnershipModel::default(),
+            "n:1",
+            &stats,
+            Duration::from_secs(3600),
+            1_000,
+        );
         assert!(doomed.is_empty());
         assert_eq!(kept_fresh, 1);
     }
@@ -749,12 +974,184 @@ mod tests {
             stat(&"bb".repeat(32), 2, u64::MAX), // frische waise.
             stat(&"cc".repeat(32), 3, 0),        // alte waise.
         ];
-        let (doomed, kept_ref, kept_fresh) =
-            plan_deletions(&referenced, &stats, Duration::ZERO, u64::MAX);
+        let (doomed, kept_ref, kept_fresh) = plan_deletions(
+            &referenced,
+            &OwnershipModel::default(),
+            "n:1",
+            &stats,
+            Duration::ZERO,
+            u64::MAX,
+        );
         assert_eq!(kept_ref, 1, "referiert bleibt auch bei Grace 0");
         assert_eq!(kept_fresh, 0, "Grace 0: nichts bleibt frisch");
         let doomed_hashes: Vec<String> = doomed.iter().map(|(h, _)| h.clone()).collect();
         assert_eq!(doomed_hashes, vec!["bb".repeat(32), "cc".repeat(32)]);
+    }
+
+    // -------------------------------------------------------------------------
+    // Task 4 (Plan 5, Klasse 4): Ownership-Verwertung referenzierter Kopien.
+    // -------------------------------------------------------------------------
+
+    fn model_with(
+        owners: &[(&str, &[&str])],
+        ownerless: &[&str],
+        carriers: &[(&str, &[&str])],
+    ) -> OwnershipModel {
+        let mut owner_addrs: HashMap<String, HashSet<String>> = HashMap::new();
+        for (hex, addrs) in owners {
+            owner_addrs.insert(
+                (*hex).to_string(),
+                addrs.iter().map(|a| a.to_string()).collect(),
+            );
+        }
+        let mut carriers_map: HashMap<String, HashSet<String>> = HashMap::new();
+        for (hex, addrs) in carriers {
+            carriers_map.insert(
+                (*hex).to_string(),
+                addrs.iter().map(|a| a.to_string()).collect(),
+            );
+        }
+        OwnershipModel {
+            owner_addrs,
+            ownerless: ownerless.iter().map(|h| h.to_string()).collect(),
+            carriers: carriers_map,
+        }
+    }
+
+    /// Klasse 4: eine Nicht-Owner-Kopie auf einem Knoten, den der
+    /// referenzierende Eintrag nicht listet, faellt nach Grace — unter
+    /// der Sicherheitsregel (verifizierter Traeger: ein committeter Owner
+    /// traeg den Chunk im selben Pass).
+    #[test]
+    fn nicht_owner_kopie_faellt_nach_grace() {
+        let hex = "11".repeat(32);
+        let referenced = HashSet::from([hex.clone()]);
+        let stats = [stat(&hex, 7, 0)]; // Mtime 0 = uralt.
+        let grace = Duration::from_secs(3600);
+        let model = model_with(&[(&hex, &["b:1"])], &[], &[(&hex, &["b:1", "n:1"])]);
+        // Auf n:1 (Nicht-Owner, Traeger b:1 verifiziert): faellt.
+        let (doomed, kept_ref, kept_fresh) =
+            plan_deletions(&referenced, &model, "n:1", &stats, grace, u64::MAX);
+        assert_eq!(doomed, vec![(hex.clone(), 7)], "Nicht-Owner-Kopie faellt");
+        assert_eq!((kept_ref, kept_fresh), (0, 0));
+        // Auf b:1 (Owner-Kopie): bleibt immer (Referenz-Scan hat Vorrang).
+        let (doomed, kept_ref, _) =
+            plan_deletions(&referenced, &model, "b:1", &stats, grace, u64::MAX);
+        assert!(doomed.is_empty(), "Owner-Kopie bleibt immer");
+        assert_eq!(kept_ref, 1);
+        // Frische Nicht-Owner-Kopie: Grace bleibt Pflicht (Regel (d)).
+        let (doomed, kept_ref, kept_fresh) =
+            plan_deletions(&referenced, &model, "n:1", &stats, grace, 1_000);
+        assert!(doomed.is_empty(), "frische Kopie: Grace schuetzt");
+        assert_eq!((kept_ref, kept_fresh), (1, 0));
+    }
+
+    /// SAFETY-Test (Pflicht): der Owner-Set eines Chunks lebt nur auf
+    /// toten/nicht committeten Knoten — KEIN Loesch-Vorschlag (die letzte
+    /// erreichbare Kopie ist geschuetzt). Formen:
+    /// (1) kein Owner ist committet (leere Owner-Adressmenge);
+    /// (2) committete Owner genannt, aber keiner traegt im Pass (kein
+    ///     verifizierter Traeger — der gesweepte Knoten haelt die letzte
+    ///     physische Kopie);
+    /// (3) owner-lose Referenz (Manifest-Chunk/prev): der LesePFAD
+    ///     probeiert alle Knoten — jede Kopie ist ein lebender Traeger;
+    /// (4) kein Owner-Bezug ueberhaupt: Fail-Closed bleiben.
+    #[test]
+    fn safety_ohne_verifizierten_traeger_kein_loeschen() {
+        let hex = "22".repeat(32);
+        let referenced = HashSet::from([hex.clone()]);
+        let stats = [stat(&hex, 3, 0)];
+        let grace = Duration::from_secs(3600);
+        // (1) Owner-Set nur auf toten/nicht committeten Knoten.
+        let model = model_with(&[(&hex, &[] as &[&str])], &[], &[(&hex, &["n:1"])]);
+        let (doomed, kept_ref, _) =
+            plan_deletions(&referenced, &model, "n:1", &stats, grace, u64::MAX);
+        assert!(doomed.is_empty(), "kein committeter Owner -> bleibt");
+        assert_eq!(kept_ref, 1);
+        // (2) Owner committet, aber kein Traeger im Pass (sie tragen nicht).
+        let model = model_with(&[(&hex, &["b:1"])], &[], &[(&hex, &["n:1"])]);
+        let (doomed, kept_ref, _) =
+            plan_deletions(&referenced, &model, "n:1", &stats, grace, u64::MAX);
+        assert!(doomed.is_empty(), "kein verifizierter Traeger -> bleibt");
+        assert_eq!(kept_ref, 1);
+        // (3) owner-lose Referenz bleibt immer (Referenz-Scan Vorrang).
+        let model = model_with(&[], &[&hex], &[(&hex, &["n:1"])]);
+        let (doomed, kept_ref, _) =
+            plan_deletions(&referenced, &model, "n:1", &stats, grace, u64::MAX);
+        assert!(doomed.is_empty(), "ownerlose Referenz bleibt immer");
+        assert_eq!(kept_ref, 1);
+        // (4) Kein Owner-Bezug ueberhaupt (z. B. Session-only): bleiben.
+        let model = model_with(&[], &[], &[(&hex, &["n:1"])]);
+        let (doomed, kept_ref, _) =
+            plan_deletions(&referenced, &model, "n:1", &stats, grace, u64::MAX);
+        assert!(doomed.is_empty(), "kein Owner-Bezug -> bleibt");
+        assert_eq!(kept_ref, 1);
+    }
+
+    /// Rebuild-Interaktion: Migration V2 ausstehend — der alte Owner steht
+    /// BIS zum Commit im Owner-Set (seine Kopie ist eine Owner-Kopie ->
+    /// bleibt); das frische Ziel-Kopie des Workers haelt die Grace. Nach
+    /// dem Commit (Owner-Set ohne Alt-Owner, Ziel als Owner) faellt die
+    /// Alt-Owner-Kopie nach Grace — der Klasse-4-Nachweis.
+    #[test]
+    fn rebuild_migration_v2_schuetzt_bis_commit() {
+        let hex = "33".repeat(32);
+        let referenced = HashSet::from([hex.clone()]);
+        let stats_alt = [stat(&hex, 9, 0)]; // Alt-Owner-Kopie: uralt.
+        let stats_fresh = [stat(&hex, 9, u64::MAX - 1_000)]; // Worker-Kopie: frisch.
+        let grace = Duration::from_secs(3600);
+        // Vor dem Commit: Owner = {a, b, c} (committet); Ziel d hat die
+        // frische Kopie (Worker schreibt, Migration laeuft noch).
+        let carriers = ["a:1", "b:1", "c:1", "d:1"];
+        let model = model_with(&[(&hex, &["a:1", "b:1", "c:1"])], &[], &[(&hex, &carriers)]);
+        // Alt-Owner a: Owner-Kopie bis zum Commit -> bleibt.
+        let (doomed, kept_ref, _) =
+            plan_deletions(&referenced, &model, "a:1", &stats_alt, grace, u64::MAX);
+        assert!(doomed.is_empty(), "Owner bis zum Commit");
+        assert_eq!(kept_ref, 1);
+        // Ziel d: Nicht-Owner, aber frisch -> Grace bleibt Pflicht.
+        let (doomed, kept_ref, _) =
+            plan_deletions(&referenced, &model, "d:1", &stats_fresh, grace, u64::MAX);
+        assert!(doomed.is_empty(), "frische Ziel-Kopie: Grace");
+        assert_eq!(kept_ref, 1);
+        // Nach dem Commit: Owner = {b, c, d} (a raus, d rein).
+        let model_v2 = model_with(&[(&hex, &["b:1", "c:1", "d:1"])], &[], &[(&hex, &carriers)]);
+        // Alt-Owner a: kein Owner mehr, verifizierter Traeger (b traegt) ->
+        // faellt nach Grace (Klasse 4 eingesammelt).
+        let (doomed, kept_ref, _) =
+            plan_deletions(&referenced, &model_v2, "a:1", &stats_alt, grace, u64::MAX);
+        assert_eq!(
+            doomed,
+            vec![(hex.clone(), 9)],
+            "Alt-Owner-Kopie faellt nach Commit"
+        );
+        assert_eq!(kept_ref, 0);
+        // Ziel d: jetzt Owner -> bleibt.
+        let (doomed, _, _) =
+            plan_deletions(&referenced, &model_v2, "d:1", &stats_fresh, grace, u64::MAX);
+        assert!(doomed.is_empty(), "neuer Owner bleibt");
+    }
+
+    /// Task 4: lebende Upload-Session-Parts zaehlen mit ihren Part-Ownern
+    /// (Union in Phase 1) — eine Kopie auf einem Part-Owner ist eine
+    /// Owner-Kopie ("ein laufender Upload verliert keine Parts"); eine
+    /// Nicht-Owner-Kopie faellt nur mit verifiziertem Traeger, wie bei
+    /// Manifest-Eintraegen.
+    #[test]
+    fn session_part_owner_schuetzen_in_flight_kopien() {
+        let hex = "44".repeat(32);
+        let referenced = HashSet::from([hex.clone()]);
+        let stats = [stat(&hex, 5, 0)];
+        let grace = Duration::from_secs(3600);
+        let model = model_with(&[(&hex, &["x:1"])], &[], &[(&hex, &["x:1", "y:1"])]);
+        // Part-Owner x: bleibt.
+        let (doomed, kept_ref, _) =
+            plan_deletions(&referenced, &model, "x:1", &stats, grace, u64::MAX);
+        assert!(doomed.is_empty(), "Part-Owner-Kopie bleibt");
+        assert_eq!(kept_ref, 1);
+        // Nicht-Owner y: faellt (Traeger x verifiziert).
+        let (doomed, _, _) = plan_deletions(&referenced, &model, "y:1", &stats, grace, u64::MAX);
+        assert_eq!(doomed, vec![(hex, 5)]);
     }
 
     /// Task 12: Session-Expiry — reif, wenn das Alter die Frist erreicht

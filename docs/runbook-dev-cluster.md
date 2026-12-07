@@ -234,6 +234,9 @@ Knoten hostet weiter seine Log-/SM-Spueren, waehrend die Gruppe ohne ihn
 lauft). Die Map nennt die Gruppe, also ist der Scan blind — unschaedlich,
 aber physisch vorhanden. Erwartung im Betrieb: ein zurueckkehrender Knoten
 raeumt eigene Spuren erst, wenn die Map die Gruppe GAR nicht mehr nennt.
+Die Zeilen dieser Klasse bleiben geparkt; die CHUNK-Kopien derselben Klasse
+(Reststand auf retired Knoten) werden seit Plan 5 Task 4 vom Chunk-GC
+eingesammelt — siehe «Stale-Chunks» im Rebuild-Abschnitt unten.
 
 ## Crash-Matrix: Was ist auf echten Prozessen bewiesen
 
@@ -520,9 +523,48 @@ Was Admins NICHT tun:
 - `rebuild-queue.json` bei laufendem Koordinator nicht per Hand editieren:
   der Koordinator ist der einzige Writer und ueberschreibt beim naechsten
   Save.
-- Stale-Chunks eines rueckkehrenden Knotens nicht manuell aufraumen:
-  redundanten Kopien sind harmlos (Reads nutzen die Manifest-Owner); eine
-  Ownership-bewusste GC ist ein spaeterer Task.
+- Stale-Chunks rueckkehrender/ersetzter Knoten nicht manuell aufraumen:
+  die Ownership-Verwertung des Chunk-GC (Plan 5 Task 4, Klasse 4) sammelt
+  sie automatisch ein — siehe unten.
+
+### Ownership-Verwertung (Klasse 4, Plan 5 Task 4): was der Chunk-GC einsammelt
+
+Der Chunk-GC (`gc_chunks.rs`, Config-Leader, Planner-Takt) haelt nicht mehr
+blind alle Kopien referenzierter Chunks. Eine Kopie auf einem Daten-Knoten
+faellt (nach Grace + `?max_age_ms=` am Ort der Loeschung), wenn die
+Sicherheitsregel erfuellt ist:
+
+1. der Chunk ist von einem lebenden Register/Manifest referenziert
+   (Referenz-Scan bleibt Vorrang — Ledger H1; unreferenzierte Chunks laufen
+   weiter ueber den Waisen-Pfad),
+2. der Knoten ist kein Owner des Eintrags (seine Adresse steht nicht in der
+   Owner-Adressmenge der referenzierenden Manifest-Eintraege bzw.
+   Part-Owner lebender Upload-Sessions),
+3. mindestens ein Owner ist ein committetes Mitglied UND traegt den Chunk
+   im selben Sweep-Pass (verifizierter Traeger: sein Inventory hat den Hash
+   gemeldet — damit ist die Kopie bewiesen nicht die letzte erreichbare).
+
+Damit werden Residuen ersetzt/entfernter Knoten eingesammelt, sobald die
+Rebuild-Migration abgeschlossen ist: nach dem V2-Commit listet kein
+lebendes Manifest den Alt-Owner mehr, committete Owner tragen weiter — die
+Alt-Owner-Kopie faellt in einem spaeteren Takt. Laufende Rebuilds sind
+uber die Grace gedeckt (die Ziel-Kopie des Workers ist frisch) und ueber
+die Regel «Owner bis zum Commit» geschuetzt.
+
+**Bewusst NICHT eingesammelt (geparkt):**
+
+- **Owner-lose Manifest-Kopien** (`manifest_hash` eines Registers, `prev`
+  einer V2-Kette): der LesePFAD laedt Manifeste content-addressed ueber
+  ALLE Daten-Knoten — jede Kopie ist ein lebender Traeger, nie die letzte.
+  Prev-Ketten akkumulieren dadurch (bewusst: ein V2-Commit darf das
+  Vorgaenger-Manifest nicht zerstoeren — es bleibt als Traeger bestehen).
+- **Kopien auf Knoten, die die committete Map nicht mehr nennt:** der Sweep
+  faehrt nur Mitglieder an — ein vollstaendig entfernter Knoten ist keine
+  Sweep-Route. Seine Chunk-Dateien sind Dekommisionierungs-Reststand
+  (Betriebs-Route: Knoten aus dem Cluster nehmen und dessen Daten-Verzeichnis
+  entfernen/loeschen ist Operatorsache — der GC erreicht den Knoten nicht).
+- **Zeilen-Residuen der Klasse 4** (Log/SM-Spueren auf retired Knoten an
+  lebenden Gruppen): group-GC-Parkstand, siehe oben.
 
 ## Admin-UI: Bedeutung des Rebuild-Rings
 

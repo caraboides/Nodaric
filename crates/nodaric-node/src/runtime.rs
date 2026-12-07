@@ -1084,12 +1084,13 @@ fn spawn_chunk_gc(plane: Arc<RaftPlane>, data: DataSection) -> JoinHandle<()> {
             .await;
             if rep.deleted > 0 || rep.bytes_freed > 0 || rep.sessions_expired > 0 {
                 tracing::info!(
-                    "chunk-gc: {} waisen-chunks getilgt, {} bytes frei, {} sessions eingesammelt (referiert {} behalten, frisch {})",
+                    "chunk-gc: {} waisen-chunks getilgt, {} bytes frei, {} sessions eingesammelt (referiert {} behalten, frisch {}; davon {} ownership-verwertete Kopien)",
                     rep.deleted,
                     rep.bytes_freed,
                     rep.sessions_expired,
                     rep.kept_referenced,
-                    rep.kept_fresh
+                    rep.kept_fresh,
+                    rep.ownership_reclaimed
                 );
             }
         }
