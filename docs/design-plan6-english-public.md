@@ -16,9 +16,11 @@ The operator will push this project to a new public repository. For that:
 2. The open backlog (6 items) should be finished — they are stability and hygiene items
    from the Plan-4/Plan-5 reviews.
 3. A **README** must exist (the repo has none).
-4. The commit history must not contain the work email
-   `<work-email>`. The operator will push the rewritten history to the
-   new repository themselves.
+4. The commit history must not contain the work email — in ANY form: not in commit
+   metadata (author/committer fields) and not in file contents of ANY revision. This
+   document never spells out the work email (spelling it would defeat the purpose);
+   the rewrite task keeps its mailmap/replace expressions outside the repo.
+   The operator will push the rewritten history to the new repository themselves.
 
 ## Goals
 
@@ -29,9 +31,11 @@ The operator will push this project to a new public repository. For that:
    limits, license, doc map.
 4. **Papers become BibTeX**: `docs/papers/*.pdf` leave the tree AND the history; a
    `docs/references.bib` keeps the two citations.
-5. **History rewritten locally**: every commit's `<work-email>` becomes
+5. **History rewritten locally**: every commit's work-email metadata becomes
    `caraboides@googlemail.com` (the operator's personal address, already used in early
-   history). Names stay. Content stays. Then verification proves the email is gone.
+   history), and the work-email string is replaced in the content of EVERY blob of
+   EVERY revision. Names stay. Commit content stays (except the email string).
+   Then verification proves the email is gone from metadata AND content.
 6. Chat and scratch ledgers stay German — they are not project text.
 
 ## Non-Goals
@@ -50,8 +54,9 @@ The operator will push this project to a new public repository. For that:
   all suites green. A renamed test that no longer runs is a defect.
 - No coverage loss through renames: every German test name gets an English counterpart
   with the same assertions. Count before = count after.
-- The history rewrite must not touch anything besides the email map and the papers paths.
-  A rewrite that drops or reorders commits is a defect.
+- The history rewrite must not touch anything besides the email map, the work-email
+  string inside blob contents, and the papers paths. A rewrite that drops, reorders,
+  or content-alters commits beyond those three is a defect.
 - The public repo must not contain secrets: no tokens, no keys, no `.dev-cluster/` state.
   (Current state is clean; verification re-checks it.)
 
@@ -101,6 +106,8 @@ Scope = everything a visitor sees. Batches, each one task, each gated by workspa
   backlog file, review, todo, `docs/spec/README.md`) → English; the house language rule
   inside `design.md` becomes "project text in simple English"; references to renamed tests
   updated to the new names; `docs/papers/*.pdf` references become `references.bib` keys.
+  Known pre-existing wart: `docs/spec/README.md`'s document table links to files that do
+  not exist — fix or drop the table while translating (builder's call).
 
 Test-name mapping rules (builder fixes the table, examples): `gruen`→`green`,
 `loescht`→`deletes`, `prueft`→`checks`, `erzeugt`→`creates`, `laeuft`→`runs`,
@@ -153,14 +160,25 @@ doc map. Simple English, ≤ ~150 lines.
 
 ### 5. History rewrite (last, local only)
 
-- Tool: `git-filter-repo` (pip install).
-- Mailmap: `<work-email>` → `caraboides@googlemail.com`;
-  `Christian Hennig` name stays; committer+author both mapped.
+- Tool: `git-filter-repo` (pip install). Runs on local `main` AFTER `feat/english-public`
+  is merged into it (the handoff pushes that `main`).
+- Identity: mailmap maps the work email → `caraboides@googlemail.com`;
+  `Christian Hennig` name stays; author AND committer mapped.
+- Content: `--replace-text` maps the work-email string → `<work-email>` in EVERY blob of
+  EVERY revision. (Verified: the only blob carrying it today is the Plan-6 spec draft,
+  which quotes it 4 times — this document is being fixed to never spell it out, and the
+  replace step neutralizes the old draft blob in history.)
 - Path purge: `docs/papers/` (all blobs gone from all trees).
-- Verification (evidence in the report): `git log --all --format='%ae%n%ce'` contains
-  zero `<work-domain>`; `git log --all -- docs/papers` empty; `git rev-list --all --count`
-  unchanged vs pre-rewrite (no commits lost/dropped); workspace suite green post-rewrite.
-- NO push. The branch stays local; the operator pushes to their new repo.
+- The mailmap and replace-text expressions are generated during the task and live OUTSIDE
+  the repo tree — they are never committed (committing them would reintroduce the email).
+- Verification (evidence in the report):
+  (a) `git log --all --format='%ae%n%ce'` → zero work-email hits;
+  (b) blob scan over ALL revisions (`git log --all -S'<work-email literal>'` plus
+  `git grep` over every revision) → zero hits;
+  (c) `git log --all -- docs/papers` → empty;
+  (d) `git rev-list --all --count` unchanged vs pre-rewrite (no commits lost/dropped);
+  (e) workspace suite green post-rewrite.
+- NO push. The rewritten `main` stays local; the operator pushes it to their new repo.
 
 ### 6. Publish handoff (documentation only)
 
