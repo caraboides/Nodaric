@@ -14,6 +14,7 @@
 
 mod support;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use md5::{Digest, Md5};
@@ -96,15 +97,31 @@ async fn restart_node(b: &mut Boot, idx: usize) {
     b.handles.insert(idx, h);
 }
 
+/// Index of the config leader (bounded wait, pattern rebuild_e2e).
+/// Source = the role's own leader state (`role.is_leader()`), the same
+/// source the runtime redirect logic uses. NOT the status field
+/// `config_leader`: that is the watcher view of the watched metrics and
+/// can lag the real leader under load (observed: status named a node
+/// that was not the leader — a job pinned there failed its config
+/// write). A single read here was a timing assumption anyway.
 async fn config_leader_idx(handles: &[NodeHandle]) -> usize {
-    for (i, h) in handles.iter().enumerate() {
-        let s = status(h).await;
-        let me = h.node_id.to_string();
-        if s["config_leader"] == json!(me) {
-            return i;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let found = Arc::new(AtomicUsize::new(usize::MAX));
+    let sink = found.clone();
+    wait_until(Duration::from_secs(30), || async {
+        for (i, h) in handles.iter().enumerate() {
+            let Some(role) = h.config_role() else {
+                continue;
+            };
+            if role.is_leader().await {
+                sink.store(i, Ordering::SeqCst);
+                return true;
+            }
         }
-    }
-    panic!("no config leader known");
+        false
+    })
+    .await;
+    found.load(Ordering::SeqCst)
 }
 
 /// Seed the init shard over the full range by hand (pattern s3_bucket_e2e
@@ -528,14 +545,24 @@ fn terminal(v: &Value) -> bool {
 /// browse -> download md5 -> delete file -> create folder -> folder
 /// recursive delete (dry_run count == delete count) -> job polling until done
 /// -> bucket recursive delete -> bucket gone.
-#[tokio::test]
+/// Multi-thread runtime (house pattern of the cluster tests, like the
+/// production `#[tokio::main]`): the three in-process nodes need their
+/// own workers — on one shared thread the raft heartbeats stall under
+/// machine load, elections fire mid-run, and the one-shot config forward
+/// of the delete job can land on a node that cannot commit (503).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn full_chain_login_to_bucket_gone() {
     let b = boot_3().await;
     let l = config_leader_idx(&b.handles).await;
     let token = test_token(0x21);
     let id = create_token(&b.handles[l], &token).await;
     wait_leader_token(&b.handles[l], &id).await;
-    let node = &b.handles[0];
+    // Run the whole chain on the config leader: bucket create/remove are
+    // config writes — on the leader they commit locally, without the
+    // one-shot forward to another node (under load that single attempt
+    // could land on a node that cannot commit, and the delete job has
+    // no auto-retry by contract). Every assertion below stays the same.
+    let node = &b.handles[l];
     let client = reqwest::Client::new();
     let cookie = login_on(node, &token).await;
 

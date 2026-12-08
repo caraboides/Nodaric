@@ -945,7 +945,22 @@ mod tests {
 
         // The learner lives in the effective membership, but NOT as
         // voter (learner = without ReceiveLogs not in a voter config).
-        let metrics = raft.metrics().borrow_watched().clone();
+        // The watched metrics lag the committed change: openraft sends
+        // them from the runtime task, not from this call — under load
+        // that can take a moment. Wait for the new membership to show
+        // up (bounded), then assert (same pattern as the leader wait).
+        let mut metrics = raft.metrics().borrow_watched().clone();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !metrics
+            .membership_config
+            .membership()
+            .get_node(&learner)
+            .is_some()
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            metrics = raft.metrics().borrow_watched().clone();
+        }
         let mem = metrics.membership_config.membership();
         assert!(mem.get_node(&learner).is_some(), "learner node accepted");
         assert!(
@@ -960,7 +975,20 @@ mod tests {
         raft.change_membership(openraft::impls::ChangeMembers::RemoveNodes(victims), true)
             .await
             .expect("remove-learner commits");
-        let metrics = raft.metrics().borrow_watched().clone();
+        // Same watched-metrics lag as above: wait until the removal
+        // shows in the membership, then assert.
+        let mut metrics = raft.metrics().borrow_watched().clone();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while metrics
+            .membership_config
+            .membership()
+            .get_node(&learner)
+            .is_some()
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            metrics = raft.metrics().borrow_watched().clone();
+        }
         let mem = metrics.membership_config.membership();
         assert!(mem.get_node(&learner).is_none(), "learner uptake reverted");
         assert!(

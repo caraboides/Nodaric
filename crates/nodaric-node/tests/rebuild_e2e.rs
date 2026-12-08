@@ -27,11 +27,11 @@
 //!
 //! - `telemetry_visible_during_rebuild`: 3-node cluster, 16-MiB object
 //!   (r=2, node1 owner), node1 stopped -> the coordinator UI endpoint
-//!   shows the live job (pct > 0 + mb_per_s > 0 — the pacing budget of
-//!   200 MiB/s guarantees a copy window >= ~80 ms), afterwards the
-//!   job appears in the history (end state + duration). A follower shows the
-//!   pointer form (coordinator = address of the config leader, jobs/history
-//!   empty).
+//!   shows the live job (pct > 0 + mb_per_s > 0 — a slow pacing cap of
+//!   2 MiB/s stretches the copy window to >= 8 s so the poll cannot miss
+//!   it), afterwards the job appears in the history (end state +
+//!   duration). A follower shows the pointer form (coordinator = address
+//!   of the config leader, jobs/history empty).
 //!
 //! Pattern: data_e2e.rs (boot + manual shard seed via the config leader)
 //! and the Task-7 e2e (the sweep is called directly; here additionally
@@ -62,8 +62,12 @@ use support::{config_version, members_of, plan_node, raft_node_config, wait_unti
 // ---------------------------------------------------------------------------
 
 /// Three [raft] nodes with one shard over the whole keyspace on all
-/// three — deterministic base for the detection tests.
-async fn cluster_with_shard() -> (tempfile::TempDir, Vec<NodeHandle>) {
+/// three — deterministic base for the detection tests. The `[data]`
+/// section is passed in so a test can shape the rebuild pacing (see
+/// `telemetry_visible_during_rebuild`).
+async fn cluster_with_shard(
+    data: nodaric_core::config::DataSection,
+) -> (tempfile::TempDir, Vec<NodeHandle>) {
     let dir = tempfile::tempdir().unwrap();
     let cluster = ClusterKey::generate();
     let nodes = [
@@ -72,33 +76,15 @@ async fn cluster_with_shard() -> (tempfile::TempDir, Vec<NodeHandle>) {
         plan_node(dir.path(), "d3"),
     ];
     let members = members_of(&nodes);
-    let a = start(raft_node_config(
-        &nodes[0],
-        dir.path(),
-        &cluster,
-        &members,
-        vec![],
-    ))
-    .await
-    .unwrap();
-    let b = start(raft_node_config(
-        &nodes[1],
-        dir.path(),
-        &cluster,
-        &members,
-        vec![a.rpc_addr],
-    ))
-    .await
-    .unwrap();
-    let c = start(raft_node_config(
-        &nodes[2],
-        dir.path(),
-        &cluster,
-        &members,
-        vec![a.rpc_addr],
-    ))
-    .await
-    .unwrap();
+    let mut cfg_a = raft_node_config(&nodes[0], dir.path(), &cluster, &members, vec![]);
+    cfg_a.data = data.clone();
+    let a = start(cfg_a).await.unwrap();
+    let mut cfg_b = raft_node_config(&nodes[1], dir.path(), &cluster, &members, vec![a.rpc_addr]);
+    cfg_b.data = data.clone();
+    let b = start(cfg_b).await.unwrap();
+    let mut cfg_c = raft_node_config(&nodes[2], dir.path(), &cluster, &members, vec![a.rpc_addr]);
+    cfg_c.data = data;
+    let c = start(cfg_c).await.unwrap();
     let handles = vec![a, b, c];
 
     // Config group up: all three members committed.
@@ -304,7 +290,7 @@ fn find_job(dir: &std::path::Path, chunk_hex: &str, missing_hex: &str) -> Option
 /// Afterwards: idempotency (two passes -> same job set, 0 new jobs).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rebuild_detects_killed_node() {
-    let (dir, mut handles) = cluster_with_shard().await;
+    let (dir, mut handles) = cluster_with_shard(Default::default()).await;
     let ring = ring_of(&handles).await;
 
     // (1) Choose a key where node1 (handles[0]) is an owner: the
@@ -511,7 +497,7 @@ async fn rebuild_detects_killed_node() {
 /// incl. the new one), the target inventory holds the chunk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rebuild_restores_replication() {
-    let (dir, mut handles) = cluster_with_shard().await;
+    let (dir, mut handles) = cluster_with_shard(Default::default()).await;
     let ring = ring_of(&handles).await;
 
     // (1) Key where node1 (handles[0]) is owner of the fragment (r=2).
@@ -658,7 +644,7 @@ async fn rebuild_restores_replication() {
 /// running; here the worker part is pinned).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rebuild_survives_coordinator_restart() {
-    let (dir, mut handles) = cluster_with_shard().await;
+    let (dir, mut handles) = cluster_with_shard(Default::default()).await;
     let ring = ring_of(&handles).await;
 
     // Key + put r=2 + read-back (node1 owner) — like rebuild_restores_replication.
@@ -795,7 +781,7 @@ async fn rebuild_survives_coordinator_restart() {
 /// pass claims exactly one job; both get finished.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bandwidth_cap_respected() {
-    let (dir, mut handles) = cluster_with_shard().await;
+    let (dir, mut handles) = cluster_with_shard(Default::default()).await;
     let ring = ring_of(&handles).await;
     let candidates = ring.candidates();
     let node1 = RaftNodeId::from(&handles[0].node_id);
@@ -957,14 +943,25 @@ async fn bandwidth_cap_respected() {
 /// Brief Step 1 (Task 16): `telemetry_visible_during_rebuild` — 3-node
 /// cluster, 16-MiB object (one fragment, r=2; node1 owner), node1 stopped
 /// (Task-14 e2e pattern). The UI endpoint of the coordinator shows the live-
-/// job (pct > 0 + mb_per_s > 0 — the pacing budget 200 MiB/s guarantees a
-/// copy window >= ~80 ms, the poll ticks along at ~30 ms), afterwards
-/// the job appears in the history (end state + duration). A follower
-/// shows the pointer form (coordinator = RPC address of the config leader from
-/// the committed membership; jobs/history empty).
+/// job (pct > 0 + mb_per_s > 0 — the test sets a 2-MiB/s pacing cap, so
+/// the 16-MiB copy needs >= 8 s and the ~30 ms poll samples the window
+/// many times even on a loaded machine), afterwards the job appears in
+/// the history (end state + duration). A follower shows the pointer form
+/// (coordinator = RPC address of the config leader from the committed
+/// membership; jobs/history empty).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn telemetry_visible_during_rebuild() {
-    let (_dir, mut handles) = cluster_with_shard().await;
+    // Slow pacing cap (2 MiB/s instead of the 200 MiB/s default): the
+    // 16-MiB copy then needs >= 8 s, so the live-job window is long
+    // enough for the poll loop to sample it reliably on a loaded machine
+    // (the old ~80 ms window could be missed entirely between two polls).
+    // The pacing itself is not what this test checks — the cap behavior
+    // is pinned by `bandwidth_cap_respected` and the unit tests.
+    let (_dir, mut handles) = cluster_with_shard(nodaric_core::config::DataSection {
+        rebuild_max_mib_per_s: Some(2),
+        ..Default::default()
+    })
+    .await;
     let ring = ring_of(&handles).await;
 
     // Key where node1 (handles[0]) is owner of the fragment (r=2) —
@@ -987,9 +984,9 @@ async fn telemetry_visible_during_rebuild() {
     }
     let key = key.expect("after 20 keys node1 is owner of a fragment");
 
-    // 16-MiB object = exactly ONE fragment (FRAGMENT_SIZE): the pacing budget
-    // (200 MiB/s) guarantees a copy window >= ~80 ms — long enough to
-    // see it per poll.
+    // 16-MiB object = exactly ONE fragment (FRAGMENT_SIZE): with the
+    // 2-MiB/s pacing cap set above, the copy window is >= 8 s — long
+    // enough to see it per poll, even on a loaded machine.
     let li = meta_leader_idx(&handles).await;
     let deps = deps_of(&handles[li], ring.clone());
     let content: Vec<u8> = (0..16 * 1024 * 1024).map(|i| (i % 251) as u8).collect();

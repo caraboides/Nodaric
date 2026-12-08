@@ -41,8 +41,15 @@ async fn two_nodes_are_read_only_and_rejoin_restores_writes() {
     cfg_c.cluster.join_token = Some(valid_token(&cluster, &id_c));
     let c = start(cfg_c).await.unwrap();
 
-    wait_until(Duration::from_secs(20), || async {
-        member_count(&a).await == 3 && member_count(&c).await == 3
+    // Convergence wait includes writable: the member count can reach 3
+    // while a member is briefly Suspect (a ping missed under load) —
+    // writable needs all members Alive, so counting alone is not enough.
+    // Bounds are generous for a loaded machine (the bound is the wait
+    // budget, not the property under test).
+    wait_until(Duration::from_secs(60), || async {
+        member_count(&a).await == 3
+            && member_count(&c).await == 3
+            && status(&a).await["writable"] == true
     })
     .await;
     assert_eq!(status(&a).await["writable"], true);
@@ -51,13 +58,13 @@ async fn two_nodes_are_read_only_and_rejoin_restores_writes() {
     let c_addr = c.rpc_addr;
     c.shutdown().await;
 
-    wait_until(Duration::from_secs(25), || async {
+    wait_until(Duration::from_secs(60), || async {
         member_count(&a).await == 2
     })
     .await;
     let body = status(&a).await;
     assert_eq!(body["writable"], false, "two members lock write paths");
-    wait_until(Duration::from_secs(25), || async {
+    wait_until(Duration::from_secs(60), || async {
         status(&b).await["writable"] == false && status(&a).await["writable"] == false
     })
     .await;
@@ -72,7 +79,11 @@ async fn two_nodes_are_read_only_and_rejoin_restores_writes() {
     cfg_c2.cluster.join_token = Some(valid_token(&cluster, &id_c));
     let c2 = start(cfg_c2).await.unwrap();
 
-    wait_until(Duration::from_secs(30), || async {
+    // Rejoin convergence: the rejoining node carries the SAME identity —
+    // its old Dead track on a/b must lift (ping success clears it) and
+    // the view must reach 3 Alive members on both sides. Generous bound
+    // for a loaded machine.
+    wait_until(Duration::from_secs(60), || async {
         status(&a).await["writable"] == true && member_count(&c2).await == 3
     })
     .await;
