@@ -438,6 +438,7 @@ async fn prefix_total(plane: &buckets::UiPlane, bucket: &str, prefix: &str) -> R
                 None,
                 start.as_deref(),
                 DELETE_BATCH,
+                /*skip_register=*/ false,
             )
             .await
         })
@@ -527,6 +528,7 @@ async fn run_one(
                 None,
                 start.as_deref(),
                 limit,
+                /*skip_register=*/ false,
             )
             .await?;
             let keys = outcome

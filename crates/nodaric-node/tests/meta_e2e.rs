@@ -2760,3 +2760,77 @@ async fn register_keyspace_fence_from_meta_api() {
         h.shutdown().await;
     }
 }
+
+// ---------------------------------------------------------------------------
+// Plan 6 Task 8 (backlog): the LIST cursor must NEVER name a register row.
+// Register rows dominate a truncated scan here: with max_keys=2 the scan
+// ends on a register row (reg0), so the naive cursor would name it. The
+// cursor must be the last LISTABLE key; the page walk then covers exactly
+// the meta rows, each exactly once.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_cursor_never_names_register_row() {
+    let (_dir, handles) = cluster_with_shard().await;
+    // Warmup: get the meta group into run (election + bootstrap).
+    put_ok(&handles[0], "warmup", "k", "\"w\"").await;
+
+    let bucket = "cursorb";
+    // Sorted order in the bucket: a-meta, reg0..reg4, z-meta1, z-meta2 —
+    // the register rows sit BETWEEN the meta rows and dominate the first
+    // page (max_keys=2 scans a-meta + reg0).
+    for path in ["a-meta", "z-meta1", "z-meta2"] {
+        put_ok(&handles[0], bucket, path, "\"m\"").await;
+    }
+    let reg = nodaric_meta::ObjectRegister {
+        size: 7,
+        etag: "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+        manifest_hash: [0xAB; 32],
+        mtime_ms: 1_764_979_200_000,
+        content_type: None,
+    };
+    let reg_value = nodaric_meta::register_bytes(&reg);
+    let reg_paths: Vec<String> = (0..5).map(|i| format!("reg{i}")).collect();
+    for p in &reg_paths {
+        register_put(&handles, &nodaric_meta::object_key(bucket, p), &reg_value).await;
+    }
+
+    // Page 1 (max_keys=2): truncated, and the cursor must not be a
+    // register row's path.
+    let res = list_raw(&handles[0], bucket, "", "", 2, None).await;
+    assert_eq!(res.status(), 200);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(
+        body["truncated"].as_bool().unwrap(),
+        true,
+        "listable keys wait behind the page: {body}"
+    );
+    let cursor = body["next_start_after"]
+        .as_str()
+        .expect("cursor with truncated=true");
+    assert!(
+        !reg_paths.contains(&cursor.to_string()),
+        "cursor must never name a register row: {cursor}"
+    );
+
+    // Walk with the same page size: exactly the three meta rows, each
+    // exactly once — no register row, no gap, no duplicate.
+    let seen: Vec<String> = list_all(&handles[0], bucket, "", "", 2)
+        .await
+        .iter()
+        .map(entry_path)
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            "a-meta".to_string(),
+            "z-meta1".to_string(),
+            "z-meta2".to_string()
+        ],
+        "walk covers exactly the listable keys"
+    );
+
+    for h in handles {
+        h.shutdown().await;
+    }
+}

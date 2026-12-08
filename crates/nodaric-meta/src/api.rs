@@ -82,7 +82,9 @@
 //!    apply (Plan 6 Task 7): the meta write carries the row version of
 //!    its fence read; the SM apply rejects the write if the row changed
 //!    in between (-> 409 `row_conflict`). A fresh register row is never
-//!    clobbered.
+//!    clobbered. The LIST filter runs in the scan itself (Plan 6 Task
+//!    8): register rows never enter the page merge, so the cursor
+//!    (`next_start_after`) never names one either.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -848,6 +850,15 @@ where
 /// (`merge_list`). Errors (no shard, no leader, unreachable) as
 /// String — the caller maps to its error code (meta API: 503;
 /// S3 backend: S3Error).
+///
+/// `skip_register` (Plan 6 Task 8): drop register-shaped rows from the
+/// fetched batches BEFORE the merge — the public meta API scans with
+/// `true` (register rows belong to the data path: never listed, and the
+/// cursor never names one; the S3 backend and the node UI pass `false`,
+/// because for them the register rows ARE the listed objects). The
+/// filter runs here and not in `merge_list`: the merge engine is shared,
+/// and a pre-merge filter keeps its "cursor = last read key" contract —
+/// for this scan that key is by construction a listable row.
 pub async fn merged_prefix_scan(
     service: &MetaService,
     prefix: &[u8],
@@ -855,6 +866,7 @@ pub async fn merged_prefix_scan(
     delimiter: Option<u8>,
     start_after: Option<&[u8]>,
     max_keys: usize,
+    skip_register: bool,
 ) -> Result<MergeOutcome, String> {
     let shards = service.shards_intersecting(prefix, upper);
     if shards.is_empty() {
@@ -894,10 +906,9 @@ pub async fn merged_prefix_scan(
           -> BoxFuture<'static, Result<Vec<ListEntry>, String>> {
         let (gkey, addr, sstart, send) = leaders[i].clone();
         let client = client.clone();
-        let mut params: Vec<(String, String)> = vec![
-            ("prefix".into(), prefix_param.clone()),
-            ("limit".into(), lim.to_string()),
-        ];
+        // Clone out of the closure environment before the `async move`
+        // takes it — otherwise the closure is FnOnce, not FnMut.
+        let prefix_param = prefix_param.clone();
         let start_str = match start.map(String::from_utf8) {
             None => None,
             Some(Err(_)) => {
@@ -905,44 +916,69 @@ pub async fn merged_prefix_scan(
             }
             Some(Ok(s)) => Some(s),
         };
-        if let Some(s) = &start_str {
-            params.push(("start_after".into(), s.clone()));
-        }
         Box::pin(async move {
-            let url = format!("http://{addr}/raft/{gkey}/list");
-            match client.get(url).query(&params).send().await {
-                Ok(res) if res.status().is_success() => res
-                    .json::<LeaderListResp>()
+            // Task 8 (skip_register): a filtered page can be short while
+            // rows remain — the exhaustion decision stays with the RAW
+            // page of the leader, so the loop fetches on until enough
+            // rows are collected or the leader reports a short page.
+            // Without skip_register the loop runs exactly once (the old
+            // one-shot behavior).
+            let mut acc: Vec<ListEntry> = Vec::new();
+            let mut cursor = start_str;
+            loop {
+                let mut params: Vec<(String, String)> = vec![
+                    ("prefix".into(), prefix_param.clone()),
+                    ("limit".into(), lim.to_string()),
+                ];
+                if let Some(s) = &cursor {
+                    params.push(("start_after".into(), s.clone()));
+                }
+                let url = format!("http://{addr}/raft/{gkey}/list");
+                let res = match client.get(url).query(&params).send().await {
+                    Ok(res) if res.status().is_success() => res,
+                    Ok(res) => {
+                        return Err(format!(
+                            "leader list {gkey}@{addr}: HTTP {}",
+                            res.status().as_u16()
+                        ))
+                    }
+                    Err(e) => return Err(format!("leader list {gkey}@{addr}: {e}")),
+                };
+                let r: LeaderListResp = res
+                    .json()
                     .await
-                    .map(|r| {
-                        // Range fence (Task 14): hits outside the map
-                        // range of this shard are residues (e.g. right-
-                        // key rows of the mother after split) and are
-                        // discarded here — the neighbor shard delivers
-                        // them correctly. After the filter the rest
-                        // stays sorted and gapless: residues lie closed
-                        // beyond the border, the exhaustion heuristic
-                        // (page < batch) stays correct.
-                        r.entries
-                            .into_iter()
-                            .filter(|h| {
-                                let k = h.key.as_bytes();
-                                k >= sstart.as_slice() && (send.is_empty() || k < send.as_slice())
-                            })
-                            .map(|h| ListEntry {
-                                key: h.key.into_bytes(),
-                                version: h.version,
-                                value: h.value.into_bytes(),
-                            })
-                            .collect()
-                    })
-                    .map_err(|e| format!("body of the leader list {gkey}: {e}")),
-                Ok(res) => Err(format!(
-                    "leader list {gkey}@{addr}: HTTP {}",
-                    res.status().as_u16()
-                )),
-                Err(e) => Err(format!("leader list {gkey}@{addr}: {e}")),
+                    .map_err(|e| format!("body of the leader list {gkey}: {e}"))?;
+                let raw_count = r.entries.len();
+                let last_raw = r.entries.last().map(|h| h.key.clone());
+                for h in r.entries {
+                    // Range fence (Task 14): hits outside the map
+                    // range of this shard are residues (e.g. right-
+                    // key rows of the mother after split) and are
+                    // discarded here — the neighbor shard delivers
+                    // them correctly.
+                    let k = h.key.as_bytes();
+                    if !(k >= sstart.as_slice() && (send.is_empty() || k < send.as_slice())) {
+                        continue;
+                    }
+                    // Register filter (Task 8, skip_register only):
+                    // register rows are data-path rows — the public
+                    // meta scan never sees them, so the merge cursor
+                    // (last read key) never names one.
+                    if skip_register && register_shaped(h.value.as_bytes()) {
+                        continue;
+                    }
+                    acc.push(ListEntry {
+                        key: h.key.into_bytes(),
+                        version: h.version,
+                        value: h.value.into_bytes(),
+                    });
+                }
+                if raw_count < lim || !skip_register || acc.len() >= lim {
+                    break;
+                }
+                cursor = last_raw;
             }
+            Ok(acc)
         })
     };
     merge_list(
@@ -1021,6 +1057,7 @@ async fn list_h(State(api): State<MetaApi>, uri: Uri, Query(q): Query<ListQuery>
         p.delimiter,
         p.start_after.as_deref(),
         p.max_keys,
+        /*skip_register=*/ true,
     )
     .await
     {
@@ -1033,12 +1070,12 @@ async fn list_h(State(api): State<MetaApi>, uri: Uri, Query(q): Query<ListQuery>
     for e in outcome.entries {
         match e {
             RawLogical::Content(l) => {
-                // Fence (Plan 5 Task 3): the public API does not list
-                // register-shaped rows — their value could be read as
-                // MetaRecord only because of the field overlap
-                // etag/size; the strict parse_register check is the
-                // border. The filter leaves cursor (next_raw = last
-                // scanned raw key) and the truncated rule untouched.
+                // Fence safety net (Plan 5 Task 3): the scan above
+                // already leaves register-shaped rows out (skip_register,
+                // Plan 6 Task 8 — so the cursor never names one and the
+                // page counts listable keys only); the check stays at
+                // the border so a later scan change cannot silently
+                // list data-path rows.
                 if register_shaped(&l.value) {
                     continue;
                 }

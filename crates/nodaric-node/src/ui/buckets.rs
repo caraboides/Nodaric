@@ -326,6 +326,7 @@ async fn dry_run_count(plane: &UiPlane, name: &str) -> Response {
                     None,
                     start.as_deref(),
                     DRY_RUN_PAGE,
+                    /*skip_register=*/ false,
                 )
                 .await
             })

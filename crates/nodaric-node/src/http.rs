@@ -2007,6 +2007,7 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                 delimiter,
                 start_after.as_deref(),
                 params.max_keys,
+                /*skip_register=*/ false,
             )
             .await
             .map_err(|_| S3Error::ServiceUnavailable)?;
