@@ -1,16 +1,16 @@
-//! Plan 4, Task 4: UI-Bucket-Routen e2e am ECHTEN [raft]-Knoten (Muster
+//! Plan 4, Task 4: UI bucket routes e2e on the REAL [raft] node (pattern
 //! ui_auth_e2e `boot_3` + s3_bucket_e2e `seed_init_shard`/`put_register`).
-//! Abgedeckt: Lifecycle (create -> list -> patch factor/owner -> delete leer,
-//! inkl. 409 `already_exists` und 404 `not_found`), die Leere-Regel (409
-//! `bucket_not_empty`), die dry_run-Zaehlung (3 Keys -> 3, aendert NICHTS,
-//! striktes `?dry_run=true`), das Forward-once-Muster (Follower -> Leader;
-//! Leader-Wechsel-Fenster -> 503 `forward_failed`) und den CSRF-Header fuer
-//! alle Schreib-Routen.
+//! Covered: lifecycle (create -> list -> patch factor/owner -> delete empty,
+//! incl. 409 `already_exists` and 404 `not_found`), the empty rule (409
+//! `bucket_not_empty`), the dry_run counting (3 keys -> 3, changes NOTHING,
+//! strict `?dry_run=true`), the forward-once pattern (follower -> leader;
+//! leader-change window -> 503 `forward_failed`) and the CSRF header for
+//! all write routes.
 //!
-//! Der Lifecycle-Test bootet VIER Knoten (boot_4): die Faktor-Validierung
-//! pinnt `factor <= Anzahl Daten-Mitglieder` (Spec) — in einem 3er-Cluster
-//! waere der Faktor fest bei 3 und ein echter Faktor-Wechsel (3 -> 4) nicht
-//! testbar. `invalid_factor` (5 > 4) ist dort ebenfalls gepinnt.
+//! The lifecycle test boots FOUR nodes (boot_4): the factor validation
+//! pins `factor <= number of data members` (spec) — in a 3-node cluster
+//! the factor would be fixed at 3 and a real factor change (3 -> 4) not
+//! testable. `invalid_factor` (5 > 4) is also pinned there.
 
 mod support;
 
@@ -29,7 +29,7 @@ use support::{
 // Cluster-Helfer
 // ---------------------------------------------------------------------------
 
-/// Drei [raft]-Nodes mit committeten Config-Mitgliedern + Init-Shard
+/// Three [raft] nodes with committed config members + init shard
 /// (Muster admin_token_e2e `boot_3` / s3_bucket_e2e `boot_3`).
 async fn boot_3() -> (tempfile::TempDir, Vec<NodeHandle>) {
     let dir = tempfile::tempdir().unwrap();
@@ -78,8 +78,8 @@ async fn boot_3() -> (tempfile::TempDir, Vec<NodeHandle>) {
     (dir, handles)
 }
 
-/// Vier [raft]-Nodes (boot_3 + ein weiterer): der Faktor-Wechsel 3 -> 4 im
-/// Lifecycle braucht mindestens 4 Daten-Mitglieder (Spec: factor <= Anzahl).
+/// Four [raft] nodes (boot_3 + one more): the factor change 3 -> 4 in the
+/// Lifecycle needs at least 4 data members (spec: factor <= count).
 async fn boot_4() -> (tempfile::TempDir, Vec<NodeHandle>) {
     let dir = tempfile::tempdir().unwrap();
     let cluster = ClusterKey::generate();
@@ -148,12 +148,12 @@ async fn config_leader_idx(handles: &[NodeHandle]) -> usize {
             return i;
         }
     }
-    panic!("kein config-leader bekannt");
+    panic!("no config leader known");
 }
 
-/// Init-Shard ueber die volle Range von Hand seeden (Muster s3_bucket_e2e
-/// `seed_init_shard`): danach routet jeder Key dorthin, ohne auf den
-/// Planner-Takt zu warten. Replikat-Set = die ersten drei Knoten.
+/// Seed the init shard over the full range by hand (pattern s3_bucket_e2e
+/// `seed_init_shard`): after that every key routes there, without waiting for the
+/// planner tick. Replica set = the first three nodes.
 async fn seed_init_shard(handles: &[NodeHandle]) {
     let replicas = [
         RaftNodeId::from(&handles[0].node_id),
@@ -209,12 +209,12 @@ fn ui(h: &NodeHandle, path: &str) -> String {
     format!("http://{}{}", h.ui_addr, path)
 }
 
-/// 64-Zeichen-Klein-Hex wie die CLI-Erzeugung (G1-Vertrag der Token-Route).
+/// 64-character lowercase hex like the CLI creation (G1 contract of the token route).
 fn test_token(fill: u8) -> String {
     format!("{fill:02x}").repeat(32)
 }
 
-/// Token ueber die G1-Route anlegen; liefert die id (16 Klein-Hex).
+/// Create a token via the G1 route; returns the id (16 lowercase hex).
 async fn create_token(leader: &NodeHandle, token: &str) -> String {
     let res = reqwest::Client::new()
         .post(rpc(leader, "/v1/config/admin-tokens"))
@@ -230,7 +230,7 @@ async fn create_token(leader: &NodeHandle, token: &str) -> String {
         .to_string()
 }
 
-/// Auf den lokalen Blick des Knotens warten (Apply-Lag-frei auf dem Leader).
+/// Wait for the local view of the node (apply-lag-free on the leader).
 async fn wait_leader_token(h: &NodeHandle, id: &str) {
     wait_until(Duration::from_secs(20), || async {
         let Some(role) = h.config_role() else {
@@ -241,7 +241,7 @@ async fn wait_leader_token(h: &NodeHandle, id: &str) {
     .await;
 }
 
-/// Den `nodaric_ui_session`-Wert aus den Set-Cookie-Headern ziehen.
+/// Pull the `nodaric_ui_session` value from the Set-Cookie headers.
 fn session_cookie_of(res: &reqwest::Response) -> String {
     res.headers()
         .get_all(reqwest::header::SET_COOKIE)
@@ -253,12 +253,12 @@ fn session_cookie_of(res: &reqwest::Response) -> String {
                 .find(|p| p.starts_with("nodaric_ui_session="))
                 .map(|p| p["nodaric_ui_session=".len()..].to_string())
         })
-        .expect("Set-Cookie mit nodaric_ui_session")
+        .expect("Set-Cookie with nodaric_ui_session")
 }
 
-/// Login auf einem Knoten, bis der Token dort angewandt ist (Followern haben
-/// Apply-Lag; der Session-Store ist pro Knoten — der Cookie muss vom
-/// bedienten Knoten selbst stammen). Liefert die Session-ID.
+/// Login on a node until the token is applied there (followers have
+/// apply lag; the session store is per node — the cookie must come from
+/// the served node itself. Returns the session id.
 async fn login_on(h: &NodeHandle, token: &str) -> String {
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     loop {
@@ -273,13 +273,13 @@ async fn login_on(h: &NodeHandle, token: &str) -> String {
             }
         }
         if std::time::Instant::now() >= deadline {
-            panic!("Login auf {} nicht erfolgreich innerhalb 20 s", h.ui_addr);
+            panic!("login on {} not successful within 20 s", h.ui_addr);
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
 
-/// Authentifizierte UI-Request: Session-Cookie + (fuer Writes) CSRF-Header.
+/// Authenticated UI request: session cookie + (for writes) CSRF header.
 fn ui_req(
     client: &reqwest::Client,
     h: &NodeHandle,
@@ -297,7 +297,7 @@ fn ui_req(
     b
 }
 
-/// Objekt-Register-Zeile ueber die oeffentliche Meta-API schreiben
+/// Write an object register row via the public meta API
 /// (Muster s3_bucket_e2e `put_register`).
 async fn put_register(h: &NodeHandle, bucket: &str, path: &str) {
     wait_until(Duration::from_secs(20), || async {
@@ -323,10 +323,10 @@ async fn delete_register(h: &NodeHandle, bucket: &str, path: &str) {
     .await;
 }
 
-/// Wartet, bis der Init-Shard auf dem lokalen Blick von `h` fuer das Bucket
-/// genau `erwartet` Register-Zeilen hat (Apply-Lag der replizierten Meta-SM —
-/// der Leere-Check liest lokal, wie beim S3-DeleteBucket-Pfad).
-async fn wait_register_count(h: &NodeHandle, bucket: &str, erwartet: usize) {
+/// Waits until the init shard on the local view of `h` has exactly
+/// `expected` register rows for the bucket (apply lag of the replicated meta SM —
+/// the empty check reads locally, like the S3 DeleteBucket path).
+async fn wait_register_count(h: &NodeHandle, bucket: &str, expected: usize) {
     wait_until(Duration::from_secs(20), || async {
         let Some(meta) = h.meta_arc() else {
             return false;
@@ -336,20 +336,20 @@ async fn wait_register_count(h: &NodeHandle, bucket: &str, erwartet: usize) {
             return false;
         };
         match handle.sm.list(&prefix, None, 100) {
-            Ok(rows) => rows.len() == erwartet,
+            Ok(rows) => rows.len() == expected,
             Err(_) => false,
         }
     })
     .await;
 }
 
-/// Wartet, bis der Bucket auf dem lokalen Blick von `h` `vorhanden` ist.
-async fn wait_bucket_visible(h: &NodeHandle, name: &str, vorhanden: bool) {
+/// Waits until the bucket is `present` on the local view of `h`.
+async fn wait_bucket_visible(h: &NodeHandle, name: &str, present: bool) {
     wait_until(Duration::from_secs(20), || async {
         let Some(role) = h.config_role() else {
             return false;
         };
-        role.local_shard_map().await.buckets.contains_key(name) == vorhanden
+        role.local_shard_map().await.buckets.contains_key(name) == present
     })
     .await;
 }
@@ -358,13 +358,13 @@ async fn wait_bucket_visible(h: &NodeHandle, name: &str, vorhanden: bool) {
 // Tests
 // ---------------------------------------------------------------------------
 
-/// Brief Step 1: create -> list -> patch factor -> patch owner -> delete leer.
-/// Auf einem 4er-Cluster, damit der Faktor 3 -> 4 WECHSELN kann (Spec:
-/// factor <= Anzahl Daten-Mitglieder). Alle UI-Aktionen laufen auf
-/// handles[0] (Init-Shard-Replikat) — ob direkt oder per Forward, bleibt dem
+/// Brief Step 1: create -> list -> patch factor -> patch owner -> delete empty.
+/// On a 4-node cluster, so the factor 3 -> 4 can CHANGE (spec:
+/// factor <= number of data members). All UI actions run on
+/// handles[0] (init shard replica) — whether directly or via forward, is left to the
 /// Leader-Wurf ueberlassen.
 #[tokio::test]
-async fn bucket_leben_zyklus() {
+async fn bucket_lifecycle() {
     let (dir, handles) = boot_4().await;
     let l = config_leader_idx(&handles).await;
     let leader = &handles[l];
@@ -383,13 +383,13 @@ async fn bucket_leben_zyklus() {
         "/v1/ui/buckets",
         &cookie,
     )
-    .json(&json!({"name": "leben", "factor": 3}))
+    .json(&json!({"name": "life", "factor": 3}))
     .send()
     .await
     .unwrap();
     assert_eq!(res.status(), 201);
     let body: Value = res.json().await.unwrap();
-    assert_eq!(body["name"], json!("leben"));
+    assert_eq!(body["name"], json!("life"));
     assert_eq!(body["factor"], json!(3));
     assert_eq!(body["owner"], json!("admin"));
 
@@ -401,7 +401,7 @@ async fn bucket_leben_zyklus() {
         "/v1/ui/buckets",
         &cookie,
     )
-    .json(&json!({"name": "leben"}))
+    .json(&json!({"name": "life"}))
     .send()
     .await
     .unwrap();
@@ -409,8 +409,8 @@ async fn bucket_leben_zyklus() {
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["code"], json!("already_exists"));
 
-    // List -> 200 Array mit name/factor/owner/created_at_ms.
-    wait_bucket_visible(node, "leben", true).await;
+    // List -> 200 array with name/factor/owner/created_at_ms.
+    wait_bucket_visible(node, "life", true).await;
     let res = ui_req(
         &client,
         node,
@@ -423,24 +423,24 @@ async fn bucket_leben_zyklus() {
     .unwrap();
     assert_eq!(res.status(), 200);
     let list: Value = res.json().await.unwrap();
-    let arr = list.as_array().expect("Liste ist ein Array");
+    let arr = list.as_array().expect("list is an array");
     let entry = arr
         .iter()
-        .find(|b| b["name"] == json!("leben"))
-        .expect("Bucket in der Liste");
+        .find(|b| b["name"] == json!("life"))
+        .expect("bucket in the list");
     assert_eq!(entry["factor"], json!(3));
     assert_eq!(entry["owner"], json!("admin"));
     assert!(
         entry["created_at_ms"].as_u64().unwrap() > 0,
-        "created_at_ms muss gesetzt sein"
+        "created_at_ms must be set"
     );
 
-    // Patch factor 3 -> 4 -> 204, List liest den neuen Faktor.
+    // Patch factor 3 -> 4 -> 204, list reads the new factor.
     let res = ui_req(
         &client,
         node,
         reqwest::Method::PATCH,
-        "/v1/ui/buckets/leben",
+        "/v1/ui/buckets/life",
         &cookie,
     )
     .json(&json!({"factor": 4}))
@@ -455,7 +455,7 @@ async fn bucket_leben_zyklus() {
         role.local_shard_map()
             .await
             .buckets
-            .get("leben")
+            .get("life")
             .is_some_and(|b| b.factor == 4)
     })
     .await;
@@ -474,16 +474,16 @@ async fn bucket_leben_zyklus() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|b| b["name"] == json!("leben"))
+        .find(|b| b["name"] == json!("life"))
         .unwrap();
     assert_eq!(entry["factor"], json!(4));
 
-    // Patch factor 5 -> 400 invalid_factor (5 > 4 Daten-Mitglieder).
+    // Patch factor 5 -> 400 invalid_factor (5 > 4 data members).
     let res = ui_req(
         &client,
         node,
         reqwest::Method::PATCH,
-        "/v1/ui/buckets/leben",
+        "/v1/ui/buckets/life",
         &cookie,
     )
     .json(&json!({"factor": 5}))
@@ -494,12 +494,12 @@ async fn bucket_leben_zyklus() {
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["code"], json!("invalid_factor"));
 
-    // Patch owner -> 204, List liest den neuen Owner.
+    // Patch owner -> 204, list reads the new owner.
     let res = ui_req(
         &client,
         node,
         reqwest::Method::PATCH,
-        "/v1/ui/buckets/leben",
+        "/v1/ui/buckets/life",
         &cookie,
     )
     .json(&json!({"owner": "pfad"}))
@@ -514,7 +514,7 @@ async fn bucket_leben_zyklus() {
         role.local_shard_map()
             .await
             .buckets
-            .get("leben")
+            .get("life")
             .is_some_and(|b| b.owner == "pfad")
     })
     .await;
@@ -533,7 +533,7 @@ async fn bucket_leben_zyklus() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|b| b["name"] == json!("leben"))
+        .find(|b| b["name"] == json!("life"))
         .unwrap();
     assert_eq!(entry["owner"], json!("pfad"));
 
@@ -557,7 +557,7 @@ async fn bucket_leben_zyklus() {
         &client,
         node,
         reqwest::Method::PATCH,
-        "/v1/ui/buckets/leben",
+        "/v1/ui/buckets/life",
         &cookie,
     )
     .json(&json!({}))
@@ -568,19 +568,19 @@ async fn bucket_leben_zyklus() {
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["code"], json!("invalid"));
 
-    // Delete (leer) -> 204; danach in der Liste nicht mehr; unbekannt -> 404.
+    // Delete (empty) -> 204; afterwards not in the list anymore; unknown -> 404.
     let res = ui_req(
         &client,
         node,
         reqwest::Method::DELETE,
-        "/v1/ui/buckets/leben",
+        "/v1/ui/buckets/life",
         &cookie,
     )
     .send()
     .await
     .unwrap();
     assert_eq!(res.status(), 204);
-    wait_bucket_visible(node, "leben", false).await;
+    wait_bucket_visible(node, "life", false).await;
 
     let res = ui_req(
         &client,
@@ -602,11 +602,11 @@ async fn bucket_leben_zyklus() {
     drop(dir);
 }
 
-/// Brief Step 1: eine Register-Zeile -> DELETE -> 409 `bucket_not_empty`,
-/// Bucket bleibt; Zeile weg -> DELETE -> 204 (Leere-Regel, Ledger H-a —
-/// dieselbe Mechanik wie der S3-DeleteBucket-Pfad).
+/// Brief Step 1: one register row -> DELETE -> 409 `bucket_not_empty`,
+/// bucket stays; row gone -> DELETE -> 204 (empty rule, ledger H-a —
+/// same mechanics as the S3 DeleteBucket path).
 #[tokio::test]
-async fn delete_nicht_leeres_bucket_409() {
+async fn delete_non_empty_bucket_409() {
     let (dir, handles) = boot_3().await;
     let l = config_leader_idx(&handles).await;
     let leader = &handles[l];
@@ -616,7 +616,7 @@ async fn delete_nicht_leeres_bucket_409() {
     let client = reqwest::Client::new();
     let cookie = login_on(leader, &token).await;
 
-    // Bucket anlegen + eine Register-Zeile direkt ueber die Meta-API.
+    // Create bucket + one register row directly via the meta API.
     let res = ui_req(
         &client,
         leader,
@@ -624,20 +624,20 @@ async fn delete_nicht_leeres_bucket_409() {
         "/v1/ui/buckets",
         &cookie,
     )
-    .json(&json!({"name": "volllast"}))
+    .json(&json!({"name": "full-load"}))
     .send()
     .await
     .unwrap();
     assert_eq!(res.status(), 201);
-    put_register(&handles[0], "volllast", "datei.txt").await;
-    wait_register_count(leader, "volllast", 1).await;
+    put_register(&handles[0], "full-load", "file.txt").await;
+    wait_register_count(leader, "full-load", 1).await;
 
-    // DELETE -> 409 bucket_not_empty; Bucket ist noch da.
+    // DELETE -> 409 bucket_not_empty; bucket is still there.
     let res = ui_req(
         &client,
         leader,
         reqwest::Method::DELETE,
-        "/v1/ui/buckets/volllast",
+        "/v1/ui/buckets/full-load",
         &cookie,
     )
     .send()
@@ -662,25 +662,25 @@ async fn delete_nicht_leeres_bucket_409() {
         list.as_array()
             .unwrap()
             .iter()
-            .any(|b| b["name"] == json!("volllast")),
-        "Bucket muss nach 409 noch existieren"
+            .any(|b| b["name"] == json!("full-load")),
+        "bucket must still exist after 409"
     );
 
-    // Zeile loeschen -> DELETE -> 204.
-    delete_register(&handles[0], "volllast", "datei.txt").await;
-    wait_register_count(leader, "volllast", 0).await;
+    // delete row -> DELETE -> 204.
+    delete_register(&handles[0], "full-load", "file.txt").await;
+    wait_register_count(leader, "full-load", 0).await;
     let res = ui_req(
         &client,
         leader,
         reqwest::Method::DELETE,
-        "/v1/ui/buckets/volllast",
+        "/v1/ui/buckets/full-load",
         &cookie,
     )
     .send()
     .await
     .unwrap();
     assert_eq!(res.status(), 204);
-    wait_bucket_visible(leader, "volllast", false).await;
+    wait_bucket_visible(leader, "full-load", false).await;
 
     for h in handles {
         h.shutdown().await;
@@ -688,12 +688,12 @@ async fn delete_nicht_leeres_bucket_409() {
     drop(dir);
 }
 
-/// Brief Step 1: 3 Keys -> dry_run count 3; dry_run aendert NICHTS (Bucket
-/// bleibt, Zaehlung reproduzierbar, echtes DELETE bleibt 409); `?dry_run=`
-/// ist strikt ("false" und ohne Parameter = echter Delete-Pfad); dry_run auf
+/// Brief Step 1: 3 keys -> dry_run count 3; dry_run changes NOTHING (bucket
+/// stays, counting reproducible, real DELETE stays 409); `?dry_run=`
+/// is strict ("false" and without parameter = real delete path); dry_run on
 /// unbekanntes Bucket -> 404.
 #[tokio::test]
-async fn dry_run_count_stimmt() {
+async fn dry_run_count_matches() {
     let (dir, handles) = boot_3().await;
     let l = config_leader_idx(&handles).await;
     let leader = &handles[l];
@@ -710,22 +710,22 @@ async fn dry_run_count_stimmt() {
         "/v1/ui/buckets",
         &cookie,
     )
-    .json(&json!({"name": "zaehlung"}))
+    .json(&json!({"name": "counting"}))
     .send()
     .await
     .unwrap();
     assert_eq!(res.status(), 201);
     for key in ["a.txt", "b.txt", "c.txt"] {
-        put_register(&handles[0], "zaehlung", key).await;
+        put_register(&handles[0], "counting", key).await;
     }
-    wait_register_count(leader, "zaehlung", 3).await;
+    wait_register_count(leader, "counting", 3).await;
 
     // dry_run -> 200 {count: 3}.
     let res = ui_req(
         &client,
         leader,
         reqwest::Method::DELETE,
-        "/v1/ui/buckets/zaehlung?dry_run=true",
+        "/v1/ui/buckets/counting?dry_run=true",
         &cookie,
     )
     .send()
@@ -735,7 +735,7 @@ async fn dry_run_count_stimmt() {
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["count"], json!(3));
 
-    // dry_run hat NICHTS geaendert: Bucket bleibt + Zaehlung kommt wieder.
+    // dry_run changed NOTHING: bucket stays + counting comes again.
     let res = ui_req(
         &client,
         leader,
@@ -751,14 +751,14 @@ async fn dry_run_count_stimmt() {
         list.as_array()
             .unwrap()
             .iter()
-            .any(|b| b["name"] == json!("zaehlung")),
-        "dry_run darf das Bucket nicht entfernen"
+            .any(|b| b["name"] == json!("counting")),
+        "dry_run must not remove the bucket"
     );
     let res = ui_req(
         &client,
         leader,
         reqwest::Method::DELETE,
-        "/v1/ui/buckets/zaehlung?dry_run=true",
+        "/v1/ui/buckets/counting?dry_run=true",
         &cookie,
     )
     .send()
@@ -767,12 +767,12 @@ async fn dry_run_count_stimmt() {
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["count"], json!(3));
 
-    // Echtes DELETE (dry_run=false ist KEIN dry_run) -> 409 bucket_not_empty.
+    // Real DELETE (dry_run=false is NOT dry_run) -> 409 bucket_not_empty.
     let res = ui_req(
         &client,
         leader,
         reqwest::Method::DELETE,
-        "/v1/ui/buckets/zaehlung?dry_run=false",
+        "/v1/ui/buckets/counting?dry_run=false",
         &cookie,
     )
     .send()
@@ -782,7 +782,7 @@ async fn dry_run_count_stimmt() {
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["code"], json!("bucket_not_empty"));
 
-    // dry_run auf unbekanntes Bucket -> 404 not_found.
+    // dry_run on unknown bucket -> 404 not_found.
     let res = ui_req(
         &client,
         leader,
@@ -803,13 +803,13 @@ async fn dry_run_count_stimmt() {
     drop(dir);
 }
 
-/// Brief Step 1: Aktion an einem Follower-Knoten -> funktioniert ueber den
-/// einmaligen Forward an die G1-Admin-Route des Leaders ("UI-Gateway auf
-/// jedem Node"). Danach das Leader-Wechsel-Fenster: Leader + ein weiterer
-/// Follower sind tot, der uebrige Knoten hat keine Majority — sein Forward
-/// ins Leere ist ein wiederholbarer 503 `forward_failed`.
+/// Brief Step 1: action on a follower node -> works via the
+/// one-time forward to the G1-admin route of the leader ("UI gateway on
+/// every node"). Then the leader-change window: leader + one more
+/// follower are dead, the remaining node has no majority — its forward
+/// into the void is a retryable 503 `forward_failed`.
 #[tokio::test]
-async fn follower_forwardet_bucket_write() {
+async fn follower_forwards_bucket_write() {
     let (dir, handles) = boot_3().await;
     let l = config_leader_idx(&handles).await;
     let leader = &handles[l];
@@ -819,10 +819,10 @@ async fn follower_forwardet_bucket_write() {
     let id = create_token(leader, &token).await;
     wait_leader_token(leader, &id).await;
     let client = reqwest::Client::new();
-    // Login auf dem FOLLOWER (eigener Session-Store; Token-Propagierung abwarten).
+    // Login on the FOLLOWER (own session store; wait for token propagation).
     let cookie = login_on(&handles[follower_idx], &token).await;
 
-    // Create ueber den Follower -> 201 (geforwardet); Owner = "admin".
+    // Create via the follower -> 201 (forwarded); owner = "admin".
     let res = ui_req(
         &client,
         &handles[follower_idx],
@@ -839,7 +839,7 @@ async fn follower_forwardet_bucket_write() {
     assert_eq!(body["owner"], json!("admin"));
     wait_bucket_visible(leader, "via-follower", true).await;
 
-    // Patch owner ueber den Follower -> 204 (geforwardet).
+    // Patch owner via the follower -> 204 (forwarded).
     let res = ui_req(
         &client,
         &handles[follower_idx],
@@ -864,7 +864,7 @@ async fn follower_forwardet_bucket_write() {
     })
     .await;
 
-    // Delete ueber den Follower -> 204 (Leer-Check lokal, Forward).
+    // Delete via the follower -> 204 (empty check local, forward).
     let res = ui_req(
         &client,
         &handles[follower_idx],
@@ -878,14 +878,14 @@ async fn follower_forwardet_bucket_write() {
     assert_eq!(res.status(), 204);
     wait_bucket_visible(leader, "via-follower", false).await;
 
-    // Leader-Wechsel-Fenster: Leader + anderer Follower stoppen — der
-    // uebrige Knoten (1/3) kann keinen neuen Leader waehlen; sein
-    // role.execute redirectet auf den toten/unbekannten Leader -> Forward
+    // Leader-change window: leader + other follower stop — the
+    // remaining node (1/3) cannot elect a new leader; its
+    // role.execute redirects to the dead/unknown leader -> forward
     // ins Leere -> 503 forward_failed (wiederholbar).
     let mut slots: Vec<Option<NodeHandle>> = handles.into_iter().map(Some).collect();
-    let survivor = slots[follower_idx].take().expect("ueberlebender Knoten");
-    let dead_leader = slots[l].take().expect("Leader zum Stoppen");
-    let dead_other = slots[other_idx].take().expect("zweiter Knoten zum Stoppen");
+    let survivor = slots[follower_idx].take().expect("surviving node");
+    let dead_leader = slots[l].take().expect("leader to stop");
+    let dead_other = slots[other_idx].take().expect("second node to stop");
     dead_leader.shutdown().await;
     dead_other.shutdown().await;
 
@@ -896,7 +896,7 @@ async fn follower_forwardet_bucket_write() {
         "/v1/ui/buckets",
         &cookie,
     )
-    .json(&json!({"name": "nach-tod", "factor": 3}))
+    .json(&json!({"name": "after-death", "factor": 3}))
     .send()
     .await
     .unwrap();
@@ -907,18 +907,18 @@ async fn follower_forwardet_bucket_write() {
     );
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["code"], json!("forward_failed"));
-    // Nichts committet (keine Majority) — der Bucket taucht nicht auf.
-    wait_bucket_visible(&survivor, "nach-tod", false).await;
+    // Nothing commits (no majority) — the bucket does not appear.
+    wait_bucket_visible(&survivor, "after-death", false).await;
 
     survivor.shutdown().await;
     drop(dir);
 }
 
-/// Brief Step 1: alle UI-Schreib-Routen verlangen den Header
-/// `x-nodar-ui: 1` (Middleware — der Handler wird nie erreicht); GET ist
-/// befreit; ohne Session gilt Auth VOR CSRF (401).
+/// Brief Step 1: all UI write routes require the header
+/// `x-nodar-ui: 1` (middleware — the handler is never reached); GET is
+/// exempt; without session auth applies BEFORE CSRF (401).
 #[tokio::test]
-async fn ui_header_fuer_alle_schreibrouten() {
+async fn ui_header_for_all_write_routes() {
     let (dir, handles) = boot_3().await;
     let l = config_leader_idx(&handles).await;
     let leader = &handles[l];
@@ -928,8 +928,8 @@ async fn ui_header_fuer_alle_schreibrouten() {
     let client = reqwest::Client::new();
     let cookie = login_on(leader, &token).await;
 
-    // POST ohne UI-Header -> 400 csrf_guard; das Bucket existiert nicht
-    // (Handler nie erreicht).
+    // POST without UI header -> 400 csrf_guard; the bucket does not exist
+    // (handler never reached).
     let res = client
         .post(ui(leader, "/v1/ui/buckets"))
         .header("cookie", format!("nodaric_ui_session={cookie}"))
@@ -962,7 +962,7 @@ async fn ui_header_fuer_alle_schreibrouten() {
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["code"], json!("csrf_guard"));
 
-    // GET ohne UI-Header -> 200 (von der CSRF-Regel befreit).
+    // GET without UI header -> 200 (exempt from the CSRF rule).
     let res = client
         .get(ui(leader, "/v1/ui/buckets"))
         .header("cookie", format!("nodaric_ui_session={cookie}"))
@@ -971,7 +971,7 @@ async fn ui_header_fuer_alle_schreibrouten() {
         .unwrap();
     assert_eq!(res.status(), 200);
 
-    // Ohne Session: Auth VOR CSRF -> 401 (auch mit Header).
+    // Without session: auth BEFORE CSRF -> 401 (even with header).
     let res = client
         .post(ui(leader, "/v1/ui/buckets"))
         .header("x-nodar-ui", "1")
@@ -983,7 +983,7 @@ async fn ui_header_fuer_alle_schreibrouten() {
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["code"], json!("unauthorized"));
 
-    // Mit Header + Session wirkt der Schreib-Pfad.
+    // With header + session the write path works.
     let res = ui_req(
         &client,
         leader,

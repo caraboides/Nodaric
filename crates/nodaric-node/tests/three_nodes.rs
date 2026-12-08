@@ -1,4 +1,4 @@
-//! In-Process-E2E: drei Nodes bilden einen Cluster; Join nur mit gültigem Token.
+//! In-process E2E: three nodes form a cluster; join only with a valid token.
 
 mod support;
 
@@ -31,7 +31,7 @@ async fn three_nodes_form_one_cluster() {
         handles.push(h);
     }
 
-    // Alle sehen alle: eigener Join-Effekt sofort, Rest über Shuffle.
+    // Everyone sees everyone: own join effect immediately, rest via shuffle.
     wait_until(Duration::from_secs(20), || async {
         member_count(&a).await == 3
     })
@@ -91,7 +91,7 @@ async fn join_with_foreign_cluster_token_is_refused() {
     cfg_b.cluster.seed = vec![a.rpc_addr];
     cfg_b.cluster.join_token = Some(valid_token(&foreign, &identity_b));
     let err = start(cfg_b).await.err();
-    // 403 statt Verbindung: Join bricht mit Join-Fehler ab.
+    // 403 instead of connection: join breaks with a join error.
     assert!(matches!(err, Some(NodeError::Join(_))));
     assert_eq!(member_count(&a).await, 1);
     a.shutdown().await;

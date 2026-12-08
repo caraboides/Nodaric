@@ -5,3 +5,4 @@ ui/dist/
 .dev-cluster/
 review-*.diff
 task-*-report.md
+session.json

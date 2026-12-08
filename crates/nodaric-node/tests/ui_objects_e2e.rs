@@ -1,11 +1,11 @@
-//! Plan 4, Task 5: UI-Objekt-Routen e2e am ECHTEN [raft]-Knoten (Muster
-//! ui_buckets_e2e `boot_3` + s3_object_e2e fuer den Objekt-Pfad). Abgedeckt:
-//! Upload/Download-Roundtrip (md5-Identitaet, ETag/Size/Version-Vertrag),
+//! Plan 4, Task 5: UI object routes e2e on the REAL [raft] node (pattern
+//! ui_buckets_e2e `boot_3` + s3_object_e2e for the object path). Covered:
+//! Upload/download roundtrip (md5 identity, ETag/Size/Version contract),
 //! 20-MiB-Upload (Fragmentierung intern, all-r-ACK — Review-Focus 5),
-//! Listing mit Delimiter (Ordner via common_prefixes) + Pagination,
-//! Ordner-Marker (`?folder=1`, strikt), fremdes Bucket -> 404, der
-//! CSRF-Header fuer Upload/Loeschung und das Follower-Forward (Write einmalig
-//! an den Leader, Leader-Wechsel-Fenster -> 503 `replica_unavailable`).
+//! listing with delimiter (folders via common_prefixes) + pagination,
+//! folder marker (`?folder=1`, strict), foreign bucket -> 404, the
+//! CSRF header for upload/delete and the follower forward (write once
+//! to the leader, leader-change window -> 503 `replica_unavailable`).
 
 mod support;
 
@@ -22,10 +22,10 @@ use support::{
 };
 
 // ---------------------------------------------------------------------------
-// Cluster-Helfer (gespiegelt nach ui_buckets_e2e)
+// Cluster helpers (mirrored after ui_buckets_e2e)
 // ---------------------------------------------------------------------------
 
-/// Drei [raft]-Nodes mit committeten Config-Mitgliedern + Init-Shard
+/// Three [raft] nodes with committed config members + init shard
 /// (Muster admin_token_e2e `boot_3` / s3_bucket_e2e `boot_3`).
 async fn boot_3() -> (tempfile::TempDir, Vec<NodeHandle>) {
     let dir = tempfile::tempdir().unwrap();
@@ -82,12 +82,12 @@ async fn config_leader_idx(handles: &[NodeHandle]) -> usize {
             return i;
         }
     }
-    panic!("kein config-leader bekannt");
+    panic!("no config leader known");
 }
 
-/// Init-Shard ueber die volle Range von Hand seeden (Muster s3_bucket_e2e
-/// `seed_init_shard`): danach routet jeder Key dorthin, ohne auf den
-/// Planner-Takt zu warten. Replikat-Set = die ersten drei Knoten.
+/// Seed the init shard over the full range by hand (pattern s3_bucket_e2e
+/// `seed_init_shard`): after that every key routes there, without waiting for the
+/// planner tick. Replica set = the first three nodes.
 async fn seed_init_shard(handles: &[NodeHandle]) {
     let replicas = [
         RaftNodeId::from(&handles[0].node_id),
@@ -143,12 +143,12 @@ fn ui(h: &NodeHandle, path: &str) -> String {
     format!("http://{}{}", h.ui_addr, path)
 }
 
-/// 64-Zeichen-Klein-Hex wie die CLI-Erzeugung (G1-Vertrag der Token-Route).
+/// 64-character lowercase hex like the CLI creation (G1 contract of the token route).
 fn test_token(fill: u8) -> String {
     format!("{fill:02x}").repeat(32)
 }
 
-/// Token ueber die G1-Route anlegen; liefert die id (16 Klein-Hex).
+/// Create a token via the G1 route; returns the id (16 lowercase hex).
 async fn create_token(leader: &NodeHandle, token: &str) -> String {
     let res = reqwest::Client::new()
         .post(rpc(leader, "/v1/config/admin-tokens"))
@@ -164,7 +164,7 @@ async fn create_token(leader: &NodeHandle, token: &str) -> String {
         .to_string()
 }
 
-/// Auf den lokalen Blick des Knotens warten (Apply-Lag-frei auf dem Leader).
+/// Wait for the local view of the node (apply-lag-free on the leader).
 async fn wait_leader_token(h: &NodeHandle, id: &str) {
     wait_until(Duration::from_secs(20), || async {
         let Some(role) = h.config_role() else {
@@ -175,7 +175,7 @@ async fn wait_leader_token(h: &NodeHandle, id: &str) {
     .await;
 }
 
-/// Den `nodaric_ui_session`-Wert aus den Set-Cookie-Headern ziehen.
+/// Pull the `nodaric_ui_session` value from the Set-Cookie headers.
 fn session_cookie_of(res: &reqwest::Response) -> String {
     res.headers()
         .get_all(reqwest::header::SET_COOKIE)
@@ -187,12 +187,12 @@ fn session_cookie_of(res: &reqwest::Response) -> String {
                 .find(|p| p.starts_with("nodaric_ui_session="))
                 .map(|p| p["nodaric_ui_session=".len()..].to_string())
         })
-        .expect("Set-Cookie mit nodaric_ui_session")
+        .expect("Set-Cookie with nodaric_ui_session")
 }
 
-/// Login auf einem Knoten, bis der Token dort angewandt ist (Followern haben
-/// Apply-Lag; der Session-Store ist pro Knoten — der Cookie muss vom
-/// bedienten Knoten selbst stammen). Liefert die Session-ID.
+/// Login on a node until the token is applied there (followers have
+/// apply lag; the session store is per node — the cookie must come from
+/// the served node itself. Returns the session id.
 async fn login_on(h: &NodeHandle, token: &str) -> String {
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     loop {
@@ -207,13 +207,13 @@ async fn login_on(h: &NodeHandle, token: &str) -> String {
             }
         }
         if std::time::Instant::now() >= deadline {
-            panic!("Login auf {} nicht erfolgreich innerhalb 20 s", h.ui_addr);
+            panic!("login on {} not successful within 20 s", h.ui_addr);
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
 
-/// Authentifizierte UI-Request: Session-Cookie + (fuer Writes) CSRF-Header.
+/// Authenticated UI request: session cookie + (for writes) CSRF header.
 fn ui_req(
     client: &reqwest::Client,
     h: &NodeHandle,
@@ -231,13 +231,13 @@ fn ui_req(
     b
 }
 
-/// Wartet, bis der Bucket auf dem lokalen Blick von `h` `vorhanden` ist.
-async fn wait_bucket_visible(h: &NodeHandle, name: &str, vorhanden: bool) {
+/// Waits until the bucket is `present` on the local view of `h`.
+async fn wait_bucket_visible(h: &NodeHandle, name: &str, present: bool) {
     wait_until(Duration::from_secs(20), || async {
         let Some(role) = h.config_role() else {
             return false;
         };
-        role.local_shard_map().await.buckets.contains_key(name) == vorhanden
+        role.local_shard_map().await.buckets.contains_key(name) == present
     })
     .await;
 }
@@ -249,26 +249,22 @@ fn md5_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Bucket ueber die UI-Route anlegen (201).
+/// Create a bucket via the UI route (201).
 async fn create_bucket(client: &reqwest::Client, h: &NodeHandle, cookie: &str, name: &str) {
     let res = ui_req(client, h, reqwest::Method::POST, "/v1/ui/buckets", cookie)
         .json(&json!({"name": name}))
         .send()
         .await
         .unwrap();
-    assert_eq!(
-        res.status(),
-        201,
-        "Bucket-Anlage fuer {name} fehlgeschlagen"
-    );
+    assert_eq!(res.status(), 201, "bucket creation for {name} failed");
 }
 
-/// PUT mit begrenztem Retry auf 503 — der UI-Vertrag nennt den
-/// Replikations-/Konsens-Fehler wiederholbar (`replica_unavailable`), und
-/// unter Parallellast (Repo-Praezedenz task-2/3/4-Flakes) kann ein
-/// Einzelversuch zeitweise scheitern. Kein Endlos-Retry: nach 3 Versuchen
-/// geht der Fehler durch (die Asserts bleiben scharf); ein NICHT-503 wird
-/// nie wiederholt.
+/// PUT with bounded retry on 503 — the UI contract names the
+/// replication/consensus error retryable (`replica_unavailable`), and
+/// under parallel load (repo precedence task-2/3/4 flakes) a
+/// single attempt can temporarily fail. No endless retry: after 3 attempts
+/// the error goes through (the asserts stay sharp); a NON-503 is
+/// never repeated.
 async fn put_resp(
     client: &reqwest::Client,
     h: &NodeHandle,
@@ -289,10 +285,10 @@ async fn put_resp(
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    unreachable!("put_resp: 3 Versuche ausgeschöpft")
+    unreachable!("put_resp: 3 attempts exhausted")
 }
 
-/// Objekt ueber die UI-Route hochladen (200); liefert den Response-Body.
+/// Upload an object via the UI route (200); returns the response body.
 async fn upload(
     client: &reqwest::Client,
     h: &NodeHandle,
@@ -301,7 +297,7 @@ async fn upload(
     body: Vec<u8>,
 ) -> Value {
     let res = put_resp(client, h, cookie, path, body, None).await;
-    assert_eq!(res.status(), 200, "Upload {path} fehlgeschlagen");
+    assert_eq!(res.status(), 200, "upload {path} failed");
     res.json().await.unwrap()
 }
 
@@ -309,10 +305,10 @@ async fn upload(
 // Tests
 // ---------------------------------------------------------------------------
 
-/// Brief Step 1: Upload -> Download md5-identisch; PUT-Vertrag
-/// {etag, size, version} (ETag = MD5 des Inhalts); Content-Type aus dem
-/// Register (Default octet-stream); DELETE 204 (idempotent); GET 404 danach;
-/// NUL-Injection im Key/Bucket -> 400 `invalid`.
+/// Brief Step 1: upload -> download md5-identical; PUT contract
+/// {etag, size, version} (ETag = MD5 of the content); Content-Type from the
+/// register (default octet-stream); DELETE 204 (idempotent); GET 404 afterwards;
+/// NUL injection in key/bucket -> 400 `invalid`.
 #[tokio::test]
 async fn upload_download_roundtrip_md5() {
     let (dir, handles) = boot_3().await;
@@ -323,34 +319,34 @@ async fn upload_download_roundtrip_md5() {
     let node = &handles[0];
     let client = reqwest::Client::new();
     let cookie = login_on(node, &token).await;
-    create_bucket(&client, node, &cookie, "medien").await;
+    create_bucket(&client, node, &cookie, "media").await;
 
-    // Upload mit Content-Type -> 200 {etag, size, version}.
-    let inhalt = b"Inhalt des UI-Uploads.".to_vec();
+    // Upload with Content-Type -> 200 {etag, size, version}.
+    let content = b"Content of the UI upload.".to_vec();
     let res = put_resp(
         &client,
         node,
         &cookie,
-        "/v1/ui/buckets/medien/objects/hallo.txt",
-        inhalt.clone(),
+        "/v1/ui/buckets/media/objects/hello.txt",
+        content.clone(),
         Some("text/plain"),
     )
     .await;
     assert_eq!(res.status(), 200);
     let body: Value = res.json().await.unwrap();
-    assert_eq!(body["etag"], json!(md5_hex(&inhalt)));
-    assert_eq!(body["size"], json!(inhalt.len()));
+    assert_eq!(body["etag"], json!(md5_hex(&content)));
+    assert_eq!(body["size"], json!(content.len()));
     assert!(
         body["version"].as_u64().unwrap() >= 1,
-        "version (Register-Log-Index) muss gesetzt sein"
+        "version (register log index) must be set"
     );
 
-    // Download identisch + Content-Type aus dem Register.
+    // Download identical + Content-Type from the register.
     let res = ui_req(
         &client,
         node,
         reqwest::Method::GET,
-        "/v1/ui/buckets/medien/objects/hallo.txt",
+        "/v1/ui/buckets/media/objects/hello.txt",
         &cookie,
     )
     .send()
@@ -360,25 +356,25 @@ async fn upload_download_roundtrip_md5() {
     assert_eq!(
         res.headers().get("content-type").unwrap(),
         "text/plain",
-        "Content-Type muss aus dem Register kommen"
+        "Content-Type must come from the register"
     );
-    assert_eq!(res.bytes().await.unwrap(), inhalt);
+    assert_eq!(res.bytes().await.unwrap(), content);
 
-    // Ohne Content-Type beim Upload: GET serviert den S3-Default.
-    let binaer = vec![0u8, 1, 2, 255];
+    // Without Content-Type on upload: GET serves the S3 default.
+    let binary = vec![0u8, 1, 2, 255];
     upload(
         &client,
         node,
         &cookie,
-        "/v1/ui/buckets/medien/objects/binaer.bin",
-        binaer.clone(),
+        "/v1/ui/buckets/media/objects/binary.bin",
+        binary.clone(),
     )
     .await;
     let res = ui_req(
         &client,
         node,
         reqwest::Method::GET,
-        "/v1/ui/buckets/medien/objects/binaer.bin",
+        "/v1/ui/buckets/media/objects/binary.bin",
         &cookie,
     )
     .send()
@@ -389,14 +385,14 @@ async fn upload_download_roundtrip_md5() {
         res.headers().get("content-type").unwrap(),
         "application/octet-stream"
     );
-    assert_eq!(res.bytes().await.unwrap(), binaer);
+    assert_eq!(res.bytes().await.unwrap(), binary);
 
-    // Loeschen: 204, danach 404; erneut 204 (S3-Idempotenz).
+    // Delete: 204, then 404; again 204 (S3 idempotency).
     let res = ui_req(
         &client,
         node,
         reqwest::Method::DELETE,
-        "/v1/ui/buckets/medien/objects/hallo.txt",
+        "/v1/ui/buckets/media/objects/hello.txt",
         &cookie,
     )
     .send()
@@ -407,7 +403,7 @@ async fn upload_download_roundtrip_md5() {
         &client,
         node,
         reqwest::Method::GET,
-        "/v1/ui/buckets/medien/objects/hallo.txt",
+        "/v1/ui/buckets/media/objects/hello.txt",
         &cookie,
     )
     .send()
@@ -420,22 +416,22 @@ async fn upload_download_roundtrip_md5() {
         &client,
         node,
         reqwest::Method::DELETE,
-        "/v1/ui/buckets/medien/objects/hallo.txt",
+        "/v1/ui/buckets/media/objects/hello.txt",
         &cookie,
     )
     .send()
     .await
     .unwrap();
-    assert_eq!(res.status(), 204, "DELETE ist idempotent");
+    assert_eq!(res.status(), 204, "DELETE is idempotent");
 
-    // NUL-Injection: Key und Bucket mit %00 -> 400 `invalid` (Kanten-
-    // Validierung wie die S3-Oberflaeche — das NUL wuerde die
+    // NUL injection: key and bucket with %00 -> 400 `invalid` (edge
+    // validation like the S3 surface — the NUL would
     // Register-Kodierung `bucket\0key` verschmelzen lassen).
     let res = ui_req(
         &client,
         node,
         reqwest::Method::PUT,
-        "/v1/ui/buckets/medien/objects/schlecht%00key",
+        "/v1/ui/buckets/media/objects/bad%00key",
         &cookie,
     )
     .body(b"x".to_vec())
@@ -464,12 +460,12 @@ async fn upload_download_roundtrip_md5() {
     drop(dir);
 }
 
-/// Brief Step 1 (Review-Focus 5): 20-MiB-Upload — die Pipeline fragmentiert
-/// intern (16-MiB-Regel: 20 MiB = 2 Fragmente), all-r-ACK auf dem Put, und
-/// der Download ist md5-identisch. Der Beweis, dass der UI-Put den S3-Put-
-/// Pfad wirklich nutzt (kein Puffern ueber Fragment-Groesse hinaus noetig).
+/// Brief Step 1 (Review-Focus 5): 20-MiB upload — the pipeline fragments
+/// internally (16-MiB rule: 20 MiB = 2 fragments), all-r-ACK on the put, and
+/// the download is md5-identical. The proof that the UI put really uses the S3 put
+/// path (no buffering beyond fragment size needed).
 #[tokio::test]
-async fn upload_20mib_fragmentiert_und_download_identisch() {
+async fn upload_20mib_fragmented_and_download_identical() {
     let (dir, handles) = boot_3().await;
     let l = config_leader_idx(&handles).await;
     let token = test_token(0xef);
@@ -478,40 +474,40 @@ async fn upload_20mib_fragmentiert_und_download_identisch() {
     let node = &handles[0];
     let client = reqwest::Client::new();
     let cookie = login_on(node, &token).await;
-    create_bucket(&client, node, &cookie, "fragmente").await;
+    create_bucket(&client, node, &cookie, "fragments").await;
 
-    // Deterministisches Muster (kein Zufall noetig — es geht um die
-    // Byte-Identitaet ueber die Fragment-Grenze hinweg).
-    let groesse = 20 * 1024 * 1024;
-    let daten: Vec<u8> = (0..groesse as u64).map(|i| (i % 251) as u8).collect();
+    // Deterministic pattern (no randomness needed — it is about the
+    // byte identity across the fragment boundary).
+    let size = 20 * 1024 * 1024;
+    let data: Vec<u8> = (0..size as u64).map(|i| (i % 251) as u8).collect();
 
     let body = upload(
         &client,
         node,
         &cookie,
-        "/v1/ui/buckets/fragmente/objects/gross.bin",
-        daten.clone(),
+        "/v1/ui/buckets/fragments/objects/large.bin",
+        data.clone(),
     )
     .await;
-    assert_eq!(body["size"], json!(groesse));
-    assert_eq!(body["etag"], json!(md5_hex(&daten)));
+    assert_eq!(body["size"], json!(size));
+    assert_eq!(body["etag"], json!(md5_hex(&data)));
 
     let res = ui_req(
         &client,
         node,
         reqwest::Method::GET,
-        "/v1/ui/buckets/fragmente/objects/gross.bin",
+        "/v1/ui/buckets/fragments/objects/large.bin",
         &cookie,
     )
     .send()
     .await
     .unwrap();
     assert_eq!(res.status(), 200);
-    let runter = res.bytes().await.unwrap();
+    let down = res.bytes().await.unwrap();
     assert_eq!(
-        md5_hex(&runter),
-        md5_hex(&daten),
-        "Download muss md5-identisch sein (all-r-ACK-Pfad)"
+        md5_hex(&down),
+        md5_hex(&data),
+        "download must be md5-identical (all-r-ACK path)"
     );
 
     for h in handles {
@@ -520,11 +516,11 @@ async fn upload_20mib_fragmentiert_und_download_identisch() {
     drop(dir);
 }
 
-/// Brief Step 1: Listing mit delimiter=/ — dir/a + dir/b -> common_prefixes
-/// ["dir/"], top -> entries; Keys OHNE `bucket\0`-Praefix (exakte String-
+/// Brief Step 1: listing with delimiter=/ — dir/a + dir/b -> common_prefixes
+/// ["dir/"], top -> entries; keys WITHOUT `bucket\0` prefix (exact string-
 /// Matches). Zusaetzlich: Pagination (max_keys + truncated + start_after).
 #[tokio::test]
-async fn listing_mit_delimiter_zeigt_ordner() {
+async fn listing_with_delimiter_shows_folder() {
     let (dir, handles) = boot_3().await;
     let l = config_leader_idx(&handles).await;
     let token = test_token(0x12);
@@ -533,13 +529,13 @@ async fn listing_mit_delimiter_zeigt_ordner() {
     let node = &handles[0];
     let client = reqwest::Client::new();
     let cookie = login_on(node, &token).await;
-    create_bucket(&client, node, &cookie, "struktur").await;
+    create_bucket(&client, node, &cookie, "structure").await;
 
     upload(
         &client,
         node,
         &cookie,
-        "/v1/ui/buckets/struktur/objects/dir/a.txt",
+        "/v1/ui/buckets/structure/objects/dir/a.txt",
         b"a".to_vec(),
     )
     .await;
@@ -547,7 +543,7 @@ async fn listing_mit_delimiter_zeigt_ordner() {
         &client,
         node,
         &cookie,
-        "/v1/ui/buckets/struktur/objects/dir/b.txt",
+        "/v1/ui/buckets/structure/objects/dir/b.txt",
         b"b".to_vec(),
     )
     .await;
@@ -555,17 +551,17 @@ async fn listing_mit_delimiter_zeigt_ordner() {
         &client,
         node,
         &cookie,
-        "/v1/ui/buckets/struktur/objects/top.txt",
+        "/v1/ui/buckets/structure/objects/top.txt",
         b"t".to_vec(),
     )
     .await;
 
-    // Delimiter-Listing: Merge-Engine gruppiert dir/a + dir/b zu "dir/".
-    let body: Value = wait_listingergebnis(
+    // Delimiter listing: merge engine groups dir/a + dir/b into "dir/".
+    let body: Value = wait_listing_result(
         &client,
         node,
         &cookie,
-        "/v1/ui/buckets/struktur/objects?delimiter=/",
+        "/v1/ui/buckets/structure/objects?delimiter=/",
     )
     .await;
     let keys: Vec<String> = body["entries"]
@@ -577,25 +573,25 @@ async fn listing_mit_delimiter_zeigt_ordner() {
     assert_eq!(
         keys,
         vec!["top.txt".to_string()],
-        "Keys ohne bucket\\0-Praefix"
+        "keys without bucket\\0 prefix"
     );
     assert_eq!(body["common_prefixes"], json!(["dir/"]));
     assert_eq!(body["truncated"], json!(false));
     assert!(body["next_start_after"].is_null());
-    // Feldeinstieg: size/last_modified_ms/etag je Eintrag.
-    let eintrag = &body["entries"][0];
-    assert_eq!(eintrag["size"], json!(1));
-    assert!(eintrag["last_modified_ms"].as_u64().unwrap() > 0);
-    assert_eq!(eintrag["etag"], json!(md5_hex(b"t")));
+    // field entry: size/last_modified_ms/etag per entry.
+    let entry = &body["entries"][0];
+    assert_eq!(entry["size"], json!(1));
+    assert!(entry["last_modified_ms"].as_u64().unwrap() > 0);
+    assert_eq!(entry["etag"], json!(md5_hex(b"t")));
 
-    // Pagination ohne Delimiter: max_keys=2 -> trunciert + Cursor;
+    // Pagination without delimiter: max_keys=2 -> truncated + cursor;
     // start_after = Cursor -> Rest.
-    create_bucket(&client, node, &cookie, "seiten").await;
+    create_bucket(&client, node, &cookie, "pages").await;
     upload(
         &client,
         node,
         &cookie,
-        "/v1/ui/buckets/seiten/objects/a.txt",
+        "/v1/ui/buckets/pages/objects/a.txt",
         b"1".to_vec(),
     )
     .await;
@@ -603,7 +599,7 @@ async fn listing_mit_delimiter_zeigt_ordner() {
         &client,
         node,
         &cookie,
-        "/v1/ui/buckets/seiten/objects/b.txt",
+        "/v1/ui/buckets/pages/objects/b.txt",
         b"2".to_vec(),
     )
     .await;
@@ -611,15 +607,15 @@ async fn listing_mit_delimiter_zeigt_ordner() {
         &client,
         node,
         &cookie,
-        "/v1/ui/buckets/seiten/objects/c.txt",
+        "/v1/ui/buckets/pages/objects/c.txt",
         b"3".to_vec(),
     )
     .await;
-    let seite1: Value = wait_listingergebnis(
+    let seite1: Value = wait_listing_result(
         &client,
         node,
         &cookie,
-        "/v1/ui/buckets/seiten/objects?max_keys=2",
+        "/v1/ui/buckets/pages/objects?max_keys=2",
     )
     .await;
     let keys: Vec<String> = seite1["entries"]
@@ -631,11 +627,11 @@ async fn listing_mit_delimiter_zeigt_ordner() {
     assert_eq!(keys, vec!["a.txt".to_string(), "b.txt".to_string()]);
     assert_eq!(seite1["truncated"], json!(true));
     assert_eq!(seite1["next_start_after"], json!("b.txt"));
-    let seite2: Value = wait_listingergebnis(
+    let seite2: Value = wait_listing_result(
         &client,
         node,
         &cookie,
-        "/v1/ui/buckets/seiten/objects?start_after=b.txt",
+        "/v1/ui/buckets/pages/objects?start_after=b.txt",
     )
     .await;
     let keys: Vec<String> = seite2["entries"]
@@ -647,8 +643,8 @@ async fn listing_mit_delimiter_zeigt_ordner() {
     assert_eq!(keys, vec!["c.txt".to_string()]);
     assert_eq!(seite2["truncated"], json!(false));
 
-    // Muellige List-Parameter -> 400 `invalid` (strikte Dekodierung wie
-    // die S3-ListObjectsV2-Kante).
+    // Junk list parameters -> 400 `invalid` (strict decoding like
+    // the S3 ListObjectsV2 edge).
     for query in [
         "delimiter=|",
         "max_keys=1001",
@@ -659,13 +655,13 @@ async fn listing_mit_delimiter_zeigt_ordner() {
             &client,
             node,
             reqwest::Method::GET,
-            &format!("/v1/ui/buckets/seiten/objects?{query}"),
+            &format!("/v1/ui/buckets/pages/objects?{query}"),
             &cookie,
         )
         .send()
         .await
         .unwrap();
-        assert_eq!(res.status(), 400, "Query {query} muss 400 sein");
+        assert_eq!(res.status(), 400, "query {query} must be 400");
         let body: Value = res.json().await.unwrap();
         assert_eq!(body["code"], json!("invalid"));
     }
@@ -677,11 +673,11 @@ async fn listing_mit_delimiter_zeigt_ordner() {
 }
 
 /// Brief Step 1: `?folder=1` (strikt) -> Key bekommt Trailing-Slash +
-/// 0-Byte-Marker-Inhalt (s3fs-mkdir-Semantik, wie directory_marker_roundtrip
-/// auf der S3-Flaeche); Body wird ignoriert; Marker erscheint im Listing;
-/// `?folder=0`/`?folder=true` sind KEINE Marker. Loeschen wie ein Objekt.
+/// 0-byte marker content (s3fs-mkdir semantics, like directory_marker_roundtrip
+/// on the S3 surface); body is ignored; marker appears in the listing;
+/// `?folder=0`/`?folder=true` are NOT markers. Delete like an object.
 #[tokio::test]
-async fn folder_marker_anlegen_und_loeschen() {
+async fn folder_marker_create_and_delete() {
     let (dir, handles) = boot_3().await;
     let l = config_leader_idx(&handles).await;
     let token = test_token(0x34);
@@ -690,27 +686,27 @@ async fn folder_marker_anlegen_und_loeschen() {
     let node = &handles[0];
     let client = reqwest::Client::new();
     let cookie = login_on(node, &token).await;
-    create_bucket(&client, node, &cookie, "ordner").await;
+    create_bucket(&client, node, &cookie, "folder").await;
 
-    // Marker mit ignoriertem Body -> 200 {size: 0, etag: MD5 des Leeren}.
+    // Marker with ignored body -> 200 {size: 0, etag: MD5 of the empty}.
     let body = upload(
         &client,
         node,
         &cookie,
-        "/v1/ui/buckets/ordner/objects/backup?folder=1",
-        b"sollte ignoriert werden".to_vec(),
+        "/v1/ui/buckets/folder/objects/backup?folder=1",
+        b"should be ignored".to_vec(),
     )
     .await;
     assert_eq!(body["size"], json!(0));
     assert_eq!(body["etag"], json!(md5_hex(b"")));
     assert!(body["version"].as_u64().unwrap() >= 1);
 
-    // GET auf den Marker-Key -> 200, 0 Bytes.
+    // GET on the marker key -> 200, 0 bytes.
     let res = ui_req(
         &client,
         node,
         reqwest::Method::GET,
-        "/v1/ui/buckets/ordner/objects/backup/",
+        "/v1/ui/buckets/folder/objects/backup/",
         &cookie,
     )
     .send()
@@ -719,12 +715,12 @@ async fn folder_marker_anlegen_und_loeschen() {
     assert_eq!(res.status(), 200);
     assert_eq!(res.bytes().await.unwrap(), Vec::<u8>::new());
 
-    // Listing zeigt den Marker als Objekt-Key (size 0).
-    let listing: Value = wait_listingergebnis(
+    // Listing shows the marker as object key (size 0).
+    let listing: Value = wait_listing_result(
         &client,
         node,
         &cookie,
-        "/v1/ui/buckets/ordner/objects?prefix=backup",
+        "/v1/ui/buckets/folder/objects?prefix=backup",
     )
     .await;
     let marker = listing["entries"]
@@ -732,23 +728,23 @@ async fn folder_marker_anlegen_und_loeschen() {
         .unwrap()
         .iter()
         .find(|e| e["key"] == json!("backup/"))
-        .expect("Marker im Listing");
+        .expect("marker in the listing");
     assert_eq!(marker["size"], json!(0));
 
-    // Key mit Trailing-Slash + ?folder=1: kein doppeltes "//".
+    // Key with trailing slash + ?folder=1: no double "//".
     upload(
         &client,
         node,
         &cookie,
-        "/v1/ui/buckets/ordner/objects/schon/?folder=1",
+        "/v1/ui/buckets/folder/objects/already/?folder=1",
         Vec::new(),
     )
     .await;
-    let listing: Value = wait_listingergebnis(
+    let listing: Value = wait_listing_result(
         &client,
         node,
         &cookie,
-        "/v1/ui/buckets/ordner/objects?prefix=schon",
+        "/v1/ui/buckets/folder/objects?prefix=already",
     )
     .await;
     let keys: Vec<String> = listing["entries"]
@@ -759,39 +755,39 @@ async fn folder_marker_anlegen_und_loeschen() {
         .collect();
     assert_eq!(
         keys,
-        vec!["schon/".to_string()],
-        "kein doppeltes Trailing-Slash"
+        vec!["already/".to_string()],
+        "no double trailing slash"
     );
 
-    // Strikte Parsung: ?folder=0 und ?folder=true sind normale Uploads.
+    // Strict parsing: ?folder=0 and ?folder=true are normal uploads.
     let body = upload(
         &client,
         node,
         &cookie,
-        "/v1/ui/buckets/ordner/objects/echt.txt?folder=true",
-        b"inhalt".to_vec(),
+        "/v1/ui/buckets/folder/objects/real.txt?folder=true",
+        b"content".to_vec(),
     )
     .await;
-    assert_eq!(body["size"], json!(6));
+    assert_eq!(body["size"], json!(7));
     let res = ui_req(
         &client,
         node,
         reqwest::Method::GET,
-        "/v1/ui/buckets/ordner/objects/echt.txt",
+        "/v1/ui/buckets/folder/objects/real.txt",
         &cookie,
     )
     .send()
     .await
     .unwrap();
     assert_eq!(res.status(), 200);
-    assert_eq!(res.bytes().await.unwrap(), b"inhalt".to_vec());
+    assert_eq!(res.bytes().await.unwrap(), b"content".to_vec());
 
-    // Marker loeschen wie ein Objekt: 204, danach 404, erneut 204.
+    // Delete marker like an object: 204, then 404, again 204.
     let res = ui_req(
         &client,
         node,
         reqwest::Method::DELETE,
-        "/v1/ui/buckets/ordner/objects/backup/",
+        "/v1/ui/buckets/folder/objects/backup/",
         &cookie,
     )
     .send()
@@ -802,7 +798,7 @@ async fn folder_marker_anlegen_und_loeschen() {
         &client,
         node,
         reqwest::Method::GET,
-        "/v1/ui/buckets/ordner/objects/backup/",
+        "/v1/ui/buckets/folder/objects/backup/",
         &cookie,
     )
     .send()
@@ -813,7 +809,7 @@ async fn folder_marker_anlegen_und_loeschen() {
         &client,
         node,
         reqwest::Method::DELETE,
-        "/v1/ui/buckets/ordner/objects/backup/",
+        "/v1/ui/buckets/folder/objects/backup/",
         &cookie,
     )
     .send()
@@ -827,11 +823,11 @@ async fn folder_marker_anlegen_und_loeschen() {
     drop(dir);
 }
 
-/// Brief Step 1: fremdes/unbekanntes Bucket -> 404 `not_found` auf allen
-/// Objekt-Routen (download ist der Kern, put/delete/list pinen dieselbe
+/// Brief Step 1: foreign/unknown bucket -> 404 `not_found` on all
+/// object routes (download is the core, put/delete/list pin the same
 //  NoSuchBucket-Abbildung).
 #[tokio::test]
-async fn download_fremder_bucket_404() {
+async fn download_foreign_bucket_404() {
     let (dir, handles) = boot_3().await;
     let l = config_leader_idx(&handles).await;
     let token = test_token(0x56);
@@ -855,7 +851,7 @@ async fn download_fremder_bucket_404() {
             req = req.body(b"x".to_vec());
         }
         let res = req.send().await.unwrap();
-        assert_eq!(res.status(), 404, "{method} {path} muss 404 sein");
+        assert_eq!(res.status(), 404, "{method} {path} must be 404");
         let body: Value = res.json().await.unwrap();
         assert_eq!(body["code"], json!("not_found"));
     }
@@ -866,11 +862,11 @@ async fn download_fremder_bucket_404() {
     drop(dir);
 }
 
-/// Brief Step 1: PUT/DELETE verlangen den Header `x-nodar-ui: 1`
-/// (Middleware — der Handler wird nie erreicht); GET ist befreit; ohne
-/// Session gilt Auth VOR CSRF (401).
+/// Brief Step 1: PUT/DELETE require the header `x-nodar-ui: 1`
+/// (middleware — the handler is never reached); GET is exempt; without
+/// session auth applies BEFORE CSRF (401).
 #[tokio::test]
-async fn ui_header_fuer_upload_delete() {
+async fn ui_header_for_upload_delete() {
     let (dir, handles) = boot_3().await;
     let l = config_leader_idx(&handles).await;
     let token = test_token(0x78);
@@ -881,9 +877,9 @@ async fn ui_header_fuer_upload_delete() {
     let cookie = login_on(node, &token).await;
     create_bucket(&client, node, &cookie, "csrf").await;
 
-    // PUT ohne UI-Header -> 400 csrf_guard; das Objekt existiert nicht.
+    // PUT without UI header -> 400 csrf_guard; the object does not exist.
     let res = client
-        .put(ui(node, "/v1/ui/buckets/csrf/objects/ohne-header.txt"))
+        .put(ui(node, "/v1/ui/buckets/csrf/objects/no-header.txt"))
         .header("cookie", format!("nodaric_ui_session={cookie}"))
         .body(b"x".to_vec())
         .send()
@@ -894,7 +890,7 @@ async fn ui_header_fuer_upload_delete() {
     assert_eq!(body["code"], json!("csrf_guard"));
 
     let res = client
-        .delete(ui(node, "/v1/ui/buckets/csrf/objects/ohne-header.txt"))
+        .delete(ui(node, "/v1/ui/buckets/csrf/objects/no-header.txt"))
         .header("cookie", format!("nodaric_ui_session={cookie}"))
         .send()
         .await
@@ -903,26 +899,26 @@ async fn ui_header_fuer_upload_delete() {
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["code"], json!("csrf_guard"));
 
-    // GET ohne UI-Header ist befreit (nach einem echten Upload: 200).
+    // GET without UI header is exempt (after a real upload: 200).
     upload(
         &client,
         node,
         &cookie,
-        "/v1/ui/buckets/csrf/objects/da.txt",
+        "/v1/ui/buckets/csrf/objects/present.txt",
         b"y".to_vec(),
     )
     .await;
     let res = client
-        .get(ui(node, "/v1/ui/buckets/csrf/objects/da.txt"))
+        .get(ui(node, "/v1/ui/buckets/csrf/objects/present.txt"))
         .header("cookie", format!("nodaric_ui_session={cookie}"))
         .send()
         .await
         .unwrap();
     assert_eq!(res.status(), 200);
 
-    // Ohne Session: Auth VOR CSRF -> 401 (auch mit Header).
+    // Without session: auth BEFORE CSRF -> 401 (even with header).
     let res = client
-        .put(ui(node, "/v1/ui/buckets/csrf/objects/keine-session.txt"))
+        .put(ui(node, "/v1/ui/buckets/csrf/objects/no-session.txt"))
         .header("x-nodar-ui", "1")
         .body(b"x".to_vec())
         .send()
@@ -932,12 +928,12 @@ async fn ui_header_fuer_upload_delete() {
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["code"], json!("unauthorized"));
 
-    // Mit Header + Session wirkt der Upload.
+    // With header + session the upload works.
     let res = put_resp(
         &client,
         node,
         &cookie,
-        "/v1/ui/buckets/csrf/objects/mit-header.txt",
+        "/v1/ui/buckets/csrf/objects/with-header.txt",
         b"z".to_vec(),
         None,
     )
@@ -950,13 +946,13 @@ async fn ui_header_fuer_upload_delete() {
     drop(dir);
 }
 
-/// Handoff-Vertrag (Task 3/4): ein UI-Write auf einem FOLLOWER funktioniert
-/// ueber den einmaligen Forward an den Leader (Register-Zeile); Reads
-/// forwarden similarly. Danach das Leader-Wechsel-Fenster: Leader + ein
-/// weiterer Follower tot -> der uebrige Knoten repliziert die Fragmente nicht
+/// Handoff contract (Task 3/4): a UI write on a FOLLOWER works
+/// via the one-time forward to the leader (register row); reads
+/// forward similarly. Then the leader-change window: leader + one
+/// more follower dead -> the remaining node does not replicate the fragments
 /// all-r-ACK-faehig -> wiederholbarer 503 `replica_unavailable`.
 #[tokio::test]
-async fn ui_write_auf_follower_forwards() {
+async fn ui_write_on_follower_forwards() {
     let (dir, handles) = boot_3().await;
     let l = config_leader_idx(&handles).await;
     let follower_idx = (l + 1) % 3;
@@ -965,24 +961,24 @@ async fn ui_write_auf_follower_forwards() {
     let id = create_token(&handles[l], &token).await;
     wait_leader_token(&handles[l], &id).await;
     let client = reqwest::Client::new();
-    // Login auf dem FOLLOWER (eigener Session-Store; Token-Propagierung abwarten).
+    // Login on the FOLLOWER (own session store; wait for token propagation).
     let cookie = login_on(&handles[follower_idx], &token).await;
     create_bucket(&client, &handles[follower_idx], &cookie, "via-follower").await;
     wait_bucket_visible(&handles[follower_idx], "via-follower", true).await;
 
-    // Upload ueber den Follower -> 200 (Register-Commit forwardet einmal).
-    let inhalt = b"Auf dem Follower hochgeladen.".to_vec();
+    // Upload via the follower -> 200 (register commit forwards once).
+    let content = b"Uploaded on the follower.".to_vec();
     let body = upload(
         &client,
         &handles[follower_idx],
         &cookie,
         "/v1/ui/buckets/via-follower/objects/follower.txt",
-        inhalt.clone(),
+        content.clone(),
     )
     .await;
-    assert_eq!(body["etag"], json!(md5_hex(&inhalt)));
+    assert_eq!(body["etag"], json!(md5_hex(&content)));
 
-    // Download ueber den Follower identisch (Read-Forwarding).
+    // Download via the follower identical (read-forwarding).
     let res = ui_req(
         &client,
         &handles[follower_idx],
@@ -994,9 +990,9 @@ async fn ui_write_auf_follower_forwards() {
     .await
     .unwrap();
     assert_eq!(res.status(), 200);
-    assert_eq!(res.bytes().await.unwrap(), inhalt);
+    assert_eq!(res.bytes().await.unwrap(), content);
 
-    // Loeschen ueber den Follower -> 204; danach 404.
+    // Delete via the follower -> 204; then 404.
     let res = ui_req(
         &client,
         &handles[follower_idx],
@@ -1020,14 +1016,14 @@ async fn ui_write_auf_follower_forwards() {
     .unwrap();
     assert_eq!(res.status(), 404);
 
-    // Leader-Wechsel-Fenster: Leader + anderer Follower stoppen — der
-    // uebrige Knoten (1/3) hat keine Majority und die Fragment-Owner sind
-    // zum Teil tot: der Put kann nicht all-r-ACK werden -> 503
-    // `replica_unavailable` (wiederholbar, nichts committet).
+    // Leader-change window: leader + other follower stop — the
+    // remaining node (1/3) has no majority and the fragment owners are
+    // partly dead: the put cannot all-r-ACK -> 503
+    // `replica_unavailable` (retryable, nothing commits).
     let mut slots: Vec<Option<NodeHandle>> = handles.into_iter().map(Some).collect();
     let survivor = slots[follower_idx].take().expect("ueberlebender Knoten");
-    let dead_leader = slots[l].take().expect("Leader zum Stoppen");
-    let dead_other = slots[other_idx].take().expect("zweiter Knoten zum Stoppen");
+    let dead_leader = slots[l].take().expect("leader to stop");
+    let dead_other = slots[other_idx].take().expect("second node to stop");
     dead_leader.shutdown().await;
     dead_other.shutdown().await;
 
@@ -1035,7 +1031,7 @@ async fn ui_write_auf_follower_forwards() {
         &client,
         &survivor,
         reqwest::Method::PUT,
-        "/v1/ui/buckets/via-follower/objects/nach-tod.bin",
+        "/v1/ui/buckets/via-follower/objects/after-death.bin",
         &cookie,
     )
     .body(vec![7u8; 1024])
@@ -1054,11 +1050,11 @@ async fn ui_write_auf_follower_forwards() {
     drop(dir);
 }
 
-/// List-Antwort abwarten (Apply-Lag der Merge-Engine: der Scan liest die
-/// Shard-Leader — nach einem 200-PUT muss die Zeile dort sein; die
-/// Poll-Schleife faengt den Lag-Fenster-Fall). Manueller Loop (nicht
-/// `wait_until`): das Ergebnis muss aus der Schleife herauslesbar sein.
-async fn wait_listingergebnis(
+/// Wait for the list answer (apply lag of the merge engine: the scan reads the
+/// shard leaders — after a 200 PUT the row must be there; the
+/// poll loop catches the lag-window case). Manual loop (not
+/// `wait_until`): the result must be readable out of the loop.
+async fn wait_listing_result(
     client: &reqwest::Client,
     h: &NodeHandle,
     cookie: &str,
@@ -1077,7 +1073,7 @@ async fn wait_listingergebnis(
             }
         }
         if std::time::Instant::now() >= deadline {
-            panic!("Listing {path} nicht erfolgreich innerhalb 20 s");
+            panic!("listing {path} not successful within 20 s");
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }

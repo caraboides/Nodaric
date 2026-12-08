@@ -13,16 +13,16 @@ export function StatusTable({ status }: { status: StatusResponse }) {
   return (
     <>
       <CBadge color={status.writable ? "success" : "warning"}>
-        {status.writable ? "Schreiben möglich" : "Schreiben gesperrt"}
+        {status.writable ? "Writing allowed" : "Writing locked"}
       </CBadge>
       <CTable striped>
         <CTableHead>
           <CTableRow>
             <CTableHeaderCell>Node</CTableHeaderCell>
-            <CTableHeaderCell>Adresse</CTableHeaderCell>
+            <CTableHeaderCell>Address</CTableHeaderCell>
             <CTableHeaderCell>Status</CTableHeaderCell>
             <CTableHeaderCell>Metadaten</CTableHeaderCell>
-            <CTableHeaderCell>Daten</CTableHeaderCell>
+            <CTableHeaderCell>Data</CTableHeaderCell>
           </CTableRow>
         </CTableHead>
         <CTableBody>

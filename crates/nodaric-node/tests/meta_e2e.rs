@@ -1,13 +1,13 @@
-//! Task 9 e2e: die Meta-API auf einem echten 3-Node-Cluster (in-process).
+//! Task 9 e2e: the meta API on a real 3-node cluster (in-process).
 //!
-//! Abgedeckt: put mit all-applied-Ack und sofortigem Punkt-Leseerfolg an ALLEN
-//! drei Nodes — der all-applied-Ack wird zusaetzlich DIREKT bewiesen, ueber die
-//! G1-Route `/raft/{group}/applied` an jedem der drei Nodes (nicht nur ueber
-//! Leader-geleitete GETs), Loeschen (204 -> 404), Idempotenz des gleichen PUTs, Leader-
-//! Routing mit genau einem Forward (Hop-Regel) und die 400-Grenze fuer
-//! NUL-Byte in Bucket/Pfad. Diese Tests setten den Shard von Hand (determin-
-//! istische Basis); der automatische Init-Shard ueber den Planner ist separat
-//! bewiesen (Task 11, `planner_legt_init_shard_ohne_seed`).
+//! Covered: put with all-applied ack and immediate point-read success on ALL
+//! three nodes — the all-applied ack is additionally proven DIRECTLY, via the
+//! G1 route `/raft/{group}/applied` on each of the three nodes (not only via
+//! leader-guided GETs), delete (204 -> 404), idempotency of the same PUT, leader-
+//! routing with exactly one forward (hop rule) and the 400 boundary for
+//! NUL byte in bucket/path. These tests set the shard by hand (determin-
+//! istic base); the automatic init shard via the planner is separate
+//! bewiesen (Task 11, `planner_creates_init_shard_without_seed`).
 
 mod support;
 
@@ -21,9 +21,9 @@ use nodaric_raftbase::{group_id_for_range, NodeId as RaftNodeId};
 use serde_json::{json, Value};
 use support::{config_version, members_of, plan_node, raft_node_config, status, wait_until};
 
-/// Drei [raft]-Nodes, Config-Gruppe mit drei committeten Mitgliedern — ohne
-/// Shard-Seed. Der Planner (T11) legt den Init-Shard selbst an; Tests, die ihn
-/// nicht abwarten wollen, seeden von Hand (cluster_with_shard).
+/// Three [raft] nodes, config group with three committed members — without
+/// shard seed. The planner (T11) creates the init shard itself; tests that do not
+/// want to wait for it, seed by hand (cluster_with_shard).
 async fn boot_3() -> (tempfile::TempDir, Vec<NodeHandle>) {
     let dir = tempfile::tempdir().unwrap();
     let cluster = ClusterKey::generate();
@@ -62,8 +62,8 @@ async fn boot_3() -> (tempfile::TempDir, Vec<NodeHandle>) {
     .unwrap();
     let handles = vec![a, b, c];
 
-    // Config-Gruppe oben: alle drei Mitglieder committet (Muster aus T8;
-    // >= 3, weil der Planner die Version um seinen Shard-Eintrag heben kann).
+    // Config group up: all three members committed (pattern from T8;
+    // >= 3, because the planner can raise the version by its shard entry).
     wait_until(Duration::from_secs(30), || async {
         config_version(&handles[0]).await >= 3
             && config_version(&handles[1]).await >= 3
@@ -74,8 +74,8 @@ async fn boot_3() -> (tempfile::TempDir, Vec<NodeHandle>) {
 }
 
 // ---------------------------------------------------------------------------
-// Task 13-Helfer: Split-Prepare ueber die node-interne Seam (G1), dazu
-// Basis-Checks an Config-Map und Meta-Gruppe.
+// Task 13 helpers: split prepare via the node-internal seam (G1), plus
+// base checks on config map and meta group.
 // ---------------------------------------------------------------------------
 
 fn b64(bytes: &[u8]) -> String {
@@ -91,10 +91,10 @@ async fn config_leader_idx(handles: &[NodeHandle]) -> usize {
             return i;
         }
     }
-    panic!("kein config-leader bekannt");
+    panic!("no config leader known");
 }
 
-/// POST auf der G1-Pflicht-Route (Raft-Secret-Header wie die /raft/*-Flaeche).
+/// POST on the G1-required route (raft secret header like the /raft/* surface).
 async fn g1_post(h: &NodeHandle, path: &str, body: &Value) -> (u16, Value) {
     let res = reqwest::Client::new()
         .post(url(h, path))
@@ -102,14 +102,14 @@ async fn g1_post(h: &NodeHandle, path: &str, body: &Value) -> (u16, Value) {
         .json(body)
         .send()
         .await
-        .expect("node antwortet");
+        .expect("node answers");
     let code = res.status().as_u16();
     let text = res.text().await.unwrap_or_default();
     let json = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({"raw": text}));
     (code, json)
 }
 
-/// G1-GET auf einer /raft-Route (applied, list ...).
+/// G1 GET on a /raft route (applied, list ...).
 async fn g1_get(h: &NodeHandle, path: &str, query: &[(&str, String)]) -> (u16, Value) {
     let mut req = reqwest::Client::new()
         .get(url(h, path))
@@ -117,18 +117,18 @@ async fn g1_get(h: &NodeHandle, path: &str, query: &[(&str, String)]) -> (u16, V
     if !query.is_empty() {
         req = req.query(query);
     }
-    let res = req.send().await.expect("node antwortet");
+    let res = req.send().await.expect("node answers");
     let code = res.status().as_u16();
     let text = res.text().await.unwrap_or_default();
     let json = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({"raw": text}));
     (code, json)
 }
 
-/// Drei [raft]-Nodes mit einem Shard ueber den ganzen Keyspace auf allen
-/// dreien — bereit fuer Meta-API. Der Shard wird hier weiterhin von Hand
-/// gesettet (deterministische Basis fuer die T9/T10-Tests); der automatische
-/// Weg ueber den Planner ist separat bewiesen in
-/// `planner_legt_init_shard_ohne_seed`.
+/// Three [raft] nodes with one shard over the whole keyspace on all
+/// three — ready for meta API. The shard is still set here by hand
+/// (deterministic base for the T9/T10 tests); the automatic
+/// path via the planner is proven separately in
+/// `planner_creates_init_shard_without_seed`.
 async fn cluster_with_shard() -> (tempfile::TempDir, Vec<NodeHandle>) {
     let (dir, handles) = boot_3().await;
     let replicas = [
@@ -169,8 +169,8 @@ async fn cluster_with_shard() -> (tempfile::TempDir, Vec<NodeHandle>) {
     })
     .await;
 
-    //Watcher-Sicht: jeder Node hat den Shard in der Map (status-Feld shards=1),
-    //die Meta-Gruppen starten mit demselben Takt.
+    //Watcher view: every node has the shard in the map (status field shards=1),
+    //the meta groups start with the same tick.
     wait_until(Duration::from_secs(20), || async {
         for h in handles.iter() {
             if status(h).await["shards"] != json!(1) {
@@ -187,9 +187,9 @@ fn url(h: &NodeHandle, path: &str) -> String {
     format!("http://{}{}", h.rpc_addr, path)
 }
 
-/// Vier [raft]-Nodes, Config-Gruppe mit vier committeten Mitgliedern. Wie
-/// boot_3, aber ein viertes Mitglied — fuer den Member-Replace (Task 15), wo
-/// ein Shard auf drei Knoten laeuft und der vierte als Ersatz bereitsteht.
+/// Four [raft] nodes, config group with four committed members. Like
+/// boot_3, but a fourth member — for the member replace (Task 15), where
+/// a shard runs on three nodes and the fourth stands ready as replacement.
 async fn boot_4() -> (tempfile::TempDir, Vec<NodeHandle>) {
     let dir = tempfile::tempdir().unwrap();
     let cluster = ClusterKey::generate();
@@ -220,9 +220,9 @@ async fn boot_4() -> (tempfile::TempDir, Vec<NodeHandle>) {
     (dir, handles)
 }
 
-/// Seedet einen Shard ueber den ganzen Keyspace auf die ERSTEN drei Knoten der
-/// `handles` (der vierte bleibt als Ersatz frei). Wie cluster_with_shard, aber
-/// mit vorgegebener Replikats-Menge.
+/// Seeds a shard over the whole keyspace onto the FIRST three nodes of
+/// `handles` (the fourth stays free as replacement). Like cluster_with_shard, but
+/// with a given replica set.
 async fn seed_shard_on(handles: &[NodeHandle], replicas: [RaftNodeId; 3]) {
     let shard = ShardWire {
         id: group_id_for_range(b""),
@@ -265,40 +265,40 @@ async fn seed_shard_on(handles: &[NodeHandle], replicas: [RaftNodeId; 3]) {
     .await;
 }
 
-/// Member-Replace (Task 15): ein totes Replikat wird gegen einen vierten Knoten
-/// getauscht — change_membership (RemoveNodes/ReplaceAllVoters toleriert den
-/// toten Knoten), dann `UpdateShardReplicas`, und Writes bleiben all-applied auf
-/// dem NEUEN Replikate-Set. Beweist die Treiber-Reihenfolge (Learner → Catch-up
-/// → Membership → Map-Commit) an einem echten Cluster.
+/// Member replace (Task 15): a dead replica is swapped for a fourth node
+/// — change_membership (RemoveNodes/ReplaceAllVoters tolerates the
+/// dead node), then `UpdateShardReplicas`, and writes stay all-applied on
+/// the NEW replica set. Proves the driver order (learner → catch-up
+/// → membership → map commit) on a real cluster.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn replace_member_tauscht_defektes_replikat() {
+async fn replace_member_swaps_defective_replica() {
     let (_dir, mut handles) = boot_4().await;
     let ids: Vec<RaftNodeId> = handles
         .iter()
         .map(|h| RaftNodeId::from(&h.node_id))
         .collect();
-    // Shard auf [n1,n2,n3]; n4 ist Ersatz.
+    // Shard on [n1,n2,n3]; n4 is replacement.
     seed_shard_on(&handles, [ids[0], ids[1], ids[2]]).await;
     let gid = group_id_for_range(b"");
     let gkey = meta_group_key(gid);
 
-    // Daten schreiben — all-applied auf dem Altknoten-Set.
-    let v = put_ok(&handles[0], "k", "vor", "a").await;
+    // Write data — all-applied on the old node set.
+    let v = put_ok(&handles[0], "k", "before", "a").await;
     assert!(v["version"].is_number());
 
-    // Node3 faellt (endgueltig): sein Handle verschwindet aus der Liste, die
-    // Gruppe hat nur noch 3/4 lebende Knoten (Mehrheit = 3) — schreibfaehig.
+    // Node3 falls (finally): its handle disappears from the list, the
+    // group has only 3/4 living nodes (majority = 3) — writable.
     let dead = handles.remove(2);
     dead.shutdown().await;
-    // Nach dem Entfernen: handles = [n1, n2, n4]; Ersatz = handles[2] (n4).
+    // After the removal: handles = [n1, n2, n4]; replacement = handles[2] (n4).
     assert_eq!(handles.len(), 3);
 
-    // Der Config-Leader muss nach dem Kill neu gewaehlt werden — bis dahin
-    // nennt kein Node (oder noch der Tote) sich als Leader. Pollen statt
-    // Einzelscan (config_leader_idx ist nicht retry-faehig, fuehrt sonst zum
-    // Load-Flake unter Volllast des Kernels).
-    // Arc<AtomicUsize>, damit die Poll-Closure (AsyncFn) die gefundene Index
-    // ueber Innenveraenderlichkeit setzen kann, ohne ihre Erfassung zu mutieren.
+    // The config leader must be re-elected after the kill — until then
+    // no node (or still the dead one) calls itself leader. Poll instead of
+    // single scan (config_leader_idx is not retry-capable, would lead to a
+    // load flake under full kernel load).
+    // Arc<AtomicUsize>, so the poll closure (AsyncFn) can set the found index
+    // via interior mutability without mutating its capture.
     let leader = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
     let found = leader.clone();
     wait_until(Duration::from_secs(30), || async {
@@ -315,7 +315,7 @@ async fn replace_member_tauscht_defektes_replikat() {
     .await;
     let li = leader.load(std::sync::atomic::Ordering::SeqCst);
 
-    // Replace n3 -> n4 ueber die Admin-Route am Config-Leader.
+    // Replace n3 -> n4 via the admin route at the config leader.
     let (code, body) = g1_post(
         &handles[li],
         "/v1/config/replace-member",
@@ -335,10 +335,10 @@ async fn replace_member_tauscht_defektes_replikat() {
         .collect();
     assert!(
         got.contains(&ids[3].to_string()) && !got.contains(&ids[2].to_string()),
-        "neues set nennt n4, nicht n3: {got:?}"
+        "new set names n4, not n3: {got:?}"
     );
 
-    // Map nachziehen lassen: der Ersatz ist jetzt Replikat.
+    // Let the map catch up: the replacement is now a replica.
     wait_until(Duration::from_secs(20), || async {
         for h in handles.iter() {
             let Some(role) = h.config_role() else {
@@ -353,8 +353,8 @@ async fn replace_member_tauscht_defektes_replikat() {
     })
     .await;
 
-    // PUT ueber das neue Set: all-applied bis an n4.
-    let pv = put_ok(&handles[li], "k", "nach", "b").await;
+    // PUT via the new set: all-applied up to n4.
+    let pv = put_ok(&handles[li], "k", "after", "b").await;
     let version = pv["version"].as_u64().unwrap();
     for h in handles.iter() {
         assert!(
@@ -363,23 +363,23 @@ async fn replace_member_tauscht_defektes_replikat() {
             h.rpc_addr
         );
     }
-    // Der Ersatz (n4) meldet einen fortschreitenden Applied-Zeiger.
+    // The replacement (n4) reports a progressing applied pointer.
     assert!(
         applied_at(&handles[2], &gkey).await >= version,
-        "n4 zieht nach und dient"
+        "n4 catches up and serves"
     );
 
-    // GET liest den Nach-Put korrekt.
-    let g = get_raw(&handles[li], "k", "nach").await;
+    // GET reads the post-put correctly.
+    let g = get_raw(&handles[li], "k", "after").await;
     assert_eq!(g.status(), 200, "replace-lesung");
     let gv: Value = g.json().await.unwrap();
     assert_eq!(gv["etag"], json!("b"));
 
-    // DELETE all-applied ueber das neue Set.
-    let d = delete_raw(&handles[li], "k", "nach", false).await;
-    assert_eq!(d.status(), 204, "delete nach replace");
+    // DELETE all-applied via the new set.
+    let d = delete_raw(&handles[li], "k", "after", false).await;
+    assert_eq!(d.status(), 204, "delete after replace");
 
-    // Status shards intakt (weiterhin ein Shard).
+    // Status shards intact (still one shard).
     assert_eq!(status(&handles[li]).await["shards"], json!(1));
 
     for h in handles {
@@ -394,7 +394,7 @@ async fn put_raw(h: &NodeHandle, body: &Value, hop: bool) -> reqwest::Response {
     if hop {
         req = req.header("x-nodar-meta-hop", "1");
     }
-    req.send().await.expect("node antwortet")
+    req.send().await.expect("node answers")
 }
 
 async fn get_raw(h: &NodeHandle, bucket: &str, path: &str) -> reqwest::Response {
@@ -403,7 +403,7 @@ async fn get_raw(h: &NodeHandle, bucket: &str, path: &str) -> reqwest::Response 
         .query(&[("bucket", bucket), ("path", path)])
         .send()
         .await
-        .expect("node antwortet")
+        .expect("node answers")
 }
 
 async fn delete_raw(h: &NodeHandle, bucket: &str, path: &str, hop: bool) -> reqwest::Response {
@@ -413,30 +413,30 @@ async fn delete_raw(h: &NodeHandle, bucket: &str, path: &str, hop: bool) -> reqw
     if hop {
         req = req.header("x-nodar-meta-hop", "1");
     }
-    req.send().await.expect("node antwortet")
+    req.send().await.expect("node answers")
 }
 
-/// Direkter Blick auf den lokalen Applied-Zeiger der Meta-Gruppe an einem Node
-/// (G1-Route `/raft/{group}/applied`). Beweismittel fuer den all-applied-Ack:
-/// pollte `wait_all_applied` z. B. nur den Leader, bliebe ein Follow-Zeiger
-/// unter der bestaetigten Schreib-Index — die Asserts hier sind dann nicht
-/// mehr garantiert, waehrend der 200/204-Ack selbst noch gross aussaehe.
+/// Direct look at the local applied pointer of the meta group on a node
+/// (G1 route `/raft/{group}/applied`). Evidence for the all-applied ack:
+/// if `wait_all_applied` polled e.g. only the leader, a follow pointer
+/// would stay under the confirmed write index — the asserts here would then not
+/// be guaranteed anymore, while the 200/204 ack itself would still look great.
 async fn applied_at(h: &NodeHandle, group_key: &str) -> u64 {
     let res = reqwest::Client::new()
         .get(format!("http://{}/raft/{}/applied", h.rpc_addr, group_key))
         .header("x-nodar-raft", support::SECRET)
         .send()
         .await
-        .expect("applied-route antwortet");
-    assert_eq!(res.status(), 200, "G1 mit korrektem Secret durchgelassen");
+        .expect("applied-route answers");
+    assert_eq!(res.status(), 200, "G1 with correct secret let through");
     let body: Value = res.json().await.unwrap();
     body["applied_index"]
         .as_u64()
-        .expect("applied_index im report")
+        .expect("applied_index in the report")
 }
 
-/// PUT bis 200 — die Meta-Gruppe laeuft erst nach ein paar Watcher-Takten
-/// (Bootstrap + Wahl); der identische Retry ist idempotent (Review-Focus #1).
+/// PUT until 200 — the meta group only runs after a few watcher ticks
+/// (bootstrap + election); the identical retry is idempotent (Review-Focus #1).
 async fn put_ok(h: &NodeHandle, bucket: &str, path: &str, etag: &str) -> Value {
     let body = json!({
         "bucket": bucket,
@@ -454,36 +454,36 @@ async fn put_ok(h: &NodeHandle, bucket: &str, path: &str, etag: &str) -> Value {
         }
         if tokio::time::Instant::now() >= deadline {
             let text = res.text().await.unwrap_or_default();
-            panic!("put {bucket}/{path}: kein 200, letzter status {status} — {text}");
+            panic!("put {bucket}/{path}: no 200, last status {status} — {text}");
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
 
-/// Kernzusage: 200 auf PUT bedeutet angewandt auf ALLEN Replikaten — sofortige
-/// GETs an allen drei Nodes sehen denselben Wert; DELETE nimmt ihn überall.
+/// Core promise: 200 on PUT means applied on ALL replicas — immediate
+/// GETs on all three nodes see the same value; DELETE takes it everywhere.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn put_then_get_on_all_three_nodes() {
     let (_dir, handles) = cluster_with_shard().await;
 
-    // NUL an der API-Grenze -> 400 (verschmelzende Bucket-Praefixe).
+    // NUL at the API boundary -> 400 (merging bucket prefixes).
     let res = put_raw(
         &handles[0],
         &json!({ "bucket": "a\u{0}b", "path": "p" }),
         false,
     )
     .await;
-    assert_eq!(res.status(), 400, "NUL im bucket");
+    assert_eq!(res.status(), 400, "NUL in bucket");
     let res = put_raw(
         &handles[0],
         &json!({ "bucket": "ok", "path": "p\u{0}q" }),
         false,
     )
     .await;
-    assert_eq!(res.status(), 400, "NUL im pfad");
+    assert_eq!(res.status(), 400, "NUL in path");
 
-    // Strenge Query-Dekodierung (T10-Muster auf GET/DELETE): defektes
-    // Prozent-Byte -> 400, nicht U+FFFD-Silent-Miss.
+    // Strict query decoding (T10 pattern on GET/DELETE): defective
+    // percent byte -> 400, not U+FFFD silent miss.
     let res = reqwest::Client::new()
         .get(format!(
             "{}?bucket=%ff&path=p",
@@ -491,8 +491,8 @@ async fn put_then_get_on_all_three_nodes() {
         ))
         .send()
         .await
-        .expect("node antwortet");
-    assert_eq!(res.status(), 400, "bucket=%ff im get");
+        .expect("node answers");
+    assert_eq!(res.status(), 400, "bucket=%ff in get");
     let res = reqwest::Client::new()
         .delete(format!(
             "{}?bucket=%ff&path=p",
@@ -500,22 +500,22 @@ async fn put_then_get_on_all_three_nodes() {
         ))
         .send()
         .await
-        .expect("node antwortet");
-    assert_eq!(res.status(), 400, "bucket=%ff im delete");
+        .expect("node answers");
+    assert_eq!(res.status(), 400, "bucket=%ff in delete");
 
-    // PUT an node1 (beliebiger Einstieg — Leader-Routing ist intern).
-    let v = put_ok(&handles[0], "medien", "fotos/2026.jpg", "\"e1\"").await;
-    let version = v["version"].as_u64().expect("version im response");
+    // PUT at node1 (any entry — leader routing is internal).
+    let v = put_ok(&handles[0], "media", "fotos/2026.jpg", "\"e1\"").await;
+    let version = v["version"].as_u64().expect("version in the response");
     assert!(version >= 1, "version = log-index: {version}");
 
-    // Sofortige Punkt-Lesungen an allen drei Nodes: derselbe Wert (der Ack hat
-    // applied >= version auf allen Replikaten bewiesen; die GETs selbst
-    // linearisiert der Leader).
+    // Immediate point reads on all three nodes: same value (the ack has
+    // proven applied >= version on all replicas; the GETs themselves
+    // are linearized by the leader).
     for h in handles.iter() {
-        let res = get_raw(h, "medien", "fotos/2026.jpg").await;
-        assert_eq!(res.status(), 200, "get an {}: all-applied-Ack", h.rpc_addr);
+        let res = get_raw(h, "media", "fotos/2026.jpg").await;
+        assert_eq!(res.status(), 200, "get at {}: all-applied ack", h.rpc_addr);
         let body: Value = res.json().await.unwrap();
-        assert_eq!(body["bucket"], "medien");
+        assert_eq!(body["bucket"], "media");
         assert_eq!(body["path"], "fotos/2026.jpg");
         assert_eq!(body["version"], version);
         assert_eq!(body["etag"], "\"e1\"");
@@ -523,66 +523,66 @@ async fn put_then_get_on_all_three_nodes() {
         assert_eq!(body["meta_json"]["x-test"], "wert");
     }
 
-    // WICHTIG (Review Important 1): die GETs oben laufen ueber den Leader und
-    // beweisen den Follow-Apply nicht direkt. Also der group-lokale
-    // Applied-Zeiger an ALLEN drei Nodes — sofort nach 200, ohne Nachpollen:
-    // ein korrekter Ack hat ihn schon vor der Antwort bewiesen, und ein Ack,
-    // der (kaputt) nur den Leader abgefragt haette, faellt hier.
+    // IMPORTANT (Review Important 1): the GETs above run via the leader and
+    // do not prove the follow apply directly. So the group-local
+    // applied pointer on ALL three nodes — immediately after 200, without re-polling:
+    // a correct ack has proven it before the answer, and an ack
+    // that (broken) only queried the leader, fails here.
     let gkey = meta_group_key(group_id_for_range(b""));
     for h in handles.iter() {
         let a = applied_at(h, &gkey).await;
         assert!(
             a >= version,
-            "node {}: applied {a} muss >= put-version {version} sein (all-applied-Ack)",
+            "node {}: applied {a} must be >= put version {version} (all-applied ack)",
             h.rpc_addr
         );
     }
 
-    // Idempotenter Retry (gleicher Key/Wert) -> wieder 200, gleicher Inhalt.
-    // version = Log-Index, steigt auch beim identischen Retry (Doku api.rs).
-    let v2 = put_ok(&handles[0], "medien", "fotos/2026.jpg", "\"e1\"").await;
+    // Idempotent retry (same key/value) -> again 200, same content.
+    // version = log index, rises even on the identical retry (doc api.rs).
+    let v2 = put_ok(&handles[0], "media", "fotos/2026.jpg", "\"e1\"").await;
     assert!(v2["version"].as_u64().unwrap() >= version);
-    let body: Value = get_raw(&handles[1], "medien", "fotos/2026.jpg")
+    let body: Value = get_raw(&handles[1], "media", "fotos/2026.jpg")
         .await
         .json()
         .await
         .unwrap();
     assert_eq!(body["etag"], "\"e1\"");
 
-    // DELETE -> 204, danach 404 an jedem Node; zweites DELETE -> 404.
-    let d = delete_raw(&handles[0], "medien", "fotos/2026.jpg", false).await;
+    // DELETE -> 204, then 404 on every node; second DELETE -> 404.
+    let d = delete_raw(&handles[0], "media", "fotos/2026.jpg", false).await;
     assert_eq!(d.status(), 204);
-    // Der 204 traegt den Loesch-Index im Header — ebenfalls sofort auf allen
-    // dreien angewandt (Ack-Pfad wie beim PUT).
+    // The 204 carries the delete index in the header — also immediately on all
+    // three applied (ack path like the PUT).
     let delete_index = d
         .headers()
         .get("x-nodar-meta-version")
-        .expect("204 fuehrt den Loesch-Index")
+        .expect("204 carries the delete index")
         .to_str()
         .unwrap()
         .parse::<u64>()
         .unwrap();
     assert!(
         delete_index > v2["version"].as_u64().unwrap(),
-        "loesch-index liegt nach dem letzten put"
+        "delete index lies after the last put"
     );
     for h in handles.iter() {
         let a = applied_at(h, &gkey).await;
         assert!(
             a >= delete_index,
-            "node {}: applied {a} muss >= delete-index {delete_index} sein",
+            "node {}: applied {a} must be >= delete index {delete_index}",
             h.rpc_addr
         );
     }
     for h in handles.iter() {
-        let res = get_raw(h, "medien", "fotos/2026.jpg").await;
-        assert_eq!(res.status(), 404, "get nach delete an {}", h.rpc_addr);
+        let res = get_raw(h, "media", "fotos/2026.jpg").await;
+        assert_eq!(res.status(), 404, "get after delete at {}", h.rpc_addr);
     }
-    let d2 = delete_raw(&handles[0], "medien", "fotos/2026.jpg", false).await;
-    assert_eq!(d2.status(), 404, "delete eines fehlenden schluessels");
+    let d2 = delete_raw(&handles[0], "media", "fotos/2026.jpg", false).await;
+    assert_eq!(d2.status(), 404, "delete of a missing key");
     assert!(
         d2.headers().get("x-nodar-meta-version").is_none(),
-        "404 ohne Loesch-Index"
+        "404 without delete index"
     );
 
     for h in handles {
@@ -590,17 +590,17 @@ async fn put_then_get_on_all_three_nodes() {
     }
 }
 
-/// Leader-Routing: ein Request am Follow wird GENAU EINMAL zum Leader
-/// weitergeleitet (Hop-Header). Ein bereits markierter Request darf nie erneut
-/// weiterleiten — am Follow bedeutet das 503, am Leader normale Bedienung.
+/// Leader routing: a request at the follow is forwarded EXACTLY ONCE to the leader
+/// (hop header). An already marked request must never forward again
+/// — at the follow that means 503, at the leader normal service.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn write_auf_follow_wird_einmal_geforwardet() {
+async fn write_on_follower_forwards_once() {
     let (_dir, handles) = cluster_with_shard().await;
-    // Warmup: bringt die Meta-Gruppen sicher in den Lauf (Wahl + Bootstrap).
+    // Warmup: gets the meta groups safely into run (election + bootstrap).
     put_ok(&handles[0], "warmup", "k", "\"w\"").await;
 
-    // Leader-Bestimmung ueber die Hop-Regel: PUT mit Hop-Header am Leader ->
-    // 200 (dient selbst), am Follow -> 503 (kein zweiter Forward erlaubt).
+    // Leader determination via the hop rule: PUT with hop header at the leader ->
+    // 200 (serves itself), at the follow -> 503 (no second forward allowed).
     let mut leader: Option<usize> = None;
     let mut followers: Vec<usize> = Vec::new();
     for (i, h) in handles.iter().enumerate() {
@@ -612,43 +612,43 @@ async fn write_auf_follow_wird_einmal_geforwardet() {
         .await;
         match res.status().as_u16() {
             200 => {
-                assert!(leader.is_none(), "genau ein leader dient hop-markiert");
+                assert!(leader.is_none(), "exactly one leader serves hop-marked");
                 leader = Some(i);
             }
             503 => followers.push(i),
-            s => panic!("hop-put an node {i}: unerwarteter status {s}"),
+            s => panic!("hop-put at node {i}: unexpected status {s}"),
         }
     }
-    assert_eq!(followers.len(), 2, "zwei followers, ein leader");
+    assert_eq!(followers.len(), 2, "two followers, one leader");
 
-    // Regulärer PUT am Follow: lokaler Versuch scheitert mit ForwardToLeader,
-    // einmaliger Forward an den Leader -> 200 (Ack laeuft dort).
+    // Regular PUT at the follow: local attempt fails with ForwardToLeader,
+    // one-time forward to the leader -> 200 (ack runs there).
     let follow = &handles[followers[0]];
     let v = put_ok(follow, "fw", "x/y", "\"e2\"").await;
     assert!(v["version"].as_u64().unwrap() >= 1);
 
-    // Read-your-writes am selben Follow (Spec Review-Focus): GET forwardet
-    // ebenfalls einmal und sieht den Wert.
+    // Read-your-writes at the same follow (Spec Review-Focus): GET forwards
+    // also once and sees the value.
     let res = get_raw(follow, "fw", "x/y").await;
     assert_eq!(res.status(), 200);
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["etag"], "\"e2\"");
     assert_eq!(body["version"], v["version"].as_u64().unwrap());
 
-    // DELETE am Follow -> 204 (ein Forward).
+    // DELETE at the follow -> 204 (one forward).
     let d = delete_raw(follow, "fw", "x/y", false).await;
     assert_eq!(d.status(), 204);
 
-    // Hop-markierter Request an einem Follow: 503, nie ein zweiter Forward.
+    // Hop-marked request at a follow: 503, never a second forward.
     let d2 = delete_raw(follow, "fw", "egal", true).await;
-    assert_eq!(d2.status(), 503, "hop-limit am follow");
+    assert_eq!(d2.status(), 503, "hop limit at the follow");
 
     for h in handles {
         h.shutdown().await;
     }
 }
 
-/// GET /v1/meta/list — alle Parameter in einer Hand (Query-Builder).
+/// GET /v1/meta/list — all parameters in one hand (query builder).
 async fn list_raw(
     h: &NodeHandle,
     bucket: &str,
@@ -671,19 +671,19 @@ async fn list_raw(
         .query(&params)
         .send()
         .await
-        .expect("node antwortet")
+        .expect("node answers")
 }
 
-/// Logischer Pfad eines List-Eintrags (cp -> prefix, sonst key).
+/// Logical path of a list entry (cp -> prefix, else key).
 fn entry_path(e: &Value) -> String {
     match e["prefix"].as_str() {
         Some(p) => p.to_string(),
-        None => e["key"].as_str().expect("key oder prefix").to_string(),
+        None => e["key"].as_str().expect("key or prefix").to_string(),
     }
 }
 
-/// Cursor-Schleife bis Ende; prueft auf JEDER Seite die Vertrag-Invarianten:
-/// entries <= max_keys, truncated genau dann mit next_start_after (Regel d).
+/// Cursor loop until end; checks on EVERY page the contract invariants:
+/// entries <= max_keys, truncated exactly then with next_start_after (rule d).
 async fn list_all(
     h: &NodeHandle,
     bucket: &str,
@@ -695,17 +695,17 @@ async fn list_all(
     let mut out: Vec<Value> = Vec::new();
     loop {
         let res = list_raw(h, bucket, prefix, delimiter, max_keys, start.as_deref()).await;
-        assert_eq!(res.status(), 200, "list-seite (start {start:?})");
+        assert_eq!(res.status(), 200, "list page (start {start:?})");
         let body: Value = res.json().await.unwrap();
         let entries = body["entries"].as_array().unwrap();
-        assert!(entries.len() <= max_keys, "seite ueber max_keys: {body}");
+        assert!(entries.len() <= max_keys, "page over max_keys: {body}");
         assert_eq!(
             body["truncated"].as_bool().unwrap(),
             body["next_start_after"].is_string(),
-            "truncated genau dann, wenn ein cursor laeuft: {body}"
+            "truncated exactly when a cursor runs: {body}"
         );
         out.extend(entries.iter().cloned());
-        assert!(out.len() <= 64, "endlosschutz der test-schleife");
+        assert!(out.len() <= 64, "endless protection of the test loop");
         if !body["truncated"].as_bool().unwrap() {
             assert!(body["next_start_after"].is_null());
             return out;
@@ -714,12 +714,12 @@ async fn list_all(
     }
 }
 
-/// Task 10 e2e (ein Shard): Praefix-Listing mit delimiter '/' — Common
-/// Prefixes kollabieren sortiert/dedupliziert, max_keys zaehlt Contents +
-/// cps gemeinsam, die Cursor-Schleife ueber alle Seitenlaengen liefert jede
-/// logische Zeile genau einmal; ohne delimiter die rohe sortierte Liste.
-/// Dazu die G1-Leader-Route `/raft/{group}/list` (401 ohne Secret, 200 mit —
-/// raw keys inkl. `bucket\0`, nur am Leader) und die 400-Grenzen.
+/// Task 10 e2e (one shard): prefix listing with delimiter '/' — common
+/// prefixes collapse sorted/deduplicated, max_keys counts contents +
+/// cps together, the cursor loop over all page lengths delivers each
+/// logical row exactly once; without delimiter the raw sorted list.
+/// Plus the G1 leader route `/raft/{group}/list` (401 without secret, 200 with —
+/// raw keys incl. `bucket\0`, only at the leader) and the 400 boundaries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_order_and_cursor() {
     let (_dir, handles) = cluster_with_shard().await;
@@ -728,15 +728,15 @@ async fn list_order_and_cursor() {
         put_ok(&handles[0], bucket, path, "\"e1\"").await;
     }
 
-    // delimiter '/': dir/x + dir/y -> EIN cp "dir/", other/p -> cp "other/",
-    // top bleibt Inhalt; sortiert dir/ < other/ < top.
+    // delimiter '/': dir/x + dir/y -> ONE cp "dir/", other/p -> cp "other/",
+    // top stays content; sorted dir/ < other/ < top.
     let expected = vec!["dir/", "other/", "top"];
     for h in handles.iter() {
         let res = list_raw(h, bucket, "", "/", 10, None).await;
         assert_eq!(
             res.status(),
             200,
-            "list an jedem Node bedienbar ({})",
+            "list servable on every node ({})",
             h.rpc_addr
         );
         let body: Value = res.json().await.unwrap();
@@ -748,12 +748,12 @@ async fn list_order_and_cursor() {
             .collect();
         assert_eq!(
             got, expected,
-            "logische Sicht identisch an {}: handler liest leader-seitig selbst",
+            "logical view identical at {}: handler reads leader-side itself",
             h.rpc_addr
         );
         assert_eq!(body["truncated"], json!(false));
         assert!(body["next_start_after"].is_null());
-        // Contents-Eintrag traegt die Record-Felder (etag/size/version).
+        // Contents entry carries the record fields (etag/size/version).
         let top = &body["entries"][2];
         assert_eq!(top["key"], "top");
         assert_eq!(top["etag"], "\"e1\"");
@@ -761,18 +761,18 @@ async fn list_order_and_cursor() {
         assert!(top["version"].as_u64().unwrap() >= 1);
     }
 
-    // Seitenhaeufelung max_keys=1..=4: Union == alle logischen Eintraege EXAKT
-    // einmal (bei max_keys=1 faellt der Schnitt in die dir/-Gruppe).
+    // Page stacking max_keys=1..=4: union == all logical entries EXACTLY
+    // once (at max_keys=1 the cut falls into the dir/ group).
     for mk in 1..=4usize {
         let got = list_all(&handles[0], bucket, "", "/", mk).await;
         let paths: Vec<String> = got.iter().map(entry_path).collect();
         assert_eq!(
             paths, expected,
-            "cursor-loop bei max_keys={mk} darf nichts duplieren oder fehlen lassen"
+            "cursor loop at max_keys={mk} must not duplicate or miss anything"
         );
     }
 
-    // Ohne delimiter: rohe Schluessel sortiert; Loop deckt alles ab.
+    // Without delimiter: raw keys sorted; loop covers everything.
     let expected_raw: Vec<String> = ["dir/x", "dir/y", "other/p", "top"]
         .into_iter()
         .map(str::to_string)
@@ -783,15 +783,15 @@ async fn list_order_and_cursor() {
         assert_eq!(paths, expected_raw, "roh-listing max_keys={mk}");
     }
 
-    // 400-Grenzen: verbotener delimiter, NUL in bucket/prefix; unbekannter
-    // bucket -> leere Seite (kein Bucket-Register-Check, wie bei put/get).
+    // 400 boundaries: forbidden delimiter, NUL in bucket/prefix; unknown
+    // bucket -> empty page (no bucket register check, like at put/get).
     let res = list_raw(&handles[0], bucket, "", "?", 10, None).await;
-    assert_eq!(res.status(), 400, "delimiter nur '/' oder leer");
+    assert_eq!(res.status(), 400, "delimiter only '/' or empty");
     let res = list_raw(&handles[0], bucket, "a\u{0}b", "/", 10, None).await;
-    assert_eq!(res.status(), 400, "NUL im prefix");
+    assert_eq!(res.status(), 400, "NUL in prefix");
     let res = list_raw(&handles[0], "b\u{0}", "", "/", 10, None).await;
-    assert_eq!(res.status(), 400, "NUL im bucket");
-    let res = list_raw(&handles[0], "niemals-gefuellt", "", "/", 10, None).await;
+    assert_eq!(res.status(), 400, "NUL in bucket");
+    let res = list_raw(&handles[0], "never-filled", "", "/", 10, None).await;
     assert_eq!(res.status(), 200);
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["entries"], json!([]));
@@ -802,9 +802,9 @@ async fn list_order_and_cursor() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 400, "bucket-Pflicht (Query-Rejection)");
-    // Regel 5: der Cursor ueber HTTP ist ein STRING — defekte UTF-8-Bytes
-    // (hier percent-kodiertes 0xFF) faellt die Query-Ablehnung mit 400.
+    assert_eq!(res.status(), 400, "bucket required (query rejection)");
+    // Rule 5: the cursor over HTTP is a STRING — defective UTF-8 bytes
+    // (here percent-encoded 0xFF) fall to the query rejection with 400.
     let res = reqwest::Client::new()
         .get(format!(
             "{}?bucket=b&start_after=%ff",
@@ -813,10 +813,10 @@ async fn list_order_and_cursor() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 400, "start_after muss gueltiges UTF-8 sein");
-    // Review Important 1: dieselbe strenge Grenze fuer prefix UND bucket —
-    // defekte Bytes duerfen keinen Silent-Miss (200, leer, truncated=false)
-    // aus U+FFFD-Ersatz erzeugen.
+    assert_eq!(res.status(), 400, "start_after must be valid UTF-8");
+    // Review Important 1: same strict boundary for prefix AND bucket —
+    // defective bytes must not create a silent miss (200, empty, truncated=false)
+    // from U+FFFD replacement.
     let res = reqwest::Client::new()
         .get(format!(
             "{}?bucket=listbucket&prefix=a%ff",
@@ -825,7 +825,7 @@ async fn list_order_and_cursor() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 400, "prefix muss gueltiges UTF-8 sein");
+    assert_eq!(res.status(), 400, "prefix must be valid UTF-8");
     let res = reqwest::Client::new()
         .get(format!(
             "{}?bucket=%ff&prefix=x",
@@ -834,11 +834,11 @@ async fn list_order_and_cursor() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 400, "bucket muss gueltiges UTF-8 sein");
+    assert_eq!(res.status(), 400, "bucket must be valid UTF-8");
 
-    // G1-Leader-Route: ohne Secret 401 (nie Handlerkontakt), mit Secret 200
-    // am Leader — rohe, praefix-gefiltert sortierte Keys inkl. `bucket\0`;
-    // Followers antworten 503 (leader-lokale ReadIndex-Lesung, kein Retry).
+    // G1 leader route: without secret 401 (never handler contact), with secret 200
+    // at the leader — raw, prefix-filtered sorted keys incl. `bucket\0`;
+    // followers answer 503 (leader-local ReadIndex read, no retry).
     let gkey = meta_group_key(group_id_for_range(b""));
     let res = reqwest::Client::new()
         .get(format!(
@@ -848,7 +848,7 @@ async fn list_order_and_cursor() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 401, "G1 vor jedem Handler");
+    assert_eq!(res.status(), 401, "G1 before every handler");
 
     let mut leader_hits = 0usize;
     for h in handles.iter() {
@@ -880,18 +880,18 @@ async fn list_order_and_cursor() {
                         "listbucket\0other/p",
                         "listbucket\0top"
                     ],
-                    "roher scan: sortiert, nur praefix-treffer"
+                    "raw scan: sorted, only prefix hits"
                 );
             }
             503 => {}
-            s => panic!("leader-list an {}: status {s}", h.rpc_addr),
+            s => panic!("leader-list at {}: status {s}", h.rpc_addr),
         }
     }
-    assert_eq!(leader_hits, 1, "genau ein leader liefert die rohe seite");
+    assert_eq!(leader_hits, 1, "exactly one leader delivers the raw page");
 
-    // Limit-Grenze der Route: die Pruefung sitzt NACH G1, VOR der
-    // Konsenslesung — auf einem Follow waere der Ausgang 400/503 nicht
-    // entscheidbar, deshalb nur die 401-Reihenfolge ist hier Beweismittel.
+    // Limit boundary of the route: the check sits AFTER G1, BEFORE the
+    // consensus read — on a follow the outcome 400/503 would not be
+    // decidable, therefore only the 401 order is evidence here.
     let res = reqwest::Client::new()
         .get(format!("http://{}/raft/{}/list", handles[0].rpc_addr, gkey))
         .header("x-nodar-raft", support::SECRET)
@@ -901,7 +901,7 @@ async fn list_order_and_cursor() {
         .unwrap();
     assert!(
         matches!(res.status().as_u16(), 400 | 503),
-        "limit 0: 400 am Leader, 503 am Follow — nie 200: {}",
+        "limit 0: 400 at the leader, 503 at the follow — never 200: {}",
         res.status()
     );
 
@@ -911,17 +911,17 @@ async fn list_order_and_cursor() {
 }
 
 /// Task 12 Kernzusage: SM-Zaehler -> GET /v1/meta/stats -> Config-Poll ->
-/// Planner-Tick -> /v1/status. Nach 100 PUTs meldet der Config-Leader in seinem
-/// Status die Gruppe mit writes_1s > 0 und size_bytes >= der exakten
-/// Byte-Summe aus bekannten Payloads (Schluessel `bucket++[0]++path` plus
-/// MetaRecord-JSON). Zusaetzlich die Form der Stats-Route und is_leader:
-/// genau ein Node meldet true, die gelesenen Groessen sind auf allen drei
-/// gleich (all-applied-Ack => identische Marker auf allen Replikaten).
+/// Planner tick -> /v1/status. After 100 PUTs the config leader reports in its
+/// status the group with writes_1s > 0 and size_bytes >= the exact
+/// byte sum from known payloads (key `bucket++[0]++path` plus
+/// MetaRecord JSON). Additionally the shape of the stats route and is_leader:
+/// exactly one node reports true, the read sizes are equal on all three
+/// (all-applied ack => identical markers on all replicas).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stats_flow_to_config_status() {
     let (_dir, handles) = boot_3().await;
 
-    // T11-Muster: der Planner legt den Init-Shard ohne Seed an.
+    // T11 pattern: the planner creates the init shard without seed.
     wait_until(Duration::from_secs(25), || async {
         for h in handles.iter() {
             if status(h).await["shards"] != json!(1) {
@@ -934,8 +934,8 @@ async fn stats_flow_to_config_status() {
 
     let bucket = "statsbucket";
     let etag = "\"e\"";
-    // Exakte Groessen-Basis: der API legt MetaRecord{etag, size, meta_json} als
-    // JSON ab; die Laenge ist unabhaengig von der Feldreihenfolge.
+    // Exact size base: the API stores MetaRecord{etag, size, meta_json} as
+    // JSON; the length is independent of the field order.
     let value_len = serde_json::to_vec(&json!({
         "etag": etag, "size": Value::Null, "meta_json": Value::Null
     }))
@@ -954,8 +954,8 @@ async fn stats_flow_to_config_status() {
         expected_size += (bucket.len() + 1 + path.len() + value_len) as u64;
     }
 
-    // Der Config-Leader ist uebers Status-Feld identifizierbar (node_id ==
-    // config_leader); nur dort pollt der Stats-Loop, nur dort erscheinen
+    // The config leader is identifiable via the status field (node_id ==
+    // config_leader); only there the stats loop polls, only there appear
     // meta_stats.
     async fn config_leader(handles: &[NodeHandle]) -> Option<usize> {
         for (i, h) in handles.iter().enumerate() {
@@ -975,9 +975,9 @@ async fn stats_flow_to_config_status() {
     .await;
     let li = config_leader(&handles).await.unwrap();
 
-    // Der Poll-Takt ist 10 s; damit zwei aufeinanderfolgende Tastschriften
-    // garantiert einen Delta sehen, rieselt der Test waehrend des Wartens
-    // Weitereschreibungen nach (Cell: geteilte Leihgabe, AsyncFn-tauglich).
+    // The poll tick is 10 s; to guarantee two consecutive readings
+    // see a delta, the test trickles further writes while waiting
+    // (Cell: shared loan, AsyncFn-capable).
     let gid0 = group_id_for_range(b"").0;
     let probe = std::cell::Cell::new(0usize);
     wait_until(Duration::from_secs(45), || async {
@@ -999,9 +999,9 @@ async fn stats_flow_to_config_status() {
     })
     .await;
 
-    // Ab hier ohne weitere Schreibungen: die Form der Stats-Route und
-    // is_leader an allen drei Nodes. Nach dem letzten all-applied-Ack liegen
-    // die Marker identisch auf allen Replikaten.
+    // From here on without further writes: the shape of the stats route and
+    // is_leader on all three nodes. After the last all-applied ack lie
+    // the markers identical on all replicas.
     let mut leader_hits = 0usize;
     let mut sizes: Vec<u64> = Vec::new();
     for h in handles.iter() {
@@ -1010,11 +1010,11 @@ async fn stats_flow_to_config_status() {
             .query(&[("group", gid0.to_string())])
             .send()
             .await
-            .expect("stats-Route antwortet");
-        assert_eq!(res.status(), 200, "stats an jedem Node bedienbar");
+            .expect("stats-Route answers");
+        assert_eq!(res.status(), 200, "stats servable on every node");
         let body: Value = res.json().await.unwrap();
         let arr = body["stats"].as_array().expect("stats-Feld (Array)");
-        assert_eq!(arr.len(), 1, "?group= filtert auf die eine Gruppe");
+        assert_eq!(arr.len(), 1, "?group= filters to the one group");
         let e = &arr[0];
         assert_eq!(e["group"], json!(gid0));
         assert!(e["size_bytes"].as_u64().unwrap() >= expected_size);
@@ -1027,38 +1027,38 @@ async fn stats_flow_to_config_status() {
         }
         sizes.push(e["size_bytes"].as_u64().unwrap());
     }
-    assert_eq!(leader_hits, 1, "genau ein Node meldet is_leader=true");
-    assert_eq!(sizes[0], sizes[1], "replizierte Zaehler gleich");
+    assert_eq!(leader_hits, 1, "exactly one node reports is_leader=true");
+    assert_eq!(sizes[0], sizes[1], "replicated counters equal");
     assert_eq!(sizes[1], sizes[2]);
 
-    // 400-Grenze des Filters: group muss eine Zahl sein.
+    // 400 boundary of the filter: group must be a number.
     let res = reqwest::Client::new()
         .get(format!("http://{}/v1/meta/stats", handles[0].rpc_addr))
-        .query(&[("group", "keine-zahl")])
+        .query(&[("group", "not-a-number")])
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 400, "group-Filter numerisch");
+    assert_eq!(res.status(), 400, "group filter numeric");
 
     for h in handles {
         h.shutdown().await;
     }
 }
 
-/// Task 11 Kernzusage: drei [raft]-Nodes ohne jeden manuellen Schritt — der
-/// Planner (Config-Leader, 10-s-Takt) committet den Init-Shard, und die
-/// 3-Replika-Meta-Gruppe bildet sich darauf WIRKLICH ueber alle drei Nodes:
-/// PUT -> 200 mit all-applied-Ack, GET an allen drei, und der G1-Applied-
-/// Zeiger (Muster aus T9) liegt auf allen drei >= Schreib-Index. Beweist
-/// zugleich die Gruppenbildung per start_group-Bootstrap-Regel (niedrigste
-/// Replica-ID stiftet mit voller Member-Karte, die anderen laufen ohne
-/// initialize und werden per Replikation hereingezogen).
+/// Task 11 core promise: three [raft] nodes without any manual step — the
+/// planner (config leader, 10 s tick) commits the init shard, and the
+/// 3-replica meta group REALLY forms over all three nodes:
+/// PUT -> 200 with all-applied ack, GET on all three, and the G1 applied-
+/// pointer (pattern from T9) lies on all three >= write index. Proves
+/// at the same time the group formation per start_group bootstrap rule (lowest
+/// replica id founds with the full member card, the others run without
+/// initialize and are pulled in via replication).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn planner_legt_init_shard_ohne_seed() {
+async fn planner_creates_init_shard_without_seed() {
     let (_dir, handles) = boot_3().await;
 
-    // Kein Seed, kein config_role-Zugriff: status shards==1 auf allen dreien.
-    // Budget: 10-s-Takt + 2-s-Watcher, rund 2x Last-Puffer.
+    // No seed, no config_role access: status shards==1 on all three.
+    // Budget: 10 s tick + 2 s watcher, about 2x load buffer.
     wait_until(Duration::from_secs(25), || async {
         for h in handles.iter() {
             if status(h).await["shards"] != json!(1) {
@@ -1069,24 +1069,29 @@ async fn planner_legt_init_shard_ohne_seed() {
     })
     .await;
 
-    // Die geformte Gruppe dient den linearen Schreibpfad: PUT an node0.
-    let v = put_ok(&handles[0], "medien", "plan/t11.bin", "\"p1\"").await;
-    let version = v["version"].as_u64().expect("version im response");
+    // The formed group serves the linear write path: PUT at node0.
+    let v = put_ok(&handles[0], "media", "plan/t11.bin", "\"p1\"").await;
+    let version = v["version"].as_u64().expect("version in the response");
     for h in handles.iter() {
-        let res = get_raw(h, "medien", "plan/t11.bin").await;
-        assert_eq!(res.status(), 200, "get an {}: Init-Shard dient", h.rpc_addr);
+        let res = get_raw(h, "media", "plan/t11.bin").await;
+        assert_eq!(
+            res.status(),
+            200,
+            "get at {}: init shard serves",
+            h.rpc_addr
+        );
         let body: Value = res.json().await.unwrap();
         assert_eq!(body["etag"], "\"p1\"");
         assert_eq!(body["version"], version);
     }
-    // All-applied direkt bewiesen (nicht nur ueber Leader-GETs): der lokale
-    // Applied-Zeiger der Planner-Shard-Gruppe an JEDEM der drei Nodes.
+    // All-applied proven directly (not only via leader GETs): the local
+    // applied pointer of the planner shard group on EVERY one of the three nodes.
     let gkey = meta_group_key(group_id_for_range(b""));
     for h in handles.iter() {
         let a = applied_at(h, &gkey).await;
         assert!(
             a >= version,
-            "node {}: applied {a} muss >= put-version {version} sein (3-Replika-Gruppe ueber alle Nodes)",
+            "node {}: applied {a} must be >= put version {version} (3-replica group over all nodes)",
             h.rpc_addr
         );
     }
@@ -1097,30 +1102,30 @@ async fn planner_legt_init_shard_ohne_seed() {
 }
 
 // ---------------------------------------------------------------------------
-// Task 13 e2e: Split-Protokoll TEIL A (Quiesce + Learner + Snapshot) ueber die
-// node-interne Seam POST /v1/config/split-prepare (G1-Pflicht, Admin-Flaeche
-// folgt mit S3). Teil B (Map-Commit + Fencing) ist Task 14.
+// Task 13 e2e: split protocol PART A (quiesce + learner + snapshot) via the
+// node-internal seam POST /v1/config/split-prepare (G1 required, admin surface
+// follows with S3). Part B (map commit + fencing) is Task 14.
 // ---------------------------------------------------------------------------
 
-/// Abort-Pfad: die rechte Replika-Gemeinschaft enthaelt einen Knoten ohne
-/// Adresse im Register (ghost) — der Ship bracht NACH dem Quiesce ab.
-/// Zugusagen: Mutter schreibt danach wieder (Quiesce rueckgaengig), die
-/// Config-Map bleibt unveraendert, die rechte Gruppe dient nicht (nicht in
-/// der Map; ihre /raft-Route darf als Leichnam existieren — T15-GC).
+/// Abort path: the right replica community contains a node without
+/// address in the register (ghost) — the ship aborts AFTER the quiesce.
+/// Promises: mother writes again afterwards (quiesce reversible), the
+/// config map stays unchanged, the right group does not serve (not in
+/// the map; its /raft route may exist as a corpse — T15 GC).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn split_prepare_and_abort() {
     let (_dir, handles) = cluster_with_shard().await;
-    let _ = put_ok(&handles[0], "k", "a1", "alt").await;
-    let _ = put_ok(&handles[0], "k", "b1", "alt").await;
+    let _ = put_ok(&handles[0], "k", "a1", "old").await;
+    let _ = put_ok(&handles[0], "k", "b1", "old").await;
 
     let li = config_leader_idx(&handles).await;
     let gid = group_id_for_range(b"");
 
-    // Ein viertes Mitglied mit toter Adresse (kein Listener auf dem Port) —
-    // es ist NICHT Mutter-Replika, also passiert das Quiesce ueber die
-    // lebenden laddrs; der Ship bricht erst bei seinem split-start ab,
-    // nachdem die Gruppen auf A und B bereits stehen — der Abort muss also
-    // gestartete rechte Gruppen zuruecknehmen (Route split-drop).
+    // A fourth member with a dead address (no listener on the port) —
+    // it is NOT mother replica, so the quiesce happens via the
+    // living laddrs; the ship aborts only at its split-start,
+    // after the groups on A and B are already standing — the abort must therefore
+    // take back started right groups (route split-drop).
     let dead = support::reserve_port();
     let ghost = RaftNodeId([0xfe; 16]);
     let join_res = handles[li]
@@ -1157,32 +1162,32 @@ async fn split_prepare_and_abort() {
     .await;
     assert_eq!(
         code, 500,
-        "ship bricht nach quiesce ab -> abort mit grund: {body}"
+        "ship aborts after quiesce -> abort with reason: {body}"
     );
     assert!(
         body["error"].as_str().unwrap_or("").contains("install"),
-        "grund nennt die fehlgeschlagene stufe: {body}"
+        "reason names the failed stage: {body}"
     );
 
-    // Mutter schreibt wieder — der Abort hat das Gate geoeffnet.
-    let v = put_ok(&handles[li], "k", "nachabort", "neu").await;
-    let version = v["version"].as_u64().expect("version im ack");
+    // Mother writes again — the abort opened the gate.
+    let v = put_ok(&handles[li], "k", "after-abort", "new").await;
+    let version = v["version"].as_u64().expect("version in the ack");
     let gkey = meta_group_key(gid);
     for h in handles.iter() {
         assert!(
             applied_at(h, &gkey).await >= version,
-            "node {}: writes fliessen nach abort wieder bis an alle replikate",
+            "node {}: writes flow again after abort up to all replicas",
             h.rpc_addr
         );
     }
 
-    // Config-Map unveraendert: ein Shard, Range unangetastet, keine rechte ID.
+    // Config map unchanged: one shard, range untouched, no right id.
     let map = handles[li].config_role().unwrap().local_shard_map().await;
-    assert_eq!(map.shards.len(), 1, "kein Split-COMMIT in teil A");
+    assert_eq!(map.shards.len(), 1, "no split COMMIT in part A");
     let mother = &map.shards[&gid];
     assert!(
         mother.end.is_empty() && mother.epoch == 1,
-        "range unveraendert"
+        "range unchanged"
     );
     assert!(!map.shards.contains_key(&group_id_for_range(b"k\x00m")));
     assert_eq!(status(&handles[li]).await["shards"], json!(1));
@@ -1192,10 +1197,10 @@ async fn split_prepare_and_abort() {
     }
 }
 
-/// Erfolgs-Pfad: prepare liefert den Plan und die Mutter bleibt QUIESCED
-/// (T14 committet und oeffnet). Reads laufen weiter, PUTs haengen <= Ack-
-/// Frist und 503en mit Idempotenzhinweis; die rechte Gruppe traegt exakt
-/// die Zeilen >= split_key ab dem stabilen applied-Punkt.
+/// Success path: prepare delivers the plan and the mother stays QUIESCED
+/// (T14 commits and opens). Reads keep running, PUTs hang <= ack-
+/// deadline and 503 with idempotency note; the right group carries exactly
+/// the rows >= split_key from the stable applied point.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn split_prepare_success_quiesced_writes_hang_then_read_works() {
     let (_dir, handles) = cluster_with_shard().await;
@@ -1232,11 +1237,11 @@ async fn split_prepare_success_quiesced_writes_hang_then_read_works() {
     );
     assert!(
         t0.elapsed() < Duration::from_secs(10),
-        "prepare ist kein Dauerlauf"
+        "prepare is not a long run"
     );
 
-    // Plan-Formen (T6-Halbzeit): links = Mutter-ID mit end=split_key,
-    // rechts = neue ID aus der Grenze, beide epoch+1, rechtes Ende offen.
+    // Plan shapes (T6 halftime): left = mother id with end=split_key,
+    // right = new id from the boundary, both epoch+1, right end open.
     assert_eq!(plan["left"]["id"], json!(gid.0));
     assert_eq!(plan["left"]["end"], json!([b'k', 0u8, b'm']));
     assert_eq!(plan["left"]["epoch"], json!(2));
@@ -1247,18 +1252,18 @@ async fn split_prepare_success_quiesced_writes_hang_then_read_works() {
     let stable = plan["stable_applied"].as_u64().expect("stabil-zeugnis");
     assert!(stable >= pre_applied, "impfpunkt >= letzter ack-write");
 
-    // Reads gehen weiter — auch auf der Mutter fuer Rechte-Key-Zugriffe
-    // (solange die Map die Mutter noch als Owner nennt, dient sie Superset).
+    // Reads keep going — also on the mother for right-key accesses
+    // (as long as the map still names the mother as owner, she serves superset).
     let g = get_raw(&handles[li], "k", "a1").await;
-    assert_eq!(g.status(), 200, "GET auf quiesceder Mutter");
+    assert_eq!(g.status(), 200, "GET on quiesced mother");
     let g2 = get_raw(&handles[li], "k", "z9").await;
     assert_eq!(
         g2.status(),
         200,
-        "rechter key bleibt bis zum commit hier lesbar"
+        "right key stays readable here until the commit"
     );
 
-    // PUT haengt <= Ack-Frist (2 s) und 503t mit Idempotenzhinweis.
+    // PUT hangs <= ack deadline (2 s) and 503s with idempotency note.
     let t = std::time::Instant::now();
     let r = put_raw(
         &handles[li],
@@ -1266,27 +1271,27 @@ async fn split_prepare_success_quiesced_writes_hang_then_read_works() {
         false,
     )
     .await;
-    assert_eq!(r.status(), 503, "write haengt am gate und 503t");
+    assert_eq!(r.status(), 503, "write hangs at the gate and 503s");
     assert!(
         t.elapsed() < Duration::from_secs(3),
-        "stall bleibt <= ack-frist"
+        "stall stays <= ack deadline"
     );
     let text = r.text().await.unwrap_or_default();
     assert!(
         text.contains("retry"),
-        "503 traegt den idempotenz-hinweis: {text}"
+        "503 carries the idempotency note: {text}"
     );
 
-    // Der applied-Zeiger der Mutter bleibt stehen (Eintrag parkt am Gate).
+    // The applied pointer of the mother stays (entry parks at the gate).
     let a1 = applied_at(&handles[li], &gkey).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
         applied_at(&handles[li], &gkey).await,
         a1,
-        "gate haelt den zeiger"
+        "gate holds the pointer"
     );
 
-    // Rechte Gruppe auf allen drei Nodes: applied >= stabiler Punkt.
+    // Right group on all three nodes: applied >= stable point.
     for h in handles.iter() {
         wait_until(Duration::from_secs(10), || async {
             applied_at(h, &rkey).await >= stable
@@ -1294,9 +1299,9 @@ async fn split_prepare_success_quiesced_writes_hang_then_read_works() {
         .await;
     }
 
-    // Rechte Zeilen == keys >= split_key: direkter G1-List auf der rechten
-    // Gruppe (sie steht bewusst NOCH NICHT in der Config-Map — die oeffentliche
-    // /v1/meta/list wuerde sie nie anfassen). Pollen bis die Gruppe waehlt.
+    // Right rows == keys >= split_key: direct G1 list on the right
+    // group (it deliberately does NOT yet stand in the config map — the public
+    // /v1/meta/list would never touch it). Poll until the group elects.
     let mut entries: Option<Vec<String>> = None;
     let mut last = (0u16, String::new());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
@@ -1330,19 +1335,16 @@ async fn split_prepare_success_quiesced_writes_hang_then_read_works() {
         }
     }
     assert_eq!(
-        entries.unwrap_or_else(|| panic!(
-            "rechte gruppe waehlt und listet — letzte antwort: {:?}",
-            last
-        )),
+        entries.unwrap_or_else(|| panic!("right group elects and lists — last answer: {:?}", last)),
         vec!["k\u{0}n1".to_string(), "k\u{0}z9".to_string()],
-        "nur keys >= split_key wandern in die rechte gruppe"
+        "only keys >= split_key move into the right group"
     );
 
-    // Map unveraendert (Teil B committet), Mutter dient Reads weiter.
+    // Map unchanged (Part B committed), mother keeps serving reads.
     assert_eq!(status(&handles[li]).await["shards"], json!(1));
 
-    // Cleanup: Gate wieder oeffnen (T14 wirde committen; hier nur Shutdown-
-    // Pflege), damit der Shutdown die geparkten Batches nicht blockiert.
+    // Cleanup: open the gate again (T14 would commit; here only shutdown-
+    // care), so the shutdown does not block the parked batches.
     let _ = g1_post(
         &handles[li],
         &format!("/raft/{gkey}/quiesce"),
@@ -1356,21 +1358,21 @@ async fn split_prepare_success_quiesced_writes_hang_then_read_works() {
 
 // ---------------------------------------------------------------------------
 // Task 14 e2e: Split-Commit (prepare->commit Zwei-Phasen + One-Shot-Seam),
-// Fencing (570, Refetch genau einmal, Erschoepfung -> 503) und das
-// Routen-Verhalten nach der Map-Aenderung.
+// fencing (570, refetch exactly once, exhaustion -> 503) and the
+// route behavior after the map change.
 // ---------------------------------------------------------------------------
 
-/// Map-Zeugnis einer Adresse: nennt MetaService diese Gruppe laut seiner
-/// (watcher-synced) Map noch als Inhaber des Keys? `GET /raft/{g}/owns` (G1).
-/// true = der Knoten sieht die ALTE Range — Zeuge fuer Stale-Simulationen.
+/// Map witness of an address: does MetaService name this group per its
+/// (watcher-synced) map still as owner of the key? `GET /raft/{g}/owns` (G1).
+/// true = the node sees the OLD range — witness for stale simulations.
 async fn owns_in_range(h: &NodeHandle, gkey: &str, key: &[u8]) -> bool {
     let (_code, body) = g1_get(h, &format!("/raft/{gkey}/owns"), &[("key_b64", b64(key))]).await;
     body["in_range"].as_bool().unwrap_or(true)
 }
 
-/// Fuehrender Index der Meta-Gruppe ueber die Hop-Regel (Muster aus
-/// `write_auf_follow_wird_einmal_geforwardet`): hop-markierter PUT dient nur
-/// am Leader (200), Followers antworten 503.
+/// Leading index of the meta group via the hop rule (pattern from
+/// `write_on_follower_forwards_once`): hop-marked PUT serves only
+/// at the leader (200), followers answer 503.
 async fn meta_leader_idx(handles: &[NodeHandle], bucket: &str) -> usize {
     let mut leader: Option<usize> = None;
     for (i, h) in handles.iter().enumerate() {
@@ -1382,27 +1384,27 @@ async fn meta_leader_idx(handles: &[NodeHandle], bucket: &str) -> usize {
         .await;
         match res.status().as_u16() {
             200 => {
-                assert!(leader.is_none(), "genau ein leader dient hop-markiert");
+                assert!(leader.is_none(), "exactly one leader serves hop-marked");
                 leader = Some(i);
             }
             503 => {}
-            s => panic!("hop-put an node {i}: unerwarteter status {s}"),
+            s => panic!("hop-put at node {i}: unexpected status {s}"),
         }
     }
-    leader.expect("ein fuehrender knoten erkannt")
+    leader.expect("a leading node recognized")
 }
 
-/// Mutter-Residuen-GC (Task 15, Deliverable 1b, Ledger-Regel A): ein echter
-/// Split hinterlaesst Rechts-Key-Zeilen in der Mutter-Gruppe (Superset, kein
-/// SM-Drop). Ein GC-Pass ueber die Seam tilgt NUR diese Meta-Zeilen; danach ist
-/// der volle Cursor-Walk unveraendert groen — jeder Schluessel genau einmal,
-/// jeder Point-Read bedient (der Inhaber, das rechte Kind, dient die Rechts-Keys
-/// weiter). Beweist: Residue-GC beschneidet keine oeffentlich sichtbare Daten.
+/// Mother residues GC (Task 15, Deliverable 1b, ledger rule A): a real
+/// split leaves right-key rows in the mother group (superset, no
+/// SM drop). A GC pass via the seam deletes ONLY these meta rows; afterwards the
+/// full cursor walk is unchanged green — every key exactly once,
+/// every point read served (the owner, the right child, serves the right keys
+/// continues). Proves: residue GC does not cut publicly visible data.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mother_residue_gc_haelt_owner_walk_groen() {
+async fn mother_residue_gc_holds_owner_walk_green() {
     let (_dir, handles) = cluster_with_shard().await;
     let bucket = "k";
-    // Links und rechts der kinftigen Kante "k\0m".
+    // Left and right of the future boundary "k\0m".
     for path in ["a", "z"] {
         put_ok(&handles[0], bucket, path, "\"s\"").await;
     }
@@ -1411,8 +1413,8 @@ async fn mother_residue_gc_haelt_owner_walk_groen() {
     let li = config_leader_idx(&handles).await;
     let split_key = b"k\x00m".to_vec();
 
-    // Prepare + ein Rechts-Key-Write im Gate-Fenster → 503 (kann committet
-    // sein), drainet nach Commit als RESIDUUM in die Mutter.
+    // Prepare + one right-key write in the gate window → 503 (can be committed
+    // ), drains after commit as RESIDUE into the mother.
     let replicas_r: Vec<String> = handles
         .iter()
         .map(|h| RaftNodeId::from(&h.node_id).to_string())
@@ -1438,7 +1440,7 @@ async fn mother_residue_gc_haelt_owner_walk_groen() {
     .await;
     assert_eq!(code, 200, "commit");
 
-    // Warten bis die frische Map auf allen Knoten die Mutter verengt.
+    // Wait until the fresh map narrows the mother on all nodes.
     wait_until(Duration::from_secs(30), || async {
         let mut all_fresh = true;
         for h in handles.iter() {
@@ -1454,39 +1456,39 @@ async fn mother_residue_gc_haelt_owner_walk_groen() {
     let ml = meta_leader_idx(&handles, bucket).await;
     let (rc, raw) = g1_get(&handles[ml], &format!("/raft/{gkey}/list"), &[]).await;
     if rc == 200 {
-        // Residuum kann vorhanden sein (late-write drainete) — nicht erzwingbar.
+        // Residue can be present (late-write drained) — not enforceable.
         let _ = raw;
     }
 
-    // GC-Pass auf JEDEM Knoten gegen die committete Map.
+    // GC pass on EVERY node against the committed map.
     for h in handles.iter() {
         let (code, body) = g1_post(h, "/v1/config/gc", &json!({})).await;
         assert_eq!(code, 200, "gc @{}: {body}", h.rpc_addr);
     }
 
-    // Nach dem GC: der volle Cursor-Walk ist unveraendert groen — jeder
-    // Schluessel genau einmal (a, z von der Genesis; z2 falls committet).
+    // After the GC: the full cursor walk is unchanged green — every
+    // key exactly once (a, z from the genesis; z2 if committed).
     let all = list_all(&handles[ml], bucket, "", "", 100).await;
     let keys: Vec<String> = all
         .iter()
         .filter_map(|e| e["key"].as_str().map(str::to_string))
         .collect();
-    assert!(keys.contains(&"a".to_string()), "links bleibt: {keys:?}");
-    assert!(keys.contains(&"z".to_string()), "rechts dient: {keys:?}");
-    // Kein Double: jeder Key genau einmal.
+    assert!(keys.contains(&"a".to_string()), "left stays: {keys:?}");
+    assert!(keys.contains(&"z".to_string()), "right serves: {keys:?}");
+    // No double: every key exactly once.
     let mut uniq = keys.clone();
     uniq.sort();
     uniq.dedup();
     assert_eq!(
         uniq.len(),
         keys.len(),
-        "genau einmal ueber die Kinder: {keys:?}"
+        "exactly once over the children: {keys:?}"
     );
 
-    // Point-Reads beider Kinder bedienbar.
+    // Point reads of both children servable.
     for path in ["a", "z"] {
         let g = get_raw(&handles[ml], bucket, path).await;
-        assert_eq!(g.status(), 200, "read {path} nach gc");
+        assert_eq!(g.status(), 200, "read {path} after gc");
     }
 
     for h in handles {
@@ -1495,28 +1497,28 @@ async fn mother_residue_gc_haelt_owner_walk_groen() {
 }
 
 /// Kernzusage Task 14 (Brief Schritt 1 + Deliverables 2/4/7): Drei-Node-
-/// Cluster, Seedschluessel ueber die kunftige Split-Kante, Zwei-Phasen-Split
-/// (prepare -> commit) ueber die G1-Seams. Beweist:
+/// Cluster, seed keys over the future split boundary, two-phase split
+/// (prepare -> commit) via the G1 seams. Proves:
 ///
-/// * Routing nach frischer Map: linker PUT wendet die MUTTER (applied der
-///   Mutter steigt, die rechte Gruppe bleibt exakt stehen), rechter PUT
-///   wendet die rechte Gruppe auf ALLEN drei Replikaten, Mutter bleibt;
-/// * Stale-Node-Fencing: ein in der Map-Sync ANGEHALTENER Node (Seam
-///   `set_map_frozen` — die einzige saubere Injektion ohne Produktions-Umweg,
-///   dokumentiert) pinnt im Forward die alte Mutter; das frische Ziel antwortet
-///   570, der Anrufer refetcht genau einmal, die zweite 570 -> 503 — und der
-///   Schluessel wurde nirgends ausgefuehrt. Nach dem Auftauen landet derselbe
-///   Schluessel korrekt im rechten Kind;
-/// * externe 570-Sichtbarkeit: pinnt ein Client am Mutter-Leader direkt die
-///   Mutter fuer einen Rechts-Key, antwortet die oeffentliche Flaeche
-///   `570 { "shard": <rechts>, "epoch": 2 }`; der kontrakttreue Retry (ohne
+/// * Routing after fresh map: left PUT advances the MOTHER (applied of the
+///   mother rises, the right group stays exactly), right PUT
+///   advances the right group on ALL three replicas, mother stays;
+/// * Stale-node fencing: a node HELD in the map sync (seam
+///   `set_map_frozen` — the only clean injection without production detour,
+///   documented) pins the old mother in the forward; the fresh target answers
+///   570, the caller refetches exactly once, the second 570 -> 503 — and the
+///   key was executed nowhere. After thawing the same
+///   key lands correctly in the right child;
+/// * external 570 visibility: if a client pins the
+///   mother directly at the mother leader for a right key, the public surface answers
+///   `570 { "shard": <right>, "epoch": 2 }`; the contract-faithful retry (without
 ///   Pin) bekommt 200;
-/// * Gate-Fenster-503 -> Retry nach Commit landet rechts; die Mutter traegt
-///   das alte RESIDUUM (G1-Rohtest mit dem alten etag sichtbar), die
-///   oeffentliche Lesung liefert den neuen Wert — Residuen beschatten nicht;
-/// * List (T10-nachtraeglich, Deliverable 7): Cursor-Schleifen ueber beide
-///   Kinder liefern jeden Schluessel GENAU EINMAL; die Common-Prefix-Gruppe
-///   "dir/" spannt die Split-Kante und erscheint genau einmal.
+/// * gate-window 503 -> retry after commit lands right; the mother carries
+///   the old RESIDUE (visible via G1 raw test with the old etag), the
+///   public read delivers the new value — residues do not shadow;
+/// * List (T10 retroactive, Deliverable 7): cursor loops over both
+///   children deliver every key EXACTLY ONCE; the common-prefix group
+///   "dir/" spans the split boundary and appears exactly once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn split_routes_writes_correctly() {
     let (_dir, handles) = cluster_with_shard().await;
@@ -1528,8 +1530,8 @@ async fn split_routes_writes_correctly() {
     let right_gid = group_id_for_range(&split_key);
     let rkey = meta_group_key(right_gid);
 
-    // Seeds vor dem Split: links a, dir/a; rechts dir/b, z. (dir/-Gruppe
-    // spannt spaeter die Kante: dir/a links, dir/b rechts.)
+    // Seeds before the split: left a, dir/a; right dir/b, z. (dir/ group
+    // later spans the boundary: dir/a left, dir/b right.)
     let mut last_v = 0u64;
     for path in ["a", "dir/a", "dir/b", "z"] {
         let v = put_ok(&handles[0], bucket, path, "\"s\"").await;
@@ -1538,14 +1540,14 @@ async fn split_routes_writes_correctly() {
 
     let li = config_leader_idx(&handles).await;
     let ml = meta_leader_idx(&handles, probe_bucket).await;
-    // Stale-Simulation: ein NICHT-fuehrender Mutter-Knoten haelt seinen
-    // Meta-Map-Sync fest; seine Writes muessen als pinnende Forwards in die
-    // 570-Kette laufen.
+    // Stale simulation: a NON-leading mother node holds its
+    // meta map sync fixed; its writes must come as pinning forwards into the
+    // 570 chain run.
     let stale = (ml + 1) % handles.len();
     let fresh = (stale + 1) % handles.len();
     handles[stale].meta().unwrap().set_map_frozen(true);
 
-    // --- TEIL A ueber die Seam ---
+    // --- PART A via the seam ---
     let replicas_r: Vec<String> = handles
         .iter()
         .map(|h| RaftNodeId::from(&h.node_id).to_string())
@@ -1564,19 +1566,19 @@ async fn split_routes_writes_correctly() {
     let stable = plan["stable_applied"].as_u64().unwrap();
     assert!(stable >= last_v, "impfpunkt >= letzter ackter write");
 
-    // Im Gate-Fenster: PUT haengt an der Ack-Frist -> 503 mit Idempotenz-
-    // hinweis. Der Eintrag wird dennoch committet (das Gate parkt nur den
-    // Apply) — nach dem Release drainet er als RESIDUUM in die Mutter.
+    // In the gate window: PUT hangs at the ack deadline -> 503 with idempotency-
+    // note. The entry is still committed (the gate only parks the
+    // apply) — after the release it drains as RESIDUE into the mother.
     let r = put_raw(
         &handles[li],
         &json!({"bucket": bucket, "path": "late", "etag": "\"old\""}),
         false,
     )
     .await;
-    assert_eq!(r.status(), 503, "write haengt am gate");
+    assert_eq!(r.status(), 503, "write hangs at the gate");
     assert!(r.text().await.unwrap_or_default().contains("retry"));
 
-    // --- TEIL B ueber die Seam ---
+    // --- PART B via the seam ---
     let t0 = std::time::Instant::now();
     let (code, cplan) = g1_post(
         &handles[li],
@@ -1585,21 +1587,21 @@ async fn split_routes_writes_correctly() {
     )
     .await;
     assert_eq!(code, 200, "commit gelingt: {cplan} — {:?}", t0.elapsed());
-    // Zeuge aus TEIL A bleibt untere Schranke; ein (legitimer) Re-Prepare
-    // unter Last verschiebt den Impfpunkt nach oben, nie nach unten.
+    // Witness from PART A stays the lower bound; a (legitimate) re-prepare
+    // under load moves the inoculation point up, never down.
     let cstable = cplan["stable_applied"].as_u64().unwrap();
     assert!(
         cstable >= stable,
-        "commit-zeuge monoton: {cstable} >= {stable}"
+        "commit witness monotonic: {cstable} >= {stable}"
     );
     assert!(
         t0.elapsed() < Duration::from_secs(30),
-        "commit haelt das fenster eng: {:?}",
+        "commit keeps the window tight: {:?}",
         t0.elapsed()
     );
 
-    // Frische Map auf allen nicht-angehaltenen Knoten; der angehaltene haelt
-    // bewusst die alte Sicht (Injektions-Zeuge).
+    // Fresh map on all non-held nodes; the held one keeps
+    // deliberately the old view (injection witness).
     wait_until(Duration::from_secs(30), || async {
         let mut fresh_all = true;
         for (i, h) in handles.iter().enumerate() {
@@ -1616,52 +1618,52 @@ async fn split_routes_writes_correctly() {
     .await;
     assert!(
         owns_in_range(&handles[stale], &gkey, &split_key).await,
-        "angehaltener node haelt die alte map"
+        "held node keeps the old map"
     );
 
-    // --- applied-Beweise des Routings ---
+    // --- applied proofs of the routing ---
     tokio::time::sleep(Duration::from_millis(300)).await;
     let mut base_r = Vec::new();
     for h in handles.iter() {
         base_r.push(applied_at(h, &rkey).await);
     }
-    // Linker Schluessel: die Mutter rueckt, die rechte Gruppe bleibt stehen.
+    // Left key: the mother advances, the right group stays.
     let v = put_ok(&handles[fresh], bucket, "after1", "\"L\"").await;
     let vg = v["version"].as_u64().unwrap();
     for (i, h) in handles.iter().enumerate() {
         assert!(
             applied_at(h, &gkey).await >= vg,
-            "node {}: linker write wendet die MUTTER bis {vg}",
+            "node {}: left write advances the MOTHER up to {vg}",
             h.rpc_addr
         );
         assert_eq!(
             applied_at(h, &rkey).await,
             base_r[i],
-            "node {}: linker write laesst die rechte gruppe exakt stehen",
+            "node {}: left write leaves the right group exactly",
             h.rpc_addr
         );
     }
-    // Rechter Schluessel: die rechte Gruppe rueckt auf ALLEN drei Replikaten
-    // (Log-Replikation braucht keinen frischen Map-Sync), die Mutter nicht.
-    let v = put_ok(&handles[fresh], bucket, "zafter", "\"R\"").await;
+    // Right key: the right group advances on ALL three replicas
+    // (log replication needs no fresh map sync), the mother not.
+    let v = put_ok(&handles[fresh], bucket, "z-after", "\"R\"").await;
     let vr = v["version"].as_u64().unwrap();
     for h in handles.iter() {
         assert!(
             applied_at(h, &rkey).await >= vr,
-            "node {}: rechter write wendet die RECHTE gruppe bis {vr}",
+            "node {}: right write advances the RIGHT group up to {vr}",
             h.rpc_addr
         );
         assert_eq!(
             applied_at(h, &gkey).await,
             vg,
-            "node {}: rechter write ruehrt nicht an der mutter",
+            "node {}: right write does not touch the mother",
             h.rpc_addr
         );
     }
 
-    // --- Residuum: in der Mutter vorhanden, der oeffentlichen Sicht fremd ---
-    // G1-Rohtest der Mutter am Leader: Rechts-Keys (dir/b, z und das
-    // gate-503-"late" mit ALT etag) stehen weiter in der Mutter-redb.
+    // --- Residue: present in the mother, foreign to the public view ---
+    // G1 raw test of the mother at the leader: right keys (dir/b, z and the
+    // gate-503-"late" with OLD etag) still stand in the mother-redb.
     let (_c, raw) = g1_get(
         &handles[ml],
         &format!("/raft/{gkey}/list"),
@@ -1670,7 +1672,7 @@ async fn split_routes_writes_correctly() {
     .await;
     let hits: Vec<(&str, &str)> = raw["entries"]
         .as_array()
-        .expect("rohe mutter-liste")
+        .expect("raw mother list")
         .iter()
         .map(|e| {
             (
@@ -1690,30 +1692,30 @@ async fn split_routes_writes_correctly() {
     assert!(
         hits.iter()
             .any(|(k, v)| *k == "b\0late" && v.contains("old")),
-        "gate-503-write drainet als ALTRESIDUUM in die mutter: {hits:?}"
+        "gate-503-write drains as OLD-RESIDUE into the mother: {hits:?}"
     );
-    // Retry des 503-Writes NACH dem Commit: landet im RECHTEN Kind (frische
-    // Map); die oeffentliche Lesung sieht nur den neuen Wert — die
-    // Mutter-Zeile beschattet nichts.
+    // Retry of the 503 write AFTER the commit: lands in the RIGHT child (fresh
+    // map); the public read sees only the new value — the
+    // mother row shadows nothing.
     let v2 = put_ok(&handles[fresh], bucket, "late", "\"new\"").await;
     let v2n = v2["version"].as_u64().unwrap();
     for h in handles.iter() {
         assert!(
             applied_at(h, &rkey).await >= v2n,
-            "node {}: retry-write wendet die rechte gruppe",
+            "node {}: retry-write advances the right group",
             h.rpc_addr
         );
     }
     for h in handles.iter() {
         let res = get_raw(h, bucket, "late").await;
         if h.rpc_addr == handles[stale].rpc_addr {
-            // Der angehaltene Knoten ist GERECHTFERTIGG fenced: seine alte Map
-            // pinnt die Mutter, die frischen Ziele antworten 570 -> nach dem
-            // einen Refetch 503. Der Retry nach dem Auftauen prueft unten.
+            // The held node is JUSTIFIEDLY fenced: its old map
+            // pins the mother, the fresh targets answer 570 -> after
+            // one refetch 503. The retry after thawing checks below.
             assert_eq!(
                 res.status(),
                 503,
-                "stale node liest rechts-range key nicht von der mutter"
+                "stale node does not read right-range key from the mother"
             );
             continue;
         }
@@ -1721,34 +1723,38 @@ async fn split_routes_writes_correctly() {
         let body: Value = res.json().await.unwrap();
         assert_eq!(
             body["etag"], "\"new\"",
-            "oeffentliche lesung = rechts-neu an {}",
+            "public read = right-new at {}",
             h.rpc_addr
         );
     }
 
-    // --- Externe 570-Sichtbarkeit (oeffentliche Flaeche, gepinnt) ---
+    // --- external 570 visibility (public surface, pinned) ---
     let res = reqwest::Client::new()
         .post(url(&handles[ml], "/v1/meta/put"))
         .header("x-nodar-meta-group", gid.0.to_string())
         .json(&json!({"bucket": bucket, "path": "pinprobe", "etag": "\"P\""}))
         .send()
         .await
-        .expect("node antwortet");
+        .expect("node answers");
     let code = res.status().as_u16();
     let body: Value = res.json().await.unwrap_or_default();
     assert_eq!(code, 570, "570 not_shard_owner: {body}");
-    assert_eq!(body["shard"], json!(right_gid.0), "ziel = das rechte kind");
+    assert_eq!(
+        body["shard"],
+        json!(right_gid.0),
+        "target = the right child"
+    );
     assert_eq!(
         body["epoch"],
         json!(2),
-        "epoch des ziels aus der frischen map"
+        "epoch of the target from the fresh map"
     );
-    // 570 fuehrt NICHTS aus: der Key existiert nirgends.
+    // 570 executes NOTHING: the key exists nowhere.
     assert_eq!(
         get_raw(&handles[fresh], bucket, "pinprobe").await.status(),
         404
     );
-    // Kontrakttreuer Client: Map refetchen, einmal wiederholen (ohne pin) -> 200.
+    // Contract-faithful client: refetch map, repeat once (without pin) -> 200.
     let v = put_ok(&handles[ml], bucket, "pinprobe", "\"P2\"").await;
     assert!(v["version"].as_u64().unwrap() >= 1);
 
@@ -1761,19 +1767,19 @@ async fn split_routes_writes_correctly() {
     .await;
     let code = r.status();
     let text = r.text().await.unwrap_or_default();
-    assert_eq!(code, 503, "570x2 erschoepft den refetch: {text}");
-    assert!(text.contains("fencing"), "grund nennt das fencing: {text}");
+    assert_eq!(code, 503, "570x2 exhausted the refetch: {text}");
+    assert!(text.contains("fencing"), "reason names the fencing: {text}");
     assert!(
         text.contains("retry"),
-        "idempotenz-hinweis bleibt am write-503: {text}"
+        "idempotency note stays on the write-503: {text}"
     );
     assert_eq!(
         get_raw(&handles[fresh], bucket, "r1").await.status(),
         404,
-        "der erschöpfte versuch fuehrte zu keinem eintrag"
+        "the exhausted attempt led to no entry"
     );
 
-    // --- Auftauen: Map + rechte Gruppe holen nach, Retry landet rechts ---
+    // --- Thawing: fetch map + right group, retry lands right ---
     handles[stale].meta().unwrap().set_map_frozen(false);
     wait_until(Duration::from_secs(30), || async {
         !owns_in_range(&handles[stale], &gkey, &split_key).await
@@ -1786,19 +1792,19 @@ async fn split_routes_writes_correctly() {
     for h in handles.iter() {
         assert!(
             applied_at(h, &rkey).await >= vr1,
-            "node {}: aufgetauter write wendet die rechte gruppe",
+            "node {}: thawed write advances the right group",
             h.rpc_addr
         );
         assert_eq!(
             applied_at(h, &gkey).await,
             vg,
-            "mutter bleibt auf dem links-stand {vg}"
+            "mother stays at the left state {vg}"
         );
     }
 
-    // --- Konsistenz ueber alle Nodes ---
+    // --- Consistency over all nodes ---
     for path in [
-        "a", "dir/a", "dir/b", "z", "after1", "zafter", "late", "r1", "pinprobe",
+        "a", "dir/a", "dir/b", "z", "after1", "z-after", "late", "r1", "pinprobe",
     ] {
         let want: Value = get_raw(&handles[fresh], bucket, path)
             .await
@@ -1807,26 +1813,26 @@ async fn split_routes_writes_correctly() {
             .unwrap();
         for h in handles.iter() {
             let res = get_raw(h, bucket, path).await;
-            assert_eq!(res.status(), 200, "get {path} an {}", h.rpc_addr);
+            assert_eq!(res.status(), 200, "get {path} at {}", h.rpc_addr);
             let body: Value = res.json().await.unwrap();
-            assert_eq!(body["etag"], want["etag"], "wert konsistent: {path}");
+            assert_eq!(body["etag"], want["etag"], "value consistent: {path}");
             assert_eq!(body["version"], want["version"]);
         }
     }
 
-    // --- List ueber beide Kinder (T10-Boundary, Deliverable 7) ---
+    // --- List over both children (T10 boundary, Deliverable 7) ---
     let all = list_all(&handles[fresh], bucket, "", "", 3).await;
     let paths: Vec<String> = all.iter().map(entry_path).collect();
     let mut expect_raw: Vec<String> = [
-        "a", "after1", "dir/a", "dir/b", "late", "pinprobe", "r1", "z", "zafter",
+        "a", "after1", "dir/a", "dir/b", "late", "pinprobe", "r1", "z", "z-after",
     ]
     .into_iter()
     .map(str::to_string)
     .collect();
     expect_raw.sort();
-    assert_eq!(paths, expect_raw, "union ueber beide kinder: exakt einmal");
-    // Delimiter: die Gruppe "dir/" SPANNT die Split-Kante (dir/a links,
-    // dir/b rechts) — ueber jede Seitengroesse hinweg genau EIN cp-Eintrag.
+    assert_eq!(paths, expect_raw, "union over both children: exactly once");
+    // Delimiter: the group "dir/" SPANS the split boundary (dir/a left,
+    // dir/b right) — over every page size exactly ONE cp entry.
     for mk in 1..=3usize {
         let got = list_all(&handles[fresh], bucket, "", "/", mk).await;
         let cps: Vec<&str> = got
@@ -1834,14 +1840,10 @@ async fn split_routes_writes_correctly() {
             .filter(|e| e["prefix"].is_string())
             .map(|e| e["prefix"].as_str().unwrap())
             .collect();
-        assert_eq!(
-            cps,
-            vec!["dir/"],
-            "cp 'dir/' genau einmal bei max_keys={mk}"
-        );
+        assert_eq!(cps, vec!["dir/"], "cp 'dir/' exactly once at max_keys={mk}");
     }
 
-    // --- One-Shot-Seam (T16-CLI-Ruf): verketteter Split des rechten Kinds ---
+    // --- One-shot seam (T16 CLI call): chained split of the right child ---
     let (code, p2) = g1_post(
         &handles[li],
         "/v1/config/split",
@@ -1852,13 +1854,13 @@ async fn split_routes_writes_correctly() {
         }),
     )
     .await;
-    assert_eq!(code, 200, "one-shot split auf rechts: {p2}");
+    assert_eq!(code, 200, "one-shot split on right: {p2}");
     assert_eq!(p2["left"]["id"], json!(right_gid.0));
     assert_eq!(p2["right"]["id"], json!(group_id_for_range(b"b\x00z").0));
     assert_eq!(
         p2["left"]["epoch"],
         json!(3),
-        "zweiter split hebt die epoch erneut"
+        "second split raises the epoch again"
     );
     wait_until(Duration::from_secs(30), || async {
         let mut drei = true;
@@ -1871,9 +1873,9 @@ async fn split_routes_writes_correctly() {
         drei
     })
     .await;
-    // "zafter"/"z" (>= b\0z) wohnen jetzt in Kind Nr. 3, "late" bleibt im
-    // linken — Lesungen unveraendert, die Union bleibt exakt einmal.
-    let body: Value = get_raw(&handles[fresh], bucket, "zafter")
+    // "z-after"/"z" (>= b\0z) now live in child no. 3, "late" stays in the
+    // left — reads unchanged, the union stays exactly once.
+    let body: Value = get_raw(&handles[fresh], bucket, "z-after")
         .await
         .json()
         .await
@@ -1887,21 +1889,21 @@ async fn split_routes_writes_correctly() {
     assert_eq!(body["etag"], "\"new\"");
     let all = list_all(&handles[fresh], bucket, "", "", 2).await;
     let paths: Vec<String> = all.iter().map(entry_path).collect();
-    assert_eq!(paths, expect_raw, "union ueber drei kinder: exakt einmal");
+    assert_eq!(paths, expect_raw, "union over three children: exactly once");
 
     for h in handles {
         h.shutdown().await;
     }
 }
 
-/// T13-Pflichtluecke (a) — CRASH IM GATE: das Gate ist RAM-only; ein Restart
-/// (hier simuliert durch manuelles Unquiesce auf allen drei Knoten) oeffnet es
-/// und ackt Schreibungen ueber `stable_applied` hinaus. Der Commit darf dann
-/// NICHT blind committen: Witness -> Abort -> Re-Prepare -> Commit. Beweist:
-/// der returnierte Plan traegt einen hoeheren Impfpunkt, und die im
-/// Wiedereroeffnet-Fenster geackte Schreibung steckt in der Genesis der
-/// rechten Gruppe (oeffentliche Lesung nach dem Split) — kein Datenverlust,
-/// kein Blindflug.
+/// T13 mandatory gap (a) — CRASH IN THE GATE: the gate is RAM-only; a restart
+/// (here simulated by manual unquiesce on all three nodes) opens it
+/// and acks writes beyond `stable_applied`. The commit may then
+/// NOT commit blindly: witness -> abort -> re-prepare -> commit. Proves:
+/// the returned plan carries a higher inoculation point, and the write
+/// acked in the re-opened window sits in the genesis of the
+/// right group (public read after the split) — no data loss,
+/// no blind flight.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn split_commit_reprepares_after_gate_reopen() {
     let (_dir, handles) = cluster_with_shard().await;
@@ -1933,8 +1935,8 @@ async fn split_commit_reprepares_after_gate_reopen() {
     assert_eq!(code, 200, "prepare: {plan}");
     let stable = plan["stable_applied"].as_u64().unwrap();
 
-    // Crash-Simulation: Gate auf allen Knoten von Hand oeffnen (nach einem
-    // echten Restart waere es ohnehin offen — es ist nicht persistiert).
+    // Crash simulation: open the gate by hand on all nodes (after a
+    // real restart it would be open anyway — it is not persisted).
     for h in handles.iter() {
         let (c, _b) = g1_post(
             h,
@@ -1944,36 +1946,33 @@ async fn split_commit_reprepares_after_gate_reopen() {
         .await;
         assert_eq!(c, 200);
     }
-    // ... und eine RECHTE Schreibung wird im offenen Fenster geackt: sie liegt
-    // ueber stable und fehlt der alten rechten Genesis.
+    // ... and a RIGHT write is acked in the open window: it lies
+    // above stable and is missing from the old right genesis.
     let v = put_ok(&handles[li], bucket, "n2", "\"mid\"").await;
     let sn = v["version"].as_u64().unwrap();
     assert!(
         sn > stable,
-        "ack im wiedereroeffneten fenster ueber stable: {sn} > {stable}"
+        "ack in the re-opened window above stable: {sn} > {stable}"
     );
 
-    // Commit mit dem VERALTETEN Plan: Witness fails -> Abort (inkl. reset der
-    // rechten Gruppe) -> Re-Prepare -> Commit. 200 mit frischem stable.
+    // Commit with the OUTDATED plan: witness fails -> abort (incl. reset of the
+    // right group) -> re-prepare -> commit. 200 with fresh stable.
     let (code, p2) = g1_post(
         &handles[li],
         "/v1/config/split-commit",
         &json!({ "plan": plan }),
     )
     .await;
-    assert_eq!(code, 200, "witness-zyklus committet zuletzt: {p2}");
+    assert_eq!(code, 200, "witness cycle commits last: {p2}");
     let stable2 = p2["stable_applied"].as_u64().unwrap();
     assert!(
         stable2 >= sn,
-        "re-prepare impft den AKTUELLEN stand: {stable2} >= {sn}"
+        "re-prepare inoculates the CURRENT state: {stable2} >= {sn}"
     );
-    assert_ne!(
-        stable2, stable,
-        "plan wurde ausgetauscht (beweis: re-prepare)"
-    );
+    assert_ne!(stable2, stable, "plan was swapped (proof: re-prepare)");
 
-    // Nach dem Split: die im Fenster geackte Schreibung ist in der Genesis des
-    // rechten Kinds — oeffentliche Lesung an allen Nodes liefert "mid".
+    // After the split: the write acked in the window is in the genesis of the
+    // right child — public read on all nodes delivers "mid".
     wait_until(Duration::from_secs(30), || async {
         let mut zwei = true;
         for h in handles.iter() {
@@ -1987,22 +1986,22 @@ async fn split_commit_reprepares_after_gate_reopen() {
     .await;
     for h in handles.iter() {
         let res = get_raw(h, bucket, "n2").await;
-        assert_eq!(res.status(), 200, "n2 lesbar an {}", h.rpc_addr);
+        assert_eq!(res.status(), 200, "n2 readable at {}", h.rpc_addr);
         let body: Value = res.json().await.unwrap();
         assert_eq!(
             body["etag"], "\"mid\"",
-            "kein datenverlust durch crash-in-gate"
+            "no data loss through crash-in-gate"
         );
     }
-    // Writes fliessen weiter, beide Kinder werden korrekt adressiert.
+    // Writes keep flowing, both children are addressed correctly.
     let vl = put_ok(&handles[0], bucket, "a2", "\"L\"").await;
     put_ok(&handles[0], bucket, "zz", "\"R\"").await;
     let a2 = vl["version"].as_u64().unwrap();
     for h in handles.iter() {
-        assert!(applied_at(h, &gkey).await >= a2, "links wendet die mutter");
+        assert!(applied_at(h, &gkey).await >= a2, "left advances the mother");
         assert!(
             applied_at(h, &rkey).await >= stable2,
-            "rechte gruppe dient ab ihrem impfpunkt"
+            "right group serves from its inoculation point"
         );
     }
 
@@ -2011,11 +2010,11 @@ async fn split_commit_reprepares_after_gate_reopen() {
     }
 }
 
-/// T13-Pflichtluecke (b) — FESTGEKAEMTES GATE: der Rollback-POST kann
-/// scheitern (Netz/Multi-Timeout), ohne TTL bliebe die Mutter fuer immer
-/// blockiert. Beweist den Backstop: ein vergessenes Gate entlaesst sich nach
-/// seiner Frist selbst (hier via `ttl_ms` verkuerzt), Writes fliessen wieder,
-/// und die Map bleibt unveraendert (Auto-Release ist kein Split).
+/// T13 mandatory gap (b) — STUCK GATE: the rollback POST can
+/// fail (network/multi timeout), without TTL the mother would stay
+/// blocked forever. Proves the backstop: a forgotten gate releases itself after
+/// its deadline (here shortened via `ttl_ms`), writes flow again,
+/// and the map stays unchanged (auto-release is no split).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gate_ttl_releases_abandoned_gate() {
     let (_dir, handles) = cluster_with_shard().await;
@@ -2039,9 +2038,9 @@ async fn gate_ttl_releases_abandoned_gate() {
         }),
     )
     .await;
-    assert_eq!(code, 200, "prepare gated die mutter");
-    // Kein Commit, kein Unquiesce — der Treiber ist "abgestuerzt". Stattdessen
-    // setzt die Seam die Frist von Hand kurz (ttl_ms; Normalbetrieb: 10 s).
+    assert_eq!(code, 200, "prepare gated the mother");
+    // No commit, no unquiesce — the driver is "crashed". Instead
+    // the seam sets the deadline short by hand (ttl_ms; normal operation: 10 s).
     for h in handles.iter() {
         let (c, _b) = g1_post(
             h,
@@ -2053,8 +2052,8 @@ async fn gate_ttl_releases_abandoned_gate() {
     }
     tokio::time::sleep(Duration::from_millis(1400)).await;
 
-    // Auto-Release: die Mutter schreibt wieder, ohne dass jemand sie geoeffnet
-    // haette — und ohne jede Map-Aenderung.
+    // Auto-release: the mother writes again, without anyone having opened it
+    // — and without any map change.
     let res = put_raw(
         &handles[0],
         &json!({ "bucket": bucket, "path": "after-ttl", "etag": "\"flow\"" }),
@@ -2070,12 +2069,9 @@ async fn gate_ttl_releases_abandoned_gate() {
         assert_eq!(
             status(h).await["shards"],
             json!(1),
-            "keine map-aenderung durch ttl"
+            "no map change through ttl"
         );
-        assert!(
-            owns_in_range(h, &gkey, b"g\x00m").await,
-            "range unveraendert"
-        );
+        assert!(owns_in_range(h, &gkey, b"g\x00m").await, "range unchanged");
     }
     let body: Value = get_raw(&handles[0], bucket, "after-ttl")
         .await
@@ -2089,12 +2085,12 @@ async fn gate_ttl_releases_abandoned_gate() {
     }
 }
 
-/// T14-Review C1 (Regression): der Reset-/Drop-Guard muss die COMMITTETE
-/// Config-Map lesen, nicht die <=2-s-Watcher-Kopie. Nach einem echten Commit
-/// steht die rechte Gruppe in beiden Karten — split-reset und split-drop auf
-/// ihren Knoten muessen 409 geben UND die Zeilen muessen unangetastet bleiben
-/// (Datenzerstoerungs-Klasse: ein Guard gegen die aermere Karte liess den
-/// Purge durch).
+/// T14 review C1 (regression): the reset/drop guard must read the COMMITTED
+/// config map, not the <=2 s watcher copy. After a real commit
+/// the right group stands in both maps — split-reset and split-drop on
+/// their nodes must give 409 AND the rows must stay untouched
+/// (data-destruction class: a guard against the poorer map let the
+/// purge through).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn split_reset_refuses_map_live_group() {
     let (_dir, handles) = cluster_with_shard().await;
@@ -2136,7 +2132,7 @@ async fn split_reset_refuses_map_live_group() {
     })
     .await;
 
-    // Baseline: rechte Gruppe dient und traegt ihre Zeilen.
+    // Baseline: right group serves and carries its rows.
     let mut base_applied = Vec::new();
     for h in handles.iter() {
         base_applied.push(applied_at(h, &rkey).await);
@@ -2160,35 +2156,35 @@ async fn split_reset_refuses_map_live_group() {
             assert_eq!(
                 keys,
                 vec!["g\0z9"],
-                "rechte zeilen vor dem versuch: {keys:?}"
+                "right rows before the attempt: {keys:?}"
             );
         }
     }
-    assert_eq!(leader_hits, 1, "genau ein right-leader listet");
+    assert_eq!(leader_hits, 1, "exactly one right leader lists");
 
-    // Reset/Drop-Versuche auf JEDEM Knoten: beide Verben muessen 409 geben.
+    // Reset/drop attempts on EVERY node: both verbs must give 409.
     for h in handles.iter() {
         let (c, body) = g1_post(h, &format!("/raft/{rkey}/split-reset"), &json!({})).await;
-        assert_eq!(c, 409, "reset auf map-aktive gruppe: {body}");
+        assert_eq!(c, 409, "reset on map-active group: {body}");
         assert!(
             body["error"]
                 .as_str()
                 .unwrap_or("")
                 .contains("in the committed map"),
-            "grund nennt die committete map: {body}"
+            "reason names the committed map: {body}"
         );
         let (c, _b) = g1_post(h, &format!("/raft/{rkey}/split-drop"), &json!({})).await;
-        assert_eq!(c, 409, "drop auf map-aktive gruppe");
+        assert_eq!(c, 409, "drop on map-active group");
     }
 
-    // Bewei der Unversehrtheit: applied unveraendert, Leader listet dieselbe
-    // Zeile, neuer Rechts-Write dient weiter (Gruppe weder gestoppt noch
+    // Proof of integrity: applied unchanged, leader lists the same
+    // row, new right write keeps serving (group neither stopped nor
     // gepurged), Oeffentliche Lesung korrekt.
     for (i, h) in handles.iter().enumerate() {
         assert_eq!(
             applied_at(h, &rkey).await,
             base_applied[i],
-            "node {}: applied unveraendert nach 409",
+            "node {}: applied unchanged after 409",
             h.rpc_addr
         );
     }
@@ -2197,7 +2193,7 @@ async fn split_reset_refuses_map_live_group() {
     for h in handles.iter() {
         assert!(
             applied_at(h, &rkey).await >= vz,
-            "rechte gruppe dient weiter"
+            "right group keeps serving"
         );
     }
     let g = get_raw(&handles[0], bucket, "z9").await;
@@ -2209,13 +2205,13 @@ async fn split_reset_refuses_map_live_group() {
     }
 }
 
-/// T14-Review C1 (Treiber-Ebene): ein zweiter Prepare fuer dieselbe
-/// (old, split_key) NACH dem Commit — der Knoten sieht mit angehaltener
-/// Watcher-Kopie noch die volle Mutter-Range und liesse compute_plan
-/// passieren — muss am Ship-Vorlauf am 409 des Autoritets-Guards HART
-/// abbrechen: kein split-start, kein Install, keine Purge auf der
-/// lebenden rechten Gruppe; Rolle-oefnend zurueck (Rollback-Trichter) und
-/// die Mutter schreibt sofort wieder.
+/// T14 review C1 (driver level): a second prepare for the same
+/// (old, split_key) AFTER the commit — the node sees with a held
+/// watcher copy still the full mother range and would let compute_plan
+/// happen — must break HARD at the ship pre-run at the 409 of the authority guard:
+/// no split-start, no install, no purge on the
+/// living right group; role-open back (rollback funnel) and
+/// the mother writes again immediately.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn second_prepare_after_commit_aborts_not_purges() {
     let (_dir, handles) = cluster_with_shard().await;
@@ -2241,9 +2237,9 @@ async fn second_prepare_after_commit_aborts_not_purges() {
     .await;
     assert_eq!(code, 200, "prepare: {plan}");
 
-    // Watcher-Kopie des Treiber-Knotens einfrieren, DANN committen: li sieht
-    // die alte (volle) Range fuer alle Zeit — der zweite Prepare laeuft also
-    // deterministisch mit veralteter Sicht gegen die frische Config-Map.
+    // Freeze the watcher copy of the driver node, THEN commit: li sees
+    // the old (full) range forever — the second prepare therefore runs
+    // deterministically with an outdated view against the fresh config map.
     handles[li].meta().unwrap().set_map_frozen(true);
     let (code, _c) = g1_post(
         &handles[li],
@@ -2251,44 +2247,44 @@ async fn second_prepare_after_commit_aborts_not_purges() {
         &json!({ "plan": plan }),
     )
     .await;
-    assert_eq!(code, 200, "commit (fresh-map-timeout auf li inbegriffen)");
+    assert_eq!(code, 200, "commit (fresh-map timeout on li included)");
     assert!(
         owns_in_range(&handles[li], &gkey, &split_key).await,
-        "li haelt die alte range (Injektion wirkt)"
+        "li keeps the old range (injection works)"
     );
 
-    // Baseline der rechten Gruppe.
+    // Baseline of the right group.
     let mut base_applied = Vec::new();
     for h in handles.iter() {
         base_applied.push(applied_at(h, &rkey).await);
     }
 
     // Zweiter Prepare, gleiche (old, split_key): Ship-Vorlauf trifft 409 ->
-    // HARTER Abbruch (500), nicht Warnung + Weitermarsch.
+    // HARD abort (500), not warning + marching on.
     let (code, body) = g1_post(
         &handles[li],
         "/v1/config/split-prepare",
         &json!({ "group": gid.0, "split_key_b64": b64(&split_key), "replicas_r": replicas_r }),
     )
     .await;
-    assert_eq!(code, 500, "zweiter prepare bricht hart ab: {body}");
+    assert_eq!(code, 500, "second prepare breaks hard: {body}");
     assert!(
         body["error"]
             .as_str()
             .unwrap_or("")
             .contains("in the committed map"),
-        "grund: rechte gruppe ist map-aktiv: {body}"
+        "reason: right group is map-active: {body}"
     );
 
-    // Unversehrtheit: rechte applied unveraendert (kein stop/purge/rewrite),
-    // ihre Zeile dient, Map unveraendert, und die Mutter schreibt SOFORT
-    // wieder (Abort durchlief den Rollback-Trichter — kein Warten auf die
+    // Integrity: right applied unchanged (no stop/purge/rewrite),
+    // its row serves, map unchanged, and the mother writes IMMEDIATELY
+    // again (abort ran through the rollback funnel — no waiting for the
     // Gate-TTL).
     for (i, h) in handles.iter().enumerate() {
         assert_eq!(
             applied_at(h, &rkey).await,
             base_applied[i],
-            "node {}: rechte gruppe ueberlebt unveraendert",
+            "node {}: right group survives unchanged",
             h.rpc_addr
         );
     }
@@ -2307,23 +2303,23 @@ async fn second_prepare_after_commit_aborts_not_purges() {
                 .iter()
                 .map(|e| e["key"].as_str().unwrap_or(""))
                 .collect();
-            assert!(keys.contains(&"g\0z9"), "rechte zeile intact: {keys:?}");
+            assert!(keys.contains(&"g\0z9"), "right row intact: {keys:?}");
             right_served = true;
         }
     }
-    assert!(right_served, "rechte gruppe dient weiter");
+    assert!(right_served, "right group keeps serving");
     let t = std::time::Instant::now();
     let v = put_ok(&handles[(li + 1) % handles.len()], bucket, "a2", "L").await;
     assert!(
         t.elapsed() < Duration::from_secs(5),
-        "mutter schreibt sofort nach abort (kein TTL-zwang): {:?}",
+        "mother writes immediately after abort (no TTL force): {:?}",
         t.elapsed()
     );
     let va = v["version"].as_u64().unwrap();
     for h in handles.iter() {
         assert!(
             applied_at(h, &gkey).await >= va,
-            "rollback hat alle gates geoeffnet"
+            "rollback opened all gates"
         );
     }
     wait_until(Duration::from_secs(20), || async {
@@ -2344,11 +2340,11 @@ async fn second_prepare_after_commit_aborts_not_purges() {
 }
 
 // ---------------------------------------------------------------------------
-// Task 16 e2e: Auto-Split ueber die Planner-Schwelle (meta_split_size_bytes).
+// Task 16 e2e: auto-split via the planner threshold (meta_split_size_bytes).
 // ---------------------------------------------------------------------------
 
-/// Drei [raft]-Nodes mit eigener Auto-Split-Groessenschwelle; uebrige
-/// Schwellen bleiben Default (500 Writes/s — hier nie erreicht).
+/// Three [raft] nodes with their own auto-split size threshold; other
+/// thresholds stay default (500 writes/s — never reached here).
 async fn boot_3_split(size: u64) -> (tempfile::TempDir, Vec<NodeHandle>) {
     let dir = tempfile::tempdir().unwrap();
     let cluster = ClusterKey::generate();
@@ -2382,9 +2378,9 @@ async fn boot_3_split(size: u64) -> (tempfile::TempDir, Vec<NodeHandle>) {
     (dir, handles)
 }
 
-/// Minimal-PUT ohne etag/size/meta_json: der Zeilenwert ist exakt
-/// `{"etag":null,"size":null,"meta_json":null}` = 42 Bytes — damit ist die
-/// Gruppengroesse (key.len + value.len ueber alle Zeilen) im Test hart
+/// Minimal PUT without etag/size/meta_json: the row value is exactly
+/// `{"etag":null,"size":null,"meta_json":null}` = 42 bytes — so the
+/// group size (key.len + value.len over all rows) in the test is hard
 /// kontrollierbar. 36 Schluessel (7 B key) = 36 x 49 = 1764 B.
 async fn put_min(h: &NodeHandle, path: &str) -> Value {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -2395,33 +2391,33 @@ async fn put_min(h: &NodeHandle, path: &str) -> Value {
             return res.json().await.unwrap();
         }
         if tokio::time::Instant::now() >= deadline {
-            panic!("put b/{path}: kein 200, letzter status {status}");
+            panic!("put b/{path}: no 200, last status {status}");
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
-/// Kernzusage Task 16: drei Nodes mit `meta_split_size_bytes = 1024`, ein
-/// Shard ueberschreitet die Schwelle — der Planner (Config-Leader, 10-s-Takt)
-/// holt den Median-Key beim Shard-Leader und fahret die BESTEHENDE
-/// Treiber-Pipeline; die Map zeigt genau zwei Kinder (bei vollem Satz:
-/// Zeilen 18/18, je ~880 B < Schwelle — stabil, kein Nachsplit), Writes gehen
-/// weiter, sie landen beidseits des Medians beim richtigen Kind, und der
-/// Cursor-Walk ueber die Merge-Liste zeigt jeden Schluessel genau einmal.
-/// Der Median selbst ist als Range-Zugehoerigkeit assertiert (kein fester
-/// Index), damit ein Mid-Write-Flug unter extremer CI-Last nicht am Pin
-/// flakt — die 10-s-Ankerlogik macht ihn ohnehin unwahrscheinlich.
+/// Core promise Task 16: three nodes with `meta_split_size_bytes = 1024`, one
+/// shard exceeds the threshold — the planner (config leader, 10 s tick)
+/// fetches the median key at the shard leader and runs the EXISTING
+/// driver pipeline; the map shows exactly two children (with a full set:
+/// rows 18/18, each ~880 B < threshold — stable, no re-split), writes go
+/// continues, they land on both sides of the median at the right child, and the
+/// cursor walk over the merge list shows every key exactly once.
+/// The median itself is asserted as range membership (no fixed
+/// index), so a mid-write flight under extreme CI load does not flake at the pin
+/// — the 10 s anchor logic makes it unlikely anyway.
 ///
-/// Timing-Anker: der Test wartet auf einen FRISCHEN Stats-Tastbefund mit
-/// size 0 (direkt nach einem Planner-Takt) und schreibt erst dann die 36
-/// Schluessel — sie spaetestens in den naechsten 10 s durch sind, kann kein
-/// Split mitten im Schreibfenster mit Teilmenge starten (das wuerde die
-/// Median-Asserts verschieben und ein Kind ueber die Schwelle heben).
+/// Timing anchor: the test waits for a FRESH stats reading with
+/// size 0 (directly after a planner tick) and only then writes the 36
+/// keys — they are through at the latest in the next 10 s, so no
+/// split can start in the middle of the write window with a subset (that would move the
+/// median asserts and raise one child over the threshold).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn auto_split_schwelle() {
+async fn auto_split_threshold() {
     let (_dir, handles) = boot_3_split(1024).await;
 
-    // (1) Init-Shard vom Planner (T11-Pfad), ohne jeden manuellen Schritt.
+    // (1) Init shard from the planner (T11 path), without any manual step.
     wait_until(Duration::from_secs(30), || async {
         for h in handles.iter() {
             if status(h).await["shards"] != json!(1) {
@@ -2434,7 +2430,7 @@ async fn auto_split_schwelle() {
     let li = config_leader_idx(&handles).await;
     let gid0 = group_id_for_range(b"");
 
-    // (2) Anker: frischer Stats-Takt mit size 0 (vor jedwedem Write).
+    // (2) Anchor: fresh stats tick with size 0 (before any write).
     wait_until(Duration::from_secs(45), || async {
         status(&handles[li]).await["meta_stats"]
             .as_array()
@@ -2445,27 +2441,27 @@ async fn auto_split_schwelle() {
     })
     .await;
 
-    // (3) 36 Schluessel x 49 B = 1764 B > 1024 (und < 2 x 1024: nach dem
-    // Median-Split liegen beide Kinder UNTER der Schwelle -> shards==2 ist
-    // der stabile Endstand, nicht ein Durchlaufposten).
+    // (3) 36 keys x 49 B = 1764 B > 1024 (and < 2 x 1024: after the
+    // median split both children are UNDER the threshold -> shards==2 is
+    // the stable end state, not a run-through item).
     for i in 0..36 {
         put_min(&handles[0], &format!("k{i:04}")).await;
     }
 
-    // (4) Der naechste Takt (10 s) sieht die Ueberschreitung, der Flug
-    // (Median-Query + prepare + commit) laeuft ~2-8 s. Budget 90 s: deckt
-    // auch einen verpatzten Erstflug mit Ein-Takt-Backoff ab.
+    // (4) The next tick (10 s) sees the exceedance, the flight
+    // (median query + prepare + commit) runs ~2-8 s. Budget 90 s: covers
+    // also absorbs a botched first flight with one-tick backoff.
     wait_until(Duration::from_secs(90), || async {
         status(&handles[li]).await["shards"] == json!(2)
     })
     .await;
 
-    // (5) Map-Form auf dem Config-Leader: links = Mutter-ID mit dem Median
-    // als Ende, rechts = neue ID aus der Grenze, beide epoch 2, Range
-    // lückenlos. Der Median-Pin ist als Range-Zugehoerigkeit gefasst
-    // (k0001..=k0035): ein Mid-Write-Flug unter extremer CI-Last haette
-    // einen anderen count-median — die Invarianten (BEIDE Kinder belegt,
-    // Grenze innerhalb der geschriebenen Keys) bleiben deterministisch.
+    // (5) Map shape on the config leader: left = mother id with the median
+    // as end, right = new id from the boundary, both epoch 2, range
+    // gapless. The median pin is framed as range membership
+    // (k0001..=k0035): a mid-write flight under extreme CI load would have
+    // a different count median — the invariants (BOTH children occupied,
+    // boundary within the written keys) stay deterministic.
     let map = handles[li].config_role().unwrap().local_shard_map().await;
     assert_eq!(map.shards.len(), 2);
     let left = &map.shards[&gid0];
@@ -2474,7 +2470,7 @@ async fn auto_split_schwelle() {
     let right = &map.shards[&right_ids[0]];
     assert!(
         left.end.as_slice() > &b"b\x00k0000"[..] && left.end.as_slice() <= &b"b\x00k0035"[..],
-        "split-key liegt innerhalb der geschriebenen keys (median, nicht rand): {:?}",
+        "split key lies within the written keys (median, not edge): {:?}",
         String::from_utf8_lossy(&left.end)
     );
     assert_eq!(right.start, left.end);
@@ -2482,9 +2478,9 @@ async fn auto_split_schwelle() {
     assert_eq!(right.id, group_id_for_range(&left.end));
     assert_eq!((left.epoch, right.epoch), (2, 2));
 
-    // (6) Writes laufen weiter und landen beidseits des Medians beim
-    // RICHTigen Kind: owns-Zeugnis an BEIDEN Kindern, all-applied-Ack
-    // direkt ueber die G1-Applied-Route je Kind bewiesen.
+    // (6) Writes keep running and land on both sides of the median at the
+    // RIGHT child: owns witness at BOTH children, all-applied ack
+    // proven directly via the G1 applied route per child.
     let vlo = put_min(&handles[0], "a0").await["version"]
         .as_u64()
         .unwrap();
@@ -2496,19 +2492,19 @@ async fn auto_split_schwelle() {
     let rkey = meta_group_key(right.id);
     assert!(
         owns_in_range(&handles[li], &lkey, b"b\x00a0").await,
-        "links unter median"
+        "left below median"
     );
     assert!(
         !owns_in_range(&handles[li], &rkey, b"b\x00a0").await,
-        "rechts sieht a0 nicht"
+        "right does not see a0"
     );
     assert!(
         owns_in_range(&handles[li], &rkey, b"b\x00zz").await,
-        "rechts ueber median"
+        "right above median"
     );
     assert!(
         !owns_in_range(&handles[li], &lkey, b"b\x00zz").await,
-        "links sieht zz nicht"
+        "left does not see zz"
     );
     for h in handles.iter() {
         assert!(
@@ -2519,7 +2515,7 @@ async fn auto_split_schwelle() {
         );
         assert!(
             applied_at(h, &rkey).await >= vhi,
-            "all-applied rechts ({}): {}",
+            "all-applied right ({}): {}",
             h.rpc_addr,
             vhi
         );
@@ -2528,15 +2524,15 @@ async fn auto_split_schwelle() {
             assert_eq!(
                 res.status(),
                 200,
-                "get {p} an {}: geteilter keyspace",
+                "get {p} at {}: split keyspace",
                 h.rpc_addr
             );
         }
     }
 
-    // (7) Cursor-Walk (max_keys 16, Merge ueber beide Kinder): alle 39
-    // Schluessel EXAKT einmal und sortiert — keine Duplikate an der Grenze,
-    // keine Verluste.
+    // (7) Cursor walk (max_keys 16, merge over both children): all 39
+    // keys EXACTLY once and sorted — no duplicates at the boundary,
+    // no losses.
     let seen: Vec<String> = list_all(&handles[0], "b", "", "", 16)
         .await
         .iter()
@@ -2545,14 +2541,10 @@ async fn auto_split_schwelle() {
     let mut expected: Vec<String> = (0..36).map(|i| format!("k{i:04}")).collect();
     expected.extend(["a0".to_string(), "fin".to_string(), "zz".to_string()]);
     expected.sort();
-    assert_eq!(
-        seen.len(),
-        expected.len(),
-        "keine duplikate/fehlstellen im walk"
-    );
+    assert_eq!(seen.len(), expected.len(), "no duplicates/gaps in the walk");
     assert_eq!(
         seen, expected,
-        "vollstandiger sortierter keyspace ueber beide kinder"
+        "complete sorted keyspace over both children"
     );
 
     for h in handles {
@@ -2561,22 +2553,22 @@ async fn auto_split_schwelle() {
 }
 
 // ---------------------------------------------------------------------------
-// Plan 5 Task 3 (schliesst den Plan-3-S2-Fund): Keyspace-Trennung zwischen
-// der oeffentlichen /v1/meta-API und dem Objekt-Register. Register-Zeilen
-// leben unter DERSELBEN Key-Form (`bucket\0path`, object_key = MetaKey::
-// encode) in DERSELBEN Meta-SM — ein Meta-API-Client kann sonst eine
-// Register-Zeile mit einem MetaRecord-wert ueberschreiben: parse_register
-// scheitert, der S3-GET 500t, und der Chunk-GC zaehlt die Zeile als
-// unparsed -> ihre Chunks werden Waisen-Kandidaten. Die Sperre laeuft
-// VALUE-level (strenge parse_register-Pruefung, api.rs `register_shaped`):
-// eine Zeile, die als ObjectRegister parst, gehoert dem Datenpfad — PUT/
+// Plan 5 Task 3 (closes the Plan-3-S2 finding): keyspace separation between
+// the public /v1/meta API and the object register. Register rows
+// live under the SAME key form (`bucket\0path`, object_key = MetaKey::
+// encode) in the SAME meta SM — a meta API client could otherwise overwrite a
+// register row with a MetaRecord value: parse_register
+// fails, the S3 GET 500s, and the chunk GC counts the row as
+// unparsed -> their chunks become orphan candidates. The fence runs
+// VALUE-level (strict parse_register check, api.rs `register_shaped`):
+// a row that parses as ObjectRegister belongs to the data path — PUT/
 // DELETE darauf -> 400 `register_keyspace`, GET -> 404, LIST laesst sie
-// weg. KEINE Key-Migration: Alt-Zeilen sind Register-foermig und sofort
-// gefenced. Der Datenpfad selbst (S3 put/get/delete -> commit_register/
-// client_write) umgeht die oeffentlichen Handler komplett.
+// gone. NO key migration: old rows are register-shaped and immediately
+// fenced. The data path itself (S3 put/get/delete -> commit_register/
+// client_write) bypasses the public handlers completely.
 // ---------------------------------------------------------------------------
 
-/// Hex-Kodierung fuer die G1-Register-Route (key_hex/value_hex).
+/// Hex encoding for the G1 register route (key_hex/value_hex).
 fn hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -2585,10 +2577,10 @@ fn hex(bytes: &[u8]) -> String {
     s
 }
 
-/// Register-Zeile ueber den EIGENEN Datenpfad schreiben: G1-Route
-/// `/v1/object/register` (commit_register/client_write). Die Route
-/// forwardt selbst NICHT (Ein-Versuch-Muster) — also jeden Knoten
-/// versuchen; genau einer ist der Leader der Meta-Gruppe.
+/// Write a register row via the OWN data path: G1 route
+/// `/v1/object/register` (commit_register/client_write). The route
+/// does NOT forward itself (one-attempt pattern) — so try every node;
+/// exactly one is the leader of the meta group.
 async fn register_put(handles: &[NodeHandle], key: &[u8], value: &[u8]) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
@@ -2599,22 +2591,22 @@ async fn register_put(handles: &[NodeHandle], key: &[u8], value: &[u8]) {
                 .json(&json!({ "key_hex": hex(key), "value_hex": hex(value) }))
                 .send()
                 .await
-                .expect("node antwortet");
+                .expect("node answers");
             if res.status().is_success() {
                 return;
             }
-            // 503 = Follower (die Route leitet nicht weiter) — naechster
-            // Knoten, dann Retry.
+            // 503 = follower (the route does not forward) — next
+            // node, then retry.
         }
         if tokio::time::Instant::now() >= deadline {
-            panic!("register_put: kein 200 ueber alle Knoten");
+            panic!("register_put: no 200 over all nodes");
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
 
-/// Register-Zeile ueber die G1-Leseroute pruefen (linearisierbar; Follower
-/// -> 503, also ebenfalls jeden Knoten versuchen).
+/// Check a register row via the G1 read route (linearizable; follower
+/// -> 503, so also try every node).
 async fn register_get(handles: &[NodeHandle], key: &[u8]) -> Value {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
@@ -2625,33 +2617,33 @@ async fn register_get(handles: &[NodeHandle], key: &[u8]) -> Value {
                 .query(&[("key_hex", hex(key))])
                 .send()
                 .await
-                .expect("node antwortet");
+                .expect("node answers");
             if res.status().is_success() {
                 return res.json().await.unwrap();
             }
         }
         if tokio::time::Instant::now() >= deadline {
-            panic!("register_get: kein 200 ueber alle Knoten");
+            panic!("register_get: no 200 over all nodes");
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
 
-/// Kernzusage der Keyspace-Sperre: eine ueber den Datenpfad angelegte
-/// Register-Zeile ist fuer die oeffentliche Meta-API unsichtbar und
+/// Core promise of the keyspace fence: a register row created via the data path
+/// is invisible to the public meta API and
 /// unantastbar — PUT/DELETE darauf 400 `register_keyspace`, GET 404, LIST
-/// laesst sie weg, die Zeile selbst ueberlebt. Die Sperre ist WERT-
-/// basierend, nicht key-basiert: ein MetaRecord unter DERSELBEN Key-Form
-/// (`bucket\0path`, anderes Bucket/Pfad-Kombinat) dient unveraendert.
-/// Ausserdem gilt die Sperre ueber den Forward-Pfad (Follow -> Leader):
-/// der 400-Koerper uebersteht den Relay.
+/// a PUT on it is fenced away, the row itself survives. The fence is VALUE-
+/// based, not key-based: a MetaRecord under the SAME key form
+/// (`bucket\0path`, different bucket/path combination) serves unchanged.
+/// Also the fence applies over the forward path (follow -> leader):
+/// the 400 body survives the relay.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn register_keyspace_fence_von_meta_api() {
+async fn register_keyspace_fence_from_meta_api() {
     let (_dir, handles) = cluster_with_shard().await;
-    // Warmup: Meta-Gruppe in den Lauf bringen (Wahl + Bootstrap).
+    // Warmup: get the meta group into run (election + bootstrap).
     put_ok(&handles[0], "warmup", "k", "\"w\"").await;
 
-    // Eine echte Register-Zeile ueber den Datenpfad (G1-Route).
+    // A real register row via the data path (G1 route).
     let reg = nodaric_meta::ObjectRegister {
         size: 7,
         etag: "d41d8cd98f00b204e9800998ecf8427e".to_string(),
@@ -2663,8 +2655,8 @@ async fn register_keyspace_fence_von_meta_api() {
     let reg_key = nodaric_meta::object_key("fence", "obj.bin");
     register_put(&handles, &reg_key, &reg_value).await;
 
-    // (1) PUT auf die Register-Zeile — der Plan-3-S2-Angriff selbst
-    // (Ueberschreiben mit MetaRecord-Form) -> 400 `register_keyspace`.
+    // (1) PUT on the register row — the Plan-3-S2 attack itself
+    // (overwrite with MetaRecord form) -> 400 `register_keyspace`.
     let res = put_raw(
         &handles[0],
         &json!({
@@ -2676,61 +2668,61 @@ async fn register_keyspace_fence_von_meta_api() {
         false,
     )
     .await;
-    assert_eq!(res.status(), 400, "PUT auf Register-Zeile gefenced");
+    assert_eq!(res.status(), 400, "PUT on register row fenced");
     let body: Value = res.json().await.unwrap();
     assert_eq!(
         body["error"], "register_keyspace",
-        "Code im 400-Koerper: {body}"
+        "code in the 400 body: {body}"
     );
 
-    // (2) GET auf die Register-Zeile -> 404 (fail-closed: die Zeile wird
-    // vom Datenpfad bedient; fuer die Meta-API existiert sie nicht —
-    // nicht unterscheidbar von einer fehlenden Meta-Zeile, kein Leak).
+    // (2) GET on the register row -> 404 (fail-closed: the row is
+    // served by the data path; for the meta API it does not exist —
+    // not distinguishable from a missing meta row, no leak).
     let res = get_raw(&handles[0], "fence", "obj.bin").await;
-    assert_eq!(res.status(), 404, "GET auf Register-Zeile gefenced");
+    assert_eq!(res.status(), 404, "GET on register row fenced");
 
-    // (3) DELETE auf die Register-Zeile -> 400 `register_keyspace`.
+    // (3) DELETE on the register row -> 400 `register_keyspace`.
     let res = delete_raw(&handles[0], "fence", "obj.bin", false).await;
-    assert_eq!(res.status(), 400, "DELETE auf Register-Zeile gefenced");
+    assert_eq!(res.status(), 400, "DELETE on register row fenced");
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["error"], "register_keyspace");
 
-    // (4) LIST laesst die Register-Zeile nicht erscheinen.
+    // (4) LIST does not let the register row appear.
     let res = list_raw(&handles[0], "fence", "", "", 10, None).await;
     assert_eq!(res.status(), 200);
     let body: Value = res.json().await.unwrap();
     assert!(
         body["entries"].as_array().unwrap().is_empty(),
-        "Register-Zeile nicht gelistet: {body}"
+        "register row not listed: {body}"
     );
 
-    // (5) Die Zeile ueberlebt (Datenpfad-Eigentum): die G1-Leseroute
-    // zeigt denselben Wert — keine der fences hat sie erreicht.
+    // (5) The row survives (data path property): the G1 read route
+    // shows the same value — none of the fences reached it.
     let got = register_get(&handles, &reg_key).await;
     assert_eq!(got["found"], json!(true));
     assert_eq!(
         got["value_hex"],
         json!(hex(&reg_value)),
-        "Register-Zeile unveraendert"
+        "register row unchanged"
     );
 
-    // (6) Wert-basiert, nicht key-basiert: gleiches Bucket, anderer Pfad —
-    // ein MetaRecord unter `bucket\0path` (dieselbe Key-Form wie eine
-    // Register-Zeile) dient unveraendert.
+    // (6) Value-based, not key-based: same bucket, different path —
+    // a MetaRecord under `bucket\0path` (same key form as a
+    // register row) serves unchanged.
     let v = put_ok(&handles[0], "fence", "meta.txt", "\"m1\"").await;
     assert!(v["version"].as_u64().unwrap() >= 1);
     let res = get_raw(&handles[1], "fence", "meta.txt").await;
-    assert_eq!(res.status(), 200, "MetaRecord dient weiter");
+    assert_eq!(res.status(), 200, "MetaRecord keeps serving");
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["etag"], "\"m1\"");
     let res = delete_raw(&handles[0], "fence", "meta.txt", false).await;
-    assert_eq!(res.status(), 204, "MetaRecord-Loeschung weiterhin 204");
+    assert_eq!(res.status(), 204, "MetaRecord deletion still 204");
 
-    // (7) Sperre ueber den Forward-Pfad: ein Follow-Request wird zum
-    // Leader weitergeleitet — DORT laeuft dieselbe Sperre, und der
-    // 400-Koerper uebersteht den Relay. Follow finden: hop-markierter PUT
-    // -> 503 am Follow (kein zweiter Forward), 200 am Leader (Muster aus
-    // write_auf_follow_wird_einmal_geforwardet).
+    // (7) Fence over the forward path: a follow request is forwarded to the
+    // leader — THERE the same fence runs, and the
+    // 400 body survives the relay. Find follow: hop-marked PUT
+    // -> 503 at the follow (no second forward), 200 at the leader (pattern from
+    // write_on_follower_forwards_once).
     let mut follow = None;
     for (i, h) in handles.iter().enumerate() {
         let res = put_raw(
@@ -2744,7 +2736,7 @@ async fn register_keyspace_fence_von_meta_api() {
             break;
         }
     }
-    let fi = follow.expect("zwei followers, ein leader");
+    let fi = follow.expect("two followers, one leader");
     let res = put_raw(
         &handles[fi],
         &json!({
@@ -2759,7 +2751,7 @@ async fn register_keyspace_fence_von_meta_api() {
     assert_eq!(
         res.status(),
         400,
-        "Fence gilt ueber den Forward-Pfad (Follow {fi})"
+        "fence applies over the forward path (follow {fi})"
     );
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["error"], "register_keyspace");

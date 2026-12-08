@@ -1,27 +1,27 @@
-//! UI-Loesch-Jobs (Plan 4, Task 6): rekursive Bucket-/Ordner-Loeschung als
-//! asynchrone Jobs — gemergt in [`crate::ui::ui_router`] VOR dem Auth-Layer
-//! (Task-3-Vertrag: Auth + sofortiger Tod + CSRF-Header + `Extension<UiAdmin>`;
-//! diese Routen enthalten keine eigene Auth-Logik). Der rekursive
-//! Bucket-Loesch-Start haengt am DELETE-Pfad von [`super::buckets`]
-//! (`?recursive=true` — axum erlaubt keinen zweiten Route-Eintrag fuer
-//! denselben Pfad).
+//! UI delete jobs (Plan 4, Task 6): recursive bucket/folder deletion as
+//! async jobs — merged in [`crate::ui::ui_router`] BEFORE the auth layer
+//! (Task-3 contract: auth + immediate death + CSRF header + `Extension<UiAdmin>`;
+//! these routes contain no own auth logic). The recursive
+//! bucket delete start hangs on the DELETE path of [`super::buckets`]
+//! (`?recursive=true` — axum allows no second route entry for
+//! the same path).
 //!
-//! Job-Modell (Plan-Vertrag): `DeleteJob { id (16-Hex), kind:
+//! Job model (plan contract): `DeleteJob { id (16-hex), kind:
 //! bucket_recursive|folder, bucket, prefix, state: queued|running|done|failed|
-//! cancelled, deleted_keys, total_keys, error, started_ms }`. Die Registry ist
-//! RAM pro Knoten — fluechtig bei einem Node-Neustart (GET -> 404, ehrlich;
-//! die Loeschrouten selbst sind committet und ueberleben).
+//! cancelled, deleted_keys, total_keys, error, started_ms }`. The registry is
+//! RAM per node — lost on a node restart (GET -> 404, honest;
+//! the delete routes themselves are committed and survive).
 //!
 //! Runner: `tokio::spawn` pro Job. Batch <= [`DELETE_BATCH`] Keys (Listing
-//! mit Cursor ueber die Merge-Engine, wie die dry_run-Zaehlung von Task 4);
-//! je Key laeuft die Task-5-Delete-Pipeline (Register-only — Ledger H1:
-//! Chunk-Dateien loescht der Job-Code NIE; die Waisen-GC holt sie als
-//! Waisen nach der Frist ein).
-//! Batch-Fehler -> `failed` + `error` + ehrliches `deleted_keys`, KEIN
-//! Auto-Retry. Bucket-rekursiv: nach dem letzten Batch der RemoveBucket-
-//! Commit -> `done`. Cancel-Flag wird ZWISCHEN den Batches geprueft.
+//! with cursor over the merge engine, like the dry_run counting of Task 4);
+//! per key runs the Task-5 delete pipeline (register-only — ledger H1:
+//! the job code NEVER deletes chunk files; the orphan GC collects them as
+//! orphans after the deadline).
+//! batch error -> `failed` + `error` + honest `deleted_keys`, NO
+//! Auto-retry. Bucket-recursive: after the last batch the RemoveBucket-
+//! commit -> `done`. The cancel flag is checked BETWEEN the batches.
 //!
-//! Fehlerform UI-eigen (nicht S3-XML): `{"error": …, "code": …}`. Codes:
+//! UI's own error shape (not S3-XML): `{"error": …, "code": …}`. Codes:
 //! `invalid` (400), `not_found` (404), `unavailable` (503, wiederholbar).
 
 use std::collections::HashMap;
@@ -38,73 +38,73 @@ use serde::Serialize;
 
 use super::{buckets, objects};
 
-// UI-eigene Stabile Codes (die buckets.rs/objects.rs-Codes not_found/invalid/
-// unavailable sind 1:1 dieselben Woerter — jedes UI-Modul fuehrt seine
-// Konstanten, Haus-Muster).
+// UI's own stable codes (the buckets.rs/objects.rs codes not_found/invalid/
+// unavailable are the very same words — each UI module keeps its
+// constants, house pattern).
 const CODE_INVALID: &str = "invalid";
 const CODE_NOT_FOUND: &str = "not_found";
 const CODE_UNAVAILABLE: &str = "unavailable";
 
-/// Batch-Groesse des Job-Kerns (Vertrag: <= 1000 Keys je Batch, Listing mit
-/// Cursor) — dieselbe Seitengroe wie die dry_run-Zaehlung von Task 4.
+/// Batch size of the job core (contract: <= 1000 keys per batch, listing with
+/// cursor) — same page size as the dry_run counting of Task 4.
 pub(crate) const DELETE_BATCH: usize = 1000;
 
 // ---------------------------------------------------------------------------
 // Job-Modell + Registry
 // ---------------------------------------------------------------------------
 
-/// Art des Loesch-Jobs (Plan-Vertrag): ganzer Bucket oder ein Ordner.
+/// Kind of delete job (plan contract): whole bucket or a folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobKind {
-    /// Rekursive Bucket-Loeschung; nach dem letzten Batch folgt der
-    /// RemoveBucket-Commit (-> done, Bucket weg).
+    /// Recursive bucket deletion; after the last batch follows the
+    /// RemoveBucket commit (-> done, bucket gone).
     BucketRecursive,
-    /// Rekursive Ordner-Loeschung (Prefix inklusive Marker selbst).
+    /// Recursive folder deletion (prefix including the marker itself).
     Folder,
 }
 
-/// Lebenszyklus-Zustand des Jobs (Plan-Vertrag).
+/// Lifecycle state of the job (plan contract).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobState {
-    /// Angelegt, Runner noch nicht gestartet.
+    /// Created, runner not started yet.
     Queued,
-    /// Runner laeuft; `deleted_keys` wird je Batch fortgeschrieben.
+    /// Runner runs; `deleted_keys` is updated per batch.
     Running,
-    /// Alle Batches erledigt (bucket_recursive: inkl. RemoveBucket-Commit).
+    /// All batches done (bucket_recursive: incl. RemoveBucket commit).
     Done,
-    /// Batch-Fehler (Scan oder Delete) — ehrliches `deleted_keys`, KEIN
-    /// Auto-Retry (Vertrag).
+    /// Batch error (scan or delete) — honest `deleted_keys`, NO
+    /// auto-retry (contract).
     Failed,
-    /// Cancel-Flag zwischen den Batches geprueft — Ist-Stand gemeldet.
+    /// cancel flag checked between batches — actual state reported.
     Cancelled,
 }
 
-/// Ein Loesch-Job (RAM-Registry; der Vertrag nennt die Felder 1:1).
+/// One delete job (RAM registry; the contract names the fields 1:1).
 #[derive(Debug, Clone, Serialize)]
 pub struct DeleteJob {
-    /// 16 Klein-Hex (Zufall, wie die Admin-Token-id).
+    /// 16 lowercase hex (random, like the admin token id).
     pub id: String,
     pub kind: JobKind,
     pub bucket: String,
-    /// S3-Form: `""` fuer bucket_recursive; `backup/` fuer einen Ordner
-    /// (inklusive Marker — der Scan-Bereich startet am Marker selbst).
+    /// S3 form: `""` for bucket_recursive; `backup/` for a folder
+    /// (including marker — the scan range starts at the marker itself).
     pub prefix: String,
     pub state: JobState,
-    /// Ehrlicher Ist-Stand (je Batch fortgeschrieben).
+    /// Honest actual state (updated per batch).
     pub deleted_keys: u64,
-    /// Gesamtzahl beim Anlegen (Seiten-Loop ueber die Merge-Engine).
+    /// Total count at creation (page loop over the merge engine).
     pub total_keys: u64,
-    /// Menschatext bei `failed`, sonst null.
+    /// Human text on `failed`, else null.
     pub error: Option<String>,
-    /// Epoch-ms bei Job-Anlage (Feldname wie der Plan-Vertrag).
+    /// Epoch ms at job creation (field name like the plan contract).
     pub started_ms: u64,
 }
 
-/// RAM-Registry der Loesch-Jobs (Plan-Vertrag: fluechtig bei Neustart —
-/// nach einem Node-Neustart ist GET 404). Ein Eintrag pro Job; die Locks
-/// sind kurz und nie ueber einem Await (Haus-Muster [`super::auth`]).
+/// RAM registry of delete jobs (plan contract: volatile on restart —
+/// after a node restart GET is 404). One entry per job; the locks
+/// are short and never over an await (house pattern [`super::auth`]).
 #[derive(Default)]
 pub struct DeleteRegistry {
     jobs: Mutex<HashMap<String, JobEntry>>,
@@ -112,12 +112,12 @@ pub struct DeleteRegistry {
 
 struct JobEntry {
     job: DeleteJob,
-    /// Cancel-Flag des Runners (wird zwischen den Batches geprueft).
+    /// Cancel flag of the runner (checked between the batches).
     cancel: Arc<AtomicBool>,
 }
 
 impl DeleteRegistry {
-    /// Legt den Job an (State `queued`) und liefert sein Cancel-Flag.
+    /// Creates the job (state `queued`) and returns its cancel flag.
     pub fn insert(&self, job: DeleteJob) -> Arc<AtomicBool> {
         let cancel = Arc::new(AtomicBool::new(false));
         self.lock().insert(
@@ -130,12 +130,12 @@ impl DeleteRegistry {
         cancel
     }
 
-    /// Snapshot fuer GET; None = unbekannt (nach Neustart: ehrlicher 404).
+    /// Snapshot for GET; None = unknown (after restart: honest 404).
     pub fn get(&self, id: &str) -> Option<DeleteJob> {
         self.lock().get(id).map(|e| e.job.clone())
     }
 
-    /// State + Ist-Stand setzen (queued -> running, Zwischenstand je Batch,
+    /// Set state + actual state (queued -> running, interim state per batch,
     /// Finalstate); unbekannte id -> no-op.
     pub fn update(&self, id: &str, state: JobState, deleted_keys: u64, error: Option<String>) {
         if let Some(entry) = self.lock().get_mut(id) {
@@ -145,8 +145,8 @@ impl DeleteRegistry {
         }
     }
 
-    /// Cancel-Flag setzen; false = Job unbekannt (Route -> 404). Ein bereits
-    /// beendeter Job behaelt seinen Endzustand (der Runner lauft nicht mehr).
+    /// Set cancel flag; false = job unknown (route -> 404). An already
+    /// finished job keeps its end state (the runner no longer runs).
     pub fn cancel(&self, id: &str) -> bool {
         let jobs = self.lock();
         let Some(entry) = jobs.get(id) else {
@@ -162,12 +162,12 @@ impl DeleteRegistry {
 }
 
 // ---------------------------------------------------------------------------
-// Job-Kern (synthetisch testbar — Haus-Muster `page_count`)
+// job core (synthetically testable — house pattern `page_count`)
 // ---------------------------------------------------------------------------
 
-/// Eine List-Seite fuer den Job-Kern (Roh-Keys + Cursor-Info, wie das
-/// `MergeOutcome` der Merge-Engine — der HTTP-Layer mappt, der Kern sieht
-/// nur Bytes).
+/// One list page for the job core (raw keys + cursor info, like the
+/// `MergeOutcome` of the merge engine — the HTTP layer maps, the core sees
+/// only bytes).
 #[derive(Debug)]
 struct JobPage {
     keys: Vec<Vec<u8>>,
@@ -175,24 +175,24 @@ struct JobPage {
     next_raw: Option<Vec<u8>>,
 }
 
-/// Ergebnis des Job-Kerns.
+/// Result of the job core.
 #[derive(Debug, PartialEq, Eq)]
 enum JobOutcome {
-    /// Alle Seiten abgearbeitet (bei bucket_recursive folgt der
-    /// RemoveBucket-Commit ausserhalb des Kerns).
+    /// All pages processed (for bucket_recursive follows the
+    /// RemoveBucket commit outside the core).
     Completed,
-    /// Cancel-Flag zwischen den Batches gesetzt — Ist-Stand gemeldet.
+    /// Cancel flag set between batches — actual state reported.
     Cancelled,
-    /// Scan- oder Delete-Fehler — KEIN Auto-Retry (Vertrag).
+    /// Scan or delete error — NO auto-retry (contract).
     Failed(String),
 }
 
-/// Kern des Loesch-Jobs: List-Seiten mit Cursor (Batch-Groesse
-/// [`DELETE_BATCH`]), je Key die Delete-Closure; das Cancel-Flag wird
-/// ZWISCHEN den Batches geprueft (nach jedem Batch, vor dem naechsten
-/// List-Lauf); `progress` meldt den Ist-Stand je Batch (Poll-Fortschritt
-/// fuer die UI). Ueber Closures testbar wie [`super::buckets::page_count`];
-/// e2e beweist den HTTP-Pfad.
+/// Core of the delete job: list pages with cursor (batch size
+/// [`DELETE_BATCH`]), per key the delete closure; the cancel flag is
+/// checked BETWEEN the batches (after each batch, before the next
+/// list run); `progress` reports the actual state per batch (poll progress
+/// for the UI). Testable via closures like [`super::buckets::page_count`];
+/// e2e proves the HTTP path.
 async fn run_job_core<List, L, Delete, D>(
     mut list: List,
     mut delete: Delete,
@@ -218,8 +218,8 @@ where
         for key in page.keys {
             match delete(key).await {
                 Ok(_) => deleted += 1,
-                // Kein Auto-Retry (Vertrag): der Fehler bricht sofort ab,
-                // der Ist-Stand bleibt ehrlich.
+                // No auto-retry (contract): the error aborts immediately,
+                // the actual state stays honest.
                 Err(e) => return (JobOutcome::Failed(e), deleted),
             }
         }
@@ -229,28 +229,28 @@ where
         }
         match page.next_raw {
             Some(next) => start = Some(next),
-            // Vertrag: truncated => next_raw Some (wie bei `page_count`):
-            // diese Absicherung beendet den Loop, statt ihn endlos laufen
-            // zu lassen.
+            // Contract: truncated => next_raw Some (like `page_count`):
+            // this safeguard ends the loop instead of letting it run forever
+            // .
             None => return (JobOutcome::Completed, deleted),
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Routen
+// routes
 // ---------------------------------------------------------------------------
 
-/// Die UI-Loesch-Routen als `Router<Arc<AppState>>` — [`crate::ui::ui_router`]
-/// mergt sie VOR dem Auth-Layer. Der rekursive Bucket-Loesch-Start lebt am
-/// DELETE-Pfad von [`super::buckets`] (`?recursive=true`).
+/// The UI delete routes as `Router<Arc<AppState>>` — [`crate::ui::ui_router`]
+/// merges them BEFORE the auth layer. The recursive bucket delete start lives on
+/// the DELETE path of [`super::buckets`] (`?recursive=true`).
 pub fn ui_routes() -> Router<Arc<crate::http::AppState>> {
     Router::new()
         .route(
-            // Der Contract-Pfad laeuft als `/folders/{folder}/delete`; der
-            // Schwanz wird als terminales Wildcard-Segment gefangen und der
-            // Handler verlangt das `/delete`-Suffix (matchit laedt keine
-            // Wildcards vor einem Suffix — siehe `parse_folder_tail`).
+            // The contract path runs as `/folders/{folder}/delete`; the
+            // tail is caught as a terminal wildcard segment and the
+            // handler requires the `/delete` suffix (matchit loads no
+            // wildcards before a suffix — see `parse_folder_tail`).
             "/v1/ui/buckets/{name}/folders/{*tail}",
             post(folder_delete),
         )
@@ -259,12 +259,12 @@ pub fn ui_routes() -> Router<Arc<crate::http::AppState>> {
 }
 
 /// POST /v1/ui/buckets/{name}/folders/{folder}/delete — rekursive
-/// Ordner-Loeschung als Job: 202 `{job_id, total_keys}`; der Prefix
-/// SCHLIESST den Marker selbst ein (`backup/` zaehlt Marker + Kinder).
-/// `?dry_run=true` (strikt, wie Task 4) zaehlt nur: 200 `{count}`, kein Job.
-/// Unbekanntes Bucket -> 404 `not_found`; leerer/NUL-Ordner -> 400
-/// `invalid`; ein Pfad ohne `/delete`-Suffix -> 404 (nicht diese Route).
-/// Ein Ordner, der fehlt, ist kein Fehler: Count 0 / Job `done` mit 0
+/// Folder deletion as job: 202 `{job_id, total_keys}`; the prefix
+/// INCLUDES the marker itself (`backup/` counts marker + children).
+/// `?dry_run=true` (strict, like Task 4) only counts: 200 `{count}`, no job.
+/// Unknown bucket -> 404 `not_found`; empty/NUL folder -> 400
+/// `invalid`; a path without the `/delete` suffix -> 404 (not this route).
+/// A missing folder is not an error: count 0 / job `done` with 0
 /// Keys (idempotent).
 async fn folder_delete(
     State(state): State<Arc<crate::http::AppState>>,
@@ -275,22 +275,18 @@ async fn folder_delete(
         return ui_unavailable();
     };
     if !objects::valid_bucket(&name) {
-        return ui_error(
-            StatusCode::BAD_REQUEST,
-            CODE_INVALID,
-            "bucket-Name ungueltig",
-        );
+        return ui_error(StatusCode::BAD_REQUEST, CODE_INVALID, "bucket name invalid");
     }
     let folder = match parse_folder_tail(&tail) {
         FolderTail::NotDelete => {
             return ui_error(
                 StatusCode::NOT_FOUND,
                 CODE_NOT_FOUND,
-                "kein Loesch-Pfad (Suffix /delete fehlt)",
+                "no delete path (missing /delete suffix)",
             )
         }
         FolderTail::Invalid => {
-            return ui_error(StatusCode::BAD_REQUEST, CODE_INVALID, "Ordner ungueltig")
+            return ui_error(StatusCode::BAD_REQUEST, CODE_INVALID, "folder invalid")
         }
         FolderTail::Folder(f) => f,
     };
@@ -301,24 +297,24 @@ async fn folder_delete(
     start_job(&state, &plane, JobKind::Folder, name, prefix).await
 }
 
-/// GET /v1/ui/deletes/{job_id} — Status-JSON des Jobs; unbekannt -> 404
-/// `not_found`. Die Registry ist RAM-fluechtig: nach einem Node-Neustart ist
-/// der Job weg (404) — die Loeschrouten selbst (committet) ueberleben; das
-/// ist ehrlicher, als einen toten Job erneut zu behaupten.
+/// GET /v1/ui/deletes/{job_id} — status JSON of the job; unknown -> 404
+/// `not_found`. The registry is RAM-volatile: after a node restart the
+/// job is gone (404) — the delete routes themselves (committed) survive; that
+/// is more honest than claiming a dead job again.
 async fn delete_status(
     State(state): State<Arc<crate::http::AppState>>,
     Path(job_id): Path<String>,
 ) -> Response {
     match state.ui_deletes.get(&job_id) {
         Some(job) => (StatusCode::OK, Json(job)).into_response(),
-        None => ui_error(StatusCode::NOT_FOUND, CODE_NOT_FOUND, "job unbekannt"),
+        None => ui_error(StatusCode::NOT_FOUND, CODE_NOT_FOUND, "job unknown"),
     }
 }
 
-/// POST /v1/ui/deletes/{job_id}/cancel — 202; das Flag wird ZWISCHEN den
-/// Batches geprueft (ein laufender Batch endet noch, der naechste startet
-/// nicht). Unbekannter Job -> 404 `not_found`; ein bereits beendeter Job ->
-/// 202 ohne Wirkung (Flag gesetzt, Runner lauft nicht mehr).
+/// POST /v1/ui/deletes/{job_id}/cancel — 202; the flag is checked BETWEEN the
+/// batches (a running batch still ends, the next one does not
+/// start). Unknown job -> 404 `not_found`; an already finished job ->
+/// 202 without effect (flag set, runner no longer runs).
 async fn delete_cancel(
     State(state): State<Arc<crate::http::AppState>>,
     Path(job_id): Path<String>,
@@ -326,26 +322,22 @@ async fn delete_cancel(
     if state.ui_deletes.cancel(&job_id) {
         (StatusCode::ACCEPTED, Json(serde_json::json!({}))).into_response()
     } else {
-        ui_error(StatusCode::NOT_FOUND, CODE_NOT_FOUND, "job unbekannt")
+        ui_error(StatusCode::NOT_FOUND, CODE_NOT_FOUND, "job unknown")
     }
 }
 
-/// Rekursive Bucket-Loesch-Start — von [`super::buckets::bucket_delete`]
-/// aufgerufen (`?recursive=true`, dort gemergt: axum erlaubt keinen
-/// zweiten Route-Eintrag fuer denselben Pfad). Prefix = `""` (der ganze
-/// Bucket-Raum); nach dem letzten Batch committet der Runner das
-/// RemoveBucket (-> done, Bucket weg).
+/// Recursive bucket delete start — called by [`super::buckets::bucket_delete`]
+/// (`?recursive=true`, merged there: axum allows no
+/// second route entry for the same path). Prefix = `""` (the whole
+/// bucket space); after the last batch the runner commits the
+/// RemoveBucket (-> done, bucket gone).
 pub(crate) async fn start_bucket_job(
     state: &Arc<crate::http::AppState>,
     plane: &buckets::UiPlane,
     name: &str,
 ) -> Response {
     if !objects::valid_bucket(name) {
-        return ui_error(
-            StatusCode::BAD_REQUEST,
-            CODE_INVALID,
-            "bucket-Name ungueltig",
-        );
+        return ui_error(StatusCode::BAD_REQUEST, CODE_INVALID, "bucket name invalid");
     }
     start_job(
         state,
@@ -361,11 +353,11 @@ pub(crate) async fn start_bucket_job(
 // Job-Anlage + Runner
 // ---------------------------------------------------------------------------
 
-/// Gemeinsamer Job-Anlage-Pfad (Bucket-rekursiv + Ordner): Bucket
-/// existiert? -> `total_keys` zaehlen (Seiten-Loop ueber die Merge-Engine,
-/// wie Task 4) -> Job anlegen (`queued`) -> Runner spawnen -> 202
-/// `{job_id, total_keys}`. Scan nicht belegbar -> 503 `unavailable` (kein
-/// Beweis, keine halbe Zahl — wie Task 4).
+/// Shared job create path (bucket-recursive + folder): bucket
+/// exists? -> count `total_keys` (page loop over the merge engine,
+/// like Task 4) -> create job (`queued`) -> spawn runner -> 202
+/// `{job_id, total_keys}`. Scan not provable -> 503 `unavailable` (no
+/// proof, no half number — like Task 4).
 async fn start_job(
     state: &Arc<crate::http::AppState>,
     plane: &buckets::UiPlane,
@@ -375,16 +367,16 @@ async fn start_job(
 ) -> Response {
     let map = plane.role.local_shard_map().await;
     if !map.buckets.contains_key(&bucket) {
-        return ui_error(StatusCode::NOT_FOUND, CODE_NOT_FOUND, "bucket fehlt");
+        return ui_error(StatusCode::NOT_FOUND, CODE_NOT_FOUND, "bucket missing");
     }
     let total = match prefix_total(plane, &bucket, &prefix).await {
         Ok(n) => n,
         Err(e) => {
-            tracing::warn!("UI-Loesch-Job-Zaehlung fehlgeschlagen: {e}");
+            tracing::warn!("UI delete-job counting failed: {e}");
             return ui_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 CODE_UNAVAILABLE,
-                "Objektzahl nicht ermittelbar",
+                "object count not determinable",
             );
         }
     };
@@ -404,35 +396,35 @@ async fn start_job(
     (StatusCode::ACCEPTED, Json(body)).into_response()
 }
 
-/// dry_run-Zaehlung fuer einen Ordner (Marker + Kinder): 200 `{count}`,
-/// OHNE Loeschaktion und ohne Job.
+/// dry_run counting for a folder (marker + children): 200 `{count}`,
+/// WITHOUT delete action and without job.
 async fn dry_run_count(plane: &buckets::UiPlane, bucket: &str, prefix: &str) -> Response {
     let map = plane.role.local_shard_map().await;
     if !map.buckets.contains_key(bucket) {
-        return ui_error(StatusCode::NOT_FOUND, CODE_NOT_FOUND, "bucket fehlt");
+        return ui_error(StatusCode::NOT_FOUND, CODE_NOT_FOUND, "bucket missing");
     }
     match prefix_total(plane, bucket, prefix).await {
         Ok(n) => (StatusCode::OK, Json(serde_json::json!({"count": n}))).into_response(),
         Err(e) => {
-            tracing::warn!("UI-dry_run-Zaehlung (Ordner) fehlgeschlagen: {e}");
+            tracing::warn!("UI dry_run counting (folder) failed: {e}");
             ui_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 CODE_UNAVAILABLE,
-                "Objektzahl nicht ermittelbar",
+                "object count not determinable",
             )
         }
     }
 }
 
-/// Gesamtzahl der Keys unter `bucket\0` + `prefix` — Seiten-Loop ueber
-/// `merged_prefix_scan` (derselbe Mechanismus wie die Task-4-Zaehlung;
-/// `delimiter = None` => keine Common-Prefix-Eintraege).
+/// Total count of keys under `bucket\0` + `prefix` — page loop over
+/// `merged_prefix_scan` (same mechanism as the Task-4 counting;
+/// `delimiter = None` => no common-prefix entries).
 async fn prefix_total(plane: &buckets::UiPlane, bucket: &str, prefix: &str) -> Result<u64, String> {
     let raw = nodaric_meta::object_key(bucket, prefix);
-    // Exklusive Obergrenze wie Task 4/5: letztes Byte + 1 (der Prefix endet
-    // auf NUL oder '/' — kein 0xFF-Ueberlauf, beide sind gueltiges UTF-8).
+    // Exclusive upper bound like Task 4/5: last byte + 1 (the prefix ends
+    // on NUL or '/' — no 0xFF overflow, both are valid UTF-8).
     let mut upper = raw.clone();
-    *upper.last_mut().expect("objektschluessel nicht leer") += 1;
+    *upper.last_mut().expect("object key not empty") += 1;
     let meta = plane.meta.clone();
     buckets::page_count(move |start| {
         let meta = meta.clone();
@@ -453,16 +445,16 @@ async fn prefix_total(plane: &buckets::UiPlane, bucket: &str, prefix: &str) -> R
     .await
 }
 
-/// Legt den Job in der Registry an und startet den Runner (`tokio::spawn`
-/// pro Job — Vertrag). Der Runner lebt im RAM des Knotens. Ein Watcher-Task
-/// beobachtet den JoinHandle des Runners: ein Panic darin (Expect-Pfade,
-/// Mutex-Poisoning) ueberspringt das letzte Update — der Job bliebe fuer immer
-/// `running` (UI pollt ewig, Cancel ist tot, der Registry-Eintrag leckt). Der
-/// Watcher setzt dann `failed` mit ehrlichem Ist-Stand.
+/// Creates the job in the registry and starts the runner (`tokio::spawn`
+/// per job — contract). The runner lives in the RAM of the node. A watcher task
+/// watches the JoinHandle of the runner: a panic in it (expect paths,
+/// mutex poisoning) skips the last update — the job would stay `running` forever
+/// (UI polls forever, cancel is dead, the registry entry leaks). The
+/// watcher then sets `failed` with an honest actual state.
 fn spawn_delete_job(state: Arc<crate::http::AppState>, job: DeleteJob) {
     let cancel = state.ui_deletes.insert(job.clone());
     let id = job.id.clone();
-    // Runner und Watcher brauchen beide Registry + Job-id — je ein Clone.
+    // Runner and watcher both need registry + job id — one clone each.
     let runner_state = state.clone();
     let runner_id = id.clone();
     let runner = tokio::spawn(async move {
@@ -474,11 +466,11 @@ fn spawn_delete_job(state: Arc<crate::http::AppState>, job: DeleteJob) {
     tokio::spawn(async move { watch_runner(&state.ui_deletes, &id, runner).await });
 }
 
-/// Watcher-Koerper (ohne AppState unit-testbar): wartet auf den JoinHandle des
-/// Runners; bei Panic (JoinError) setzt der Job `failed` mit ehrlichem
-/// Ist-Stand — die letzte Fortschrittsmeldung des Runners steht in der
-/// Registry. Der Normalpfad (Ok)aendert nichts: das eigene Finalupdate des
-/// Runners bleibt gelassen.
+/// Watcher body (unit-testable without AppState): waits for the JoinHandle of the
+/// runner; on panic (JoinError) sets the job `failed` with an honest
+/// actual state — the last progress report of the runner sits in the
+/// registry. The normal path (Ok) changes nothing: the runner's own final update
+/// stays as it is.
 async fn watch_runner(registry: &DeleteRegistry, id: &str, runner: tokio::task::JoinHandle<()>) {
     if let Err(e) = runner.await {
         tracing::warn!("UI-Loesch-Job {id} abgestuerzt: {e}");
@@ -492,9 +484,9 @@ async fn watch_runner(registry: &DeleteRegistry, id: &str, runner: tokio::task::
     }
 }
 
-/// Der eine Job-Lauf: queued -> running, Kern mit echten Closures (Merge-
-/// Engine-Listing + Task-5-Delete-Pipeline je Key), dann Finalstate —
-/// inklusive RemoveBucket-Commit fuer bucket_recursive.
+/// The one job run: queued -> running, core with real closures (merge-
+/// engine listing + Task-5 delete pipeline per key), then final state —
+/// including RemoveBucket commit for bucket_recursive.
 async fn run_one(
     state: Arc<crate::http::AppState>,
     job: &DeleteJob,
@@ -502,18 +494,26 @@ async fn run_one(
 ) -> (JobState, u64, Option<String>) {
     state.ui_deletes.update(&job.id, JobState::Running, 0, None);
     let Some(plane) = buckets::plane(&state) else {
-        return (JobState::Failed, 0, Some("Knoten ohne [raft]-Ebene".into()));
+        return (
+            JobState::Failed,
+            0,
+            Some("node without [raft] layer".into()),
+        );
     };
     let Some(backend) = objects::object_backend(&state) else {
-        return (JobState::Failed, 0, Some("Knoten ohne [raft]-Ebene".into()));
+        return (
+            JobState::Failed,
+            0,
+            Some("node without [raft] layer".into()),
+        );
     };
-    // List-Closure: merged_prefix_scan ueber den vollen Key-Raum
-    // (`bucket\0` + prefix), Seiten von DELETE_BATCH Keys (Batch-Grenze);
-    // delimiter = None => nur Content-Zeilen (die Variante wird verworfen —
-    // der exhaustive match bleibt ehrlich).
+    // List closure: merged_prefix_scan over the full key space
+    // (`bucket\0` + prefix), pages of DELETE_BATCH keys (batch limit);
+    // delimiter = None => only content rows (the variant is discarded —
+    // the exhaustive match stays honest).
     let raw_prefix = nodaric_meta::object_key(&job.bucket, &job.prefix);
     let mut upper = raw_prefix.clone();
-    *upper.last_mut().expect("objektschluessel nicht leer") += 1;
+    *upper.last_mut().expect("object key not empty") += 1;
     let meta = plane.meta.clone();
     let list = move |start: Option<Vec<u8>>, limit: usize| {
         let meta = meta.clone();
@@ -544,24 +544,24 @@ async fn run_one(
             })
         })
     };
-    // Delete-Closure: die Task-5-Delete-Pipeline PRO KEY (Register-only,
-    // Ledger H1 — Chunk-Dateien gehort die Waisen-GC; der Job-Code loescht
-    // NIE Chunk-Dateien). Raw-Key -> S3-Key: das `bucket\0`-Praefix ab.
+    // Delete closure: the Task-5 delete pipeline PER KEY (register-only,
+    // ledger H1 — chunk files belong to the orphan GC; the job code
+    // NEVER deletes chunk files). Raw key -> S3 key: cut the `bucket\0` prefix.
     let strip = nodaric_meta::object_key(&job.bucket, "").len();
     let bucket = job.bucket.clone();
     let delete = move |raw: Vec<u8>| {
         let backend = backend.clone();
         let bucket = bucket.clone();
         Box::pin(async move {
-            // Ehrlich statt verlustbehaftet: ein nicht-UTF8-Key waere ein
-            // falsch geloeschelter Key mit gefaelschter Zaehlung. (Ueber die
-            // oeffentliche API nie erzeugbar — das Register schreibt UTF-8.)
+            // Honest instead of lossy: a non-UTF8 key would be a
+            // wrongly deleted key with a false count. (Via the
+            // public API never creatable — the register writes UTF-8.)
             let Ok(key) = String::from_utf8(raw[strip..].to_vec()) else {
-                return Err("register-Zeile mit nicht-UTF8-Key".to_string());
+                return Err("register row with non-UTF8 key".to_string());
             };
             match backend.delete_object(bucket, key).await {
                 Ok(_) => Ok(true),
-                Err(e) => Err(format!("Loeschung fehlgeschlagen: {}", e.code())),
+                Err(e) => Err(format!("deletion failed: {}", e.code())),
             }
         })
     };
@@ -577,8 +577,8 @@ async fn run_one(
             if job.kind != JobKind::BucketRecursive {
                 return (JobState::Done, deleted, None);
             }
-            // Bucket-rekursiv: nach dem letzten Batch der RemoveBucket-Commit
-            // (Forward-once wie in ui/buckets.rs) -> done, Bucket weg.
+            // Bucket-recursive: after the last batch the RemoveBucket commit
+            // (forward-once like in ui/buckets.rs) -> done, bucket gone.
             match buckets::run_bucket_write(
                 &plane,
                 nodaric_config::ConfigCmd::RemoveBucket {
@@ -596,7 +596,7 @@ async fn run_one(
                     (
                         JobState::Failed,
                         deleted,
-                        Some(format!("Bucket-Entfernen fehlgeschlagen: {detail}")),
+                        Some(format!("bucket removal failed: {detail}")),
                     )
                 }
             }
@@ -606,8 +606,8 @@ async fn run_one(
     }
 }
 
-/// Fehlerdetail aus einer Response der [`buckets::run_bucket_write`]-Routen
-/// (`{"error", "code"}`) — fuer den ehrlichen `error`-Text des Jobs.
+/// Error detail from a response of the [`buckets::run_bucket_write`] routes
+/// (`{"error", "code"}`) — for the honest `error` text of the job.
 async fn response_error_text(resp: Response) -> String {
     let (parts, body) = resp.into_parts();
     let bytes = axum::body::to_bytes(body, 1 << 16)
@@ -624,23 +624,23 @@ async fn response_error_text(resp: Response) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Pfad-Formen
+// path shapes
 // ---------------------------------------------------------------------------
 
-/// Ergebnis der Ordner-Tail-Parsung.
+/// Result of the folder tail parsing.
 enum FolderTail {
-    /// Kein `/delete`-Suffix — der Pfad ist nicht die Loesch-Route (404).
+    /// No `/delete` suffix — the path is not the delete route (404).
     NotDelete,
-    /// Leerer Ordner oder NUL im Ordner (400 `invalid`).
+    /// Empty folder or NUL in the folder (400 `invalid`).
     Invalid,
-    /// Gueltiger Ordner-Pfad (ohne das `/delete`-Suffix).
+    /// Valid folder path (without the `/delete` suffix).
     Folder(String),
 }
 
-/// Der Wildcard-Schwanz der Ordner-Route: das terminale Wildcard-Segment
-/// faengt `{folder}/delete` als EINEN String (matchit laedt keine Wildcards
-/// vor einem Pfad-Suffix). Verlangt das Suffix `/delete` und liefert den
-/// Ordner-Pfad zurueck.
+/// The wildcard tail of the folder route: the terminal wildcard segment
+/// catches `{folder}/delete` as ONE string (matchit loads no wildcards
+/// before a path suffix). Requires the suffix `/delete` and returns the
+/// folder path back.
 fn parse_folder_tail(tail: &str) -> FolderTail {
     let Some(folder) = tail.strip_suffix("/delete") else {
         return FolderTail::NotDelete;
@@ -651,8 +651,8 @@ fn parse_folder_tail(tail: &str) -> FolderTail {
     FolderTail::Folder(folder.to_string())
 }
 
-/// Prefix-Normalisierung: Trailing-Slash — der Marker selbst liegt unter
-/// `backup/`; ohne Slash wuerde `backup.txt` als Kind mitgezaehlt/-geloescht.
+/// Prefix normalization: trailing slash — the marker itself sits under
+/// `backup/`; without slash `backup.txt` would be counted/deleted as a child.
 fn folder_prefix(folder: &str) -> String {
     if folder.ends_with('/') {
         folder.to_string()
@@ -680,7 +680,7 @@ fn ui_unavailable() -> Response {
     ui_error(
         StatusCode::SERVICE_UNAVAILABLE,
         CODE_UNAVAILABLE,
-        "UI braucht einen Knoten mit konfiguriertem [raft]",
+        "UI needs a node with configured [raft]",
     )
 }
 
@@ -695,9 +695,9 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    /// Fake-List ueber `keys`: liefert Seiten von `limit` Keys (Cursor wie
-    /// die Merge-Engine: `start_after` = letzter Key der Seite, exklusiv)
-    /// und zaehlt die angeforderten Limits.
+    /// Fake list over `keys`: returns pages of `limit` keys (cursor like
+    /// the merge engine: `start_after` = last key of the page, exclusive)
+    /// and counts the requested limits.
     fn fake_list(
         keys: Vec<Vec<u8>>,
         limits: Rc<RefCell<Vec<usize>>>,
@@ -711,7 +711,7 @@ mod tests {
                     Some(s) => keys
                         .iter()
                         .position(|k| k.as_slice() > s.as_slice())
-                        .expect("Cursor ist ein echter Key"),
+                        .expect("cursor is a real key"),
                     None => 0,
                 };
                 let to = (from + limit).min(keys.len());
@@ -732,11 +732,11 @@ mod tests {
             .collect()
     }
 
-    /// Batch-Grenze: 2500 Keys -> drei List-Laufe mit je DELETE_BATCH
-    /// angeforderten Keys (1000/1000/500-seitig), alles geloescht, Fortschritt
+    /// Batch limit: 2500 keys -> three list runs with DELETE_BATCH
+    /// requested keys each (1000/1000/500 per page), all deleted, progress
     /// je Batch gemeldet.
     #[tokio::test]
-    async fn job_kern_batch_grenze() {
+    async fn job_core_batch_limit() {
         let limits = Rc::new(RefCell::new(Vec::new()));
         let progress = Rc::new(RefCell::new(Vec::new()));
         let (outcome, deleted) = run_job_core(
@@ -756,11 +756,11 @@ mod tests {
         assert_eq!(*progress.borrow(), vec![1000, 2000, 2500]);
     }
 
-    /// Fehlerpfad: der Delete scheitert am dritten Key — der Kern bricht
-    /// SOFORT ab (kein Auto-Retry), meldet Failed mit Fehlertext + ehrlichem
-    /// Ist-Stand.
+    /// Error path: the delete fails at the third key — the core breaks
+    /// IMMEDIATELY (no auto-retry), reports Failed with error text + honest
+    /// actual state.
     #[tokio::test]
-    async fn job_kern_fehlerpfad_ohne_retry() {
+    async fn job_core_error_path_without_retry() {
         let calls = Rc::new(RefCell::new(0u32));
         let limits = Rc::new(RefCell::new(Vec::new()));
         let cs = calls.clone();
@@ -775,7 +775,7 @@ mod tests {
                         *c
                     };
                     if n == 3 {
-                        Err("Leader weg".to_string())
+                        Err("leader gone".to_string())
                     } else {
                         Ok(true)
                     }
@@ -785,18 +785,18 @@ mod tests {
             |_d| {},
         )
         .await;
-        assert_eq!(outcome, JobOutcome::Failed("Leader weg".to_string()));
-        assert_eq!(deleted, 2, "Ist-Stand ehrlich: 2 Keys vor dem Fehler");
-        assert_eq!(*calls.borrow(), 3, "kein Auto-Retry nach dem Fehler");
-        assert_eq!(limits.borrow().len(), 1, "kein weiterer List-Lauf");
+        assert_eq!(outcome, JobOutcome::Failed("leader gone".to_string()));
+        assert_eq!(deleted, 2, "actual state honest: 2 keys before the error");
+        assert_eq!(*calls.borrow(), 3, "no auto-retry after the error");
+        assert_eq!(limits.borrow().len(), 1, "no further list run");
     }
 
-    /// Cancel zwischen den Batches: das Flag wird nach dem ersten Batch
-    /// gesetzt — der Kern prueft es vor dem naechsten List-Lauf und meldet
-    /// Cancelled mit dem Ist-Stand (1000), ohne den zweiten Batch zu
+    /// Cancel between batches: the flag is set after the first batch
+    /// — the core checks it before the next list run and reports
+    /// Cancelled with the actual state (1000), without the second batch
     /// beginnen.
     #[tokio::test]
-    async fn job_kern_cancel_zwischen_batches() {
+    async fn job_core_cancel_between_batches() {
         let cancelled = Arc::new(AtomicBool::new(false));
         let deleted_seen = Rc::new(RefCell::new(0u64));
         let limits = Rc::new(RefCell::new(Vec::new()));
@@ -821,37 +821,37 @@ mod tests {
         )
         .await;
         assert_eq!(outcome, JobOutcome::Cancelled);
-        assert_eq!(deleted, 1000, "Ist-Stand des ersten Batches");
-        assert_eq!(limits.borrow().len(), 1, "der zweite Batch startet nicht");
+        assert_eq!(deleted, 1000, "actual state of the first batch");
+        assert_eq!(limits.borrow().len(), 1, "the second batch does not start");
     }
 
-    /// Scan-Fehler -> Failed mit dem Fehlertext (kein halber Beweis).
+    /// Scan error -> Failed with the error text (no half proof).
     #[tokio::test]
-    async fn job_kern_scan_fehler() {
+    async fn job_core_scan_error() {
         let (outcome, deleted) = run_job_core(
             |_start: Option<Vec<u8>>, _limit: usize| async {
-                Err::<JobPage, String>("leader weg".to_string())
+                Err::<JobPage, String>("leader gone".to_string())
             },
             |_key: Vec<u8>| async { Ok::<bool, String>(true) },
             || false,
             |_d| {},
         )
         .await;
-        assert_eq!(outcome, JobOutcome::Failed("leader weg".to_string()));
+        assert_eq!(outcome, JobOutcome::Failed("leader gone".to_string()));
         assert_eq!(deleted, 0);
     }
 
-    /// Registry-Semantik: insert -> queued; update -> running/done/failed mit
-    /// Ist-Stand; cancel-Flag; unbekannte id -> None/false (nach Neustart:
+    /// Registry semantics: insert -> queued; update -> running/done/failed with
+    /// actual state; cancel flag; unknown id -> None/false (after restart:
     /// ehrlicher 404).
     #[test]
-    fn registry_zustaende_und_cancel_flag() {
+    fn registry_states_and_cancel_flag() {
         let registry = DeleteRegistry::default();
         assert!(registry.get("a1b2c3d4e5f60718").is_none());
         let job = DeleteJob {
             id: "a1b2c3d4e5f60718".into(),
             kind: JobKind::Folder,
-            bucket: "medien".into(),
+            bucket: "media".into(),
             prefix: "backup/".into(),
             state: JobState::Queued,
             deleted_keys: 0,
@@ -873,31 +873,31 @@ mod tests {
             "a1b2c3d4e5f60718",
             JobState::Failed,
             7,
-            Some("Leader weg".into()),
+            Some("leader gone".into()),
         );
         let got = registry.get("a1b2c3d4e5f60718").unwrap();
         assert_eq!(got.state, JobState::Failed);
-        assert_eq!(got.error.as_deref(), Some("Leader weg"));
-        // Update einer unbekannten id: no-op (der Runner endet still).
-        registry.update("unbekannt", JobState::Done, 0, None);
+        assert_eq!(got.error.as_deref(), Some("leader gone"));
+        // Update of an unknown id: no-op (the runner ends quietly).
+        registry.update("unknown", JobState::Done, 0, None);
         assert!(registry.cancel("a1b2c3d4e5f60718"));
         assert!(cancel.load(Ordering::Relaxed));
-        assert!(!registry.cancel("unbekannt"));
+        assert!(!registry.cancel("unknown"));
     }
 
-    /// Panic-Guard (Final-Review A1): ein Panic im Runner-Task ueberspringt das
-    /// Finalupdate — der Job bliebe fuer immer `running` (UI pollt ewig,
-    /// Cancel ist tot, der Registry-Eintrag leckt). Der Watcher beobachtet den
-    /// JoinHandle und setzt `failed` mit ehrlichem Ist-Stand (die letzte
-    /// Fortschrittsmeldung des Runners). Der Normalpfad aendert nichts — das
-    /// Finalupdate des Runners bleibt gelassen.
+    /// Panic guard (final review A1): a panic in the runner task skips the
+    /// final update — the job would stay `running` forever (UI polls forever,
+    /// cancel is dead, the registry entry leaks). The watcher watches the
+    /// JoinHandle and sets `failed` with an honest actual state (the last
+    /// progress report of the runner). The normal path changes nothing — the
+    /// runner's final update stays as it is.
     #[tokio::test]
-    async fn watcher_markiert_panik_als_failed() {
+    async fn watcher_marks_panic_as_failed() {
         let registry = DeleteRegistry::default();
         let job = DeleteJob {
             id: "cafe000000000001".into(),
             kind: JobKind::Folder,
-            bucket: "medien".into(),
+            bucket: "media".into(),
             prefix: "backup/".into(),
             state: JobState::Queued,
             deleted_keys: 0,
@@ -906,26 +906,26 @@ mod tests {
             started_ms: 1,
         };
         registry.insert(job);
-        // Zwischenstand: der Runner hat 2 Keys gemeldet und panikt danach.
+        // Interim state: the runner reported 2 keys and panics after that.
         registry.update("cafe000000000001", JobState::Running, 2, None);
         let runner = tokio::spawn(async {
-            panic!("Expect-Pfad im Runner");
+            panic!("expect path in the runner");
         });
         watch_runner(&registry, "cafe000000000001", runner).await;
         let got = registry.get("cafe000000000001").unwrap();
         assert_eq!(got.state, JobState::Failed);
         assert_eq!(
             got.deleted_keys, 2,
-            "ehrlicher Ist-Stand der letzten Fortschrittsmeldung"
+            "honest actual state of the last progress report"
         );
         assert!(got.error.as_deref().unwrap().contains("abgestuerzt"));
 
-        // Normalpfad: der Runner endet regulär — der Watcher ruehrt nichts an.
+        // Normal path: the runner ends normally — the watcher touches nothing.
         let registry = DeleteRegistry::default();
         let job = DeleteJob {
             id: "cafe000000000002".into(),
             kind: JobKind::BucketRecursive,
-            bucket: "medien".into(),
+            bucket: "media".into(),
             prefix: String::new(),
             state: JobState::Queued,
             deleted_keys: 0,
@@ -943,10 +943,10 @@ mod tests {
         );
     }
 
-    /// Wire-Werte des Modells (Plan-Vertrag: kind/states in Kleinbuchstaben
-    /// mit Snake-Case).
+    /// Wire values of the model (plan contract: kind/states in lowercase
+    /// with snake_case).
     #[test]
-    fn json_werte_des_job_modells() {
+    fn json_values_of_job_model() {
         assert_eq!(
             serde_json::to_value(JobKind::BucketRecursive).unwrap(),
             json!("bucket_recursive")
@@ -974,10 +974,10 @@ mod tests {
         );
     }
 
-    /// Ordner-Tail-Parsung: `/delete`-Suffix verlangt; leerer/NUL-Ordner ->
-    /// Invalid; nur EINE Suffix-Stelle wird abgetragen.
+    /// folder tail parsing: `/delete` suffix required; empty/NUL folder ->
+    /// Invalid; only ONE suffix site is trimmed.
     #[test]
-    fn ordner_tail_parsung() {
+    fn folder_tail_parsing() {
         assert!(matches!(
             parse_folder_tail("backup/delete"),
             FolderTail::Folder(f) if f == "backup"
@@ -999,14 +999,14 @@ mod tests {
         assert!(matches!(parse_folder_tail(""), FolderTail::NotDelete));
         assert!(matches!(parse_folder_tail("/delete"), FolderTail::Invalid));
         assert!(matches!(
-            parse_folder_tail("schlecht\0ordner/delete"),
+            parse_folder_tail("bad\0folder/delete"),
             FolderTail::Invalid
         ));
     }
 
-    /// Prefix-Normalisierung: Trailing-Slash (Marker liegt unter `backup/`).
+    /// Prefix normalization: trailing slash (marker sits under `backup/`).
     #[test]
-    fn ordner_prefix_bekommt_traillingslash() {
+    fn folder_prefix_gets_trailing_slash() {
         assert_eq!(folder_prefix("backup"), "backup/");
         assert_eq!(folder_prefix("backup/"), "backup/");
         assert_eq!(folder_prefix("a/b"), "a/b/");

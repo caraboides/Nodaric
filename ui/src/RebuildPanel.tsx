@@ -18,16 +18,16 @@ const POLL_MS = 2000;
 /** Ring-Geometrie: SVG-Canvas 340x340, Kreisradius 130, Nodes r=16. */
 const RING = { size: 340, center: 170, radius: 130, nodeRadius: 16, labelOffset: 30 };
 
-/** Kurz-ID fuer Labels/Kanten: erste 8 Hex-Zeichen des 32-stelligen NodeIds. */
+/** Short ID for labels/edges: first 8 hex chars of the 32-char node id. */
 function shortId(nodeId: string): string {
   return nodeId.slice(0, 8);
 }
 
 const STATE_LABEL: Record<RebuildJobState, string> = {
-  queued: "wartend",
-  running: "läuft",
-  done: "abgeschlossen",
-  failed: "fehlgeschlagen",
+  queued: "queued",
+  running: "running",
+  done: "done",
+  failed: "failed",
 };
 
 const STATE_COLOR: Record<RebuildJobState, string> = {
@@ -43,13 +43,13 @@ interface RingNode extends MemberInfo {
 }
 
 /**
- * Ring-Geometrie: Nodes auf dem Kreis, sortiert nach node_id (Hex-Reihenfolge).
- * Entscheidung (Task-17): /api/v1/status liefert Mitglieder mit node_id+addr —
- * der keyspace_token (BLAKE3(cluster_id||public_key)) ist dort NICHT enthalten.
- * design.md:120-124: der Node-Ring dient nur der Routing-Anzeige, er bestimmt
- * keine Shard-Grenzen — daher ist die node_id-Reihenfolge der legitime,
- * deterministische Platzhalter fuer die Token-Ordnung. Startwinkel oben (-90°),
- * im Uhrzeigersinn.
+ * Ring geometry: nodes on the circle, sorted by node_id (hex order).
+ * Decision (Task-17): /api/v1/status delivers members with node_id+addr —
+ * the keyspace_token (BLAKE3(cluster_id||public_key)) is NOT included there.
+ * design.md:120-124: the node ring serves only the routing display, it determines
+ * no shard boundaries — therefore the node_id order is the legitimate,
+ * deterministic placeholder for the token order. Start angle top (-90°),
+ * clockwise.
  */
 function ringNodes(members: MemberInfo[]): RingNode[] {
   const sorted = [...members].sort((a, b) => (a.node_id < b.node_id ? -1 : a.node_id > b.node_id ? 1 : 0));
@@ -73,11 +73,11 @@ interface FlowEdge {
 }
 
 /**
- * Aktive Fluesse: Kanten nur aus `jobs` (queued/running) — der Ring zeigt den
- * aktiven Datenstrom, nicht die Historie. Quelle = `from`-Adresse (ueber
- * member.addr auf einen Ring-Knoten gemappt), Ziel = `to`-NodeId. Endpunkte
- * ausserhalb der Mitgliedschaft (z. B. bereits entfernt) bekommen keine Kante —
- * die Tabelle zeigt den Text trotzdem.
+ * Active flows: edges only from `jobs` (queued/running) — the ring shows the
+ * active data stream, not the history. Source = `from` address (mapped
+ * via member.addr to a ring node), target = `to` node id. Endpoints
+ * outside the membership (e.g. already removed) get no edge —
+ * the table shows the text anyway.
  */
 function flowEdges(jobs: RebuildJob[], nodes: RingNode[]): FlowEdge[] {
   const byNodeId = new Map(nodes.map((n) => [n.node_id, n]));
@@ -125,16 +125,16 @@ function FlowCells({ job }: { job: RebuildJob }) {
   );
 }
 
-/** Flow-Tabelle unter dem Ring: aktive Jobs (queued/running). */
+/** Flow table under the ring: active jobs (queued/running). */
 function FlowTable({ jobs }: { jobs: RebuildJob[] }) {
   return (
     <CTable striped>
       <CTableHead>
         <CTableRow>
-          <CTableHeaderCell>Von &rarr; Nach</CTableHeaderCell>
-          <CTableHeaderCell>Objekt</CTableHeaderCell>
+          <CTableHeaderCell>From &rarr; To</CTableHeaderCell>
+          <CTableHeaderCell>Object</CTableHeaderCell>
           <CTableHeaderCell>MB/s</CTableHeaderCell>
-          <CTableHeaderCell>Fortschritt</CTableHeaderCell>
+          <CTableHeaderCell>Progress</CTableHeaderCell>
           <CTableHeaderCell>ETA</CTableHeaderCell>
           <CTableHeaderCell>Status</CTableHeaderCell>
           <CTableHeaderCell>Versuche</CTableHeaderCell>
@@ -164,16 +164,16 @@ function FlowTable({ jobs }: { jobs: RebuildJob[] }) {
   );
 }
 
-/** Historie: die letzten 20 done/failed (neueste zuerst) mit Dauer. */
+/** History: the last 20 done/failed (newest first) with duration. */
 function HistoryTable({ history }: { history: RebuildHistoryEntry[] }) {
   return (
     <CTable striped>
       <CTableHead>
         <CTableRow>
-          <CTableHeaderCell>Von &rarr; Nach</CTableHeaderCell>
-          <CTableHeaderCell>Objekt</CTableHeaderCell>
+          <CTableHeaderCell>From &rarr; To</CTableHeaderCell>
+          <CTableHeaderCell>Object</CTableHeaderCell>
           <CTableHeaderCell>Status</CTableHeaderCell>
-          <CTableHeaderCell>Dauer</CTableHeaderCell>
+          <CTableHeaderCell>Duration</CTableHeaderCell>
           <CTableHeaderCell>Versuche</CTableHeaderCell>
         </CTableRow>
       </CTableHead>
@@ -194,8 +194,8 @@ function HistoryTable({ history }: { history: RebuildHistoryEntry[] }) {
 }
 
 /**
- * Reine Darstellung: Ring + Flow-Tabelle + Historie + Pointer-/Leer-Zustaende.
- * Ohne Fetch — fuer Tests direkt mit Report+Members bespielbar.
+ * Pure rendering: ring + flow table + history + pointer/empty states.
+ * Without fetch — for tests directly playable with report+members.
  */
 export function RebuildView({ report, members }: { report: RebuildReport; members: MemberInfo[] }) {
   const nodes = ringNodes(members);
@@ -206,7 +206,7 @@ export function RebuildView({ report, members }: { report: RebuildReport; member
   return (
     <div>
       {report.coordinator !== null && (
-        <p className="text-medium-emphasis mb-2">Koordinator: {report.coordinator}</p>
+        <p className="text-medium-emphasis mb-2">Coordinator: {report.coordinator}</p>
       )}
       <svg
         className="rebuild-ring"
@@ -214,7 +214,7 @@ export function RebuildView({ report, members }: { report: RebuildReport; member
         width={RING.size}
         height={RING.size}
         role="img"
-        aria-label="Rebuild-Ring: Knoten und aktive Datenfluesse"
+        aria-label="Rebuild ring: nodes and active data flows"
       >
         {edges.map((e) => (
           <line
@@ -240,11 +240,11 @@ export function RebuildView({ report, members }: { report: RebuildReport; member
           </g>
         ))}
       </svg>
-      {noJobs && noHistory && <p className="text-medium-emphasis">Kein Rebuild aktiv</p>}
+      {noJobs && noHistory && <p className="text-medium-emphasis">No rebuild active</p>}
       {!noJobs && <FlowTable jobs={report.jobs} />}
       {!noHistory && (
         <>
-          <h3 className="mt-3">Verlauf (letzte 20)</h3>
+          <h3 className="mt-3">History (last 20)</h3>
           <HistoryTable history={report.history} />
         </>
       )}
@@ -254,14 +254,14 @@ export function RebuildView({ report, members }: { report: RebuildReport; member
 
 /**
  * Polling-Container: holt /api/v1/rebuild sequentiel (~2 s, await-then-schedule
- * wie die Status-Seite). NIEMALS fire-and-forget-setInterval: der Endpunkt
- * blockiert waehrend eines Erkennungs-Passes am Queue-Lock; parallele Polls
- * wuerden sich auf dem Mutex stapeln (Pflichtregel Ledger T16-Review).
+ * like the status page). NEVER fire-and-forget-setInterval: the endpoint
+ * blocks during a detection pass at the queue lock; parallel polls
+ * would stack on the mutex (mandatory rule ledger T16 review).
  *
- * Follower/Pointer: die Antwort enthaelt dann `coordinator` + leere
- * jobs/history. Cross-Origin-Fetch zur Koordinator-Adresse ware blockiert
- * (kein CORS-Layer im Node-HTTP-Stack, anderer Port) — daher wird der
- * Pointer als Info-Zeile gezeigt; live Jobs zeigt das UI des Koordinators.
+ * Follower/pointer: the response then contains `coordinator` + empty
+ * jobs/history. Cross-origin fetch to the coordinator address would be blocked
+ * (no CORS layer in the node HTTP stack, different port) — therefore the
+ * pointer is shown as an info line; live jobs are shown by the coordinator UI.
  */
 export function RebuildPanel({ members }: { members: MemberInfo[] }) {
   const [report, setReport] = useState<RebuildReport | null>(null);
@@ -282,7 +282,7 @@ export function RebuildPanel({ members }: { members: MemberInfo[] }) {
       } catch (e) {
         if (!cancelled) setError(String(e));
       }
-      // Sequentiell: der naechste Poll wird erst nach dieser Antwort geplant.
+      // Sequential: the next poll is scheduled only after this answer.
       if (!cancelled) timer = window.setTimeout(load, POLL_MS);
     };
     load();
@@ -293,10 +293,10 @@ export function RebuildPanel({ members }: { members: MemberInfo[] }) {
   }, []);
 
   if (error && !report) {
-    return <p className="text-medium-emphasis">Rebuild-Telemetrie nicht erreichbar: {error}</p>;
+    return <p className="text-medium-emphasis">Rebuild telemetry unreachable: {error}</p>;
   }
   if (!report) {
-    return <p className="text-medium-emphasis">Lade Rebuild…</p>;
+    return <p className="text-medium-emphasis">Loading rebuild…</p>;
   }
   return <RebuildView report={report} members={members} />;
 }

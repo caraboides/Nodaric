@@ -1,4 +1,4 @@
-//! Startet echte nodaric-node-Prozesse über das CLI-Binary.
+//! Starts real nodaric-node processes via the CLI binary.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -24,11 +24,11 @@ pub struct ProcessCluster {
     nodes: Vec<NodeProc>,
 }
 
-/// Freien Port reservieren: der Listener wird vom Aufrufer bis kurz vor dem
-/// Spawn des Kind-Prozesses GHALTEN und dann fallen gelassen (Task 2 /
-/// Ledger E). Das fruehere bind-read-drop liess den Port zwischen
-/// Reservierung und Kind-Bind stehlen (paralleles Test-Binary oder
-/// Ephemeral-Allokator) -> AddrInUse. Gleiches Muster wie CrashCluster.
+/// Reserve a free port: the listener is HELD by the caller until just before
+/// the spawn of the child process and then dropped (Task 2 /
+/// ledger E). The earlier bind-read-drop let the port be stolen between
+/// reservation and child bind (parallel test binary or
+/// ephemeral allocator) -> AddrInUse. Same pattern as CrashCluster.
 fn reserve_port() -> (std::net::TcpListener, SocketAddr) {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let a = l.local_addr().unwrap();
@@ -51,7 +51,7 @@ impl ProcessCluster {
                 child: None,
             };
             proc.write_config(&cluster, i > 0)?;
-            drop(held); // Port gerade vor dem Spawn freigeben (CrashCluster-Muster)
+            drop(held); // release the port just before the spawn (CrashCluster pattern)
             proc.spawn()?;
             nodes.push(proc);
             if i + 1 < n {
@@ -68,7 +68,7 @@ impl ProcessCluster {
     pub async fn status(&self, i: usize) -> serde_json::Value {
         reqwest::get(format!("http://{}/v1/status", self.nodes[i].rpc))
             .await
-            .expect("node antwortet")
+            .expect("node answers")
             .json()
             .await
             .unwrap()
@@ -88,7 +88,7 @@ impl ProcessCluster {
         }
     }
 
-    /// Gleicher Datenordner => gleiche Identität; nur ein frisches Token.
+    /// Same data folder => same identity; only a fresh token.
     pub async fn restart_node(&mut self, i: usize) -> Result<(), BoxError> {
         self.nodes[i].write_config(&self.cluster, true)?;
         self.nodes[i].spawn()
@@ -101,7 +101,7 @@ impl ProcessCluster {
     }
 }
 
-/// Warten, bis ein Prozess antwortet (Ports sind vorab reserviert).
+/// Wait until a process answers (ports are reserved in advance).
 async fn wait_online(addr: SocketAddr) {
     let url = format!("http://{addr}/v1/status");
     for _ in 0..100 {
@@ -110,7 +110,7 @@ async fn wait_online(addr: SocketAddr) {
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    panic!("node {addr} nicht erreichbar");
+    panic!("node {addr} not reachable");
 }
 
 impl NodeProc {
@@ -168,15 +168,15 @@ data = 5000
         Ok(())
     }
 
-    /// Seed: die in node-0's Config hinterlegte Listen-Adresse.
+    /// Seed: the listen address stored in node-0's config.
     fn seed_addr(&self) -> SocketAddr {
-        // Config von node-0 liegt eine Ebene höher im selben TempDir.
+        // Config of node-0 lies one level higher in the same temp dir.
         let zero_toml = self.dir.parent().unwrap().join("node-0").join("node.toml");
         let text = std::fs::read_to_string(zero_toml).unwrap_or_default();
         text.lines()
             .find_map(|l| l.strip_prefix("listen = \"").map(|r| r.trim_matches('"')))
             .and_then(|s| s.parse().ok())
-            .expect("seed-Adresse aus node-0 config")
+            .expect("seed address from node-0 config")
     }
 
     fn spawn(&mut self) -> Result<(), BoxError> {
@@ -198,17 +198,17 @@ impl Drop for ProcessCluster {
 }
 
 // ---------------------------------------------------------------------------
-// Task 18: [raft]-Prozess-Cluster — echte Binaries, SIGKILL + Restart auf
-// denselben Dateien.
+// Task 18: [raft] process cluster — real binaries, SIGKILL + restart on
+// the same files.
 //
-// Port-Politik (Ledger E, Port-Race): die Nodes bekommen einen FESTEN
-// Portblock (Standard 19801..), NICHT den Ephemeral-Allokator — unterhalb
-// des Linux-Range (32768+) und verschoben gegen die dev-cluster-Ports
-// (9101–9103), damit kein Kollisionspartner vom OS-Allokator oder vom
-// Handbetrieb da ist. Vor dem Start wird jeder Port kurz gebunden (Beleg),
-// die Listener direkt vor dem jeweiligen Spawn fallen gelassen; die
-// Node-Logs liegen dauerhaft unter /tmp/opencode/nodaric-crash/<tag>/,
-// damit ein later assert-Fall die Boot-Spur nicht mit dem TempDir schluckt.
+// Port policy (ledger E, port race): the nodes get a FIXED
+// port block (default 19801..), NOT the ephemeral allocator — below
+// the Linux range (32768+) and shifted against the dev-cluster ports
+// (9101–9103), so no collision partner from the OS allocator or from
+// manual operation is present. Before start every port is briefly bound (proof),
+// the listeners dropped directly before the respective spawn; the
+// node logs live permanently under /tmp/opencode/nodaric-crash/<tag>/,
+// so a later assert failure does not swallow the boot trail with the temp dir.
 // ---------------------------------------------------------------------------
 
 pub struct RaftProc {
@@ -224,7 +224,7 @@ pub struct CrashCluster {
     log_dir: PathBuf,
 }
 
-/// Log-Verzeichnis ausserhalb des TempDir: Post-mortem nach Panic.
+/// Log directory outside the temp dir: post-mortem after panic.
 fn crash_logs(tag: &str) -> PathBuf {
     let p =
         PathBuf::from("/tmp/opencode/nodaric-crash").join(format!("{tag}-{}", std::process::id()));
@@ -233,12 +233,12 @@ fn crash_logs(tag: &str) -> PathBuf {
 }
 
 impl CrashCluster {
-    /// n Nodes mit [raft]-Sektion; Node-Ids werden VOR dem ersten Boot
-    /// erzeugt (statiche members-Liste braucht alle). `base` = erste RPC-
-    /// Portnummer (rpc_i = base + i). Ist der Block belegt (zwei Testbinary-
-    /// Instanzen, Spuerprozess), springt er um 30 auf den naechsten freien
-    /// Block — hoechstens dreimal, damit ein echter Konflikt nicht endlos
-    /// wartet.
+    /// n nodes with [raft] section; node ids are created BEFORE the first boot
+    /// (static member list needs all). `base` = first RPC
+    /// port number (rpc_i = base + i). If the block is taken (two test-binary
+    /// instances, stray process), it jumps by 30 to the next free
+    /// block — at most three times, so a real conflict does not loop forever
+    /// waits.
     pub async fn start(tag: &str, n: usize, base: u16) -> Result<Self, BoxError> {
         let mut last: Option<BoxError> = None;
         for shift in 0..3u16 {
@@ -249,7 +249,7 @@ impl CrashCluster {
                 other => return other,
             }
         }
-        Err(last.expect("mindestens ein belegung-Fehler"))
+        Err(last.expect("at least one occupancy error"))
     }
 
     async fn start_at(tag: &str, n: usize, base: u16) -> Result<Self, BoxError> {
@@ -340,7 +340,7 @@ members = [{members_toml}]
             log_dir,
         };
         for i in 0..n {
-            drop(held.remove(0)); // Port just vor dem Spawn freigeben
+            drop(held.remove(0)); // release the port just before the spawn
             c.spawn(i)?;
             wait_online(c.nodes[i].rpc).await;
         }
@@ -357,9 +357,9 @@ members = [{members_toml}]
         let child = Command::new(env!("CARGO_BIN_EXE_nodaric-node"))
             .args(["node", "--config"])
             .arg(p.dir.join("node.toml"))
-            // Lastdisziplin in der vollen Workspace-Suite: Tokio liest diese
-            // Variable; 2 Worker reichen fuer localhost-E2E und halten die
-            // Ledger-Flake-Klasse "Hunger unter Volllast" klein (Ledger E).
+            // Last discipline in the full workspace suite: Tokio reads this
+            // variable; 2 workers are enough for localhost e2e and keep the
+            // ledger flake class "hunger under full load" small (ledger E).
             .env("TOKIO_WORKER_THREADS", "2")
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(err))
@@ -368,7 +368,7 @@ members = [{members_toml}]
         Ok(())
     }
 
-    /// SIGKILL (kein SIGTERM — die Crash-Matrix testet harten Prozessabfall).
+    /// SIGKILL (no SIGTERM — the crash matrix tests hard process death).
     pub fn kill(&mut self, i: usize) {
         if let Some(mut child) = self.nodes[i].child.take() {
             let _ = child.kill();
@@ -376,16 +376,16 @@ members = [{members_toml}]
         }
     }
 
-    /// Restart auf derselben Config und denselben Dateien; wartet bis der
-    /// HTTP-Listener wieder antwortet.
+    /// Restart on the same config and same files; waits until the
+    /// HTTP listener answers again.
     pub async fn restart(&mut self, i: usize) -> Result<(), BoxError> {
         self.spawn(i)?;
         wait_online(self.nodes[i].rpc).await;
         Ok(())
     }
 
-    /// Node nach SIGKILL neu starten, OHNE auf seinen Listener zu warten —
-    /// fuer Kills mitten im Restart-Zyklus.
+    /// Restart the node after SIGKILL, WITHOUT waiting for its listener —
+    /// for kills in the middle of the restart cycle.
     pub fn restart_now(&mut self, i: usize) -> Result<(), BoxError> {
         self.spawn(i)
     }
@@ -395,7 +395,7 @@ members = [{members_toml}]
             .get(format!("http://{}/v1/status", self.nodes[i].rpc))
             .send()
             .await
-            .expect("node antwortet")
+            .expect("node answers")
             .json()
             .await
             .unwrap()

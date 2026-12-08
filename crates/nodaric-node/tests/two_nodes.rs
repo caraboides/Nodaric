@@ -1,4 +1,4 @@
-//! In-Process-E2E: zwei Nodes sehen sich über Gossip.
+//! In-process E2E: two nodes see each other over gossip.
 
 mod support;
 

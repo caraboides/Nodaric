@@ -4,11 +4,11 @@ import { CButton, CCard, CCardBody, CFormInput, CFormLabel } from "@coreui/react
 import { uiFetch } from "./ui-api";
 
 /**
- * Login-Gate (Plan 4, Task 7; Vertrag Task-3): POST /v1/ui/login `{"token"}` —
- * Erfolg setzt das Session-Cookie (HttpOnly, SameSite=Strict, kein Body-Inhalt
- * noetig: nur Status 200 zaehlt). 401 meldet `{"error","code":"unauthorized"}`
- * — generisch, keine Enumeration; der Server-Text ist bereits Menschentext und
- * wird 1:1 gezeigt.
+ * login gate (plan 4, task 7; contract task-3): POST /v1/ui/login `{"token"}` —
+ * Success sets the session cookie (HttpOnly, SameSite=Strict, no body content
+ * needed: only status 200 counts). 401 reports `{"error","code":"unauthorized"}`
+ * — generic, no enumeration; the server text is already human text and
+ * is shown 1:1.
  */
 export function LoginPanel({ onLoggedIn }: { onLoggedIn: () => void }) {
   const [token, setToken] = useState("");
@@ -33,10 +33,10 @@ export function LoginPanel({ onLoggedIn }: { onLoggedIn: () => void }) {
     <div className="container py-5" style={{ maxWidth: 480 }}>
       <CCard>
         <CCardBody>
-          <h1 className="h4 mb-3">Nodaric-Anmeldung</h1>
+          <h1 className="h4 mb-3">Nodaric sign-in</h1>
           <form onSubmit={submit}>
             <div className="mb-3">
-              <CFormLabel htmlFor="ui-login-token">Admin-Token</CFormLabel>
+              <CFormLabel htmlFor="ui-login-token">Admin token</CFormLabel>
               <CFormInput
                 id="ui-login-token"
                 type="password"
@@ -52,7 +52,7 @@ export function LoginPanel({ onLoggedIn }: { onLoggedIn: () => void }) {
               </p>
             )}
             <CButton type="submit" color="primary">
-              Anmelden
+              Sign in
             </CButton>
           </form>
         </CCardBody>

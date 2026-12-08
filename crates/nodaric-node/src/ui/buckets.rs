@@ -1,16 +1,16 @@
-//! UI-Bucket-Routen (Plan 4, Task 4): Liste, Anlegen, Aendern (Faktor/Owner),
-//! Loeschen (nur leer) und die dry_run-Zaehlung — gemergt in
-//! [`crate::ui::ui_router`] VOR dem Auth-Layer (Task-3-Vertrag: Auth +
-//! sofortiger Tod + CSRF-Header + `Extension<UiAdmin>` guaranteed; diese
-//! Routen enthalten keine eigene Auth-Logik).
+//! UI bucket routes (Plan 4, Task 4): list, create, change (factor/owner),
+//! Delete (empty only) and the dry_run counting — merged in
+//! [`crate::ui::ui_router`] BEFORE the auth layer (Task-3 contract: auth +
+//! immediate death + CSRF header + `Extension<UiAdmin>` guaranteed; these
+//! routes contain no own auth logic).
 //!
-//! Schreib-Routen folgen dem Forward-once-Muster der S3-Bucket-Routen
-//! (`http.rs`, `forward_bucket_write`-Region): auf dem Config-Leader direkt
-//! committen, auf dem Follower genau einmal an die G1-Admin-Route des
-//! Leaders weiterleiten — ein Versuch, kein Retry-Loop; toter/unbekannter
-//! Leader ist ein wiederholbarer 503 (`forward_failed`).
+//! Write routes follow the forward-once pattern of the S3 bucket routes
+//! (`http.rs`, `forward_bucket_write` region): on the config leader commit
+//! directly, on the follower forward exactly once to the G1-admin route of
+//! the leader — one attempt, no retry loop; dead/unknown
+//! leader is a retryable 503 (`forward_failed`).
 //!
-//! Fehlerform UI-eigen (nicht S3-XML): `{"error": …, "code": …}`. Codes:
+//! UI's own error shape (not S3-XML): `{"error": …, "code": …}`. Codes:
 //! `invalid` / `invalid_factor` / `invalid_owner` (400), `already_exists` /
 //! `bucket_not_empty` (409), `not_found` (404), `forward_failed` /
 //! `unavailable` (503), `internal` (500).
@@ -27,9 +27,9 @@ use serde::Deserialize;
 
 use crate::http::{leader_addr, now_epoch_secs};
 
-// UI-eigene Stabile Codes (die Config-Codes invalid_factor/invalid_owner/
-// not_found/already_exists/invalid kommen 1:1 aus der SM bzw. dem
-// Forward-Body der G1-Route).
+// UI's own stable codes (the config codes invalid_factor/invalid_owner/
+// not_found/already_exists/invalid come 1:1 from the SM or the
+// forward body of the G1 route).
 const CODE_INVALID: &str = "invalid";
 const CODE_ALREADY_EXISTS: &str = "already_exists";
 const CODE_NOT_FOUND: &str = "not_found";
@@ -38,20 +38,20 @@ const CODE_FORWARD_FAILED: &str = "forward_failed";
 const CODE_UNAVAILABLE: &str = "unavailable";
 const CODE_INTERNAL: &str = "internal";
 
-/// Owner-Konstante fuer UI-Anlagen (Spec-Call): die UI-Admin-Flaeche hat
-/// keinen Benutzer-Kontext — kein S3-Access-Key, der Token-Kontext der
-/// Middleware (`UiAdmin.token_id`) bleibt dafuer reserviert.
+/// Owner constant for UI creates (spec call): the UI admin surface has
+/// no user context — no S3 access key, the token context of the
+/// middleware (`UiAdmin.token_id`) stays reserved for that.
 const UI_OWNER: &str = "admin";
 
-/// Seite der dry_run-Zaehlung (Objekt-Register-Zeilen je Leader-Rundlauf).
+/// Page of the dry_run counting (object register rows per leader round).
 const DRY_RUN_PAGE: usize = 1000;
 
 // ---------------------------------------------------------------------------
-// Routen
+// routes
 // ---------------------------------------------------------------------------
 
-/// Die UI-Bucket-Routen als `Router<Arc<AppState>>` — [`crate::ui::ui_router`]
-/// mergt sie VOR dem Auth-Layer.
+/// The UI bucket routes as `Router<Arc<AppState>>` — [`crate::ui::ui_router`]
+/// merges them BEFORE the auth layer.
 pub fn ui_routes() -> Router<Arc<crate::http::AppState>> {
     Router::new()
         .route("/v1/ui/buckets", get(bucket_list).post(bucket_create))
@@ -61,8 +61,8 @@ pub fn ui_routes() -> Router<Arc<crate::http::AppState>> {
         )
 }
 
-/// Body von `POST /v1/ui/buckets`: Bucket-Name; Faktor optional (Default 3,
-/// validiert in der SM gegen das committete Mitgliederregister).
+/// Body of `POST /v1/ui/buckets`: bucket name; factor optional (default 3,
+/// validated in the SM against the committed member register).
 #[derive(Debug, Deserialize)]
 pub(crate) struct BucketCreateRequest {
     pub name: String,
@@ -70,7 +70,7 @@ pub(crate) struct BucketCreateRequest {
     pub factor: Option<u16>,
 }
 
-/// Body von `PATCH /v1/ui/buckets/{name}`: Faktor und/oder Owner; beide
+/// Body of `PATCH /v1/ui/buckets/{name}`: factor and/or owner; both
 /// optional, mindestens eins.
 #[derive(Debug, Deserialize)]
 pub(crate) struct BucketPatchRequest {
@@ -80,8 +80,8 @@ pub(crate) struct BucketPatchRequest {
     pub owner: Option<String>,
 }
 
-/// GET /v1/ui/buckets — lokal angewandte Config-Sicht (authoritative auf dem
-/// Leader, Lag ≤ 2 s auf Followern — wie beim S3-User-List):
+/// GET /v1/ui/buckets — locally applied config view (authoritative on the
+/// leader, lag ≤ 2 s on followers — like the S3-user list):
 /// `[{name, factor, owner, created_at_ms}]`.
 async fn bucket_list(State(state): State<Arc<crate::http::AppState>>) -> Response {
     let Some(plane) = plane(&state) else {
@@ -96,10 +96,10 @@ async fn bucket_list(State(state): State<Arc<crate::http::AppState>>) -> Respons
                 "name": name,
                 "factor": b.factor,
                 "owner": b.owner,
-                // Das Register traegt EPOCH-SEKUNDEN (daran haengt die
-                // S3-CreationDate-Formatierung, iso8601 in nodaric-s3); der
-                // UI-Vertrag nennt created_at_ms — ehrliche Umrechnung, alle
-                // Schreiber (G1/S3/UI) schreiben Sekunden.
+                // The register carries EPOCH SECONDS (the
+                // S3 CreationDate formatting, iso8601 in nodaric-s3, depends
+                // on it); the UI contract names created_at_ms — honest conversion, all
+                // writers (G1/S3/UI) write seconds.
                 "created_at_ms": b.created_at.saturating_mul(1000),
             })
         })
@@ -108,9 +108,9 @@ async fn bucket_list(State(state): State<Arc<crate::http::AppState>>) -> Respons
 }
 
 /// POST /v1/ui/buckets — 201 `{name, factor, owner:"admin"}`; Duplikat ->
-/// 409 `already_exists`; leerer Name -> 400 `invalid`. Der Faktor wird in
-/// der SM gegen das committete Mitgliederregister validiert (>= 3, <=
-/// Daten-Mitglieder) — Ablehnung 400 `invalid_factor`.
+/// 409 `already_exists`; empty name -> 400 `invalid`. The factor is
+/// validated in the SM against the committed member register (>= 3, <=
+/// data members) — rejection 400 `invalid_factor`.
 async fn bucket_create(
     State(state): State<Arc<crate::http::AppState>>,
     Json(req): Json<BucketCreateRequest>,
@@ -119,11 +119,11 @@ async fn bucket_create(
         return ui_unavailable();
     };
     if req.name.is_empty() {
-        return ui_error(StatusCode::BAD_REQUEST, CODE_INVALID, "name fehlt");
+        return ui_error(StatusCode::BAD_REQUEST, CODE_INVALID, "name missing");
     }
     let factor = req.factor.unwrap_or(nodaric_config::DEFAULT_BUCKET_FACTOR);
     let owner = UI_OWNER.to_string();
-    // Register-Einheit: Sekunden (wie G1-Create und S3-CreateBucket).
+    // Register unit: seconds (like G1 create and S3 CreateBucket).
     let created_at = now_epoch_secs();
     let name = req.name;
     match run_bucket_write(
@@ -149,14 +149,14 @@ async fn bucket_create(
     }
 }
 
-/// PATCH /v1/ui/buckets/{name} — Faktor und/oder Owner aendern; 204;
+/// PATCH /v1/ui/buckets/{name} — change factor and/or owner; 204;
 /// unbekanntes Bucket -> 404 `not_found`; leeres Body -> 400 `invalid`.
 ///
-/// Beide Felder werden NACHEINANDER committet (Faktor zuerst): Faellt der
-/// zweite Teil ab (z. B. Race um das Bucket), bleibt der erste angewandt —
-/// der Client sieht den Code des abgelehnten Teils. Ein leerer Owner wird
-/// FRUEH abgefangen, damit die haeufigste Teil-Anwendung (Faktor ja, Owner
-/// leer) gar nicht erst entsteht.
+/// Both fields are committed one AFTER the other (factor first): if the
+/// second part fails (e.g. race for the bucket), the first stays applied —
+/// the client sees the code of the rejected part. An empty owner is
+/// caught EARLY so the most common partial apply (factor yes, owner
+/// empty) never happens.
 async fn bucket_patch(
     State(state): State<Arc<crate::http::AppState>>,
     Path(name): Path<String>,
@@ -169,14 +169,14 @@ async fn bucket_patch(
         return ui_error(
             StatusCode::BAD_REQUEST,
             CODE_INVALID,
-            "weder factor noch owner angegeben",
+            "neither factor nor owner given",
         );
     }
     if req.owner.as_deref() == Some("") {
         return ui_error(
             StatusCode::BAD_REQUEST,
             "invalid_owner",
-            "owner darf nicht leer sein",
+            "owner must not be empty",
         );
     }
     let patch_path = || format!("/v1/config/buckets/{}", pct_encode(&name));
@@ -215,13 +215,13 @@ async fn bucket_patch(
     StatusCode::NO_CONTENT.into_response()
 }
 
-/// DELETE /v1/ui/buckets/{name} — 204, nur wenn leer; nicht leer -> 409
+/// DELETE /v1/ui/buckets/{name} — 204, only if empty; not empty -> 409
 /// `bucket_not_empty` (Leere-Regel, Ledger H-a); unbekannt -> 404
-/// `not_found`. `?dry_run=true` (strikt) zaehlt die Objekte, ohne zu
-/// loeschen: 200 `{count}`; unbekanntes Bucket -> 404.
-/// `?recursive=true` (strikt, Task 6) startet den rekursiven Loesch-Job:
-/// 202 `{job_id, total_keys}`. Beide Parameter gleichzeitig: dry_run geht
-/// vor (eine trockene Vorlage startet nie einen Job).
+/// `not_found`. `?dry_run=true` (strict) counts the objects without
+/// delete: 200 `{count}`; unknown bucket -> 404.
+/// `?recursive=true` (strict, Task 6) starts the recursive delete job:
+/// 202 `{job_id, total_keys}`. Both parameters at once: dry_run wins
+/// (a dry run never starts a job).
 async fn bucket_delete(
     State(state): State<Arc<crate::http::AppState>>,
     Path(name): Path<String>,
@@ -236,24 +236,24 @@ async fn bucket_delete(
     if params.get("recursive").is_some_and(|v| v == "true") {
         return super::deletes::start_bucket_job(&state, &plane, &name).await;
     }
-    // Leer-Check VOR RemoveBucket — dieselbe Mechanik wie der S3-
-    // DeleteBucket-Pfad (http.rs `delete_bucket`, Ledger H-a): Objektregister-
-    // Praefix `bucket\0`, Scan ueber ALLE schneidenden Shards (nach einem
-    // Auto-Split spannt die Bucket-Range mehrere Meta-Shards), limit=1 pro
-    // Shard genuegt fuer die Ja/Nein-Frage. Shard nicht lokal repliziert ->
-    // 503 (fail-closed, nichts geloescht); Apply-Lag toleriert (die Zeile
-    // trifft per Replikation ein, der naechste Check sieht sie).
+    // Empty check BEFORE RemoveBucket — same mechanics as the S3-
+    // DeleteBucket path (http.rs `delete_bucket`, ledger H-a): object register-
+    // prefix `bucket\0`, scan over ALL intersecting shards (after an
+    // auto-split the bucket range spans several meta shards), limit=1 per
+    // shard is enough for the yes/no question. Shard not replicated locally ->
+    // 503 (fail-closed, nothing deleted); apply lag tolerated (the row
+    // arrives via replication, the next check sees it).
     let prefix = nodaric_meta::object_key(&name, "");
-    // Exklusive Obergrenze wie beim S3-Pfad: letztes Byte ist NUL, +1 =>
-    // 0x01, kein Ueberlauf.
+    // Exclusive upper bound like the S3 path: last byte is NUL, +1 =>
+    // 0x01, no overflow.
     let mut upper = prefix.clone();
-    *upper.last_mut().expect("prefix endet auf NUL") += 1;
+    *upper.last_mut().expect("prefix ends on NUL") += 1;
     for shard in plane.meta.shards_intersecting(&prefix, Some(&upper)) {
         let Some(handle) = plane.meta.pinned_handle(shard.id).await else {
             return ui_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 CODE_UNAVAILABLE,
-                "Register-Shard nicht lokal repliziert",
+                "register shard not replicated locally",
             );
         };
         match handle.sm.list(&prefix, None, 1) {
@@ -261,16 +261,16 @@ async fn bucket_delete(
                 return ui_error(
                     StatusCode::CONFLICT,
                     CODE_BUCKET_NOT_EMPTY,
-                    "Bucket ist nicht leer",
+                    "bucket is not empty",
                 );
             }
             Ok(_) => {}
             Err(e) => {
-                tracing::warn!("UI-Bucket-Leer-Check fehlgeschlagen: {e}");
+                tracing::warn!("UI bucket empty check failed: {e}");
                 return ui_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     CODE_INTERNAL,
-                    "Objektregister nicht lesbar",
+                    "object register not readable",
                 );
             }
         }
@@ -289,27 +289,27 @@ async fn bucket_delete(
     }
 }
 
-/// dry_run-Zaehlung: Objektzahl ueber das Prefix-Listing (`bucket\0`), OHNE
-/// Loeschaktion. Unbekanntes Bucket -> 404 (eine trockene Vorlage soll nicht
-/// "count 0, wuerde klappen" fuer ein fehlendes Bucket behaupten).
+/// dry_run counting: object count via the prefix listing (`bucket\0`), WITHOUT
+/// delete action. Unknown bucket -> 404 (a dry run should not
+/// claim "count 0, would work" for a missing bucket).
 async fn dry_run_count(plane: &UiPlane, name: &str) -> Response {
     let map = plane.role.local_shard_map().await;
     if !map.buckets.contains_key(name) {
-        return ui_error(StatusCode::NOT_FOUND, CODE_NOT_FOUND, "bucket fehlt");
+        return ui_error(StatusCode::NOT_FOUND, CODE_NOT_FOUND, "bucket missing");
     }
     let prefix = nodaric_meta::object_key(name, "");
     let mut upper = prefix.clone();
-    *upper.last_mut().expect("prefix endet auf NUL") += 1;
+    *upper.last_mut().expect("prefix ends on NUL") += 1;
     let meta = plane.meta.clone();
-    // Counting-Mechanismus (dokumentierte Entscheidung): merged_prefix_scan
-    // (T10/T11-Merge-Engine, liest die Shard-Leader) liefert SEITEN — ein
-    // limit=1-Lauf pro Shard beantwortet nur Leer/nicht-leer, NICHT die Zahl.
-    // Darum Seiten-Loop (start_after = next_raw, bis !truncated), Summe der
-    // Content-Zeilen. Kosten: O(Objekte) Leader-Roundtrips je 1000 Zeilen —
-    // fuer eine Admin-Vorschau tragbar. delimiter=None => keine
-    // Common-Prefix-Eintraege; Upload-Sessions leben unter "!uploads/" und
-    // liegen ausserhalb des `bucket\0`-Raums — gezaehlt werden ausschliesslich
-    // Objekt-Register-Zeilen.
+    // Counting mechanism (documented decision): merged_prefix_scan
+    // (T10/T11 merge engine, reads the shard leaders) returns PAGES — a
+    // limit=1 run per shard answers only empty/not-empty, NOT the number.
+    // So page loop (start_after = next_raw, until !truncated), sum of the
+    // content rows. Cost: O(objects) leader roundtrips per 1000 rows —
+    // pages is bearable for an admin preview. delimiter=None => no
+    // common-prefix entries; upload sessions live under "!uploads/" and
+    // lie outside the `bucket\0` space — only
+    // object register rows.
     let count = page_count(
         move |start| -> futures::future::BoxFuture<
             'static,
@@ -335,26 +335,26 @@ async fn dry_run_count(plane: &UiPlane, name: &str) -> Response {
     match count {
         Ok(n) => (StatusCode::OK, Json(serde_json::json!({"count": n}))).into_response(),
         Err(e) => {
-            // Kein Shard/kein Leader/unerreichbar: kein Beweis, keine halbe
+            // No shard/no leader/unreachable: no proof, no half
             // Zahl — wiederholbarer 503.
-            tracing::warn!("UI-dry_run-Zaehlung fehlgeschlagen: {e}");
+            tracing::warn!("UI dry_run counting failed: {e}");
             ui_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 CODE_UNAVAILABLE,
-                "Objektzahl nicht ermittelbar",
+                "object count not determinable",
             )
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Schreib-Pfad: direkt (Leader) oder einmaliger Forward (Follower)
+// Write path: direct (leader) or one-time forward (follower)
 // ---------------------------------------------------------------------------
 
-/// Der Knoten-Hintergrund fuer die Handler. Die Middleware hat 503 ohne
-/// `[raft]` schon gefiltert; diese Absicherung schliesst jeden Panic-Pfad
-/// (Muster `login` in auth.rs). pub(crate) seit Plan 4 Task 6: der
-/// Loesch-Job-Runner ([`super::deletes`]) nutzt dieselbe Plane fuer den
+/// The node background for the handlers. The middleware already filtered 503
+/// without `[raft]`; this safeguard closes every panic path
+/// (pattern `login` in auth.rs). pub(crate) since Plan 4 Task 6: the
+/// delete-job runner ([`super::deletes`]) uses the same plane for the
 /// RemoveBucket-Commit.
 pub(crate) struct UiPlane {
     pub(crate) role: Arc<nodaric_config::ConfigRole>,
@@ -362,7 +362,7 @@ pub(crate) struct UiPlane {
     pub(crate) secret_hex: String,
 }
 
-/// pub(crate) seit Plan 4 Task 6 (Loesch-Job-Runner).
+/// pub(crate) since Plan 4 Task 6 (delete-job runner).
 pub(crate) fn plane(state: &Arc<crate::http::AppState>) -> Option<UiPlane> {
     let view = state.raft.as_ref()?;
     Some(UiPlane {
@@ -372,13 +372,13 @@ pub(crate) fn plane(state: &Arc<crate::http::AppState>) -> Option<UiPlane> {
     })
 }
 
-/// Ein Bucket-Schreibkommando ausfuehren: auf dem Leader direkt committen,
-/// auf dem Follower genau einmal an die G1-Admin-Route des Leaders
-/// weiterleiten (Haus-Muster `forward_bucket_write`: ein Versuch, kein
+/// Run a bucket write command: on the leader commit directly,
+/// on the follower forward exactly once to the G1-admin route of the
+/// leader (house pattern `forward_bucket_write`: one attempt, no
 /// Retry-Loop; toter/unbekannter Leader = wiederholbarer 503
-/// `forward_failed`). `Err` ist die Response fuer den Client. pub(crate)
-/// seit Plan 4 Task 6: der Loesch-Job-Runner committet damit das
-/// RemoveBucket nach dem letzten Batch.
+/// retry loop; dead leader is a retryable 503 `forward_failed`). `Err` is the response for the client. pub(crate)
+/// since Plan 4 Task 6: the delete-job runner commits the
+/// RemoveBucket after the last batch.
 pub(crate) async fn run_bucket_write(
     plane: &UiPlane,
     cmd: nodaric_config::ConfigCmd,
@@ -390,8 +390,8 @@ pub(crate) async fn run_bucket_write(
         Ok(resp) if resp.ok => Ok(()),
         Ok(resp) => Err(rejection(&resp)),
         Err(nodaric_config::ConfigError::ForwardToLeader(leader)) => {
-            // Forward-Ins-Leere-Fall (Leader unbekannt/tot) ist wie beim
-            // S3-Pfad ein wiederholbarer 503.
+            // Forward into the void (leader unknown/dead) is like the
+            // S3 path a retryable 503.
             let addr = match leader {
                 Some(id) => leader_addr(&plane.role, id).await,
                 None => None,
@@ -413,23 +413,23 @@ pub(crate) async fn run_bucket_write(
     }
 }
 
-/// Ergebnis eines einmaligen Forwards an die G1-Admin-Route.
+/// Result of a one-time forward to the G1-admin route.
 enum Forwarded {
-    /// Leader hat 2xx geantwortet (der Client-Boden wird je Route gebaut).
+    /// Leader answered 2xx (the client floor is built per route).
     Success,
-    /// Leader hat 4xx geantwortet — Status + Body-Code gehen durch (die
-    /// G1-Ablehnungen tragen `{"error","code"}` mit denselben stabilen Codes).
+    /// Leader answered 4xx — status + body code pass through (the
+    /// G1 rejections carry `{"error","code"}` with the same stable codes).
     Rejected {
         status: StatusCode,
         code: String,
         error: String,
     },
-    /// Transportfehler oder Leader-5xx: wiederholbar.
+    /// Transport error or leader 5xx: retryable.
     Unavailable,
 }
 
-/// Einmaliger Weiterleitungs-Versuch — gespiegelt nach `forward_bucket_write`
-/// (http.rs): 5 s Timeout, G1-Secret-Header, ein Versuch, kein Retry-Loop.
+/// One-time forwarding attempt — mirrored after `forward_bucket_write`
+/// (http.rs): 5 s timeout, G1 secret header, one attempt, no retry loop.
 async fn forward_config_write(
     secret_hex: &str,
     addr: &str,
@@ -458,13 +458,13 @@ async fn forward_config_write(
     }
     if status.is_client_error() {
         let status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_REQUEST);
-        // Leader-4xx-Body ist JSON mit stabilen Codes; nicht-JSON faellt auf
-        // den Status-Code zurueck (Version-Skew-Schutz).
+        // Leader 4xx body is JSON with stable codes; non-JSON falls back to
+        // the status code (version-skew protection).
         let Ok(body) = res.json::<serde_json::Value>().await else {
             return Forwarded::Rejected {
                 status,
                 code: fallback_code(status.as_u16()).to_string(),
-                error: "Leader hat die Aktion abgelehnt".to_string(),
+                error: "leader rejected the action".to_string(),
             };
         };
         let code = body
@@ -475,7 +475,7 @@ async fn forward_config_write(
         let error = body
             .get("error")
             .and_then(serde_json::Value::as_str)
-            .unwrap_or("Leader hat die Aktion abgelehnt")
+            .unwrap_or("leader rejected the action")
             .to_string();
         return Forwarded::Rejected {
             status,
@@ -486,9 +486,9 @@ async fn forward_config_write(
     Forwarded::Unavailable
 }
 
-/// Status-Codes der G1-Ablehnungen 1:1 auf UI-Codes mappen (Ledger
-/// T6->T9-Ordnung wie `bucket_rejection`): Duplikat -> 409, fehlt -> 404,
-/// der Rest -> 400.
+/// Map G1 rejection status codes 1:1 to UI codes (ledger
+/// T6->T9 order like `bucket_rejection`): duplicate -> 409, missing -> 404,
+/// the rest -> 400.
 fn rejection(resp: &nodaric_config::ConfigResponse) -> Response {
     let code = resp.code.as_deref().unwrap_or(CODE_INVALID);
     let status = match code {
@@ -496,11 +496,11 @@ fn rejection(resp: &nodaric_config::ConfigResponse) -> Response {
         nodaric_config::code::NOT_FOUND => StatusCode::NOT_FOUND,
         _ => StatusCode::BAD_REQUEST,
     };
-    ui_error(status, code, resp.reason.as_deref().unwrap_or("abgelehnt"))
+    ui_error(status, code, resp.reason.as_deref().unwrap_or("rejected"))
 }
 
-/// Konsensfehler ausserhalb des Forward-Pfads: kein Leader/Redirect ist
-/// wiederholbar (503 `forward_failed`), der Rest ein Server-Problem (500).
+/// Consensus error outside the forward path: no leader/redirect is
+/// retryable (503 `forward_failed`), the rest a server problem (500).
 fn config_error(e: nodaric_config::ConfigError) -> Response {
     match e {
         nodaric_config::ConfigError::NoLeader | nodaric_config::ConfigError::ForwardToLeader(_) => {
@@ -521,7 +521,7 @@ fn forward_failed() -> Response {
     ui_error(
         StatusCode::SERVICE_UNAVAILABLE,
         CODE_FORWARD_FAILED,
-        "Config-Leader nicht erreichbar — bitte erneut versuchen",
+        "config leader unreachable — please try again",
     )
 }
 
@@ -533,9 +533,9 @@ fn fallback_code(status: u16) -> &'static str {
     }
 }
 
-/// Name als percent-kodiertes Pfad-Segment (Review-Minor des S3-Forwards:
-/// `/ ? # %` wuerden den Forward umleiten; die G1-Route dekodiert zurueck).
-/// pub(crate) seit Plan 4 Task 6 (Loesch-Job-Runner).
+/// Name as a percent-encoded path segment (review minor of the S3 forward:
+/// `/ ? # %` would redirect the forward; the G1 route decodes back).
+/// pub(crate) since Plan 4 Task 6 (delete-job runner).
 pub(crate) fn pct_encode(name: &str) -> String {
     percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC).to_string()
 }
@@ -552,15 +552,15 @@ fn ui_unavailable() -> Response {
     ui_error(
         StatusCode::SERVICE_UNAVAILABLE,
         CODE_UNAVAILABLE,
-        "UI braucht einen Knoten mit konfiguriertem [raft]",
+        "UI needs a node with configured [raft]",
     )
 }
 
-/// Page-Loop ueber `merged_prefix_scan`: summiert die Seiten-Eintraege ueber
-/// alle Seiten (`start_after` = `next_raw`, bis !truncated). Ueber ein
-/// scan-Closure synthetisch testbar — Haus-Muster `merge_list`
-/// (nodaric-meta api.rs): e2e beweist den HTTP-Pfad. pub(crate) seit Plan 4
-/// Task 6: dieselbe Zaehlung fuer die Job-`total_keys`.
+/// Page loop over `merged_prefix_scan`: sums the page entries over
+/// all pages (`start_after` = `next_raw`, until !truncated). Via a
+/// scan closure synthetically testable — house pattern `merge_list`
+/// (nodaric-meta api.rs): e2e proves the HTTP path. pub(crate) since Plan 4
+/// Task 6: same counting for the job `total_keys`.
 pub(crate) async fn page_count<F, Fut>(mut scan: F) -> Result<u64, String>
 where
     F: FnMut(Option<Vec<u8>>) -> Fut,
@@ -576,8 +576,8 @@ where
         }
         match outcome.next_raw {
             Some(next) => start = Some(next),
-            // Vertrag: truncated => next_raw Some. Diese Absicherung beendet
-            // den Loop, statt ihn mit start=None endlos weiterlaufen zu lassen.
+            // Contract: truncated => next_raw Some. This safeguard ends
+            // the loop instead of letting it run forever with start=None.
             None => return Ok(count),
         }
     }
@@ -607,12 +607,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn page_count_summiert_alle_seiten() {
-        // Drei Seiten (2+2+1 Zeilen), die ersten beiden truncated.
-        let mut seiten = 0u32;
+    async fn page_count_sums_all_pages() {
+        // Three pages (2+2+1 rows), the first two truncated.
+        let mut pages = 0u32;
         let count = page_count(|_start: Option<Vec<u8>>| {
-            seiten += 1;
-            let out = match seiten {
+            pages += 1;
+            let out = match pages {
                 1 => outcome(&["a", "b"], true, Some(vec![b'b'])),
                 2 => outcome(&["c", "d"], true, Some(vec![b'd'])),
                 _ => outcome(&["e"], false, None),
@@ -622,13 +622,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(count, 5);
-        assert_eq!(seiten, 3);
+        assert_eq!(pages, 3);
     }
 
     #[tokio::test]
-    async fn page_count_stoppt_bei_truncated_ohne_cursor() {
-        // truncated ohne next_raw (Vertragsbruch-Schutz): eine Seite, dann
-        // Abbruch — kein Endlos-Loop.
+    async fn page_count_stops_at_truncated_without_cursor() {
+        // truncated without next_raw (contract-break protection): one page, then
+        // Abort — no endless loop.
         let count = page_count(|_start| async { Ok(outcome(&["a", "b"], true, None)) })
             .await
             .unwrap();
@@ -636,8 +636,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn page_count_reicht_scan_fehler_weiter() {
-        let fehler = page_count(|_start| async { Err("leader weg".to_string()) }).await;
-        assert!(fehler.is_err());
+    async fn page_count_propagates_scan_error() {
+        let error = page_count(|_start| async { Err("leader gone".to_string()) }).await;
+        assert!(error.is_err());
     }
 }

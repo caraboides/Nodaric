@@ -1,4 +1,4 @@
-//! In-Process-E2E: Node-Ausfall, Schreibsperre bei zwei Knoten, Rejoin.
+//! In-process E2E: node failure, write lock with two nodes, rejoin.
 
 mod support;
 
@@ -11,7 +11,7 @@ use support::{base_config, member_count, valid_token, wait_until};
 async fn status(handle: &NodeHandle) -> serde_json::Value {
     reqwest::get(format!("http://{}/v1/status", handle.rpc_addr))
         .await
-        .expect("lesen geht auch bei zwei Knoten")
+        .expect("reads work with two nodes too")
         .json()
         .await
         .unwrap()
@@ -47,7 +47,7 @@ async fn two_nodes_are_read_only_and_rejoin_restores_writes() {
     .await;
     assert_eq!(status(&a).await["writable"], true);
 
-    // c hart beenden: Tasks abbrechen, Ports schliessen.
+    // stop c hard: cancel tasks, close ports.
     let c_addr = c.rpc_addr;
     c.shutdown().await;
 
@@ -56,20 +56,17 @@ async fn two_nodes_are_read_only_and_rejoin_restores_writes() {
     })
     .await;
     let body = status(&a).await;
-    assert_eq!(
-        body["writable"], false,
-        "zwei Mitglieder sperren Schreibpfade"
-    );
+    assert_eq!(body["writable"], false, "two members lock write paths");
     wait_until(Duration::from_secs(25), || async {
         status(&b).await["writable"] == false && status(&a).await["writable"] == false
     })
     .await;
-    // c ist nicht mehr erreichbar, a und b schon (Lesezugriff bleibt)
+    // c is no longer reachable, a and b are (read access stays)
     assert!(reqwest::get(format!("http://{c_addr}/v1/status"))
         .await
         .is_err());
 
-    // Rejoin: gleicher Datenordner => gleiche Identität, frisches Token.
+    // Rejoin: same data folder => same identity, fresh token.
     let mut cfg_c2 = base_config("c", dir.path(), &cluster);
     cfg_c2.cluster.seed = vec![a.rpc_addr];
     cfg_c2.cluster.join_token = Some(valid_token(&cluster, &id_c));

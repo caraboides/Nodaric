@@ -4,8 +4,8 @@ import { App } from "./App";
 import { LoginPanel } from "./LoginPanel";
 import type { StatusResponse } from "./types";
 
-// Mock-JSON/HTTP-Antworten nach Haus-Muster (RebuildPanel.test.tsx):
-// {ok, json} fuer Erfolg, {ok: false, status, json} fuer die UI-Fehlerform.
+// Mock JSON/HTTP answers per house pattern (RebuildPanel.test.tsx):
+// {ok, json} for success, {ok: false, status, json} for the UI error shape.
 const jsonResponse = (body: unknown, status = 200) => ({ ok: true, status, json: async () => body });
 const errorResponse = (status: number, body: { error: string; code: string }) => ({
   ok: false,
@@ -13,7 +13,7 @@ const errorResponse = (status: number, body: { error: string; code: string }) =>
   json: async () => body,
 });
 
-// Status-Antwort fuer den App-Test (GET /api/v1/status — keine Auth noetig).
+// Status answer for the app test (GET /api/v1/status — no auth needed).
 const statusSample: StatusResponse = {
   node_id: "aaaa",
   cluster_id: "test",
@@ -30,75 +30,75 @@ describe("LoginPanel", () => {
     vi.unstubAllGlobals();
   });
 
-  it("login_sendet_token_an_ui_login", async () => {
+  it("login_sends_token_to_ui_login", async () => {
     const fetchMock = vi.fn(async () => jsonResponse({}, 200));
     vi.stubGlobal("fetch", fetchMock);
     const onLoggedIn = vi.fn();
     render(<LoginPanel onLoggedIn={onLoggedIn} />);
 
-    fireEvent.change(screen.getByLabelText("Admin-Token"), { target: { value: "geheim" } });
-    fireEvent.click(screen.getByRole("button", { name: "Anmelden" }));
-    // Ein Makro-Tick leert die komplette Fetch-/Microtask-Kette (inside act,
-    // damit der State-Wechsel in submit() sauber abgefangen ist).
+    fireEvent.change(screen.getByLabelText("Admin token"), { target: { value: "secret" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    // One macro tick empties the whole fetch/microtask chain (inside act,
+    // so the state change in submit() is caught cleanly).
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     expect(onLoggedIn).toHaveBeenCalledTimes(1);
-    // Vertrag Task 3: POST /v1/ui/login mit Body {"token": ...}; uiFetch setzt
-    // credentials + CSRF-Header (Login ist ein Write).
+    // Contract Task 3: POST /v1/ui/login with body {"token": ...}; uiFetch sets
+    // credentials + CSRF header (login is a write).
     expect(fetchMock).toHaveBeenCalledWith(
       "/v1/ui/login",
-      expect.objectContaining({ method: "POST", body: JSON.stringify({ token: "geheim" }) }),
+      expect.objectContaining({ method: "POST", body: JSON.stringify({ token: "secret" }) }),
     );
   });
 
-  it("login_fehler_bei_401", async () => {
-    // 401-Vertrag Task 3: generischer Text + Code "unauthorized" (keine Enumeration).
+  it("login_error_on_401", async () => {
+    // 401 contract Task 3: generic text + code "unauthorized" (no enumeration).
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => errorResponse(401, { error: "Zugriff verweigert", code: "unauthorized" })),
+      vi.fn(async () => errorResponse(401, { error: "access denied", code: "unauthorized" })),
     );
     const onLoggedIn = vi.fn();
     render(<LoginPanel onLoggedIn={onLoggedIn} />);
 
-    fireEvent.change(screen.getByLabelText("Admin-Token"), { target: { value: "falsch" } });
-    fireEvent.click(screen.getByRole("button", { name: "Anmelden" }));
+    fireEvent.change(screen.getByLabelText("Admin token"), { target: { value: "wrong" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
-    expect(screen.getByTestId("login-error")).toHaveTextContent("Zugriff verweigert");
+    expect(screen.getByTestId("login-error")).toHaveTextContent("access denied");
     expect(onLoggedIn).not.toHaveBeenCalled();
   });
 
-  it("login_gate_zeigt_panel_bei_401", async () => {
-    // App-Integration: Status/Rebuild laufen ohne UI-Session; der Buckets-Tab
-    // triggert GET /v1/ui/buckets → 401 → ui-api-Handler flippt die App aufs
-    // LoginPanel (das Status-Table verschwindet).
+  it("login_gate_shows_panel_on_401", async () => {
+    // App integration: status/rebuild run without a UI session; the buckets tab
+    // triggers GET /v1/ui/buckets → 401 → ui-api handler flips the app to the
+    // LoginPanel (the status table disappears).
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
         if (url === "/api/v1/status") return jsonResponse(statusSample);
         if (url === "/v1/ui/buckets") {
-          return errorResponse(401, { error: "Sitzung fehlt oder ist abgelaufen", code: "unauthorized" });
+          return errorResponse(401, { error: "session missing or expired", code: "unauthorized" });
         }
-        throw new Error(`unerwartete URL: ${url}`);
+        throw new Error(`unexpected URL: ${url}`);
       }),
     );
 
     render(<App />);
-    // Status-Tab-Inhalt (Fetch-Kette inside act, damit kein act-Warning).
+    // Status tab content (fetch chain inside act, so no act warning).
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     expect(screen.getByRole("table")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Buckets" }));
 
-    // 401 aus GET /v1/ui/buckets -> ui-api-Handler -> App flippt aufs LoginPanel.
+    // 401 from GET /v1/ui/buckets -> ui-api handler -> app flips to the LoginPanel.
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
-    expect(screen.getByText("Nodaric-Anmeldung")).toBeInTheDocument();
+    expect(screen.getByText("Nodaric sign-in")).toBeInTheDocument();
     expect(screen.queryByRole("table")).toBeNull();
   });
 });

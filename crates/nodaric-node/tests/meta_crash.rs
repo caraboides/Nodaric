@@ -1,33 +1,33 @@
-//! Task 18 — Crash-Matrix auf ECHTEN Node-Prozessen (SIGKILL, Restart auf
-//! denselben Dateien). Drei Szenarien:
+//! Task 18 — crash matrix on REAL node processes (SIGKILL, restart on
+//! the same files). Three scenarios:
 //!
-//! a) `kill_9_during_writes_recovers_no_loss`: 500 Put-flug, SIGKILL eines
-//!    zufaellig Nodes mitten im Flug (und erneut mitten im Restart-Zyklus)
-//!    — alle quittierten Werte hinterher auf allen Nodes mit gleicher Version
-//!    lesbar, kein Phantom, keine Phantomwerte.
-//! b) `kill_during_split`: Split-prepare, SIGKILL des MOTHER-Leaders zwischen
-//!    prepare und commit, Restart, commit — danach BINÄRER Zustand: Map
-//!    unveraendert ODER voellig gespalten (kein Mittelding); zusaetzlich
-//!    die Mid-Ship-Variante (Kill eines Nicht-Leaders waehrend des Schiffs).
-//! c) `leader_transfer_stability`: 100 Put-ueber ~60 s bei zufaellig
+//! a) `kill_9_during_writes_recovers_no_loss`: 500 put flight, SIGKILL of a
+//!    random node in the middle of the flight (and again in the middle of the restart cycle)
+//!    — all acked values afterwards on all nodes with the same version
+//!    readable, no phantom, no phantom values.
+//! b) `kill_during_split`: split prepare, SIGKILL of the MOTHER leader between
+//!    prepare and commit, restart, commit — afterwards BINARY state: map
+//!    unchanged OR fully split (no middle ground); additionally
+//!    the mid-ship variant (kill of a non-leader during the ship).
+//! c) `leader_transfer_stability`: 100 puts over ~60 s with random
 //!    Fuehrungswechsel (G1-Route `/raft/{group}/transfer-leader`) —
-//!    lineare Ordnung pro Key, keine Doppelversion, Response↔SM deckungsgleich.
+//!    linear order per key, no double version, Response↔SM identical.
 //!
-//! Prozessechtheit: `CrashCluster` (support/process_cluster) startet die
-//! gebaute `nodaric-node`-Binaries; `child.kill()` ist SIGKILL. Portbloecke
-//! 19801/19811/19821 statt Ephemeral (Ledger E — Port-Race), verschoben gegen
-//! dev-cluster (9101–9103) und den OS-Allokator (32768+). Die drei Tests
-//! laufen über ein statisches Mutex SERIALISIERT — die 2-s-All-applied-Ack-
-//! Frist (P4) traegt keine drei gleichzeitigen Neun-Prozess-Cluster;
+//! Process authenticity: `CrashCluster` (support/process_cluster) starts the
+//! built `nodaric-node` binaries; `child.kill()` is SIGKILL. Port blocks
+//! 19801/19811/19821 instead of ephemeral (ledger E — port race), shifted against
+//! dev-cluster (9101–9103) and the OS allocator (32768+). The three tests
+//! run SERIALIZED over a static mutex — the 2 s all-applied ack-
+//! deadline (P4) does not carry three simultaneous nine-process clusters;
 //! Laufzeit budgetiert < 6 min.
 //!
-//! Spec-Anker (Test a): design.md 126–128 — „Sind nur zwei Nodes erreichbar,
-//! bleiben Lesezugriffe möglich, Schreibzugriffe antworten mit 503 Service
-//! Unavailable. Der Cluster geht bewusst nicht in einen unterreplizierten
-//! Schreibbetrieb.“ (Entscheidungstabelle #24). Mit r=3 und einem toten
-//! Replikat ist die Raft-Mehrheit zwar erreichbar, der all-applied-Ack
-//! (Entscheidungen 3/14, Plan-2-P4) scheitert aber an der fehlenden Antwort
-//! des Toten → 503 ist die VORGESCHRIEBENE Antwort, nicht ein Fehler.
+//! Spec anchor (test a): design.md 126–128 — "If only two nodes are reachable,
+//! read access stays possible, write access answers with 503 Service
+//! Unavailable. The cluster deliberately does not go into an under-replicated
+//! write mode.” (decision table #24). With r=3 and one dead
+//! replica the raft majority is reachable, but the all-applied ack
+//! (decisions 3/14, Plan-2-P4) fails on the missing answer
+//! of the dead one → 503 is the PRESCRIBED answer, not an error.
 
 mod support;
 
@@ -42,15 +42,15 @@ use serde_json::{json, Value};
 use support::process_cluster::CrashCluster;
 use support::{wait_until, SECRET};
 
-/// Serialisierung ueber die drei Szenarien hinweg (ein Prozess-Slot nach dem
-/// anderen; verhindert Port-Hunger UND CPU-Hunger fuer die Ack-Fristen).
+/// Serialization across the three scenarios (one process slot after the
+/// other; prevents port hunger AND CPU hunger for the ack deadlines).
 static SER: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 async fn serialize() -> tokio::sync::MutexGuard<'static, ()> {
     SER.get_or_init(|| tokio::sync::Mutex::new(())).lock().await
 }
 
 // ---------------------------------------------------------------------------
-// HTTP-Helfer (Adress-basiert — die Knoten sind Prozesse, keine Handles)
+// HTTP helpers (address-based — the nodes are processes, no handles)
 // ---------------------------------------------------------------------------
 
 fn http(addr: SocketAddr) -> String {
@@ -62,9 +62,9 @@ fn b64(bytes: &[u8]) -> String {
     base64::prelude::BASE64_STANDARD.encode(bytes)
 }
 
-/// Einmaliger PUT ohne Retry; `None` = Verbindung scheiterte (Node tot —
-/// die Anfrage kann den Server nie erreicht haben ODER erreichte und der
-/// Antwortweg brach; nach Spec "MAY committed", also like 503 behandelt).
+/// One-time PUT without retry; `None` = connection failed (node dead —
+/// the request may never have reached the server OR reached it and the
+/// answer path broke; per spec "MAY committed", so treated like 503).
 async fn put_once(
     client: &reqwest::Client,
     addr: SocketAddr,
@@ -101,7 +101,7 @@ async fn get_once(
         .query(&[("bucket", bucket), ("path", path)])
         .send()
         .await
-        .expect("node antwortet");
+        .expect("node answers");
     let code = res.status().as_u16();
     let text = res.text().await.unwrap_or_default();
     (
@@ -114,8 +114,8 @@ async fn get_once(
     )
 }
 
-/// GET mit Retry NUR auf 503 (Fuhrungswechsel-Fenster); andere Codes sind
-/// Aussage des Systems und werden zurueckgegeben wie sie sind.
+/// GET with retry ONLY on 503 (leadership-change window); other codes are
+/// a statement of the system and are returned as they are.
 async fn get_retry(
     client: &reqwest::Client,
     addr: SocketAddr,
@@ -170,7 +170,7 @@ async fn g1_get(
     if !query.is_empty() {
         req = req.query(query);
     }
-    let res = req.send().await.expect("node antwortet");
+    let res = req.send().await.expect("node answers");
     let code = res.status().as_u16();
     let text = res.text().await.unwrap_or_default();
     (
@@ -190,9 +190,9 @@ async fn try_status(client: &reqwest::Client, addr: SocketAddr) -> Option<Value>
         .ok()
 }
 
-/// Fuehrender Index der Meta-Gruppe ueber die Hop-Regel (hop-markierter PUT
-/// dient nur am Leader mit 200; Followers antworten 503). `None` wenn
-/// momentan gar kein Leader bedient (election).
+/// Leading index of the meta group via the hop rule (hop-marked put
+/// serves only at the leader with 200; followers answer 503). `None` if
+/// currently no leader serves at all (election).
 async fn meta_leader(
     client: &reqwest::Client,
     addrs: &[SocketAddr],
@@ -207,12 +207,12 @@ async fn meta_leader(
             .json(&json!({ "bucket": bucket, "path": path, "etag": "\"probe\"" }))
             .send()
             .await;
-        // Err = Node grad nicht erreichbar (tot im Crash-Fenster) — kein Leader-Kandidat.
+        // Err = node not reachable right now (dead in the crash window) — no leader candidate.
         if let Ok(r) = res {
             match r.status().as_u16() {
                 200 => leader = Some(i),
                 503 => {}
-                s => panic!("hop-put an {a}: unerwarteter status {s}"),
+                s => panic!("hop-put at {a}: unexpected status {s}"),
             }
         }
     }
@@ -231,12 +231,12 @@ async fn config_leader(client: &reqwest::Client, c: &CrashCluster) -> usize {
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    panic!("kein config-leader innerhalb von 45 s");
+    panic!("no config leader within 45 s");
 }
 
-/// PUT bis 200 (budgetiert) — Beweismittel „Writes fliessen wieder“;
-/// liefert die quittierte Version. 503 und Conn-Fehler sind im Crash-Fenster
-/// legal und werden weiter versucht.
+/// PUT until 200 (budgeted) — evidence "writes flow again";
+/// returns the acked version. 503 and conn errors are legal in the crash window
+/// and keep being tried.
 async fn put_until_ok(
     client: &reqwest::Client,
     addr: SocketAddr,
@@ -249,20 +249,20 @@ async fn put_until_ok(
     loop {
         let (code, body) = put_once(client, addr, bucket, path, etag).await;
         if code == Some(200) {
-            return body["version"].as_u64().expect("version im ack");
+            return body["version"].as_u64().expect("version in the ack");
         }
         assert!(
             code == Some(503) || code.is_none(),
             "put {bucket}/{path}: unerwarteter status {code:?} — {body}"
         );
         if Instant::now() >= deadline {
-            panic!("put {bucket}/{path}: kein 200 innerhalb {budget:?} (zuletzt {code:?} {body})");
+            panic!("put {bucket}/{path}: no 200 within {budget:?} (last {code:?} {body})");
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
 
-/// Cursor-Walk ueber ein Bucket; liefert die logischen Pfade.
+/// Cursor walk over a bucket; returns the logical paths.
 async fn list_paths(client: &reqwest::Client, addr: SocketAddr, bucket: &str) -> Vec<String> {
     let mut start: Option<String> = None;
     let mut out = Vec::new();
@@ -276,9 +276,9 @@ async fn list_paths(client: &reqwest::Client, addr: SocketAddr, bucket: &str) ->
         if let Some(s) = &start {
             params.push(("start_after", s.clone()));
         }
-        // Wie die GET-Retries dieser Suite: 503 im Fuehrungswechsel-Fenster
-        // (leader re-election, spec-billig) wird bounded nachgefragt; andere
-        // Status sind die Aussage des Systems und bleiben Assert.
+        // Like the GET retries of this suite: 503 in the leadership-change window
+        // (leader re-election, spec-cheap) is polled bounded; other
+        // statuses are a statement of the system and stay assert.
         let mut res = None;
         for attempt in 0..8 {
             let r = client
@@ -286,7 +286,7 @@ async fn list_paths(client: &reqwest::Client, addr: SocketAddr, bucket: &str) ->
                 .query(&params)
                 .send()
                 .await
-                .expect("list antwortet");
+                .expect("list answers");
             if r.status() != 503 || attempt == 7 {
                 res = Some(r);
                 break;
@@ -294,13 +294,13 @@ async fn list_paths(client: &reqwest::Client, addr: SocketAddr, bucket: &str) ->
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
         let res = res.unwrap();
-        assert_eq!(res.status(), 200, "list-seite (start {start:?})");
+        assert_eq!(res.status(), 200, "list page (start {start:?})");
         let body: Value = res.json().await.unwrap();
         for e in body["entries"].as_array().unwrap() {
             out.push(
                 e["key"]
                     .as_str()
-                    .expect("listeintrag hat key (ohne delimiter)")
+                    .expect("list entry has key (without delimiter)")
                     .to_string(),
             );
         }
@@ -320,7 +320,7 @@ fn random_seed() -> u32 {
 }
 
 // ---------------------------------------------------------------------------
-// (a) SIGKILL unter Schreiblast — kein Verlust, keine Phantome
+// (a) SIGKILL under write load — no loss, no phantoms
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
@@ -333,11 +333,11 @@ struct Ack {
 #[derive(Default)]
 struct Manifest {
     acked: Vec<Ack>,
-    /// Nicht quittiert (503/Conn-Fehler) — nach Spec MAY committet; readable
-    /// dann exakt mit dem gesendeten etag, sonst 404.
+    /// Not acked (503/conn error) — per spec MAY committed; readable
+    /// then exactly with the sent etag, else 404.
     maybe: Vec<(String, String)>,
     attempted: BTreeSet<String>,
-    /// Unerwartete Statuscodes (ausser 200/503) — muessen leer bleiben.
+    /// Unexpected status codes (except 200/503) — must stay empty.
     odd: Vec<(String, u16)>,
 }
 
@@ -347,7 +347,7 @@ async fn kill_9_during_writes_recovers_no_loss() {
     let mut c = CrashCluster::start("kill9", 3, 19801).await.unwrap();
     let client = reqwest::Client::new();
 
-    // (1) Planner auto-shard (10-s-Takt): ein Shard, erste Quittierung.
+    // (1) Planner auto-shard (10 s tick): one shard, first ack.
     wait_until(Duration::from_secs(45), || async {
         for i in 0..c.len() {
             match try_status(&client, c.rpc(i)).await {
@@ -368,9 +368,9 @@ async fn kill_9_during_writes_recovers_no_loss() {
     )
     .await;
 
-    // (2) Hintergrund-Schreiber: 500 Put-genau EIN Request pro Key — jedes
-    // 200 ist damit unverdaechtig einem logischen Write zugeordnet (die
-    // Retry-Idempotenz wird in (c) eigens geprüft).
+    // (2) Background writer: 500 puts exactly ONE request per key — each
+    // 200 is thus unambiguously assigned to one logical write (the
+    // retry idempotency is checked separately in (c)).
     let man = Arc::new(Mutex::new(Manifest::default()));
     {
         let mut m = man.lock().unwrap();
@@ -396,7 +396,7 @@ async fn kill_9_during_writes_recovers_no_loss() {
                     match code {
                         Some(200) => m.acked.push(Ack {
                             path,
-                            version: body["version"].as_u64().expect("version im ack"),
+                            version: body["version"].as_u64().expect("version in the ack"),
                             etag,
                         }),
                         Some(503) | None => m.maybe.push((path, etag)),
@@ -408,7 +408,7 @@ async fn kill_9_during_writes_recovers_no_loss() {
         })
     };
 
-    // (3) SIGKILL mitten im Flug: zufaellig Node ab ~200 Versuchen.
+    // (3) SIGKILL in the middle of the flight: random node from ~200 attempts.
     wait_until(Duration::from_secs(60), || async {
         man.lock().unwrap().attempted.len() >= 200
     })
@@ -416,10 +416,10 @@ async fn kill_9_during_writes_recovers_no_loss() {
     let victim = (random_seed() as usize) % 3;
     c.kill(victim);
 
-    // (4) Spec-Fenster: design.md 126–128 (#24) — ein totes Replikat laesst
-    // LESEN weiterlaufen, SCHREIBEN muss 503 antworten (all-applied-Ack über
-    // alle drei, P4; kein Commit im unterreplizierten Zustand). Ein 200 hier
-    // waere ein Produktfehler, kein Testfehler.
+    // (4) Spec window: design.md 126–128 (#24) — a dead replica lets
+    // READS keep running, WRITES must answer 503 (all-applied ack over
+    // all three, P4; no commit in the under-replicated state). A 200 here
+    // would be a product error, not a test error.
     let live = (victim + 1) % 3;
     wait_until(Duration::from_secs(20), || async {
         let (_code, body) = get_once(&client, c.rpc(live), "crash", "warm").await;
@@ -430,7 +430,7 @@ async fn kill_9_during_writes_recovers_no_loss() {
     assert_eq!(
         pc,
         Some(503),
-        "Write-Ack bei totem Replikat (design.md 126–128) — body: {pbody}"
+        "write ack with dead replica (design.md 126–128) — body: {pbody}"
     );
     {
         let mut m = man.lock().unwrap();
@@ -438,15 +438,15 @@ async fn kill_9_during_writes_recovers_no_loss() {
         m.maybe.push(("window-probe".into(), "\"x\"".into()));
     }
 
-    // (5) Restart, und SOWIESO noch ein Kill mitten im Restart-Zyklus
-    // (AC5-Haertung: Ein Crash beim Booten darf den Store nicht beschadigen).
+    // (5) Restart, and ANYWAY also a kill in the middle of the restart cycle
+    // (AC5 hardening: a crash during boot must not damage the store).
     tokio::time::sleep(Duration::from_secs(4)).await;
     c.restart(victim).await.unwrap();
     c.kill(victim);
     tokio::time::sleep(Duration::from_secs(1)).await;
     c.restart(victim).await.unwrap();
 
-    // (6) Rejoin: volle Schreibbarkeit zurueck (plan2 AC3 letzter Satz).
+    // (6) Rejoin: full writability back (plan2 AC3 last sentence).
     let back = (victim + 2) % 3;
     let rec_deadline = Instant::now() + Duration::from_secs(90);
     let rv = loop {
@@ -459,7 +459,7 @@ async fn kill_9_during_writes_recovers_no_loss() {
             "recovery probe: unerwarteter status {code:?} — {body}"
         );
         if Instant::now() > rec_deadline {
-            panic!("writes nicht wiederhergestellt nach rejoin (90 s) — letzter: {code:?} {body}");
+            panic!("writes not restored after rejoin (90 s) — last: {code:?} {body}");
         }
         tokio::time::sleep(Duration::from_millis(700)).await;
     };
@@ -473,8 +473,8 @@ async fn kill_9_during_writes_recovers_no_loss() {
         });
     }
 
-    // (7) Schreiber auslaufen lassen; Manifest-Kopie ziehen (kein Guard ueber
-    // Awaits — der Test-Future muss Send bleiben).
+    // (7) Let the writer run out; pull a manifest copy (no guard over
+    // awaits — the test future must stay Send).
     writer.await.unwrap();
     let (acked, maybe, attempted, odd) = {
         let m = man.lock().unwrap();
@@ -488,7 +488,7 @@ async fn kill_9_during_writes_recovers_no_loss() {
     assert!(odd.is_empty(), "unerwartete statuscodes: {:?}", odd);
     assert!(
         acked.len() >= 300,
-        "bei ~20 s Fenster bleiben >>300 Quittierungen uebrig — sonst schreibt der Cluster nicht"
+        "with ~20 s window >>300 acks remain — otherwise the cluster does not write"
     );
     eprintln!(
         "crash-kill9: victim {victim}, acks {}, maybes {}, attempts {}",
@@ -497,12 +497,12 @@ async fn kill_9_during_writes_recovers_no_loss() {
         attempted.len()
     );
 
-    // (8) Kein verlust: jeder quittierte Wert auf JEDEM Knoten mit exakt
-    // derselben Version und dem gesendeten etag.
+    // (8) No loss: every acked value on EVERY node with exactly
+    // the same version and the sent etag.
     for a in &acked {
         for i in 0..c.len() {
             let (code, body) = get_retry(&client, c.rpc(i), "crash", &a.path).await;
-            assert_eq!(code, 200, "verloren: {} an {}: {body}", a.path, c.rpc(i));
+            assert_eq!(code, 200, "lost: {} at {}: {body}", a.path, c.rpc(i));
             assert_eq!(body["etag"], json!(a.etag), "etag drift: {}", a.path);
             assert_eq!(
                 body["version"].as_u64(),
@@ -512,42 +512,38 @@ async fn kill_9_during_writes_recovers_no_loss() {
             );
         }
     }
-    // (9) Kein Phantom: ein maybe-Wert, der sichtbar ist, traegt genau den
-    // gesendeten etag (503 heisst MAY committed — PUT ist idempotent).
+    // (9) No phantom: a maybe value that is visible carries exactly the
+    // sent etag (503 means MAY committed — PUT is idempotent).
     for (path, etag) in &maybe {
         for i in 0..c.len() {
             let (code, body) = get_retry(&client, c.rpc(i), "crash", path).await;
             assert!(
                 code == 404 || (code == 200 && body["etag"] == json!(etag)),
-                "phantom/verfälscht: {path} an {}: {code} {body}",
+                "phantom/forged: {path} at {}: {code} {body}",
                 c.rpc(i)
             );
         }
     }
-    // (10) Keyspace-Rundgang: nichts im SM, was der Schreiber nicht sandte.
+    // (10) Keyspace walk: nothing in the SM that the writer did not send.
     let listed: HashSet<String> = list_paths(&client, c.rpc(live), "crash")
         .await
         .into_iter()
         .collect();
     for p in &listed {
-        assert!(attempted.contains(p), "phantom key im keyspace: {p}");
+        assert!(attempted.contains(p), "phantom key in the keyspace: {p}");
     }
     for a in &acked {
-        assert!(
-            listed.contains(&a.path),
-            "acked aber nicht gelistet: {}",
-            a.path
-        );
+        assert!(listed.contains(&a.path), "acked but not listed: {}", a.path);
     }
-    // (11) Version uniqueness: ein Index pro logischem Write (einer pro Request).
+    // (11) Version uniqueness: one index per logical write (one per request).
     let vs: HashSet<u64> = acked.iter().map(|a| a.version).collect();
-    assert_eq!(vs.len(), acked.len(), "doppelversion im manifest");
+    assert_eq!(vs.len(), acked.len(), "double version in the manifest");
 
     c.shutdown();
 }
 
 // ---------------------------------------------------------------------------
-// (b) SIGKILL im Split-Fenster — binärer Zustand, kein Mittelding
+// (b) SIGKILL in the split window — binary state, no middle ground
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -571,7 +567,7 @@ async fn kill_during_split() {
     let split_key: Vec<u8> = b"b\x00m".to_vec();
     let gid_r = group_id_for_range(&split_key);
 
-    // Daten vor dem Fenster: je 5 Keys unter/ueber der spaeteren Grenze.
+    // Data before the window: 5 keys each below/above the later boundary.
     let mut seeds: Vec<(String, String)> = Vec::new();
     for i in 0..5 {
         for (p, tag) in [
@@ -583,14 +579,14 @@ async fn kill_during_split() {
         }
     }
 
-    // (1) Mutter-Leader VOR dem prepare erkennen: der Probe ist ein hop-
-    // markierter PUT, und eine QUIESCED-Mutter parkt Writes (design-gemaess,
-    // 503 nach Ack-Frist) — nach dem prepare ist der Leader ueber diesen
-    // Weg nicht mehr fragbar.
+    // (1) Detect the mother leader BEFORE prepare: the probe is a hop-
+    // marked PUT, and a QUIESCED mother parks writes (per design,
+    // 503 after ack deadline) — after prepare the leader is no longer queryable via
+    // this path.
     let addrs = [c.rpc(0), c.rpc(1), c.rpc(2)];
     let ml = wait_until_leader(&client, &addrs, "b", "a9").await;
 
-    // (2) Prepare laeuft, Plan in der Hand des Tests — NOCH NICHT committet.
+    // (2) Prepare runs, plan in the test's hand — NOT YET committed.
     let li = config_leader(&client, &c).await;
     let (code, plan) = g1_post(
         &client,
@@ -599,16 +595,16 @@ async fn kill_during_split() {
         &json!({ "group": gid0.0, "split_key_b64": b64(&split_key) }),
     )
     .await;
-    assert_eq!(code, 200, "prepare musste durchlaufen: {plan}");
+    assert_eq!(code, 200, "prepare must have run through: {plan}");
     let hi_key = b"b\x00n9".to_vec();
 
-    // (3) MOTHER-LEADER SIGKILL zwischen prepare und commit, Restart.
+    // (3) MOTHER-LEADER SIGKILL between prepare and commit, restart.
     c.kill(ml);
     tokio::time::sleep(Duration::from_secs(2)).await;
     c.restart(ml).await.unwrap();
-    // Gruppe wieder bedienbar (election + rejoin), dann commit — der
-    // Witness-Check des T14 haelt: geackte Writes ueber dem Impfpunkt koennen
-    // im Fenster nicht entstanden sein (Gate + all-applied-Ack).
+    // group servable again (election + rejoin), then commit — the
+    // T14 witness check holds: acked writes above the inoculation point may
+    // not have originated in the window (gate + all-applied ack).
     wait_until(Duration::from_secs(60), || async {
         meta_leader(&client, &addrs, "b", "a9").await.is_some()
     })
@@ -621,14 +617,14 @@ async fn kill_during_split() {
         &json!({ "plan": plan }),
     )
     .await;
-    // 200 = gespalten, 5xx = sauber abgebrochen; BEIDES zulaessig — die
-    // Behauptung ist der danach BINÄRE Map-Zustand, nicht der Returncode.
+    // 200 = split, 5xx = cleanly aborted; BOTH allowed — the
+    // claim is the afterwards BINARY map state, not the return code.
     assert!(
         cc == 200 || cc >= 500,
         "unexpected commit status {cc}: {cbody}"
     );
 
-    // (4) Binaerprobe: ist die rechte Gruppe in der COMMITTETEN Map?
+    // (4) Binary probe: is the right group in the COMMITTED map?
     let li3 = config_leader(&client, &c).await;
     let (_oc, owns_hi) = g1_get(
         &client,
@@ -641,7 +637,7 @@ async fn kill_during_split() {
     if cc == 200 {
         assert!(
             right_in_map,
-            "split-commit meldete 200, aber die committete Map nennt die rechte Gruppe nicht: {owns_hi}"
+            "split-commit reported 200, but the committed map does not name the right group: {owns_hi}"
         );
     }
     let shards = try_status(&client, c.rpc(li3)).await.unwrap()["shards"]
@@ -651,16 +647,16 @@ async fn kill_during_split() {
     eprintln!(
         "crash-split: commit-status {cc}, right_in_map {right_in_map}, shards {shards} — binar: {}",
         if right_in_map {
-            "voll gespalten"
+            "fully split"
         } else {
-            "unveraendert (pre-split)"
+            "unchanged (pre-split)"
         }
     );
 
     if right_in_map {
-        // VOLLSTÄNDIG gespalten: beide Kinder vorhanden UND beide dienen
-        // (initialisiert — das verbotene Mittelding waere map-live-ohne-serve).
-        assert_eq!(shards, 2, "map-voellig gespalten ⇒ zwei kinder");
+        // FULLY split: both children present AND both serving
+        // (initialized — the forbidden middle ground would be map-live-without-serve).
+        assert_eq!(shards, 2, "map fully split ⇒ two children");
         put_until_ok(
             &client,
             c.rpc(live),
@@ -685,16 +681,19 @@ async fn kill_during_split() {
                 assert_eq!(
                     (gc, &gb["etag"]),
                     (200, &json!(want)),
-                    "kind dient nicht an {}: {}",
+                    "child does not serve at {}: {}",
                     c.rpc(i),
                     gb
                 );
             }
         }
     } else {
-        // UNVERÄNDERT: eine Mutter, ganze Range, Gate offen oder TTL-entlassen
-        // (verbotenes Mittelding: Gate fest zu ODER map-listed-ohne-init).
-        assert_eq!(shards, 1, "commit nicht wirksam ⇒ map wie vor dem split");
+        // UNCHANGED: one mother, whole range, gate open or TTL-released
+        // (forbidden middle ground: gate stuck OR map-listed-without-init).
+        assert_eq!(
+            shards, 1,
+            "commit not effective ⇒ map like before the split"
+        );
         put_until_ok(
             &client,
             c.rpc(live),
@@ -714,30 +713,30 @@ async fn kill_during_split() {
         assert_eq!(
             o2["authoritative_owner"].as_u64(),
             Some(gid0.0),
-            "rechte gruppe map-listed ohne commit: {o2}"
+            "right group map-listed without commit: {o2}"
         );
     }
 
-    // (5) Datenkontinuitaet in BEIDEN Zweigen: jeder Vor-Kill-Wert lesbar,
-    // ueberall, mit urspruenglichem etag.
+    // (5) Data continuity in BOTH branches: every pre-kill value readable,
+    // everywhere, with the original etag.
     for (path, etag) in &seeds {
         for i in 0..c.len() {
             let (gc, gb) = get_retry(&client, c.rpc(i), "b", path).await;
             assert_eq!(
                 (gc, &gb["etag"]),
                 (200, &json!(etag)),
-                "seed {path} an {}",
+                "seed {path} at {}",
                 c.rpc(i)
             );
         }
     }
     let shards_after_p1 = if right_in_map { 2 } else { 1 };
 
-    // (5) Mid-Ship-Variante: prepare auf der linken Range, SIGKILL eines
-    // NICHT-Leaders 1 s nach Takt (Ship-Fenster), Restart. Prepare committet
-    // nie selbst — die Map muss unveraendert bleiben, die Mutter muss nach
-    // Gate-TTL wieder schreiben, und die GC-Seam muss mit dem Waisen-Right
-    // umgehen koennen (kein Daten-/Map-Schaden durch einen GC-Pass).
+    // (5) Mid-ship variant: prepare on the left range, SIGKILL of a
+    // NON-leader 1 s after tick (ship window), restart. Prepare never commits
+    // itself — the map must stay unchanged, the mother must write again after
+    // gate TTL, and the GC seam must be able to deal with the orphan right
+    // group (no data/map damage from a GC pass).
     let split_key2: Vec<u8> = b"b\x00f".to_vec();
     let gid_r2 = group_id_for_range(&split_key2);
     let addrs = [c.rpc(0), c.rpc(1), c.rpc(2)];
@@ -758,7 +757,7 @@ async fn kill_during_split() {
     let (_p2code, _p2body) = prepare.await.unwrap();
     c.restart(victim2).await.unwrap();
 
-    // Map unveraendert: gid_r2 taucht nirgends als owner auf.
+    // Map unchanged: gid_r2 does not appear anywhere as owner.
     let ok_after = put_until_ok(
         &client,
         c.rpc(if victim2 == 0 { 1 } else { 0 }),
@@ -768,7 +767,7 @@ async fn kill_during_split() {
         Duration::from_secs(45),
     )
     .await;
-    assert!(ok_after > 0, "writes fliessen nach mid-ship-crash");
+    assert!(ok_after > 0, "writes flow after mid-ship-crash");
     let li5 = config_leader(&client, &c).await;
     let (_c3, o3) = g1_get(
         &client,
@@ -780,26 +779,26 @@ async fn kill_during_split() {
     assert_ne!(
         o3["authoritative_owner"].as_u64(),
         Some(gid_r2.0),
-        "mid-ship-crash hat die map gerändert: {o3}"
+        "mid-ship-crash changed the map: {o3}"
     );
     assert_eq!(
         try_status(&client, c.rpc(li5)).await.unwrap()["shards"].as_u64(),
         Some(shards_after_p1),
-        "shards-zahl nach mid-ship-crash unveraendert"
+        "shards count unchanged after mid-ship-crash"
     );
 
-    // GC-Pass auf allen Nodes (Runbook-Beweis): tilgt Waisen dieser Gruppe,
-    // ohne Map/Daten anzufassen.
+    // GC pass on all nodes (runbook proof): deletes orphans of this group,
+    // without touching map/data.
     for i in 0..c.len() {
         let (gc, gb) = g1_post(&client, c.rpc(i), "/v1/config/gc", &json!({})).await;
-        assert_eq!(gc, 200, "gc an {}: {gb}", c.rpc(i));
+        assert_eq!(gc, 200, "gc at {}: {gb}", c.rpc(i));
     }
     for (path, etag) in &seeds {
         let (gc, gb) = get_retry(&client, c.rpc(li5), "b", path).await;
         assert_eq!(
             (gc, &gb["etag"]),
             (200, &json!(etag)),
-            "seed nach gc: {path}"
+            "seed after gc: {path}"
         );
     }
     let (_c4, o4) = g1_get(
@@ -812,7 +811,7 @@ async fn kill_during_split() {
     assert_ne!(
         o4["authoritative_owner"].as_u64(),
         Some(gid_r2.0),
-        "gc hat map angefasst"
+        "gc touched the map"
     );
 
     c.shutdown();
@@ -829,16 +828,13 @@ async fn wait_until_leader(
         if let Some(i) = meta_leader(client, addrs, bucket, path).await {
             return i;
         }
-        assert!(
-            Instant::now() < until,
-            "kein meta-leader innerhalb von 60 s"
-        );
+        assert!(Instant::now() < until, "no meta leader within 60 s");
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
 }
 
 // ---------------------------------------------------------------------------
-// (c) Fuehrungswechsel unter Schreibfluss — linear pro key, keine Doppelversion
+// (c) Leadership change under write flow — linear per key, no double version
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
@@ -878,9 +874,9 @@ async fn leader_transfer_stability() {
     let ids: Vec<String> = (0..3).map(|i| c.id_hex(i).to_string()).collect();
     let man = Arc::new(Mutex::new(XferManifest::default()));
 
-    // Schreiber: 100 Put-ueber ~60 s; Retry bei 503/Conn MIT gleichem
-    // Key/Wert (Idempotenzregel) — ein Retry darf legitim eine neue Version
-    // erzeugen, gets mussen trotzdem den letzten Ack zeigen.
+    // Writer: 100 puts over ~60 s; retry on 503/conn WITH the same
+    // key/value (idempotency rule) — a retry may legitimately create a new version
+    // but gets must still show the last ack.
     let writer = {
         let man = man.clone();
         let client = client.clone();
@@ -895,7 +891,7 @@ async fn leader_transfer_stability() {
                     if code == Some(200) {
                         acked = Some(Ack {
                             path: path.clone(),
-                            version: body["version"].as_u64().expect("version im ack"),
+                            version: body["version"].as_u64().expect("version in the ack"),
                             etag: etag.clone(),
                         });
                         break;
@@ -925,9 +921,9 @@ async fn leader_transfer_stability() {
         })
     };
 
-    // Treiber: alle ~6 s Fuehrungswechsel auf einen zufaellig anderen Voter;
-    // zaehlt beobachtete Leader-Umschaege und prueft nach jedem Takt die
-    // Nicht-Rollback-Invariante an zuletzt quittierten Keys.
+    // Driver: every ~6 s leadership change to a random other voter;
+    // counts observed leader switches and checks after each tick the
+    // no-rollback invariant on the most recently acked keys.
     let gkey = meta_group_key(group_id_for_range(b""));
     let driver = {
         let man = man.clone();
@@ -949,16 +945,16 @@ async fn leader_transfer_stability() {
                         &json!({ "node": ids[target] }),
                     )
                     .await;
-                    // Die Route existiert ab jetzt; Trigger-Fehler (Ziel hinkt
-                    // nach) duerfen kommen und sind 503 — geaehlt wird am
-                    // beobachteten Ergebnis (flips), nicht am Returncode.
+                    // The route exists from now on; trigger errors (target lags
+                    // behind) may come and are 503 — counting is on the
+                    // observed result (flips), not on the return code.
                     assert!(
                         tc == 200 || tc == 503,
-                        "transfer-leader route kaputt: {tc} {tbody}"
+                        "transfer-leader route broken: {tc} {tbody}"
                     );
                 }
-                // Phasenprobe: die drei zuletzt quittierten Keys auf allen
-                // Knoten — einmal gesehen, nie mehr aelter.
+                // Phase probe: the three most recently acked keys on all
+                // nodes — seen once, never older.
                 let snapshot: Vec<Ack> = {
                     let m = man.lock().unwrap();
                     let n = m.acked.len();
@@ -970,7 +966,7 @@ async fn leader_transfer_stability() {
                         assert_eq!(
                             (gc, gb["version"].as_u64(), gb["etag"].clone()),
                             (200, Some(a.version), json!(a.etag.clone())),
-                            "rollback/version drift: {} @ {addr} (ack war {})",
+                            "rollback/version drift: {} @ {addr} (ack was {})",
                             a.path,
                             a.version
                         );
@@ -993,30 +989,30 @@ async fn leader_transfer_stability() {
             m.retried,
         )
     };
-    assert_eq!(maybe.len(), 0, "kein put ging verloren: {:?}", maybe);
+    assert_eq!(maybe.len(), 0, "no put was lost: {:?}", maybe);
     assert_eq!(acked.len(), 100);
-    assert!(flips >= 1, "leadership wechselte nie — seam tot?");
+    assert!(flips >= 1, "leadership never changed — seam dead?");
 
-    // Response↔SM deckungsgleich auf allen drei Knoten, etag und version.
+    // Response↔SM identical on all three nodes, etag and version.
     for a in &acked {
         for i in 0..c.len() {
             let (gc, gb) = get_retry(&client, c.rpc(i), "t", &a.path).await;
             assert_eq!(
                 (gc, gb["version"].as_u64(), gb["etag"].clone()),
                 (200, Some(a.version), json!(a.etag.clone())),
-                "doppelversion/rollback: {} an {}: {gb}",
+                "double version/rollback: {} at {}: {gb}",
                 a.path,
                 c.rpc(i)
             );
         }
     }
-    // Ein Index pro Write — auch über Retries hinweg (retry = neuer,
-    // anderer Index; NIE derselbe zweimal als Antwort).
+    // One index per write — also across retries (retry = new,
+    // different index; NEVER the same one twice as answer).
     let vs: HashSet<u64> = acked.iter().map(|a| a.version).collect();
     assert_eq!(
         vs.len(),
         acked.len(),
-        "doppelversion: zwei acks teilten einen index"
+        "double version: two acks shared one index"
     );
     eprintln!(
         "crash-xfer: flips {flips}, retries {retried}, acks {}",
@@ -1034,7 +1030,7 @@ async fn leader_transfer_stability() {
     }
     assert!(
         retried < 100,
-        "rein informativ: {retried} retries waehrend der transfers"
+        "purely informative: {retried} retries during the transfers"
     );
-    // (Der Cluster wird per Drop beendet — kein graceful shutdown noetig.)
+    // (The cluster is stopped via drop — no graceful shutdown needed.)
 }

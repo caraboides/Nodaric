@@ -19,14 +19,14 @@ import { DeleteJobView } from "./BucketsPanel";
 import type { UiObjectEntry, UiObjectList } from "./types";
 
 /**
- * Datei-Browser (Plan 4, Task 8; Vertraege Task 5 + Task 6): Ordner-/Objekt-
- * Listing mit Breadcrumbs (Delimiter-Navigation), Upload (Stream-PUT mit
- * XHR-Fortschritt), Download (Blob), Datei-Loesch-Confirm, Ordner anlegen
- * (`?folder=1`) und Ordner-Loesch-Flow (trockene Vorlage mit Count -> Confirm
- * -> Job-Polling ueber die geteilte DeleteJobView).
+ * File browser (Plan 4, Task 8; contracts Task 5 + Task 6): folder/object-
+ * Listing with breadcrumbs (delimiter navigation), upload (stream PUT with
+ * XHR progress), download (Blob), file delete confirm, create folder
+ * (`?folder=1`) and folder delete flow (dry run with count -> confirm
+ * -> job polling via the shared DeleteJobView).
  *
- * House-Muster: ein Container mit Fetch + Inline-Karten als Dialoge (kein
- * Portal/Modal); Polling lives in DeleteJobView (await-then-schedule, nie
+ * House pattern: one container with fetch + inline cards as dialogs (no
+ * portal/modal); polling lives in DeleteJobView (await-then-schedule, never
  * setInterval).
  */
 
@@ -36,13 +36,13 @@ type BrowserDialog =
   | { kind: "deleteFolder"; prefix: string; count: number };
 
 /**
- * Key-Felder pro Segment percent-kodieren: Schraegstriche bleiben Pfad-
- * trenner (Wildcard-Schwanz der Objekt-/Ordner-Route), Sonderzeichen (#, ?,
- * %, Leerzeichen, Umlaute) werden kodiert — Wire-Form wie die e2e-Tests.
+ * key fields percent-encode per segment: slashes stay path-
+ * separators (wildcard tail of the object/folder route), special chars (#, ?,
+ * %, spaces, umlauts) are encoded — wire form like the e2e tests.
  */
 const encodeKeyPath = (key: string): string => key.split("/").map(encodeURIComponent).join("/");
 
-/** Anlegen-Dialog: PUT ?folder=1 (Task-5-Vertrag, Ordner-Marker). */
+/** Create dialog: PUT ?folder=1 (Task-5 contract, folder marker). */
 function MkdirDialog({
   onClose,
   onSubmit,
@@ -64,15 +64,15 @@ function MkdirDialog({
   return (
     <CCard className="mt-3" data-testid="mkdir-dialog">
       <CCardBody>
-        <h2 className="h5">Ordner anlegen</h2>
+        <h2 className="h5">Create folder</h2>
         <form onSubmit={submit}>
           <div className="mb-2">
-            <CFormLabel htmlFor="mkdir-name">Ordnername</CFormLabel>
+            <CFormLabel htmlFor="mkdir-name">Folder name</CFormLabel>
             <CFormInput id="mkdir-name" value={name} onChange={(e) => setName(e.target.value)} required />
           </div>
           {error && <p className="text-danger">{error}</p>}
           <CButton type="submit" color="primary" size="sm" disabled={busy}>
-            Anlegen
+            Create
           </CButton>
           <CButton type="button" color="secondary" size="sm" className="ms-2" onClick={onClose}>
             Abbrechen
@@ -96,8 +96,8 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
   const [deleteJobId, setDeleteJobId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Der Job-Sicht-Callback (onDone) lebt in DeleteJobView einmalig im Effect —
-  // ein Ref haelt den aktuellen Prefix ohne stale Closure.
+  // The job view callback (onDone) lives once in the effect in DeleteJobView —
+  // a ref keeps the current prefix without a stale closure.
   const prefixRef = useRef(prefix);
   prefixRef.current = prefix;
 
@@ -110,8 +110,8 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
   const objectUrl = (key: string): string =>
     `/v1/ui/buckets/${encodeURIComponent(bucket)}/objects/${encodeKeyPath(key)}`;
 
-  /** Ordner-Loesch-Route (Task 6): der Trailing-Slash entfaellt im Pfad —
-   *  der Server normalisiert auf "<ordner>/" (Marker + Kinder). */
+  /** Folder delete route (Task 6): the trailing slash is omitted in the path —
+   *  the server normalizes to "<folder>/" (marker + children). */
   const folderDeleteUrl = (folderPrefix: string, dryRun: boolean): string => {
     const folder = folderPrefix.endsWith("/") ? folderPrefix.slice(0, -1) : folderPrefix;
     return `/v1/ui/buckets/${encodeURIComponent(bucket)}/folders/${encodeKeyPath(folder)}/delete${
@@ -123,22 +123,22 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
     async (p: string, startAfter: string | null, append: boolean) => {
       const data = await uiJson<UiObjectList>(listUrl(p, startAfter));
       setEntries((prev) => (append && prev ? [...prev, ...data.entries] : data.entries));
-      // Mehrseitige Pages koennen denselben Prefix wieder Liefern — dedupen.
+      // Multi-page pages can deliver the same prefix again — dedupe.
       setFolders((prev) =>
         append ? [...new Set([...prev, ...data.common_prefixes])] : data.common_prefixes,
       );
       setNextCursor(data.truncated ? data.next_start_after : null);
       setError(null);
     },
-    // listUrl haengt nur am bucket — deps wie die House-Container.
+    // listUrl depends only on bucket — deps like the house containers.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [bucket],
   );
 
   useEffect(() => {
-    // B3 (Final-Review): Prefix-/Bucket-Wechsel verwirft das alte Listing —
-    // sonst haengt es unter den neuen Breadcrumbs, bis der neue Fetch
-    // eintrifft (der Mount-Pfad ist unveraendert: alles ist schon leer).
+    // B3 (final review): prefix/bucket change discards the old listing —
+    // otherwise it hangs under the new breadcrumbs until the new fetch
+    // arrives (the mount path is unchanged: everything is already empty).
     setEntries(null);
     setFolders([]);
     setNextCursor(null);
@@ -147,7 +147,7 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
     );
   }, [prefix, bucket, fetchPage]);
 
-  /** Reload fuer nach Mutationen — wirft nie (Fehler landen im Error-State). */
+  /** Reload after mutations — never throws (errors land in the error state). */
   const reload = () =>
     fetchPage(prefixRef.current, null, false).catch((e) =>
       setError(e instanceof Error ? e.message : String(e)),
@@ -165,8 +165,8 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
     setDialogError(null);
   };
 
-  /** Dialog-Aktion: Erfolg schliesst den Dialog + laedt das Listing neu;
-   *  Fehler bleibt im Dialog sichtbar (Nutzer korrigiert und wiederholt). */
+  /** Dialog action: success closes the dialog + reloads the listing;
+   *  error stays visible in the dialog (user corrects and repeats). */
   const runDialogAction = async (action: () => Promise<void>) => {
     setDialogBusy(true);
     setDialogError(null);
@@ -184,20 +184,20 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
   const createFolder = (name: string) =>
     runDialogAction(async () => {
       const trimmed = name.trim();
-      if (trimmed === "") return; // requiredAttribut haelt den Normalfall
-      // Vertrag Task 5: ?folder=1 STRIKT — Ordner-Marker (0 Bytes); der
-      // Server haengt den Traillingslash an, hier geht der Key ohne.
+      if (trimmed === "") return; // the required attribute holds the normal case
+      // Contract Task 5: ?folder=1 STRICT — folder marker (0 bytes); the
+      // server attaches the trailing slash, here the key goes without.
       await uiFetch(`${objectUrl(prefix + trimmed)}?folder=1`, { method: "PUT" });
     });
 
   const deleteFile = (entry: UiObjectEntry) =>
     runDialogAction(async () => {
-      // Vertrag Task 5: DELETE ist idempotent (204 auch fuer fehlendes Objekt).
+      // Contract Task 5: DELETE is idempotent (204 also for a missing object).
       await uiFetch(objectUrl(entry.key), { method: "DELETE" });
     });
 
-  /** Trockene Vorlage (Task 6): POST ?dry_run=true zaehlt ohne Loeschaktion —
-   *  der Count steht erst im Confirm-Dialog. */
+  /** Dry run (Task 6): POST ?dry_run=true counts without delete action —
+   *  the count only appears in the confirm dialog. */
   const startFolderDelete = async (folderPrefix: string) => {
     setDialogError(null);
     try {
@@ -211,8 +211,8 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
     }
   };
 
-  /** Confirm startet den Job (202 {job_id}) — ohne Listing-Reload hier: die
-   *  Loeschung laeft erst im Job, der Endzustand laedt ueber onDone neu. */
+  /** Confirm starts the job (202 {job_id}) — no listing reload here: the
+   *  deletion runs only in the job, the end state reloads via onDone. */
   const confirmFolderDelete = async (folderPrefix: string) => {
     setDialogBusy(true);
     setDialogError(null);
@@ -232,13 +232,13 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
 
   const onUploadPicked = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
-    event.target.value = ""; // dieselbe Datei laesst sich erneut waehlen
+    event.target.value = ""; // the same file can be chosen again
     if (!file) return;
     setUploadPct(0);
     setError(null);
     try {
-      // Stream-Body: der File geht unveraendert an xhr.send (kein Puffern im
-      // JS-Heap); Fortschritt kommt aus upload.onprogress (uiUpload).
+      // Stream body: the file goes unchanged to xhr.send (no buffering in the
+      // JS heap); progress comes from upload.onprogress (uiUpload).
       await uiUpload(objectUrl(prefix + file.name), file, (loaded, total) => {
         setUploadPct(total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0);
       });
@@ -273,11 +273,11 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
       <div className="mb-2 d-flex flex-wrap align-items-center gap-2">
         {onBack && (
           <CButton color="secondary" size="sm" onClick={onBack}>
-            Zurück zur Bucket-Liste
+            Back to bucket list
           </CButton>
         )}
         <CButton color="primary" size="sm" onClick={() => setDialog({ kind: "mkdir" })}>
-          Ordner anlegen
+          Create folder
         </CButton>
         <input
           ref={fileInputRef}
@@ -292,7 +292,7 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
           disabled={uploadPct !== null}
           onClick={() => fileInputRef.current?.click()}
         >
-          Hochladen
+          Upload
         </CButton>
         {uploadPct !== null && (
           <div className="progress" style={{ minWidth: 200, maxWidth: 320 }}>
@@ -301,8 +301,8 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
         )}
       </div>
 
-      {/* Breadcrumbs (Delimiter-Navigation): Bucket-Wurzel + je Segment ein
-          Klick-Punkt, der den Prefix auf diese Tiefe setzt. */}
+      {/* Breadcrumbs (delimiter navigation): bucket root + per segment a
+          click point that sets the prefix to this depth. */}
       <nav aria-label="Navigation" data-testid="breadcrumbs" className="mb-2">
         <CButton color="link" size="sm" className="p-0" onClick={() => setPrefix("")}>
           {bucket}
@@ -323,9 +323,9 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
       </nav>
 
       {error && <p className="text-danger">{error}</p>}
-      {entries === null && !error && <p className="text-medium-emphasis">Lade Objekte…</p>}
+      {entries === null && !error && <p className="text-medium-emphasis">Loading objects…</p>}
       {entries !== null && entries.length === 0 && folders.length === 0 && (
-        <p className="text-medium-emphasis">Keine Objekte in diesem Ordner</p>
+        <p className="text-medium-emphasis">No objects in this folder</p>
       )}
       {entries !== null && (entries.length > 0 || folders.length > 0) && (
         <CTable striped>
@@ -333,8 +333,8 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
             <CTableRow>
               <CTableHeaderCell>Name</CTableHeaderCell>
               <CTableHeaderCell>Typ</CTableHeaderCell>
-              <CTableHeaderCell>Grösse</CTableHeaderCell>
-              <CTableHeaderCell>Geändert</CTableHeaderCell>
+              <CTableHeaderCell>Size</CTableHeaderCell>
+              <CTableHeaderCell>Modified</CTableHeaderCell>
               <CTableHeaderCell>Aktionen</CTableHeaderCell>
             </CTableRow>
           </CTableHead>
@@ -348,20 +348,20 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
                       {name}
                     </CButton>
                   </CTableDataCell>
-                  <CTableDataCell>Ordner</CTableDataCell>
+                  <CTableDataCell>Folder</CTableDataCell>
                   <CTableDataCell>—</CTableDataCell>
                   <CTableDataCell>—</CTableDataCell>
                   <CTableDataCell>
-                    {/* M2: laeuft ein Loesch-Job, bleibt die Taste gesperrt,
-                        bis die Job-Sicht geschlossen ist — ein zweiter Job
-                        koennte die Ansicht nicht verwaissen lassen. */}
+                    {/* M2: while a delete job runs, the button stays locked,
+                        until the job view is closed — a second job
+                        could not leave the view orphaned. */}
                     <CButton
                       color="danger"
                       size="sm"
                       disabled={deleteJobId !== null}
                       onClick={() => void startFolderDelete(f)}
                     >
-                      Löschen
+                      Delete
                     </CButton>
                   </CTableDataCell>
                 </CTableRow>
@@ -370,12 +370,12 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
             {entries.map((e) => (
               <CTableRow key={e.key} data-testid={`file-row-${e.key}`}>
                 <CTableDataCell>{e.key}</CTableDataCell>
-                <CTableDataCell>Datei</CTableDataCell>
+                <CTableDataCell>File</CTableDataCell>
                 <CTableDataCell>{e.size}</CTableDataCell>
                 <CTableDataCell>{new Date(e.last_modified_ms).toISOString()}</CTableDataCell>
                 <CTableDataCell>
                   <CButton color="secondary" size="sm" onClick={() => void download(e)}>
-                    Herunterladen
+                    Download
                   </CButton>
                   <CButton
                     color="danger"
@@ -383,7 +383,7 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
                     className="ms-1"
                     onClick={() => setDialog({ kind: "deleteFile", entry: e })}
                   >
-                    Löschen
+                    Delete
                   </CButton>
                 </CTableDataCell>
               </CTableRow>
@@ -393,7 +393,7 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
       )}
       {nextCursor && (
         <CButton color="secondary" size="sm" className="mt-2" onClick={loadMore}>
-          Mehr laden
+          Load more
         </CButton>
       )}
 
@@ -403,7 +403,7 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
       {dialog?.kind === "deleteFile" && (
         <CCard className="mt-3" data-testid="delete-file-dialog">
           <CCardBody>
-            <p>Objekt «{dialog.entry.key}» wirklich löschen?</p>
+            <p>Delete object «{dialog.entry.key}»?</p>
             {dialogError && <p className="text-danger">{dialogError}</p>}
             <CButton
               color="danger"
@@ -411,7 +411,7 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
               disabled={dialogBusy}
               onClick={() => void deleteFile(dialog.entry)}
             >
-              Endgültig löschen
+              Delete permanently
             </CButton>
             <CButton color="secondary" size="sm" className="ms-2" onClick={closeDialog}>
               Abbrechen
@@ -423,8 +423,8 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
         <CCard className="mt-3" data-testid="folder-delete-dialog">
           <CCardBody>
             <p>
-              Ordner «{dialog.prefix}» enthält {dialog.count} Keys (inkl. Marker). Rekursiv
-              löschen — alle Keys und der Marker verschwinden?
+              Folder «{dialog.prefix}» contains {dialog.count} keys (incl. marker). Delete
+              recursively — all keys and the marker disappear?
             </p>
             {dialogError && <p className="text-danger">{dialogError}</p>}
             <CButton
@@ -433,7 +433,7 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
               disabled={dialogBusy}
               onClick={() => void confirmFolderDelete(dialog.prefix)}
             >
-              Ja, löschen
+              Yes, delete
             </CButton>
             <CButton color="secondary" size="sm" className="ms-2" onClick={closeDialog}>
               Nein
@@ -443,7 +443,7 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
       )}
 
       {/* Geteilte Job-Sicht (Task 6/7): sequentielles Polling, M4-Klemmung,
-          Cancel + Endzustaende — hier mit onDone = Listing neu laden. */}
+          Cancel + end states — here with onDone = reload listing. */}
       {deleteJobId && (
         <DeleteJobView
           jobId={deleteJobId}

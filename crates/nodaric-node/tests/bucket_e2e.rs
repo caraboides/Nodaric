@@ -1,8 +1,8 @@
-//! Plan 3, Task 9: die Bucket-Flaeche am ECHTEN Node-Router (`rpc_app`),
-//! Muster wie meta_e2e/data_plane. Abgedeckt: G1 am Mount (401 vor dem
-//! Handler), Leaderschaft (Follower -> 503), CRUD-Durchstoss mit den stabilen
+//! Plan 3, Task 9: the bucket surface on the REAL node router (`rpc_app`),
+//! pattern like meta_e2e/data_plane. Covered: G1 at mount (401 before the
+//! handler), leadership (follower -> 503), CRUD push-through with the stable
 //! Codes (201, 409 already_exists, 400 invalid_factor, 404 not_found, 204)
-//! und die Status-Form `buckets: [{name, factor, owner, created_at}]`.
+//! and the status shape `buckets: [{name, factor, owner, created_at}]`.
 
 mod support;
 
@@ -15,8 +15,8 @@ use support::{
     config_version, members_of, plan_node, raft_node_config, status, wait_until, SECRET,
 };
 
-/// Drei [raft]-Nodes mit committeten Config-Mitgliedern (Muster meta_e2e
-/// `boot_3`): alle haben data_weight 5000 -> Factor-Obergrenze 3.
+/// Three [raft] nodes with committed config members (pattern meta_e2e
+/// `boot_3`): all have data_weight 5000 -> factor upper bound 3.
 async fn boot_3() -> (tempfile::TempDir, Vec<NodeHandle>) {
     let dir = tempfile::tempdir().unwrap();
     let cluster = ClusterKey::generate();
@@ -71,7 +71,7 @@ async fn config_leader_idx(handles: &[NodeHandle]) -> usize {
             return i;
         }
     }
-    panic!("kein config-leader bekannt");
+    panic!("no config leader known");
 }
 
 fn url(h: &NodeHandle, path: &str) -> String {
@@ -85,8 +85,8 @@ async fn bucket_surface_through_real_router() {
     let leader = &handles[l];
     let client = reqwest::Client::new();
 
-    // G1 am Mount: ohne/falsches Secret 401 — vor dem Handler, wie bei den
-    // anderen /v1/config-Seams.
+    // G1 at mount: without/wrong secret 401 — before the handler, like the
+    // other /v1/config seams.
     for secret in [
         None,
         Some("0808080808080808080808080808080808080808080808080808080808080808"),
@@ -95,37 +95,37 @@ async fn bucket_surface_through_real_router() {
         if let Some(s) = secret {
             req = req.header("x-nodar-raft", s);
         }
-        let res = req.json(&json!({"name": "medien"})).send().await.unwrap();
-        assert_eq!(res.status(), 401, "ohne/falsches Secret: 401");
+        let res = req.json(&json!({"name": "media"})).send().await.unwrap();
+        assert_eq!(res.status(), 401, "without/wrong secret: 401");
     }
 
-    // Leaderschaft: ein Follower kennt die Route, ist aber kein Leader -> 503.
+    // Leadership: a follower knows the route, but is not the leader -> 503.
     let follower = &handles[(l + 1) % 3];
     let res = client
         .post(url(follower, "/v1/config/buckets"))
         .header("x-nodar-raft", SECRET)
-        .json(&json!({"name": "medien"}))
+        .json(&json!({"name": "media"}))
         .send()
         .await
         .unwrap();
     assert_eq!(res.status(), 503, "Follower -> 503");
 
-    // Anlegen -> 201 mit der vollen Form.
+    // Create -> 201 with the full shape.
     let res = client
         .post(url(leader, "/v1/config/buckets"))
         .header("x-nodar-raft", SECRET)
-        .json(&json!({"name": "medien", "factor": 3}))
+        .json(&json!({"name": "media", "factor": 3}))
         .send()
         .await
         .unwrap();
     assert_eq!(res.status(), 201);
     let body: Value = res.json().await.unwrap();
-    assert_eq!(body["name"], json!("medien"));
+    assert_eq!(body["name"], json!("media"));
     assert_eq!(body["factor"], json!(3));
     assert_eq!(
         body["owner"],
         json!("admin"),
-        "Owner-Default der Admin-Flaeche"
+        "owner default of the admin surface"
     );
     assert!(body["created_at"].as_u64().unwrap() > 0);
 
@@ -133,20 +133,17 @@ async fn bucket_surface_through_real_router() {
     let res = client
         .post(url(leader, "/v1/config/buckets"))
         .header("x-nodar-raft", SECRET)
-        .json(&json!({"name": "medien"}))
+        .json(&json!({"name": "media"}))
         .send()
         .await
         .unwrap();
     assert_eq!(res.status(), 409);
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["code"], json!("already_exists"));
-    assert!(
-        body["error"].as_str().is_some(),
-        "Reason bleibt fuer Menschen"
-    );
+    assert!(body["error"].as_str().is_some(), "reason stays for humans");
 
-    // Faktor-Validierung durch die SM (committetes Mitgliederregister):
-    // < 3 und > Daten-Gewichts-Mitglieder (3) -> 400 invalid_factor.
+    // Factor validation by the SM (committed member register):
+    // < 3 and > data-weight members (3) -> 400 invalid_factor.
     for factor in [2u16, 4] {
         let res = client
             .post(url(leader, "/v1/config/buckets"))
@@ -155,13 +152,13 @@ async fn bucket_surface_through_real_router() {
             .send()
             .await
             .unwrap();
-        assert_eq!(res.status(), 400, "Faktor {factor} muss ablehnen");
+        assert_eq!(res.status(), 400, "factor {factor} must reject");
         let body: Value = res.json().await.unwrap();
         assert_eq!(body["code"], json!("invalid_factor"));
     }
 
-    // Leerer Name an der HTTP-Kante -> 400 (Input-Hygiene; die SM bleibt
-    // parity zum alten AddBucket).
+    // Empty name at the HTTP edge -> 400 (input hygiene; the SM stays
+    // parity with the old AddBucket).
     let res = client
         .post(url(leader, "/v1/config/buckets"))
         .header("x-nodar-raft", SECRET)
@@ -171,7 +168,7 @@ async fn bucket_surface_through_real_router() {
         .unwrap();
     assert_eq!(res.status(), 400);
 
-    // Liste -> 200 mit faktor+owner+created_at.
+    // List -> 200 with factor+owner+created_at.
     let res = client
         .get(url(leader, "/v1/config/buckets"))
         .header("x-nodar-raft", SECRET)
@@ -182,33 +179,33 @@ async fn bucket_surface_through_real_router() {
     let body: Value = res.json().await.unwrap();
     let buckets = body["buckets"].as_array().unwrap();
     assert_eq!(buckets.len(), 1);
-    assert_eq!(buckets[0]["name"], json!("medien"));
+    assert_eq!(buckets[0]["name"], json!("media"));
     assert_eq!(buckets[0]["factor"], json!(3));
     assert_eq!(buckets[0]["owner"], json!("admin"));
     assert!(buckets[0]["created_at"].as_u64().unwrap() > 0);
 
-    // Status-Form (Watcher-Sicht, <= 2 s): das Plan-1-Placeholder-Feld ist
-    // weg — jetzt die echte Liste.
+    // Status shape (watcher view, <= 2 s): the Plan-1 placeholder field is
+    // gone — now the real list.
     wait_until(Duration::from_secs(10), || async {
         let s = status(leader).await;
         s["buckets"]
             .as_array()
-            .is_some_and(|b| b.iter().any(|x| x["name"] == json!("medien")))
+            .is_some_and(|b| b.iter().any(|x| x["name"] == json!("media")))
     })
     .await;
     let s = status(leader).await;
-    let medien = s["buckets"]
+    let media = s["buckets"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|x| x["name"] == json!("medien"))
+        .find(|x| x["name"] == json!("media"))
         .unwrap();
-    assert_eq!(medien["factor"], json!(3));
-    assert_eq!(medien["owner"], json!("admin"));
+    assert_eq!(media["factor"], json!(3));
+    assert_eq!(media["owner"], json!("admin"));
 
-    // Loeschen eines fehlenden Buckets -> 404 + Code.
+    // Deleting a missing bucket -> 404 + code.
     let res = client
-        .delete(url(leader, "/v1/config/buckets/fehlt"))
+        .delete(url(leader, "/v1/config/buckets/missing"))
         .header("x-nodar-raft", SECRET)
         .send()
         .await
@@ -217,23 +214,23 @@ async fn bucket_surface_through_real_router() {
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["code"], json!("not_found"));
 
-    // Vorhandenes Bucket loeschen -> 204; erneut -> 404.
+    // delete existing bucket -> 204; again -> 404.
     let res = client
-        .delete(url(leader, "/v1/config/buckets/medien"))
+        .delete(url(leader, "/v1/config/buckets/media"))
         .header("x-nodar-raft", SECRET)
         .send()
         .await
         .unwrap();
     assert_eq!(res.status(), 204);
     let res = client
-        .delete(url(leader, "/v1/config/buckets/medien"))
+        .delete(url(leader, "/v1/config/buckets/media"))
         .header("x-nodar-raft", SECRET)
         .send()
         .await
         .unwrap();
     assert_eq!(res.status(), 404);
 
-    // Nach Loeschung ist die Liste wieder leer (Leader-Sicht, authoritative).
+    // After deletion the list is empty again (leader view, authoritative).
     let res = client
         .get(url(leader, "/v1/config/buckets"))
         .header("x-nodar-raft", SECRET)

@@ -4,8 +4,8 @@ import { FileBrowser } from "./FileBrowser";
 import { setUnauthorizedHandler } from "./ui-api";
 import type { UiDeleteJob, UiObjectEntry, UiObjectList } from "./types";
 
-// Mock-JSON/HTTP-Antworten nach Haus-Muster (BucketsPanel.test.tsx):
-// {ok, json} fuer Erfolg, {ok, status, blob} fuer Downloads (Task 5 GET = Bytes).
+// Mock JSON/HTTP answers per house pattern (BucketsPanel.test.tsx):
+// {ok, json} for success, {ok, status, blob} for downloads (Task 5 GET = bytes).
 const jsonResponse = (body: unknown, status = 200) => ({
   ok: true,
   status,
@@ -14,7 +14,7 @@ const jsonResponse = (body: unknown, status = 200) => ({
 });
 const blobResponse = (blob: Blob) => ({ ok: true, status: 200, blob: async () => blob });
 
-// Listing exakt nach dem Task-5-Vertrag (Keys OHNE bucket\0-Praefix).
+// Listing exactly per the Task-5 contract (keys WITHOUT bucket\0 prefix).
 const ENTRY: UiObjectEntry = {
   key: "top.txt",
   size: 12,
@@ -40,12 +40,12 @@ const LIST_EMPTY: UiObjectList = {
   next_start_after: null,
 };
 
-// Job-Form exakt nach dem Task-6-Vertrag (DeleteJob-Struktur), hier Ordner-Job.
+// Job shape exactly per the Task-6 contract (DeleteJob structure), here folder job.
 const JOB_ID = "a1b2c3d4e5f60718";
 const baseJob = (over: Partial<UiDeleteJob> = {}): UiDeleteJob => ({
   id: JOB_ID,
   kind: "folder",
-  bucket: "medien",
+  bucket: "media",
   prefix: "backup/",
   state: "running",
   deleted_keys: 1,
@@ -60,7 +60,7 @@ interface Call {
   init?: RequestInit;
 }
 
-/** Router-Fetch wie in den Tests: (url, methode) -> Antwort; ruft alles mit. */
+/** Router fetch like in the tests: (url, method) -> answer; records everything. */
 function stubFetch(
   routes: (call: Call) => { ok: boolean; status: number; json?: () => Promise<unknown>; blob?: () => Promise<Blob> } | undefined,
 ) {
@@ -78,9 +78,9 @@ function stubFetch(
   return calls;
 }
 
-/** Listing-Route: prefix-Qualitaet entscheidet die Seite (delimiter ist fix "/"). */
+/** Listing route: prefix quality decides the page (delimiter is fixed "/"). */
 const listRoute = (pages: Record<string, UiObjectList> = { "": LIST_ROOT }) => (call: Call) => {
-  if (call.url.startsWith("/v1/ui/buckets/medien/objects?") && (call.init?.method ?? "GET") === "GET") {
+  if (call.url.startsWith("/v1/ui/buckets/media/objects?") && (call.init?.method ?? "GET") === "GET") {
     const prefix = new URL(call.url, "http://local").searchParams.get("prefix") ?? "";
     const page = pages[prefix] ?? LIST_EMPTY;
     return jsonResponse(page);
@@ -88,10 +88,10 @@ const listRoute = (pages: Record<string, UiObjectList> = { "": LIST_ROOT }) => (
   return undefined;
 };
 
-const listCalls = (calls: Call[]) => calls.filter((c) => c.url.startsWith("/v1/ui/buckets/medien/objects?"));
+const listCalls = (calls: Call[]) => calls.filter((c) => c.url.startsWith("/v1/ui/buckets/media/objects?"));
 
 /** Fake-Timer-Flush: mount-Effekt + Fetch-Kette (mehrere Microtask-Hops) +
- *  React-Commit. advanceTimersByTimeAsync(0) feuert keine 2000-ms-Poll-Timer. */
+ *  React commit. advanceTimersByTimeAsync(0) does not fire the 2000-ms poll timers. */
 async function flush() {
   for (let i = 0; i < 3; i++) {
     await act(async () => {
@@ -101,9 +101,9 @@ async function flush() {
 }
 
 /**
- * Fake-XHR fuer den Upload (fetch kann Upload-Fortschritt nicht melden —
- * uiUpload lebt deshalb auf XHR). Die Tests treiben die Events selbst:
- * emitProgress feuert upload.onprogress, finish settled die Anfrage.
+ * Fake XHR for the upload (fetch cannot report upload progress —
+ * uiUpload lives on XHR for that reason). The tests drive the events themselves:
+ * emitProgress fires upload.onprogress, finish settles the request.
  */
 class FakeXHR {
   static last: FakeXHR | null = null;
@@ -151,35 +151,35 @@ describe("FileBrowser", () => {
     Reflect.deleteProperty(URL, "revokeObjectURL");
   });
 
-  it("listing_rendert_ordner_und_dateien", async () => {
+  it("listing_renders_folders_and_files", async () => {
     vi.useFakeTimers();
     const calls = stubFetch(listRoute());
-    render(<FileBrowser bucket="medien" />);
+    render(<FileBrowser bucket="media" />);
     await flush();
 
-    // Breadcrumbs:Bucket-Wurzel als Einstieg.
+    // Breadcrumbs: bucket root as entry point.
     const crumbs = screen.getByTestId("breadcrumbs");
-    expect(within(crumbs).getByRole("button", { name: "medien" })).toBeInTheDocument();
+    expect(within(crumbs).getByRole("button", { name: "media" })).toBeInTheDocument();
 
-    // Ordner-Zeile: klickbarer Name + rekursiver Loesch-Action.
+    // Folder row: clickable name + recursive delete action.
     const folderRow = screen.getByTestId("folder-row-backup");
     expect(within(folderRow).getByRole("button", { name: "backup" })).toBeInTheDocument();
-    expect(within(folderRow).getByRole("button", { name: "Löschen" })).toBeInTheDocument();
+    expect(within(folderRow).getByRole("button", { name: "Delete" })).toBeInTheDocument();
 
-    // Datei-Zeile: Name, Groesse, Zeitstempel, Aktionen.
+    // File row: name, size, timestamp, actions.
     const fileRow = screen.getByTestId("file-row-top.txt");
     expect(within(fileRow).getByText("top.txt")).toBeInTheDocument();
     expect(within(fileRow).getByText("12")).toBeInTheDocument();
     expect(within(fileRow).getByText(new Date(ENTRY.last_modified_ms).toISOString())).toBeInTheDocument();
-    expect(within(fileRow).getByRole("button", { name: "Herunterladen" })).toBeInTheDocument();
-    expect(within(fileRow).getByRole("button", { name: "Löschen" })).toBeInTheDocument();
+    expect(within(fileRow).getByRole("button", { name: "Download" })).toBeInTheDocument();
+    expect(within(fileRow).getByRole("button", { name: "Delete" })).toBeInTheDocument();
 
-    // Toolbar + keine Pagination bei truncated=false.
-    expect(screen.getByRole("button", { name: "Ordner anlegen" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Hochladen" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Mehr laden" })).toBeNull();
+    // Toolbar + no pagination at truncated=false.
+    expect(screen.getByRole("button", { name: "Create folder" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Upload" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
 
-    // Klick auf den Ordner-Namen navigiert per Prefix in den Ordner.
+    // Click on the folder name navigates via prefix into the folder.
     fireEvent.click(within(folderRow).getByRole("button", { name: "backup" }));
     await flush();
     const prefixes = listCalls(calls).map((c) => new URL(c.url, "http://local").searchParams.get("prefix"));
@@ -187,33 +187,33 @@ describe("FileBrowser", () => {
     expect(new URL(listCalls(calls)[0].url, "http://local").searchParams.get("delimiter")).toBe("/");
   });
 
-  it("breadcrumbs_navigieren_per_prefix", async () => {
+  it("breadcrumbs_navigate_by_prefix", async () => {
     vi.useFakeTimers();
     const calls = stubFetch(
       listRoute({ "": LIST_ROOT, "backup/": LIST_BACKUP, "backup/2026/": LIST_EMPTY }),
     );
-    render(<FileBrowser bucket="medien" />);
+    render(<FileBrowser bucket="media" />);
     await flush();
 
-    // In "backup/" navigieren (Ordner-Zeile) — Breadcrumb waechst.
+    // Navigate into "backup/" (folder row) — breadcrumb grows.
     fireEvent.click(within(screen.getByTestId("folder-row-backup")).getByRole("button", { name: "backup" }));
     await flush();
     const crumbs = screen.getByTestId("breadcrumbs");
     expect(within(crumbs).getByRole("button", { name: "backup" })).toBeInTheDocument();
     expect(screen.getByTestId("folder-row-backup/2026")).toBeInTheDocument();
 
-    // Tiefer: "backup/2026/" — leerer Ordner meldet das ehrlich. Die Ordner-
-    // Zeile zeigt den vollen Pfad-Namen, der Breadcrumb nur das Segment.
+    // Deeper: "backup/2026/" — empty folder reports it honestly. The folder-
+    // row shows the full path name, the breadcrumb only the segment.
     fireEvent.click(
       within(screen.getByTestId("folder-row-backup/2026")).getByRole("button", {
         name: "backup/2026",
       }),
     );
     await flush();
-    expect(screen.getByText("Keine Objekte in diesem Ordner")).toBeInTheDocument();
+    expect(screen.getByText("No objects in this folder")).toBeInTheDocument();
 
-    // Breadcrumb "medien" zurueck zur Wurzel.
-    fireEvent.click(within(screen.getByTestId("breadcrumbs")).getByRole("button", { name: "medien" }));
+    // Breadcrumb "media" back to the root.
+    fireEvent.click(within(screen.getByTestId("breadcrumbs")).getByRole("button", { name: "media" }));
     await flush();
     expect(screen.getByTestId("file-row-top.txt")).toBeInTheDocument();
 
@@ -221,17 +221,17 @@ describe("FileBrowser", () => {
     expect(prefixes).toEqual(["", "backup/", "backup/2026/", ""]);
   });
 
-  it("prefixwechsel_verwirft_altes_listing", async () => {
+  it("prefix_change_discards_old_listing", async () => {
     vi.useFakeTimers();
-    // B3 (Final-Review): der Fetch fuer den neuen Prefix bleibt offen — bis
-    // er eintrifft darf das alte Listing nicht unter den neuen Breadcrumbs
+    // B3 (final review): the fetch for the new prefix stays open — until
+    // it arrives the old listing must not hang under the new breadcrumbs
     // haengen.
     let settleBackup!: (value: UiObjectList) => void;
     const pendingBackup = new Promise<UiObjectList>((resolve) => {
       settleBackup = resolve;
     });
     stubFetch((call) => {
-      if (call.url.startsWith("/v1/ui/buckets/medien/objects?") && (call.init?.method ?? "GET") === "GET") {
+      if (call.url.startsWith("/v1/ui/buckets/media/objects?") && (call.init?.method ?? "GET") === "GET") {
         const prefix = new URL(call.url, "http://local").searchParams.get("prefix") ?? "";
         if (prefix === "backup/") return { ok: true, status: 200, json: () => pendingBackup };
         if (prefix === "") return jsonResponse(LIST_ROOT);
@@ -239,18 +239,18 @@ describe("FileBrowser", () => {
       }
       return undefined;
     });
-    render(<FileBrowser bucket="medien" />);
+    render(<FileBrowser bucket="media" />);
     await flush();
     expect(screen.getByTestId("file-row-top.txt")).toBeInTheDocument();
 
     fireEvent.click(within(screen.getByTestId("folder-row-backup")).getByRole("button", { name: "backup" }));
     await flush();
-    // Prefix gewechselt, Antwort fuer "backup/" noch offen: das Wurzel-
-    // Listing ist verworfen (Statt alter Zeilen: Lade-Hinweis).
+    // Prefix changed, answer for "backup/" still open: the root-
+    // listing is discarded (instead of old rows: loading note).
     expect(screen.queryByTestId("file-row-top.txt")).toBeNull();
-    expect(screen.getByText("Lade Objekte…")).toBeInTheDocument();
+    expect(screen.getByText("Loading objects…")).toBeInTheDocument();
 
-    // Die Antwort trifft ein: das neue Rendering steht.
+    // The answer arrives: the new rendering stands.
     await act(async () => {
       settleBackup(LIST_BACKUP);
       await vi.advanceTimersByTimeAsync(0);
@@ -263,33 +263,33 @@ describe("FileBrowser", () => {
     vi.useFakeTimers();
     vi.stubGlobal("XMLHttpRequest", FakeXHR);
     const calls = stubFetch(listRoute());
-    render(<FileBrowser bucket="medien" />);
+    render(<FileBrowser bucket="media" />);
     await flush();
 
-    const file = new File(["inhalt"], "neu.txt", { type: "text/plain" });
+    const file = new File(["content"], "new.txt", { type: "text/plain" });
     const input = screen.getByTestId("upload-input");
     Object.defineProperty(input, "files", { value: [file], configurable: true });
     await act(async () => {
       fireEvent.change(input);
     });
 
-    // Vertrag Task 5: PUT auf den Objekt-Pfad; Contract aus ui-api (CSRF +
-    // Session) plus Stream-Body: der File geht unveraendert an XHR.send.
+    // Contract Task 5: PUT on the object path; contract from ui-api (CSRF +
+    // session) plus stream body: the file goes unchanged to XHR.send.
     const xhr = FakeXHR.last;
     expect(xhr).not.toBeNull();
     expect(xhr?.method).toBe("PUT");
-    expect(xhr?.url).toBe("/v1/ui/buckets/medien/objects/neu.txt");
+    expect(xhr?.url).toBe("/v1/ui/buckets/media/objects/new.txt");
     expect(xhr?.headers["X-Nodar-UI"]).toBe("1");
     expect(xhr?.withCredentials).toBe(true);
     expect(xhr?.body).toBe(file);
 
-    // Fortschritts-Events -> Prozent im Balken.
+    // Progress events -> percent in the bar.
     act(() => {
       xhr?.emitProgress(50, 100);
     });
     expect(screen.getByText("50 %")).toBeInTheDocument();
 
-    // Abschluss: Balken weg, Listing neu geladen (zweiter GET).
+    // Finish: bar gone, listing reloaded (second GET).
     await act(async () => {
       xhr?.finish(200, JSON.stringify({ etag: "e1", size: 6, version: 1 }));
     });
@@ -297,15 +297,15 @@ describe("FileBrowser", () => {
     expect(listCalls(calls)).toHaveLength(2);
   });
 
-  it("upload_401_feuert_login_handler", async () => {
+  it("upload_401_fires_login_handler", async () => {
     vi.useFakeTimers();
     vi.stubGlobal("XMLHttpRequest", FakeXHR);
-    // Vertrag ui-api: 401 feuert den Handler VOR dem Throw — die App flippt
-    // aufs LoginPanel; der Panel-Text kommt 1:1 vom Server.
+    // Contract ui-api: 401 fires the handler BEFORE the throw — the app flips
+    // to the LoginPanel; the panel text comes 1:1 from the server.
     const handler = vi.fn();
     setUnauthorizedHandler(handler);
     stubFetch(listRoute());
-    render(<FileBrowser bucket="medien" />);
+    render(<FileBrowser bucket="media" />);
     await flush();
 
     const file = new File(["x"], "g.txt");
@@ -322,21 +322,21 @@ describe("FileBrowser", () => {
     expect(screen.getByText("Sitzung abgelaufen")).toBeInTheDocument();
   });
 
-  it("download_loest_blob_aus", async () => {
+  it("download_triggers_blob", async () => {
     vi.useFakeTimers();
-    const blob = new Blob(["inhalt"], { type: "text/plain" });
-    // jsdom hat KEIN URL.createObjectURL — hier injiziert (TS-DOM-Lib kennt
-    // die Methoden, die Laufzeit-Umgebung nicht).
+    const blob = new Blob(["content"], { type: "text/plain" });
+    // jsdom has NO URL.createObjectURL — injected here (TS DOM lib knows
+    // the methods, the runtime environment does not).
     const createObjectURL = vi.fn((_obj: Blob) => "blob:mock-url");
     const revokeObjectURL = vi.fn((_url: string) => {});
     URL.createObjectURL = createObjectURL;
     URL.revokeObjectURL = revokeObjectURL;
     const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
     const calls = stubFetch((call) => {
-      // Verschachtelter Key: der Pfad traegt die Segmente, der Anchor den
-      // letzten Abschnitt als Dateiname.
-      if (call.url === "/v1/ui/buckets/medien/objects/dir/a.txt") return blobResponse(blob);
-      if (call.url.startsWith("/v1/ui/buckets/medien/objects?")) {
+      // Nested key: the path carries the segments, the anchor the
+      // last section as filename.
+      if (call.url === "/v1/ui/buckets/media/objects/dir/a.txt") return blobResponse(blob);
+      if (call.url.startsWith("/v1/ui/buckets/media/objects?")) {
         return jsonResponse({
           entries: [{ key: "dir/a.txt", size: 6, last_modified_ms: 1796428800000, etag: "abc" }],
           common_prefixes: [],
@@ -346,17 +346,17 @@ describe("FileBrowser", () => {
       }
       return undefined;
     });
-    render(<FileBrowser bucket="medien" />);
+    render(<FileBrowser bucket="media" />);
     await flush();
 
-    fireEvent.click(screen.getByRole("button", { name: "Herunterladen" }));
+    fireEvent.click(screen.getByRole("button", { name: "Download" }));
     await flush();
 
-    // GET auf den Objekt-Pfad (Segment-Form, keine %2F-Verschmelzung).
-    const get = calls.find((c) => c.url === "/v1/ui/buckets/medien/objects/dir/a.txt");
+    // GET on the object path (segment form, no %2F merging).
+    const get = calls.find((c) => c.url === "/v1/ui/buckets/media/objects/dir/a.txt");
     expect(get).toBeDefined();
     expect(get?.init?.method ?? "GET").toBe("GET");
-    // Blob-Erzeugung + Anchor-Download (nicht Browser-Internas pruefen).
+    // Blob creation + anchor download (do not test browser internals).
     expect(createObjectURL).toHaveBeenCalledTimes(1);
     expect(createObjectURL.mock.calls[0]?.[0]).toBeInstanceOf(Blob);
     expect(clickSpy).toHaveBeenCalledTimes(1);
@@ -367,85 +367,85 @@ describe("FileBrowser", () => {
     expect(revokeObjectURL).toHaveBeenCalledWith("blob:mock-url");
   });
 
-  it("file_delete_confirm_sendet_delete", async () => {
+  it("file_delete_confirm_sends_delete", async () => {
     vi.useFakeTimers();
     const calls = stubFetch((call) => {
-      if (call.url === "/v1/ui/buckets/medien/objects/top.txt" && call.init?.method === "DELETE") {
-        return jsonResponse(null, 204); // Vertrag Task 5: 204 idempotent
+      if (call.url === "/v1/ui/buckets/media/objects/top.txt" && call.init?.method === "DELETE") {
+        return jsonResponse(null, 204); // contract task 5: 204 idempotent
       }
       return listRoute()(call);
     });
-    render(<FileBrowser bucket="medien" />);
+    render(<FileBrowser bucket="media" />);
     await flush();
 
-    // Confirm zuerst — kein Delete ohne Bestaetigung.
-    fireEvent.click(within(screen.getByTestId("file-row-top.txt")).getByRole("button", { name: "Löschen" }));
+    // Confirm first — no delete without confirmation.
+    fireEvent.click(within(screen.getByTestId("file-row-top.txt")).getByRole("button", { name: "Delete" }));
     await flush();
     const dialog = screen.getByTestId("delete-file-dialog");
     expect(within(dialog).getByText(/top\.txt/)).toBeInTheDocument();
     expect(calls.some((c) => c.init?.method === "DELETE")).toBe(false);
 
-    fireEvent.click(within(dialog).getByRole("button", { name: "Endgültig löschen" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete permanently" }));
     await flush();
 
-    const del = calls.find((c) => c.url === "/v1/ui/buckets/medien/objects/top.txt" && c.init?.method === "DELETE");
+    const del = calls.find((c) => c.url === "/v1/ui/buckets/media/objects/top.txt" && c.init?.method === "DELETE");
     expect(del).toBeDefined();
-    // Vertrag Task 3: Write traegt den CSRF-Header.
+    // Contract Task 3: write carries the CSRF header.
     expect(new Headers(del?.init?.headers).get("X-Nodar-UI")).toBe("1");
-    // Erfolg: Dialog zu, Listing neu geladen.
+    // Success: dialog closed, listing reloaded.
     expect(screen.queryByTestId("delete-file-dialog")).toBeNull();
     expect(listCalls(calls)).toHaveLength(2);
   });
 
-  it("folder_anlegen_sendet_folder_flag", async () => {
+  it("folder_create_sends_folder_flag", async () => {
     vi.useFakeTimers();
     const calls = stubFetch((call) => {
-      if (call.url === "/v1/ui/buckets/medien/objects/backup/2026?folder=1" && call.init?.method === "PUT") {
-        // Vertrag Task 5: Ordner-Marker — 0 Bytes, leeres-MD5.
+      if (call.url === "/v1/ui/buckets/media/objects/backup/2026?folder=1" && call.init?.method === "PUT") {
+        // Contract Task 5: folder marker — 0 bytes, empty-MD5.
         return jsonResponse({ etag: "d41d8cd98f00b204e9800998ecf8427e", size: 0, version: 1 });
       }
       return listRoute({ "": LIST_ROOT, "backup/": LIST_EMPTY })(call);
     });
-    render(<FileBrowser bucket="medien" />);
+    render(<FileBrowser bucket="media" />);
     await flush();
 
-    // Im Ordner "backup/" anlegen: der Key traegt den aktuellen Prefix.
+    // Create in the folder "backup/": the key carries the current prefix.
     fireEvent.click(within(screen.getByTestId("folder-row-backup")).getByRole("button", { name: "backup" }));
     await flush();
-    fireEvent.click(screen.getByRole("button", { name: "Ordner anlegen" }));
+    fireEvent.click(screen.getByRole("button", { name: "Create folder" }));
     const dialog = screen.getByTestId("mkdir-dialog");
-    fireEvent.change(within(dialog).getByLabelText("Ordnername"), { target: { value: "2026" } });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Anlegen" }));
+    fireEvent.change(within(dialog).getByLabelText("Folder name"), { target: { value: "2026" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
     await flush();
 
     const put = calls.find((c) => c.init?.method === "PUT");
-    expect(put?.url).toBe("/v1/ui/buckets/medien/objects/backup/2026?folder=1");
-    // Vertrag Task 5: ?folder=1 STRIKT (nur der Wert "1").
+    expect(put?.url).toBe("/v1/ui/buckets/media/objects/backup/2026?folder=1");
+    // Contract Task 5: ?folder=1 STRICT (only the value "1").
     expect(new URL(put?.url ?? "", "http://local").searchParams.get("folder")).toBe("1");
     expect(new Headers(put?.init?.headers).get("X-Nodar-UI")).toBe("1");
     expect(screen.queryByTestId("mkdir-dialog")).toBeNull();
   });
 
-  it("folder_delete_confirm_zeigt_count_und_pollt_job", async () => {
+  it("folder_delete_confirm_shows_count_and_polls_job", async () => {
     vi.useFakeTimers();
     let jobReads = 0;
-    // Poll 1 bleibt offen (deferred): Haus-Beweis fuer sequentielles Polling
-    // (await-then-schedule) — ein Vortick darf KEINEN zweiten Fetch produzieren.
+    // Poll 1 stays open (deferred): house proof for sequential polling
+    // (await-then-schedule) — an early tick must NOT produce a second fetch.
     let settlePoll1!: (value: UiDeleteJob) => void;
     const pendingPoll1 = new Promise<UiDeleteJob>((resolve) => {
       settlePoll1 = resolve;
     });
     const calls = stubFetch((call) => {
       const method = call.init?.method ?? "GET";
-      if (call.url === "/v1/ui/buckets/medien/folders/backup/delete?dry_run=true" && method === "POST") {
+      if (call.url === "/v1/ui/buckets/media/folders/backup/delete?dry_run=true" && method === "POST") {
         return jsonResponse({ count: 3 });
       }
-      if (call.url === "/v1/ui/buckets/medien/folders/backup/delete" && method === "POST") {
+      if (call.url === "/v1/ui/buckets/media/folders/backup/delete" && method === "POST") {
         return jsonResponse({ job_id: JOB_ID, total_keys: 3 }, 202);
       }
       if (call.url === `/v1/ui/deletes/${JOB_ID}/cancel` && method === "POST") {
-        // Vertrag Task 6: 202 {} — Flag zwischen den Batches; der Endzustand
-        // hier kommt aus dem Stub (poll 2 meldet done).
+        // Contract Task 6: 202 {} — flag between batches; the end state
+        // here comes from the stub (poll 2 reports done).
         return jsonResponse({}, 202);
       }
       if (call.url === `/v1/ui/deletes/${JOB_ID}`) {
@@ -455,103 +455,103 @@ describe("FileBrowser", () => {
       }
       return listRoute({ "": { ...LIST_ROOT, entries: [] } })(call);
     });
-    render(<FileBrowser bucket="medien" />);
+    render(<FileBrowser bucket="media" />);
     await flush();
 
-    // Trockene Vorlage: dry_run-Count steht erst im Confirm — kein Job.
-    fireEvent.click(within(screen.getByTestId("folder-row-backup")).getByRole("button", { name: "Löschen" }));
+    // Dry run: dry_run count only appears in the confirm — no job.
+    fireEvent.click(within(screen.getByTestId("folder-row-backup")).getByRole("button", { name: "Delete" }));
     await flush();
     const dialog = screen.getByTestId("folder-delete-dialog");
-    expect(within(dialog).getByText(/3 Keys/)).toBeInTheDocument();
-    expect(calls.some((c) => c.url === "/v1/ui/buckets/medien/folders/backup/delete" && c.init?.method === "POST")).toBe(false);
+    expect(within(dialog).getByText(/3 keys/)).toBeInTheDocument();
+    expect(calls.some((c) => c.url === "/v1/ui/buckets/media/folders/backup/delete" && c.init?.method === "POST")).toBe(false);
 
     // Confirm -> 202 -> Job-Polling startet.
-    fireEvent.click(within(dialog).getByRole("button", { name: "Ja, löschen" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Yes, delete" }));
     await flush();
     expect(jobReads).toBe(1);
 
-    // 20 s Vortick bei offener Antwort: kein zweiter Fetch (NIEMALS
-    // setInterval — der Endpunkt duerfte nie parallel stapeln).
+    // 20 s early tick with open answer: no second fetch (NEVER
+    // setInterval — the endpoint must never stack in parallel).
     await act(async () => {
       await vi.advanceTimersByTimeAsync(20_000);
     });
     expect(jobReads).toBe(1);
 
-    // running: Fortschritt + Cancel-Button + M2 (Loeschen gesperrt, solange
-    // der Job-Sicht offen ist — kein zweiter Job kann die Ansicht verwaisen).
+    // running: progress + cancel button + M2 (delete locked, while
+    // the job view is open — no second job can orphan the view).
     await act(async () => {
       settlePoll1(baseJob());
       await vi.advanceTimersByTimeAsync(0);
     });
-    expect(screen.getByText("läuft")).toBeInTheDocument();
-    expect(screen.getByText("1 / 3 Keys gelöscht")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Abbrechen" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Löschen" })).toBeDisabled();
+    expect(screen.getByText("running")).toBeInTheDocument();
+    expect(screen.getByText("1 / 3 keys deleted")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Delete" })).toBeDisabled();
 
-    // Cancel-Verdrahtung: POST + CSRF-Header (Endzustand liefert der Stub).
-    fireEvent.click(screen.getByRole("button", { name: "Abbrechen" }));
+    // Cancel wiring: POST + CSRF header (end state delivered by the stub).
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     await flush();
     const cancel = calls.find((c) => c.url === `/v1/ui/deletes/${JOB_ID}/cancel`);
     expect(cancel?.init?.method).toBe("POST");
     expect(new Headers(cancel?.init?.headers).get("X-Nodar-UI")).toBe("1");
 
-    // Poll 2: done -> Endzustand, Polling stoppt, Listing neu geladen.
+    // Poll 2: done -> end state, polling stops, listing reloaded.
     await act(async () => {
       await vi.advanceTimersByTimeAsync(2000);
     });
-    expect(screen.getByText("abgeschlossen")).toBeInTheDocument();
-    expect(screen.getByText("3 / 3 Keys gelöscht")).toBeInTheDocument();
+    expect(screen.getByText("done")).toBeInTheDocument();
+    expect(screen.getByText("3 / 3 keys deleted")).toBeInTheDocument();
     expect(jobReads).toBe(2);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(10_000);
     });
-    expect(jobReads).toBe(2); // kein weiterer Poll nach Endzustand
+    expect(jobReads).toBe(2); // no further poll after end state
     expect(listCalls(calls)).toHaveLength(2); // initiales Listing + onDone-Reload
 
-    // M2 bleibt bis zum Schliessen gesperrt, danach frei.
-    fireEvent.click(screen.getByRole("button", { name: "Schliessen" }));
+    // M2 stays locked until closing, then free.
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
     await flush();
-    expect(screen.getByRole("button", { name: "Löschen" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Delete" })).toBeEnabled();
   });
 
-  it("progress_clamp_ueber_100", async () => {
+  it("progress_clamp_over_100", async () => {
     vi.useFakeTimers();
     let jobReads = 0;
     stubFetch((call) => {
       const method = call.init?.method ?? "GET";
-      if (call.url === "/v1/ui/buckets/medien/folders/backup/delete?dry_run=true" && method === "POST") {
+      if (call.url === "/v1/ui/buckets/media/folders/backup/delete?dry_run=true" && method === "POST") {
         return jsonResponse({ count: 3 });
       }
-      if (call.url === "/v1/ui/buckets/medien/folders/backup/delete" && method === "POST") {
+      if (call.url === "/v1/ui/buckets/media/folders/backup/delete" && method === "POST") {
         return jsonResponse({ job_id: JOB_ID, total_keys: 3 }, 202);
       }
       if (call.url === `/v1/ui/deletes/${JOB_ID}`) {
         jobReads += 1;
-        // Ledger M4: deleted_keys kann total_keys uebersteigen — der Balken
-        // klemmt auf [0, 100], die Rohezahlen bleiben ehrlich sichtbar.
+        // Ledger M4: deleted_keys can exceed total_keys — the bar
+        // clamps to [0, 100], the raw numbers stay honestly visible.
         if (jobReads === 1) return jsonResponse(baseJob({ deleted_keys: 5, total_keys: 3 }));
         return jsonResponse(baseJob({ state: "done", deleted_keys: 3, total_keys: 3 }));
       }
       return listRoute({ "": { ...LIST_ROOT, entries: [] } })(call);
     });
-    render(<FileBrowser bucket="medien" />);
+    render(<FileBrowser bucket="media" />);
     await flush();
 
-    fireEvent.click(within(screen.getByTestId("folder-row-backup")).getByRole("button", { name: "Löschen" }));
+    fireEvent.click(within(screen.getByTestId("folder-row-backup")).getByRole("button", { name: "Delete" }));
     await flush();
-    fireEvent.click(within(screen.getByTestId("folder-delete-dialog")).getByRole("button", { name: "Ja, löschen" }));
+    fireEvent.click(within(screen.getByTestId("folder-delete-dialog")).getByRole("button", { name: "Yes, delete" }));
     await flush();
 
-    // 5/3 -> "100 %" (nie "167 %"), Rohezahl ehrlich daneben.
+    // 5/3 -> "100 %" (never "167 %"), raw number honestly next to it.
     expect(screen.getByText("100 %")).toBeInTheDocument();
     expect(screen.queryByText(/167/)).toBeNull();
-    expect(screen.getByText("5 / 3 Keys gelöscht")).toBeInTheDocument();
+    expect(screen.getByText("5 / 3 keys deleted")).toBeInTheDocument();
 
     // done -> 100 %, Polling stoppt.
     await act(async () => {
       await vi.advanceTimersByTimeAsync(2000);
     });
-    expect(screen.getByText("abgeschlossen")).toBeInTheDocument();
+    expect(screen.getByText("done")).toBeInTheDocument();
     expect(screen.getByText("100 %")).toBeInTheDocument();
     expect(jobReads).toBe(2);
   });

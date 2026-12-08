@@ -18,20 +18,20 @@ export interface StatusResponse {
 }
 
 // ---------------------------------------------------------------------------
-// Plan 3, Task 17: Rebuild-Telemetrie (GET /api/v1/rebuild) — Vertrag Task-16
-// §1, Feld fuer Feld gegen rebuild.rs (JobReport/HistoryEntry/RebuildReport)
-// und den Handler (node/http.rs `rebuild`) verifiziert.
+// plan 3, task 17: rebuild telemetry (GET /api/v1/rebuild) — contract task-16
+// §1, field by field against rebuild.rs (JobReport/HistoryEntry/RebuildReport)
+// and the handler (node/http.rs `rebuild`) verified.
 // ---------------------------------------------------------------------------
 
-/** Job-State (Vertrag: serde-Enum mit `rename_all = "lowercase"`). */
+/** Job state (contract: serde enum with `rename_all = "lowercase"`). */
 export type RebuildJobState = "queued" | "running" | "done" | "failed";
 
 /**
- * Ein Rebuild-Job. `object` ist der SM-Zeilen-Key (`bucket\0key`, NUL-
- * getrennt) als Hex; `to` der 32-stellige Hex-NodeId; `from` die
- * Source-Adressen (worker-beobachtet, wenn `sources_observed`, sonst
- * Erkennungs-Zeit). `pct` ist auf [0, 100] geklemmt (Ledger M4 — Darstellungs-
- * seite folgt dem IST-Stand, keine Monotonie-Annahme).
+ * One rebuild job. `object` is the SM row key (`bucket\0key`, NUL-
+ * separated) as hex; `to` the 32-char hex node id; `from` the
+ * source addresses (worker-observed, if `sources_observed`, else
+ * detection time). `pct` is clamped to [0, 100] (ledger M4 — display
+ * side follows the ACTUAL state, no monotonicity assumption).
  */
 export interface RebuildJob {
   id: number;
@@ -49,19 +49,19 @@ export interface RebuildJob {
   sources_observed: boolean;
 }
 
-/** Historie-Eintrag: Job-Felder (geflatten) + Dauer + Abschlusszeit (ms seit Epoch). */
+/** History entry: job fields (flattened) + duration + finish time (ms since epoch). */
 export interface RebuildHistoryEntry extends RebuildJob {
   duration_s: number;
   finished_ms: number;
 }
 
 /**
- * Telemetrie-Report: `coordinator` = Adresse des Config-Leaders (null ohne
- * [raft]); `jobs` = nur aktive (queued/running); `history` = die letzten 20
- * done/failed, neueste zuerst. Auf Followern das Pointer-Muster:
- * `coordinator` gesetzt, `jobs`/`history` leer. Dieselbe Job-ID kann nach
- * einem failed-Historie-Eintrag wieder in `jobs` auftauchen (Retry) — nie
- * gleichzeitig in beiden Listen (Ledger M3, Task-16-Review).
+ * Telemetry report: `coordinator` = address of the config leader (null without
+ * [raft]); `jobs` = only active (queued/running); `history` = the last 20
+ * done/failed, newest first. On followers the pointer pattern:
+ * `coordinator` set, `jobs`/`history` empty. The same job id can reappear
+ * in `jobs` after a failed history entry (retry) — never
+ * simultaneously in both lists (ledger M3, Task-16 review).
  */
 export interface RebuildReport {
   coordinator: string | null;
@@ -71,56 +71,56 @@ export interface RebuildReport {
 
 // ---------------------------------------------------------------------------
 // Plan 4, Task 7: UI-Vertraege (Task-3-Auth, Task-4-Buckets, Task-6-Loesch-Jobs).
-// Feld fuer Feld gegen die serde-Strukturen in crates/nodaric-node/src/ui/
+// Field by field against the serde structures in crates/nodaric-node/src/ui/
 // (buckets.rs List-Response, deletes.rs DeleteJob) verifiziert.
 // ---------------------------------------------------------------------------
 
-/** Bucket-Zeile der UI-List (GET /v1/ui/buckets — nacktes Array, sortiert). */
+/** Bucket row of the UI list (GET /v1/ui/buckets — bare array, sorted). */
 export interface UiBucket {
   name: string;
   factor: number;
   owner: string;
-  /** Epoch-ms (Register-Eintrag in Sekunden x 1000 — Task-4-Entscheidung). */
+  /** Epoch ms (register entry in seconds x 1000 — Task-4 decision). */
   created_at_ms: number;
 }
 
-/** Art eines Loesch-Jobs (serde snake_case: bucket_recursive | folder). */
+/** Kind of a delete job (serde snake_case: bucket_recursive | folder). */
 export type UiDeleteJobKind = "bucket_recursive" | "folder";
 
-/** Lebenszyklus eines Loesch-Jobs (serde snake_case). */
+/** Lifecycle of a delete job (serde snake_case). */
 export type UiDeleteJobState = "queued" | "running" | "done" | "failed" | "cancelled";
 
 /**
- * Ein Loesch-Job (Task-6-Vertrag — DeleteJob-Struktur 1:1). `deleted_keys`
- * ist der ehrliche Ist-Stand (je Batch fortgeschrieben) und kann unter
- * Concurrent Writes `total_keys` uebersteigen (Ledger M4) — die Anzeige
- * klemmt den Fortschritt auf [0, 100], die Rohezahlen bleiben ehrlich.
+ * One delete job (Task-6 contract — DeleteJob structure 1:1). `deleted_keys`
+ * is the honest actual state (updated per batch) and can under
+ * concurrent writes exceed `total_keys` (ledger M4) — the display
+ * clamps the progress to [0, 100], the raw numbers stay honest.
  */
 export interface UiDeleteJob {
   id: string;
   kind: UiDeleteJobKind;
   bucket: string;
-  /** `""` bei bucket_recursive; `"<ordner>/"` bei folder (inkl. Marker). */
+  /** `""` for bucket_recursive; `"<folder>/"` for folder (incl. marker). */
   prefix: string;
   state: UiDeleteJobState;
   deleted_keys: number;
   total_keys: number;
-  /** Menschatext bei `failed`, sonst null. */
+  /** Human text on `failed`, else null. */
   error: string | null;
-  /** Epoch-ms bei Job-Anlage. */
+  /** Epoch ms at job creation. */
   started_ms: number;
 }
 
 // ---------------------------------------------------------------------------
-// Plan 4, Task 8: UI-Objekt-Listing (Task-5-Vertrag — GET
-// /v1/ui/buckets/{name}/objects). Feld fuer Feld gegen objects.rs verifiziert.
+// plan 4, task 8: UI object listing (task-5 contract — GET
+// /v1/ui/buckets/{name}/objects). Field by field against objects.rs verified.
 // ---------------------------------------------------------------------------
 
 /**
- * Eine Objekt-Zeile des Listings. Keys kommen OHNE `bucket\0`-Praefix (Rueck-
- * mapping der Merge-Engine). `last_modified_ms` ist bereits Millisekunden
- * (das Objektregister schreibt ms — KEINE x1000-Konversion wie das Bucket-
- * `created_at`, Task-5-Entscheidung).
+ * One object row of the listing. Keys come WITHOUT `bucket\0` prefix (reverse
+ * mapping of the merge engine). `last_modified_ms` is already milliseconds
+ * (the object register writes ms — NO x1000 conversion like the bucket-
+ * `created_at`, Task-5 decision).
  */
 export interface UiObjectEntry {
   key: string;
@@ -130,8 +130,8 @@ export interface UiObjectEntry {
 }
 
 /**
- * Seiten-Antwort des Listings. `truncated` + `next_start_after` sind der
- * Pagination-Cursor (`start_after` des naechsten Aufrufs); null wenn nicht
+ * Page answer of the listing. `truncated` + `next_start_after` are the
+ * pagination cursor (`start_after` of the next call); null if not
  * trunciert.
  */
 export interface UiObjectList {

@@ -1,21 +1,21 @@
-//! UI-Objekt-Routen (Plan 4, Task 5): Browse/Listing, Upload (Stream-PUT),
-//! Download, Einzel-Loeschung und Ordner-Marker — gemergt in
-//! [`crate::ui::ui_router`] VOR dem Auth-Layer (Task-3-Vertrag: Auth +
-//! sofortiger Tod + CSRF-Header + `Extension<UiAdmin>`; diese Routen
-//! enthalten keine eigene Auth-Logik).
+//! UI object routes (Plan 4, Task 5): browse/listing, upload (stream PUT),
+//! Download, single delete and folder marker — merged in
+//! [`crate::ui::ui_router`] BEFORE the auth layer (Task-3 contract: auth +
+//! immediate death + CSRF header + `Extension<UiAdmin>`; these routes
+//! contain no own auth logic).
 //!
-//! Wiederverwendung statt Neubau: die Handler sprechen dasselbe
-//! [`nodaric_s3::S3Backend`] wie die S3-Oberflaeche — der Knoten
-//! ([`crate::http::S3NodeBackend`]) bringt die Put/Get/Delete-Pipelines
-//! (Fragmente <= 16 MiB intern, all-r-ACK beim Put, einmaliges
-//! Register-Forward auf Followern — Review-Focus 5) und die Cross-Shard-
-//! Merge-Engine fuer das Listing. Die UI uebersetzt nur die Wire-Form:
-//! JSON-Fehler (`{"error", "code"}` statt S3-XML), ms-Feldnamen im Listing
-//! und Keys OHNE `bucket\0`-Praefix (das Rueckmapping liefert die Engine).
+//! Reuse instead of rebuild: the handlers speak the same
+//! [`nodaric_s3::S3Backend`] as the S3 surface — the node
+//! ([`crate::http::S3NodeBackend`]) brings the put/get/delete pipelines
+//! (fragments <= 16 MiB internally, all-r-ACK on the put, one-time
+//! register forward on followers — review focus 5) and the cross-shard
+//! merge engine for the listing. The UI only translates the wire form:
+//! JSON errors (`{"error", "code"}` instead of S3-XML), ms field names in the listing
+//! and keys WITHOUT `bucket\0` prefix (the reverse mapping comes from the engine).
 //!
-//! Fehler-Codes (Ergaenzung zur Tabelle in [`super::buckets`]): `invalid`
-//! (400), `not_found` (404), `replica_unavailable` (503, nur PUT —
-//! wiederholbar, mit Idempotenz-Hinweis), `unavailable` (503, wiederholbar),
+//! Error codes (addition to the table in [`super::buckets`]): `invalid`
+//! (400), `not_found` (404), `replica_unavailable` (503, PUT only —
+//! retryable, with idempotency note), `unavailable` (503, retryable),
 //! `internal` (500).
 
 use std::sync::Arc;
@@ -30,24 +30,24 @@ use percent_encoding::percent_decode;
 
 use nodaric_s3::{ListParams, S3Backend, S3Error};
 
-// UI-eigene Stabile Codes (die buckets.rs-Codes not_found/invalid/
-// unavailable/intern sind 1:1 dieselben Worter — jedes UI-Modul fuehrt
-// seine Konstanten, Haus-Muster).
+// UI's own stable codes (the buckets.rs codes not_found/invalid/
+// unavailable/intern are the very same words — each UI module keeps
+// its constants, house pattern).
 const CODE_INVALID: &str = "invalid";
 const CODE_NOT_FOUND: &str = "not_found";
 const CODE_REPLICA_UNAVAILABLE: &str = "replica_unavailable";
 const CODE_UNAVAILABLE: &str = "unavailable";
 const CODE_INTERNAL: &str = "internal";
 
-/// Seite des Listings ohne Angabe (wie die S3-ListObjectsV2-Kante).
+/// Page of the listing without specification (like the S3 ListObjectsV2 edge).
 const DEFAULT_MAX_KEYS: usize = 1000;
 
 // ---------------------------------------------------------------------------
-// Routen
+// routes
 // ---------------------------------------------------------------------------
 
-/// Die UI-Objekt-Routen als `Router<Arc<AppState>>` —
-/// [`crate::ui::ui_router`] mergt sie VOR dem Auth-Layer.
+/// The UI object routes as `Router<Arc<AppState>>` —
+/// [`crate::ui::ui_router`] merges them BEFORE the auth layer.
 pub fn ui_routes() -> Router<Arc<crate::http::AppState>> {
     Router::new()
         .route("/v1/ui/buckets/{name}/objects", get(object_list))
@@ -57,12 +57,12 @@ pub fn ui_routes() -> Router<Arc<crate::http::AppState>> {
         )
 }
 
-/// GET /v1/ui/buckets/{name}/objects — Browse ueber die Cross-Shard-Merge-
-/// Engine (dieselbe wie ListObjectsV2):
+/// GET /v1/ui/buckets/{name}/objects — browse via the cross-shard merge-
+/// engine (same as ListObjectsV2):
 /// `{entries:[{key, size, last_modified_ms, etag}], common_prefixes,
-/// truncated, next_start_after}`. Keys OHNE `bucket\0`-Praefix;
-/// `start_after` = exklusive Cursor in S3-Form (Roh-Key der letzten Seite
-/// kommt zurueck als `next_start_after`). Fremdes Bucket -> 404
+/// truncated, next_start_after}`. Keys WITHOUT `bucket\0` prefix;
+/// `start_after` = exclusive cursor in S3 form (raw key of the last page
+/// comes back as `next_start_after`). Foreign bucket -> 404
 /// `not_found`; muellige Parameter -> 400 `invalid`.
 async fn object_list(
     State(state): State<Arc<crate::http::AppState>>,
@@ -73,11 +73,7 @@ async fn object_list(
         return ui_unavailable();
     };
     if !valid_bucket(&name) {
-        return ui_error(
-            StatusCode::BAD_REQUEST,
-            CODE_INVALID,
-            "bucket-Name ungueltig",
-        );
+        return ui_error(StatusCode::BAD_REQUEST, CODE_INVALID, "bucket name invalid");
     }
     let params = match parse_ui_list_params(q.as_deref()) {
         Ok(p) => p,
@@ -85,7 +81,7 @@ async fn object_list(
             return ui_error(
                 StatusCode::BAD_REQUEST,
                 CODE_INVALID,
-                "List-Parameter ungueltig",
+                "list parameter invalid",
             )
         }
     };
@@ -113,16 +109,16 @@ async fn object_list(
     }
 }
 
-/// PUT /v1/ui/buckets/{name}/objects/{key..} — Upload als Body-Stream (die
-/// Pipeline fragmentiert intern in <= 16-MiB-Stuecke mit all-r-ACK; kein
-/// Puffern ueber Fragment-Groesse hinaus in dieser Schicht). Erfolg:
+/// PUT /v1/ui/buckets/{name}/objects/{key..} — upload as body stream (the
+/// pipeline fragments internally into <= 16-MiB pieces with all-r-ACK; no
+/// buffering beyond fragment size in this layer). Success:
 /// 200 `{etag, size, version}` (version = Register-Log-Index).
-/// `?folder=1` (strikt — nur der Wert "1") legt einen Ordner-Marker an:
-/// der Key bekommt einen Trailing-Slash, der Inhalt ist ein 0-Byte-Marker
-/// (s3fs-mkdir-Semantik, wie der Directory-Marker der S3-Flaeche); ein
-/// gesendeter Body wird ignoriert. Replikations-/Konsensfehler -> 503
-/// `replica_unavailable` (wiederholbar: Fragmente sind content-addressed,
-/// ein gleicher Upload hebt nur die Register-Version).
+/// `?folder=1` (strict — only the value "1") creates a folder marker:
+/// the key gets a trailing slash, the content is a 0-byte marker
+/// (s3fs-mkdir semantics, like the directory marker of the S3 surface); a
+/// sent body is ignored. Replication/consensus error -> 503
+/// `replica_unavailable` (retryable: fragments are content-addressed,
+/// the same upload only raises the register version).
 async fn object_put(
     State(state): State<Arc<crate::http::AppState>>,
     Path((name, key)): Path<(String, String)>,
@@ -137,7 +133,7 @@ async fn object_put(
         return ui_error(
             StatusCode::BAD_REQUEST,
             CODE_INVALID,
-            "bucket-Name oder Key ungueltig",
+            "bucket name or key invalid",
         );
     }
     let folder = match strict_param(q.as_deref(), "folder") {
@@ -147,13 +143,13 @@ async fn object_put(
             return ui_error(
                 StatusCode::BAD_REQUEST,
                 CODE_INVALID,
-                "folder-Parameter ungueltig",
+                "folder parameter invalid",
             )
         }
     };
     let (key, body) = if folder {
-        // Trailing-Slash-Marker; kein doppeltes "//", wenn der Key schon
-        // einen Traillingslash traegt.
+        // Trailing-slash marker; no double "//" if the key already
+        // carries a trailing slash.
         let key = if key.ends_with('/') {
             key
         } else {
@@ -163,8 +159,8 @@ async fn object_put(
     } else {
         (key, body)
     };
-    // Content-Type aus dem Request-Header (wie beim S3-Put); der GET
-    // serviert den Register-Wert oder den S3-Default.
+    // Content-Type from the request header (like the S3 put); the GET
+    // serves the register value or the S3 default.
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -183,9 +179,9 @@ async fn object_put(
     }
 }
 
-/// GET /v1/ui/buckets/{name}/objects/{key..} — Download: Bytes aus der
-/// Get-Pipeline + `Content-Type` aus dem Register (fehlend -> S3-Default
-/// application/octet-stream). Fehlendes Objekt oder Bucket -> 404
+/// GET /v1/ui/buckets/{name}/objects/{key..} — download: bytes from the
+/// get pipeline + `Content-Type` from the register (missing -> S3 default
+/// application/octet-stream). Missing object or bucket -> 404
 /// `not_found`.
 async fn object_get(
     State(state): State<Arc<crate::http::AppState>>,
@@ -198,13 +194,13 @@ async fn object_get(
         return ui_error(
             StatusCode::BAD_REQUEST,
             CODE_INVALID,
-            "bucket-Name oder Key ungueltig",
+            "bucket name or key invalid",
         );
     }
     match backend.get_object(name, key, None).await {
         Ok(obj) => {
             let mut res = Response::builder().status(StatusCode::OK);
-            let h = res.headers_mut().expect("ResponseBuilder ohne Fehler");
+            let h = res.headers_mut().expect("response builder without error");
             match obj.meta.content_type.as_deref().and_then(header_value) {
                 Some(v) => {
                     h.insert(header::CONTENT_TYPE, v);
@@ -216,15 +212,15 @@ async fn object_get(
                     );
                 }
             }
-            res.body(Body::from(obj.bytes)).expect("Body aus Vec<u8>")
+            res.body(Body::from(obj.bytes)).expect("body from Vec<u8>")
         }
         Err(e) => s3_error_response(e, false),
     }
 }
 
-/// DELETE /v1/ui/buckets/{name}/objects/{key..} — 204 IMMER (S3-Idempotenz:
-/// auch wenn das Objekt fehlte); unbekanntes Bucket -> 404 `not_found`.
-/// Der Register-Weg ist der von `delete_object` (einmaliges Forward auf
+/// DELETE /v1/ui/buckets/{name}/objects/{key..} — 204 ALWAYS (S3 idempotency:
+/// even if the object was missing); unknown bucket -> 404 `not_found`.
+/// The register path is the one from `delete_object` (one-time forward on
 /// Followern).
 async fn object_delete(
     State(state): State<Arc<crate::http::AppState>>,
@@ -237,7 +233,7 @@ async fn object_delete(
         return ui_error(
             StatusCode::BAD_REQUEST,
             CODE_INVALID,
-            "bucket-Name oder Key ungueltig",
+            "bucket name or key invalid",
         );
     }
     match backend.delete_object(name, key).await {
@@ -247,14 +243,14 @@ async fn object_delete(
 }
 
 // ---------------------------------------------------------------------------
-// Backend-Naht + Fehler-/Parameter-Formen
+// backend seam + error/parameter shapes
 // ---------------------------------------------------------------------------
 
-/// Objekt-Backend fuer die Handler: derselbe Knoten-Adapter wie die
-/// S3-Oberflaeche (Pipelines + Merge-Engine + Follower-Forwards — nur die
-/// Wire-Form unterscheidet sich). Die Middleware hat 503 ohne `[raft]`
-/// schon gefiltert; diese Absicherung schliesst jeden Panic-Pfad (Muster
-/// `plane` in ui/buckets.rs). pub(crate) seit Plan 4 Task 6: der
+/// Object backend for the handlers: same node adapter as the
+/// S3 surface (pipelines + merge engine + follower forwards — only the
+/// wire form differs). The middleware already filtered 503 without `[raft]`
+/// ; this safeguard closes every panic path (pattern
+/// `plane` in ui/buckets.rs). pub(crate) since Plan 4 Task 6: the
 /// Loesch-Job-Runner nutzt dieselbe Delete-Pipeline.
 pub(crate) fn object_backend(
     state: &Arc<crate::http::AppState>,
@@ -269,60 +265,60 @@ pub(crate) fn object_backend(
     ))
 }
 
-/// S3-Fehler (aus dem wiederverwendeten Backend) -> UI-Form
-/// `{"error", "code"}`. PUT nennt den wiederholbaren Replikations-Code
-/// `replica_unavailable` (Brief-Vertrag, mit Idempotenz-Hinweis);
+/// S3 error (from the reused backend) -> UI form
+/// `{"error", "code"}`. PUT names the retryable replication code
+/// `replica_unavailable` (brief contract, with idempotency note);
 /// Listing/GET/DELETE teilen sich `unavailable`.
 fn s3_error_response(e: S3Error, put_path: bool) -> Response {
     match e {
         S3Error::NoSuchBucket => ui_error(
             StatusCode::NOT_FOUND,
             CODE_NOT_FOUND,
-            "Bucket existiert nicht",
+            "bucket does not exist",
         ),
         S3Error::NoSuchKey => ui_error(
             StatusCode::NOT_FOUND,
             CODE_NOT_FOUND,
-            "Objekt existiert nicht",
+            "object does not exist",
         ),
-        // Defensive: die Kante validiert Key/Bucket/Parameter bereits.
+        // Defensive: the edge already validates key/bucket/parameters.
         S3Error::InvalidRequest | S3Error::InvalidArgument => {
-            ui_error(StatusCode::BAD_REQUEST, CODE_INVALID, "ungueltige Anfrage")
+            ui_error(StatusCode::BAD_REQUEST, CODE_INVALID, "invalid request")
         }
         S3Error::ServiceUnavailable => {
             if put_path {
                 ui_error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     CODE_REPLICA_UNAVAILABLE,
-                    "Daten-Replikate oder Konsens nicht erreichbar — bitte erneut \
-                     versuchen; derselbe Upload ist erneut sicher",
+                    "data replicas or consensus unreachable — please try \
+                     again; the same upload is safe to retry",
                 )
             } else {
                 ui_error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     CODE_UNAVAILABLE,
-                    "Objekt-Operation nicht durchfuehrbar — bitte erneut versuchen",
+                    "object operation not possible — please try again",
                 )
             }
         }
         other => {
-            // Kein Secret-Pfad: nur der stabile Code wird geloggt.
-            tracing::warn!("UI-Objekt-Route: S3-Fehler {}", other.code());
+            // No secret path: only the stable code is logged.
+            tracing::warn!("UI object route: S3 error {}", other.code());
             ui_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 CODE_INTERNAL,
-                "interner Server-Fehler",
+                "internal server error",
             )
         }
     }
 }
 
-// Spiegel der S3-Kantenvalidierung (nodaric-s3 routes.rs
-// valid_bucket_name/valid_object_key — dort pub(crate), nicht exportiert;
-// daher gespiegelt statt importiert): nicht leer, kein NUL-Byte. Das NUL
-// wuerde die Register-Kodierung `bucket\0key` verschmelzen lassen (T9-
-// Grenze); leerer Key = nur Trailingslash. pub(crate) seit Plan 4 Task 6
-// (Ordner-Validierung der Loesch-Route).
+// Mirror of the S3 edge validation (nodaric-s3 routes.rs
+// valid_bucket_name/valid_object_key — pub(crate) there, not exported;
+// hence mirrored instead of imported): not empty, no NUL byte. The NUL
+// would merge the register encoding `bucket\0key` (T9-
+// boundary); empty key = trailing slash only. pub(crate) since Plan 4 Task 6
+// (folder validation of the delete route).
 pub(crate) fn valid_bucket(name: &str) -> bool {
     !name.is_empty() && !name.contains('\0')
 }
@@ -335,10 +331,10 @@ fn header_value(s: &str) -> Option<HeaderValue> {
     HeaderValue::from_str(s).ok()
 }
 
-/// Strenge Einzel-Query-Parameter — Spiegel der S3-Kante (nodaric-s3
-/// objects.rs `strict_param`, dort pub(crate)): rohes '+' = Leerzeichen,
+/// Strict single query parameters — mirror of the S3 edge (nodaric-s3
+/// objects.rs `strict_param`, pub(crate) there): raw '+' = space,
 /// kodiertes %2B = Plus; defekte Prozent-Bytes/ungueltiges UTF-8 -> Err
-/// (400). Erste Parameter-Stelle zaehlt; Paar ohne '=' wird uebersprungen.
+/// (400). First parameter site counts; pair without '=' is skipped.
 fn strict_param(raw_query: Option<&str>, want: &str) -> Result<Option<String>, ()> {
     let Some(qs) = raw_query else {
         return Ok(None);
@@ -359,10 +355,10 @@ fn strict_param(raw_query: Option<&str>, want: &str) -> Result<Option<String>, (
     Ok(None)
 }
 
-/// List-Parameter der Listing-Route, strikt dekodiert (Grenzregeln wie die
-/// S3-ListObjectsV2-Kante): NUL in prefix/start_after -> 400 (das NUL
-/// wuerde die Register-Kodierung verschmelzen lassen); delimiter nur '/'
-/// oder leer; max_keys 1..=1000 (0/fehlend = 1000, mehr/Muell -> 400).
+/// List parameters of the listing route, strictly decoded (boundary rules like the
+/// S3 ListObjectsV2 edge): NUL in prefix/start_after -> 400 (the NUL
+/// would merge the register encoding); delimiter only '/'
+/// or empty; max_keys 1..=1000 (0/missing = 1000, more/junk -> 400).
 fn parse_ui_list_params(raw_query: Option<&str>) -> Result<ListParams, ()> {
     let prefix = strict_param(raw_query, "prefix")?.unwrap_or_default();
     if prefix.contains('\0') {
@@ -409,7 +405,7 @@ fn ui_unavailable() -> Response {
     ui_error(
         StatusCode::SERVICE_UNAVAILABLE,
         CODE_UNAVAILABLE,
-        "UI braucht einen Knoten mit konfiguriertem [raft]",
+        "UI needs a node with configured [raft]",
     )
 }
 
@@ -418,8 +414,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn list_parameter_default_und_dekodierung() {
-        // Ohne Query: Defaults (prefix leer, kein delimiter, 1000 Keys).
+    fn list_parameter_default_and_decoding() {
+        // Without query: defaults (prefix empty, no delimiter, 1000 keys).
         let p = parse_ui_list_params(None).unwrap();
         assert_eq!(p.prefix, "");
         assert_eq!(p.delimiter, None);
@@ -438,7 +434,7 @@ mod tests {
     }
 
     #[test]
-    fn list_parameter_max_keys_grenzen() {
+    fn list_parameter_max_keys_limits() {
         assert_eq!(
             parse_ui_list_params(Some("max_keys=0")).unwrap().max_keys,
             DEFAULT_MAX_KEYS
@@ -462,10 +458,10 @@ mod tests {
     }
 
     #[test]
-    fn list_parameter_ablehnung() {
-        // NUL in prefix/start_after (T9-Grenze), delimiter nur '/' oder
-        // leer, defekte Prozent-Bytes -> 400; Paar ohne '=' wird
-        // uebersprungen.
+    fn list_parameter_rejection() {
+        // NUL in prefix/start_after (T9 boundary), delimiter only '/' or
+        // empty, defective percent bytes -> 400; pair without '=' is
+        // skipped.
         assert!(parse_ui_list_params(Some("prefix=a%00b")).is_err());
         assert!(parse_ui_list_params(Some("start_after=a%00b")).is_err());
         assert!(parse_ui_list_params(Some("delimiter=|")).is_err());
@@ -474,13 +470,13 @@ mod tests {
     }
 
     #[test]
-    fn key_und_bucket_validierung_ohne_nul() {
-        assert!(valid_bucket("medien"));
+    fn key_and_bucket_validation_without_nul() {
+        assert!(valid_bucket("media"));
         assert!(!valid_bucket(""));
-        assert!(!valid_bucket("gu\0st"));
+        assert!(!valid_bucket("a\0b"));
         assert!(valid_key("dir/a.txt"));
-        assert!(valid_key("mit/trailing/"));
+        assert!(valid_key("with/trailing/"));
         assert!(!valid_key(""));
-        assert!(!valid_key("schlecht\0key"));
+        assert!(!valid_key("bad\0key"));
     }
 }

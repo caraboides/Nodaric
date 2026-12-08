@@ -1,7 +1,7 @@
-//! HTTP-API des Nodes: Join, Shuffle, Status.
+//! HTTP API of the node: join, shuffle, status.
 //!
-//! Die Absender-Adresse kommt aus `ConnectInfo`, nie aus dem Body — sonst kann
-//! fremden Views jede beliebige Adresse untergeschoben werden.
+//! The sender address comes from `ConnectInfo`, never from the body — otherwise
+//! foreign views could slip in any address.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -48,61 +48,61 @@ pub struct AppState {
     /// Only set with `[raft]`: route registry for the `/raft/*` mount and the
     /// config map snapshot of the watcher (2 s).
     pub raft: Option<Arc<RaftView>>,
-    /// Task 16: die Rebuild-Queue (geteilt mit dem Koordinator-Task — der
-    /// Endpunkt `/api/v1/rebuild` liest den Live-Stand als Snapshot). Nur mit
-    /// `[raft]` gesetzt: die Queue lebt auf dem Config-Leader.
+    /// Task 16: the rebuild queue (shared with the coordinator task — the
+    /// `/api/v1/rebuild` endpoint reads the live state as a snapshot). Only set
+    /// with `[raft]`: the queue lives on the config leader.
     pub rebuild_queue: Option<Arc<tokio::sync::Mutex<nodaric_data::rebuild::RebuildQueue>>>,
-    /// RAM-Session-Store der UI (Plan 4, Task 3): Session-ID -> Token-id +
-    /// Ablauf. Revocation tötet Sessions sofort — die Middleware liest den
-    /// Token-Status bei jedem Request neu gegen die lokale Register-Sicht.
+    /// RAM session store of the UI (Plan 4, Task 3): session id -> token id +
+    /// expiry. Revocation kills sessions at once — the middleware re-reads the
+    /// token status on every request against the local register view.
     pub ui_sessions: UiSessionStore,
-    /// Pro-IP-Zaehler fuer fehlgeschlagene UI-Logins (Plan 4, Task 3):
-    /// 10 Fehlschläge je 60 s -> 60 s Sperre (RAM, nie Token-Material).
+    /// Per-IP counter for failed UI logins (Plan 4, Task 3):
+    /// 10 failures per 60 s -> 60 s lockout (RAM, never token material).
     pub ui_login_rates: UiLoginRates,
-    /// RAM-Registry der UI-Loesch-Jobs (Plan 4, Task 6): rekursive
-    /// Bucket-/Ordner-Loeschung als asynchrone Jobs. Fluechtig bei einem
-    /// Node-Neustart (GET -> 404, ehrlich); die Loesch-Commits selbst
-    /// ueberleben.
+    /// RAM registry of UI delete jobs (Plan 4, Task 6): recursive
+    /// bucket/folder deletion as async jobs. Lost on a node restart
+    /// (GET -> 404, honest); the delete commits themselves
+    /// survive.
     pub ui_deletes: DeleteRegistry,
 }
 
 /// Read-only view of the raft plane on the HTTP side: the shared
-/// (group->handle)-registry mounted by `raft_router`, the last committet
+/// (group->handle)-registry mounted by `raft_router`, the last committed
 /// config view and the join-channel to the config group's leader. The watcher
 /// updates the snapshot every 2 s.
 pub struct RaftView {
     pub http: RaftHttpState,
-    /// Der Gruppen-Lebenszyklus-Dienst hinter der `/v1/meta`-API (Task 9).
+    /// The group lifecycle service behind the `/v1/meta` API (Task 9).
     pub(crate) meta: Arc<nodaric_meta::MetaService>,
-    /// Die Config-Rolle dieses Nodes (Arc, damit die Split-Seams des
-    /// Config-Leaders `ConfigCmd::SplitShard` committen koennen, Task 14).
+    /// The config role of this node (Arc, so the split seams of the config
+    /// leader can commit `ConfigCmd::SplitShard`, Task 14).
     pub(crate) role: Arc<nodaric_config::ConfigRole>,
     pub(crate) state: std::sync::RwLock<ConfigView>,
-    /// Der Endpoint sendet den verifizierten Eintrag an den Runtime-Konsumenten,
-    /// der ihn an der eigenen Rolle committet (Leader hier -> OK, sonst 503).
+    /// The endpoint sends the verified entry to the runtime consumer, which
+    /// commits it on its own role (leader here -> OK, else 503).
     pub(crate) join_tx: tokio::sync::mpsc::UnboundedSender<ConfigJoin>,
     pub(crate) join_rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<ConfigJoin>>,
-    /// Letzter Stats-Poll des Planner-Loops (Task 12): nur auf dem
-    /// Config-Leader gefüllt, dort die Quelle des `meta_stats`-Statusfelds —
-    /// der Endpunkt fanning-out nie selbst.
+    /// Last stats poll of the planner loop (Task 12): only filled on the
+    /// config leader, the source of the `meta_stats` status field there —
+    /// the endpoint never fans out itself.
     pub(crate) meta_stats: std::sync::RwLock<Vec<nodaric_config::planner::ShardStats>>,
-    /// Health-Zustand des Chunk-GC (Task 5, Plan 5): RAM-only, pro Knoten —
-    /// der Sweep-Loop laeuft NUR auf dem Config-Leader (`spawn_chunk_gc`),
-    /// dort ist der Zaehler gefuehrt; Followern bleibt der Default
-    /// (healthy). Neustart/Fuehrungswechsel setzt zurueck (nicht
-    /// persistiert — gleiches Muster wie `meta_stats`).
+    /// Health state of the chunk GC (Task 5, Plan 5): RAM-only, per node —
+    /// the sweep loop runs ONLY on the config leader (`spawn_chunk_gc`),
+    /// the counter is kept there; followers keep the default
+    /// (healthy). Restart/leadership change resets it (not
+    /// persisted — same pattern as `meta_stats`).
     pub(crate) gc_health: std::sync::RwLock<nodaric_meta::gc_chunks::GcHealth>,
-    /// Chunk-Store der internen Daten-Routen (Plan 3, Task 2): gemountet nur
-    /// im `[raft]`-Zweig — Ledger-Entscheidung: eine Vertrauensdominanz, das
-    /// Daten-Secret ist bewusst nicht eigen. pub(crate) seit Task 5 (T2-Minor
-    /// M1): Tests greifen ueber den NodeHandle-Seam `chunks()` zu.
+    /// Chunk store of the internal data routes (Plan 3, Task 2): mounted only
+    /// in the `[raft]` branch — ledger decision: one trust domain, the data
+    /// secret is deliberately not its own. pub(crate) since Task 5 (T2-Minor
+    /// M1): tests reach it via the NodeHandle seam `chunks()`.
     pub(crate) chunks: Arc<ChunkStore>,
-    /// Kanonisches Secret-Hex (G1-Header-Wert) für den Daten-Router; der
-    /// Router hält eigene Kopie zum Vergleichen, der Raft-State seine.
+    /// Canonical secret hex (G1 header value) for the data router; the router
+    /// keeps its own copy for comparison, the raft state keeps its own.
     pub(crate) secret_hex: String,
 }
 
-/// Ein verifizierter Config-Join aus dem HTTP-Endpunkt.
+/// A verified config join from the HTTP endpoint.
 pub(crate) struct ConfigJoin {
     pub wire: PeerWire,
     pub respond: tokio::sync::oneshot::Sender<bool>,
@@ -145,16 +145,16 @@ impl RaftView {
         };
     }
 
-    /// Letzten Stats-Poll des Planner-Loops ablegen (Task 12); der
-    /// Status-Endpunkt liest nur diesen Cache, ohne eigenen HTTP-Fan-out.
+    /// Store the last stats poll of the planner loop (Task 12); the status
+    /// endpoint reads only this cache, without its own HTTP fan-out.
     pub(crate) fn set_stats(&self, stats: &[nodaric_config::planner::ShardStats]) {
         *self.meta_stats.write().expect("RaftView stats lock") = stats.to_vec();
     }
 
-    /// Ein Chunk-GC-Pass-Ergebnis in den Health-Zustand falten (Task 5):
-    /// der Sweep-Loop (`spawn_chunk_gc`) ist der einzige Writer, der
-    /// Status-Endpunkt der einzige Reader (Single-Writer-Muster wie
-    /// `meta_stats`). RAM-only — Fuehrungswechsel/Neustart setzt zurueck.
+    /// Fold one chunk-GC pass result into the health state (Task 5): the
+    /// sweep loop (`spawn_chunk_gc`) is the only writer, the status endpoint
+    /// the only reader (single-writer pattern like `meta_stats`). RAM-only —
+    /// leadership change/restart resets it.
     pub(crate) fn record_gc(&self, rep: &nodaric_meta::gc_chunks::SweepReport) {
         let mut h = self.gc_health.write().expect("RaftView gc-health lock");
         h.record_pass(rep, now_ms());
@@ -177,51 +177,51 @@ pub struct StatusResponse {
     pub version: String,
     pub uptime_s: u64,
     pub writable: bool,
-    /// Plan 3, Task 9: Bucket-Register mit Faktor — das Plan-1-Placeholder-
-    /// Feld (null) ist weg. Watcher-Sicht (<= 2 s alt); ohne `[raft]` leer.
+    /// Plan 3, Task 9: bucket register with factor — the Plan-1 placeholder
+    /// field (null) is gone. Watcher view (<= 2 s old); empty without `[raft]`.
     pub buckets: Vec<BucketStatus>,
     pub objects: Option<u64>,
     pub members: Vec<MemberInfo>,
-    /// Plan 2: Shards laut committeter Config-Map (ohne `[raft]`: 0).
+    /// Plan 2: shards per the committed config map (without `[raft]`: 0).
     pub shards: usize,
-    /// Gesamtzahl committeter Config-Einträge (Mitglieder + Shards + Bucket) —
-    /// Wachter-Sicht, <= 2 s alt (Ruling T8: Version = Map-Eintragszahl).
+    /// Total number of committed config entries (members + shards + bucket) —
+    /// watcher view, <= 2 s old (Ruling T8: version = map entry count).
     pub shard_map_version: u64,
-    /// Leader der Config-Gruppe (Hex-NodeId); null ohne `[raft]` oder Leader.
+    /// Leader of the config group (hex node id); null without `[raft]` or leader.
     pub config_leader: Option<String>,
-    /// Task 12: letzte Stats-Polls (Groessen/Schreibrate je Shard) — nur auf dem
-    /// Config-Leader gefuellt, weil nur dort der Planner-Loop pollt; sonst null.
-    /// billiger Cache-Les, kein Fan-out im Endpunkt.
+    /// Task 12: last stats polls (size/write rate per shard) — only filled on
+    /// the config leader, because only there the planner loop polls; else null.
+    /// Cheap cache read, no fan-out in the endpoint.
     pub meta_stats: Option<Vec<MetaStatEntry>>,
-    /// Chunk-GC-Health (Task 5, Plan 5): Eskalations-Flaeche des
-    /// Waisen-Sweeps — nur auf dem Config-Leader gefuellt (dort laeuft
-    /// der Sweep-Loop), sonst null (wie `meta_stats`). RAM-only:
-    /// Fuehrungswechsel/Neustart setzt die Zaehler zurueck. Kein
-    /// Secret-Material; deutsche Fehlerstrings gehen unveraendert durch.
+    /// Chunk-GC health (Task 5, Plan 5): escalation surface of the orphan
+    /// sweep — only filled on the config leader (the sweep loop runs there),
+    /// else null (like `meta_stats`). RAM-only: leadership change/restart
+    /// resets the counters. No
+    /// secret material; error strings pass through unchanged.
     pub gc_health: Option<GcHealthStatus>,
 }
 
-/// Snapshot des Chunk-GC-Health-Zustands (Task 5, Plan 5). `state`:
-/// "healthy" | "frozen" — frozen = eine Ursachen-Klasse steht seit
-/// mindestens `GC_FROZEN_AFTER` aufeinanderfolgenden Abbruechen
-/// (Runbook-Watch-Eintrag «Chunk-GC frozen»).
+/// Snapshot of the chunk-GC health state (Task 5, Plan 5). `state`:
+/// "healthy" | "frozen" — frozen = one cause class has had at least
+/// `GC_FROZEN_AFTER` consecutive aborts
+/// (Runbook watch entry «Chunk-GC frozen»).
 #[derive(Debug, Serialize)]
 pub struct GcHealthStatus {
     pub state: &'static str,
-    /// Aufeinanderfolgende Abbruch-Passe je Ursachen-Klasse seit dem
-    /// letzten erfolgreichen Pass (JSON-Keys snake_case: `register_scan`,
+    /// Consecutive aborted passes per cause class since the last successful
+    /// pass (JSON keys snake_case: `register_scan`,
     /// `manifest_missing`).
     pub consecutive_failures: BTreeMap<nodaric_meta::gc_chunks::GcAbortCause, u64>,
-    /// Fehlerstring des letzten Abbruchs (deutsch, unveraendert); bleibt
-    /// auch nach Erholung stehen (Historie).
+    /// Error string of the last abort (English, unchanged); it stays
+    /// after recovery too (history).
     pub last_error: Option<String>,
-    /// Epoch-ms des letzten erfolgreichen Passes (null = seit Start
-    /// keiner).
+    /// Epoch ms of the last successful pass (null = none since
+    /// start).
     pub last_success_ms: Option<u64>,
 }
 
-/// Ein Status-Eintrag aus dem letzten Stats-Poll (Gruppe als Zahl, wie die
-/// ShardMap-IDs sonst auch nach aussen zeigen).
+/// One status entry from the last stats poll (group as a number, like the
+/// ShardMap IDs show to the outside).
 #[derive(Debug, Serialize)]
 pub struct MetaStatEntry {
     pub group_id: u64,
@@ -229,8 +229,8 @@ pub struct MetaStatEntry {
     pub writes_1s: u64,
 }
 
-/// Bucket-Eintrag im Status (Plan 3, Task 9): Name, Replikationsfaktor,
-/// Owner und Erstellungszeit — dieselbe Form wie `GET /v1/config/buckets`.
+/// Bucket entry in the status (Plan 3, Task 9): name, replication factor,
+/// owner and creation time — same shape as `GET /v1/config/buckets`.
 #[derive(Debug, Serialize)]
 pub struct BucketStatus {
     pub name: String,
@@ -242,10 +242,10 @@ pub struct BucketStatus {
 #[derive(Debug, Deserialize)]
 pub struct JoinRequest {
     pub token: String,
-    ///RPC-Port, unter dem der beitretende Node erreichbar ist. Die IP wird aus
-    ///der Verbindung genommen, nur der Port aus dem Body (Review-Fix #1).
+    ///RPC port the joining node is reachable on. The IP comes from the
+    ///connection, only the port from the body (Review-Fix #1).
     pub advertise_addr: SocketAddr,
-    /// Boot-Generation des beitretenden Nodes (Review-Fix #3).
+    /// Boot generation of the joining node (Review-Fix #3).
     #[serde(default = "one")]
     pub generation: u64,
 }
@@ -269,13 +269,13 @@ pub fn router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-/// RPC-Listener-App (ein Port fuer alles): Gossip-Routen plus — nur mit
-/// konfigurierter `[raft]`-Ebene — die Raft-Routes beider Gruppentypen hinter
-/// G1 (inklusive der Meta-Leader-Les-Route `/raft/{group}/list`, Task 10),
-/// die client-seitige Meta-API unter `/v1/meta` (ohne G1: internes
-/// Netzwerk laut Spec; Details in `nodaric_meta::api`) und die internen
-/// Chunk-Routen der Datenbene (Plan 3, Task 2 — G1 wie die Raft-Routes,
-/// gleiche Vertrauensdominanz). UI-Port bleibt bei `router`.
+/// RPC listener app (one port for everything): gossip routes plus — only with
+/// a configured `[raft]` layer — the raft routes of both group types behind
+/// G1 (including the meta-leader read route `/raft/{group}/list`, Task 10),
+/// the client-side meta API under `/v1/meta` (without G1: internal network
+/// per spec; details in `nodaric_meta::api`) and the internal chunk routes
+/// of the data plane (Plan 3, Task 2 — G1 like the raft routes, same trust
+/// domain). The UI port stays with `router`.
 pub fn rpc_app(state: Arc<AppState>) -> Router {
     let raft = state.raft.clone();
     match &raft {
@@ -290,8 +290,8 @@ pub fn rpc_app(state: Arc<AppState>) -> Router {
                 view.meta.clone(),
                 view.role.clone(),
             ))
-            // Interne Register-Route (Task 11): das Forward-Ziel der S3-
-            // Schicht fuer Objekt-Writes auf Meta-Followern (G1).
+            // Internal register route (Task 11): the forward target of the
+            // S3 layer for object writes on meta followers (G1).
             .merge(object_router(view.meta.clone(), view.http.clone()))
             .nest("/v1/meta", nodaric_meta::api::router(view.meta.clone()))
             .merge(
@@ -360,16 +360,16 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
                         created_at: b.created_at,
                     })
                     .collect(),
-                // Task 5: gc_health fuellt nur der Config-Leader (Watcher-
-                // Sicht <= 2 s alt — dieselbe Quelle wie config_leader).
+                // Task 5: gc_health is filled only by the config leader
+                // (watcher view <= 2 s old — same source as config_leader).
                 g.leader == Some(state.self_entry.node_id),
             )
         }
     };
     let meta_stats = state.raft.as_ref().and_then(|view| {
         let s = view.meta_stats.read().expect("RaftView stats lock");
-        // null statt leerer Liste, bevor der erste Poll lief — konsistent mit
-        // den null-artigen Raft-Feldern ohne [raft].
+        // null instead of an empty list before the first poll ran —
+        // consistent with the null-like raft fields without [raft].
         (!s.is_empty()).then(|| {
             s.iter()
                 .map(|x| MetaStatEntry {
@@ -380,8 +380,8 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
                 .collect()
         })
     });
-    // Task 5: gc_health — Snapshot des Health-Zustands des Sweep-Loops;
-    // nur auf dem Config-Leader (dort laeuft der Loop), sonst null.
+    // Task 5: gc_health — snapshot of the sweep loop's health state; only on
+    // the config leader (the loop runs there), else null.
     let gc_health = match &state.raft {
         Some(view) if is_coordinator => {
             let h = view.gc_health.read().expect("RaftView gc-health lock");
@@ -411,13 +411,13 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
     })
 }
 
-/// Task 16: Rebuild-Telemetrie (read-only, oeffentliche UI-Flaeche wie
-/// `/api/v1/status` — keine zusaetzliche Auth). Auf dem Koordinator
-/// (Config-Leader, wo der Rebuild-Koordinator-Task lebt): Live-Snapshot der
-/// geteilten Queue — aktive Jobs + Historie. Auf anderen Nodes: Pointer-
-/// Muster — `coordinator` = Adresse des aktuellen Config-Leaders aus der
-/// committeten Mitgliedschaft (Watcher-Sicht <= 2 s alt), `jobs`/`history`
-/// leer. Ohne `[raft]`: kein Koordinator — `coordinator: null`, leer.
+/// Task 16: rebuild telemetry (read-only, public UI surface like
+/// `/api/v1/status` — no extra auth). On the coordinator (config leader,
+/// where the rebuild coordinator task lives): live snapshot of the shared
+/// queue — active jobs + history. On other nodes: pointer pattern —
+/// `coordinator` = address of the current config leader from the committed
+/// membership (watcher view <= 2 s old), `jobs`/`history` empty. Without
+/// `[raft]`: no coordinator — `coordinator: null`, empty.
 async fn rebuild(State(state): State<Arc<AppState>>) -> Json<RebuildReport> {
     let Some(view) = &state.raft else {
         return Json(RebuildReport {
@@ -427,8 +427,8 @@ async fn rebuild(State(state): State<Arc<AppState>>) -> Json<RebuildReport> {
         });
     };
     if view.role.is_leader().await {
-        // Koordinator: Live-Stand der Queue (Snapshot unter dem Lock; der
-        // Koordinator-Task bleibt der einzige Writer).
+        // Coordinator: live state of the queue (snapshot under the lock; the
+        // coordinator task stays the only writer).
         let jobs = match &state.rebuild_queue {
             Some(q) => q.lock().await.jobs(),
             None => Vec::new(),
@@ -439,8 +439,8 @@ async fn rebuild(State(state): State<Arc<AppState>>) -> Json<RebuildReport> {
             now_ms(),
         ));
     }
-    // Pointer: Leader-Adresse aus der committeten Mitgliedschaft (Watcher-
-    // Sicht) — dieselbe Aufloesung wie `config_leader` im Status.
+    // Pointer: leader address from the committed membership (watcher view) —
+    // same resolution as `config_leader` in the status.
     let g = view.state.read().expect("RaftView lock");
     let coordinator = g
         .leader
@@ -477,8 +477,8 @@ async fn join(
                 .into_response()
         }
     };
-    // Review-Fix #1: IP aus der Verbindung, Port aus dem Body — der flüchtige
-    // Absender-Port des Join-Clients wäre eine tote Adresse.
+    // Review-Fix #1: IP from the connection, port from the body — the join
+    // client's ephemeral sender port would be a dead address.
     let entry = PeerEntry {
         node_id: claims.node_id,
         public_key: claims.public_key,
@@ -499,9 +499,9 @@ async fn join(
         .into_response()
 }
 
-/// Request für `/v1/config/join`: Token wie beim Gossip-Join; die Adresse des
-/// Raft-RPC-Clients wird aus der Verbindung genommen, nur der Port aus dem
-/// Body (Review-Fix #1 gilt hier ebenso).
+/// Request for `/v1/config/join`: token like the gossip join; the address of
+/// the raft-RPC client comes from the connection, only the port from the
+/// body (Review-Fix #1 applies here too).
 #[derive(Debug, Deserialize)]
 pub struct ConfigJoinRequest {
     pub token: String,
@@ -510,11 +510,11 @@ pub struct ConfigJoinRequest {
     pub generation: u64,
 }
 
-/// Spec §4 (erst Config-Commit, dann View-Merge): ein beitretender `[raft]`-Node
-/// committet seinen Eintrag am Leader der Config-Gruppe. Der Endpunkt prüft das
-/// Join-Token, übergibt den erzeugten PeerWire an den Runtime-Konsumenten und
-/// antwortet 200 erst nach Commit+Apply — kein Leader hier -> 503 (der Klient
-/// wiederholt gegen die dann bekannte Leader-Adresse).
+/// Spec §4 (config commit first, then view merge): a joining `[raft]` node
+/// commits its entry at the leader of the config group. The endpoint checks
+/// the join token, hands the created PeerWire to the runtime consumer and
+/// answers 200 only after commit+apply — no leader here -> 503 (the client
+/// retries against the then-known leader address).
 async fn config_join(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -555,9 +555,9 @@ async fn config_join(
     }
 }
 
-/// Request für `/v1/config/split-prepare` (Task 13): GroupId der Mutter,
-/// split_key base64, optionale rechte Replikate (Hex-NodeIds; leer = wie
-/// Mutter).
+/// Request for `/v1/config/split-prepare` (Task 13): group id of the mother,
+/// split_key base64, optional right replicas (hex node ids; empty = like
+/// mother).
 #[derive(Debug, Deserialize)]
 pub struct SplitPrepareRequest {
     pub group: u64,
@@ -566,13 +566,13 @@ pub struct SplitPrepareRequest {
     pub replicas_r: Vec<String>,
 }
 
-/// Gemeinsame Einlass-Pflicht der Split-Seams (Task 13/14): G1 (Raft-Secret
-/// wie die /raft-Routes — Zugangsform bewusst G1 statt Admin-Token: der Seam
-/// ist intern (Cluster-Mitglied nur) und wird auf S3/Admin-Ebene (Plan 3)
-/// nach oben gereicht — dokumentierte Zwischenloesung) und Config-Leaderschaft
-/// (Watcher-Sicht <= 2 s; Leader-Wechsel -> 503 wie beim Join-Pfad). Rueckgabe:
-/// MetaService + ConfigRole dieses Knotens.
-/// Die beiden Handles, die alle Split-Seams brauchen (MetaService + Rolle).
+/// Shared entry rule of the split seams (Task 13/14): G1 (raft secret
+/// like the /raft routes — access form deliberately G1 instead of admin token:
+/// the seam is internal (cluster member only) and is passed up on the
+/// S3/admin level (Plan 3) — documented interim solution) and config leadership
+/// (watcher view <= 2 s; leader change -> 503 like the join path). Return:
+/// MetaService + ConfigRole of this node.
+/// The two handles all split seams need (MetaService + role).
 type SplitGuards = (
     Arc<nodaric_meta::MetaService>,
     Arc<nodaric_config::ConfigRole>,
@@ -603,11 +603,11 @@ fn split_guard(state: &AppState, headers: &HeaderMap) -> Result<SplitGuards, Res
     Ok((view.meta.clone(), view.role.clone()))
 }
 
-/// Parsen des Seam-Bodys (split-prepare und split one-shot): Mutter-Gruppe,
-/// split_key (base64), optionale rechte Replikate (Hex-NodeIds; leer = wie
-/// Mutter). Fehler sind 400 mit Grund — die Seam-Form ist Admin-Interface
+/// Parse the seam body (split-prepare and split one-shot): mother group,
+/// split_key (base64), optional right replicas (hex node ids; empty = like
+/// mother). Errors are 400 with a reason — the seam form is an admin interface
 /// (Task-16-CLI ruft sie).
-/// (Mutter-Gruppe, split_key, linke Replikate, rechte Replikate) aus dem Seam-Body.
+/// (mother group, split_key, left replicas, right replicas) from the seam body.
 type SplitTarget = (GroupId, Vec<u8>, [RaftNodeId; 3], [RaftNodeId; 3]);
 
 fn parse_split_request(
@@ -628,7 +628,7 @@ fn parse_split_request(
     let Some(shard) = meta.shard(old) else {
         return Err((
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": format!("shard {} fehlt in der map", old.0)})),
+            Json(serde_json::json!({"error": format!("shard {} missing from the map", old.0)})),
         )
             .into_response());
     };
@@ -653,7 +653,7 @@ fn parse_split_request(
     } else {
         return Err((
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "replicas_r braucht genau 3 Node-Ids (hex)"})),
+            Json(serde_json::json!({"error": "replicas_r needs exactly 3 node ids (hex)"})),
         )
             .into_response());
     };
@@ -661,11 +661,11 @@ fn parse_split_request(
     Ok((old, split_key, shard.replicas, replicas_r))
 }
 
-/// Test-/Admin-Seam für Split TEIL A (Task 13): fährt den `SplitDriver`
-/// gegen die laufenden Gruppen und liefert den fertigen Plan als JSON —
-/// OHNE ihn zu committen (Commit + Unquiesce ist `split-commit`). Jeder
-/// Fehlschlag (Timeout, unerreichbares Replika) läuft im Driver in den Abort
-/// und kommt als 500 mit Grund zurück; die Mutter bedient danach wieder
+/// Test/admin seam for split PART A (Task 13): drives the `SplitDriver`
+/// against the live groups and returns the finished plan as JSON —
+/// WITHOUT committing it (commit + unquiesce is `split-commit`). Every
+/// failure (timeout, unreachable replica) goes into abort inside the driver
+/// and comes back as 500 with a reason; the mother serves again afterwards
 /// Schreibungen.
 async fn split_prepare(
     State(state): State<Arc<AppState>>,
@@ -684,7 +684,7 @@ async fn split_prepare(
         match SplitDriver::start(&meta, old, split_key, replicas_l, replicas_r).await {
             Ok(p) => p,
             Err(e) => {
-                tracing::warn!("split-prepare abgebrochen: {e}");
+                tracing::warn!("split-prepare aborted: {e}");
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(serde_json::json!({"error": e.to_string()})),
@@ -695,19 +695,19 @@ async fn split_prepare(
     (StatusCode::OK, Json(serde_json::json!(plan))).into_response()
 }
 
-/// Body von `/v1/config/split-commit`: der (aus `split-prepare` mitgebrachte)
-/// Plan. Witness-Parameter und Re-Prepare leitet der Driver daraus ab.
+/// Body of `/v1/config/split-commit`: the plan (brought from `split-prepare`).
+/// The driver derives witness parameters and re-prepare from it.
 #[derive(Debug, Deserialize)]
 pub struct SplitCommitRequest {
     pub plan: SplitPlan,
 }
 
-/// Seam für Split TEIL B (Task 14): committet einen vorbereiteten Plan —
-/// Witness-Check gegen `stable_applied`, bounded Re-Prepare (max.
+/// Seam for split PART B (Task 14): commits a prepared plan —
+/// witness check against `stable_applied`, bounded re-prepare (max.
 /// COMMIT_ATTEMPTS), Config-Commit, Fresh-Map-Wait, Unquiesce, Learner-
-/// Räumen. 200 = der schliesslich wirksame Plan (nach Re-Prepare mit frischem
-/// `stable_applied`); 500 = abgebrochen, Mutter geoeffnet (bei Divergence ist
-/// die Map gespalten — Grund im Fehlerfeld).
+/// clean up. 200 = the finally effective plan (after re-prepare with fresh
+/// `stable_applied`); 500 = aborted, mother opened (on divergence the map
+/// is split — reason in the error field).
 async fn split_commit(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -720,7 +720,7 @@ async fn split_commit(
     match SplitDriver::commit(&meta, &role, &req.plan).await {
         Ok(plan) => (StatusCode::OK, Json(serde_json::json!(plan))).into_response(),
         Err(e) => {
-            tracing::warn!("split-commit fehlgeschlagen: {e}");
+            tracing::warn!("split-commit failed: {e}");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"error": e.to_string()})),
@@ -730,9 +730,9 @@ async fn split_commit(
     }
 }
 
-/// One-Shot-Seam (Task 14): prepare + commit in einem Aufruf — der Ablauf,
-/// den Planner-Loop und das Debug-CLI (Task 16) nutzen. Body wie bei
-/// `split-prepare`; 200 traegt den wirksamen Plan.
+/// One-shot seam (Task 14): prepare + commit in one call — the flow the
+/// planner loop and the debug CLI (Task 16) use. Body like
+/// `split-prepare`; 200 carries the effective plan.
 async fn split_one_shot(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -749,7 +749,7 @@ async fn split_one_shot(
     match SplitDriver::run(&meta, &role, old, split_key, replicas_l, replicas_r).await {
         Ok(plan) => (StatusCode::OK, Json(serde_json::json!(plan))).into_response(),
         Err(e) => {
-            tracing::warn!("split one-shot fehlgeschlagen: {e}");
+            tracing::warn!("split one-shot failed: {e}");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"error": e.to_string()})),
@@ -759,9 +759,9 @@ async fn split_one_shot(
     }
 }
 
-/// Body von `/v1/config/replace-member`: Shard-Gruppe, alter und neuer
-/// Node-Id (Hex). Der neue Node muss bereits Config-Mitglied sein (seine
-/// Adresse steht im Register), sonst meldet der Treiber `Precondition`.
+/// Body of `/v1/config/replace-member`: shard group, old and new
+/// node id (hex). The new node must already be a config member (its
+/// address is in the register), otherwise the driver reports `Precondition`.
 #[derive(Debug, Deserialize)]
 pub struct ReplaceMemberRequest {
     pub group: u64,
@@ -769,12 +769,12 @@ pub struct ReplaceMemberRequest {
     pub new: RaftNodeId,
 }
 
-/// Seam fuer Member-Replace (Task 15): tauscht ein (defektes) Replikat eines
-/// Shards gegen einen neuen Knoten — Learner → Catch-up → change_membership →
-/// erst DANN `UpdateShardReplicas` in der Map. G1 + Config-Leaderschaft wie die
-/// Split-Seams. 200 = das wirksame neue Replikate-Set; 503 = Catch-up nicht
-/// durchgekommen (altes Replikat bleibt stehen, nichts geaendert); 500 =
-/// Vorbedingung/Konfig-Fehler.
+/// Seam for member replace (Task 15): swaps a (defective) replica of a
+/// shard for a new node — learner → catch-up → change_membership →
+/// only THEN `UpdateShardReplicas` in the map. G1 + config leadership like the
+/// split seams. 200 = the effective new replica set; 503 = catch-up did not
+/// come through (old replica stays, nothing changed); 500 =
+/// precondition/config error.
 async fn replace_member(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -798,9 +798,9 @@ async fn replace_member(
             (StatusCode::OK, Json(serde_json::json!({ "replicas": ids }))).into_response()
         }
         Err(e) => {
-            // Catch-up Timeout → 503 (wiederholbar, nichts geaendert); Rest 500.
+            // Catch-up timeout → 503 (retryable, nothing changed); rest 500.
             let busy = matches!(e, nodaric_meta::replace::ReplaceError::Busy(_));
-            tracing::warn!("replace-member fehlgeschlagen: {e}");
+            tracing::warn!("replace-member failed: {e}");
             (
                 if busy {
                     StatusCode::SERVICE_UNAVAILABLE
@@ -814,12 +814,12 @@ async fn replace_member(
     }
 }
 
-/// Seam fuer einen GC-Pass JETZT (Task 15): faehrt auf DIESEM Knoten einen
-/// Gruppen-GC gegen die AUTHORITATIVE committete Map (`ConfigRole::local_shard_map`,
-/// Apply-Lag ms — nie die Watcher-Kopie): Waisen (lokal vorhanden, map-fremd,
-/// nach Karenz), Mutter-Residuen und feststeckende Split-Learner. G1 wie die
-/// /raft-Flaeche, aber KEINE Config-Leaderschaft noetig — die Waisen-Sicht ist
-/// pro Node lokal. Rueckgabe der Report zaehlt die getilgten Spuren.
+/// Seam for a GC pass NOW (Task 15): runs a group GC on THIS node against
+/// the AUTHORITATIVE committed map (`ConfigRole::local_shard_map,
+/// apply lag ms — never the watcher copy): orphans (present locally, foreign
+/// to the map, after grace), mother residues and stuck split learners. G1 like
+/// the /raft surface, but NO config leadership needed — the orphan view is
+/// local per node. The returned report counts the removed traces.
 async fn gc_once(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
     let Some(view) = &state.raft else {
         return StatusCode::NOT_FOUND.into_response();
@@ -831,8 +831,8 @@ async fn gc_once(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl
     if !view.http.verify_secret(given) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    // gc_tick liest die AUTHORITATIVE Map selbst und huelt sie als Re-Read vor
-    // jeder Tilgung (Minor 8) — hier reicht die Rollen-Referenz.
+    // gc_tick reads the AUTHORITATIVE map itself and re-reads it before
+    // every deletion (Minor 8) — the role reference is enough here.
     let rep = view.meta.gc_tick(&view.role).await;
     let orphans: Vec<u64> = rep.orphans.iter().map(|g| g.0).collect();
     let learners: Vec<String> = rep
@@ -851,9 +851,9 @@ async fn gc_once(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl
         .into_response()
 }
 
-/// Body von `/v1/config/s3-users` (Plan 3, Task 8): Anlage (`removed=false`,
-/// `access_key` leer = Server erzeugt einen) oder Loeschung (`removed=true`,
-/// `access_key` Pflicht).
+/// Body of `/v1/config/s3-users` (Plan 3, Task 8): create (`removed=false`,
+/// `access_key` empty = server creates one) or delete (`removed=true`,
+/// `access_key` required).
 #[derive(Debug, Deserialize)]
 pub struct S3UserRequest {
     #[serde(default)]
@@ -862,12 +862,12 @@ pub struct S3UserRequest {
     pub removed: bool,
 }
 
-/// S3-Benutzer-Verwaltung hinter G1 + Config-Leaderschaft (gleiches Gate wie
-/// die Split-Seams — dokumentierte Zwischenloesung: intern, wird auf
-/// S3/Admin-Ebene nach oben gereicht). POST legt an oder loescht; das Secret
-/// wird IMMER serverseitig erzeugt und genau einmal in der Antwort geliefert
-/// (nie vom Client angenommen, nie geloggt). GET listet Access Keys mit
-/// Maskierung (Ledger-Regel: kein Secret in Status).
+/// S3 user management behind G1 + config leadership (same gate as
+/// the split seams — documented interim solution: internal, passed up on the
+/// S3/admin level). POST creates or deletes; the secret is ALWAYS created
+/// server-side and delivered exactly once in the response
+/// (never accepted from the client, never logged). GET lists access keys with
+/// Masking (ledger rule: no secret in status).
 async fn s3_user_write(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -881,7 +881,7 @@ async fn s3_user_write(
         if req.access_key.is_empty() {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "access_key fehlt"})),
+                Json(serde_json::json!({"error": "access_key missing"})),
             )
                 .into_response();
         }
@@ -894,15 +894,15 @@ async fn s3_user_write(
             serde_json::json!({"access_key": req.access_key, "removed": true}),
         )
     } else {
-        // Charset an der Route (Plan 5, Task 9): '/' im Access-Key ist ein
-        // Fail-Closed-Footgun (zerlegt den Credential-Scope der SigV4-
-        // Verifizierung) — 400 VOR dem Kommando. Der Config-Apply prueft
-        // dieselbe Regel noch einmal (Defense in Depth).
+        // Charset at the route (Plan 5, Task 9): '/' in the access key is a
+        // fail-closed footgun (breaks the credential scope of SigV4
+        // verification) — 400 BEFORE the command. The config apply checks
+        // the same rule again (defense in depth).
         if !req.access_key.is_empty() && !nodaric_s3::valid_access_key(&req.access_key) {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({
-                    "error": "access_key nur mit a-z A-Z 0-9 (alphanumerisch)"
+                    "error": "access_key must contain only a-z A-Z 0-9 (alphanumeric)"
                 })),
             )
                 .into_response();
@@ -924,16 +924,16 @@ async fn s3_user_write(
     };
     match role.execute(cmd).await {
         Ok(resp) if resp.ok => (StatusCode::OK, Json(success)).into_response(),
-        // Apply-Ablehnung (Duplikat/fehlt) ist kein Konsensfehler: 400 mit Grund.
+        // Apply rejection (duplicate/missing) is not a consensus error: 400 with a reason.
         Ok(resp) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "error": resp.reason.unwrap_or_else(|| "abgelehnt".into())
+                "error": resp.reason.unwrap_or_else(|| "rejected".into())
             })),
         )
             .into_response(),
         Err(e) => {
-            tracing::warn!("s3-user write fehlgeschlagen: {e}");
+            tracing::warn!("s3-user write failed: {e}");
             let unavailable = matches!(
                 e,
                 nodaric_config::ConfigError::NoLeader
@@ -952,7 +952,7 @@ async fn s3_user_write(
     }
 }
 
-/// Liste der S3-Benutzer: Access Key + konstant maskiertes Secret.
+/// List of S3 users: access key + constantly masked secret.
 async fn s3_user_list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
     let (_meta, role) = match split_guard(&state, &headers) {
         Ok(v) => v,
@@ -971,21 +971,21 @@ async fn s3_user_list(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
     (StatusCode::OK, Json(serde_json::json!({"users": list}))).into_response()
 }
 
-/// Body von `POST /v1/config/admin-tokens` (Plan 4, Task 2): der
-/// 64-Zeichen-Klein-Hex-Klartext vom CLI. Die id erzeugt der Server, der
-/// Klartext wird nie persistiert — nur der keyed BLAKE3-Hash
+/// Body of `POST /v1/config/admin-tokens` (Plan 4, Task 2): the
+/// 64-character lowercase-hex plaintext from the CLI. The server creates the id,
+/// the plaintext is never persisted — only the keyed BLAKE3 hash
 /// (`nodaric_config::admin_token_hash`).
 #[derive(Debug, Deserialize)]
 pub struct AdminTokenCreateRequest {
     pub token: String,
 }
 
-/// Admin-Token erzeugen (Plan 4, Task 2) hinter G1 + Config-Leaderschaft
-/// (gleiches Gate wie die S3-User-Route): die id ist 8 Zufalls-Bytes als
-/// Klein-Hex (16 Zeichen), committiert wird NUR der Hash. 200 = {id, token}
-/// EINMALIG (der Klartext existiert sonst nirgends — Ledger-Regel); 400 bei
-/// falscher Token-Form (Trust-Grenze: der Vertrag sagt 64 Klein-Hex);
-/// Ablehnungen/Konsensfehler wie beim S3-User-Write gemappt.
+/// Create admin token (Plan 4, Task 2) behind G1 + config leadership
+/// (same gate as the S3-user route): the id is 8 random bytes as
+/// lowercase hex (16 chars), only the hash is committed. 200 = {id, token}
+/// ONCE (the plaintext exists nowhere else — ledger rule); 400 on
+/// wrong token form (trust boundary: the contract says 64 lowercase hex);
+/// rejections/consensus errors mapped like the S3-user write.
 async fn admin_token_create(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1005,7 +1005,7 @@ async fn admin_token_create(
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "code": nodaric_config::code::INVALID,
-                "error": "token muss 64 Zeichen Klein-Hex sein",
+                "error": "token must be 64 characters of lowercase hex",
             })),
         )
             .into_response();
@@ -1030,11 +1030,11 @@ async fn admin_token_create(
             Json(serde_json::json!({"id": id, "token": req.token})),
         )
             .into_response(),
-        // Apply-Ablehnung ist kein Konsensfehler: 400 mit Grund (wie S3-User).
+        // Apply rejection is not a consensus error: 400 with a reason (like S3-user).
         Ok(resp) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "error": resp.reason.unwrap_or_else(|| "abgelehnt".into())
+                "error": resp.reason.unwrap_or_else(|| "rejected".into())
             })),
         )
             .into_response(),
@@ -1042,10 +1042,10 @@ async fn admin_token_create(
     }
 }
 
-/// Liste der Admin-Tokens (Plan 4, Task 2): id + Fingerprint (erste 8 Hex des
-/// Hashes) + Erstellungszeit + Revocierungs-Flag — aus der lokal angewandten
-/// Config-Sicht (authoritative, wie beim S3-User-List). Nie der Klartext, nie
-/// der volle Hash (Anti-Ziel-Regel).
+/// List of admin tokens (Plan 4, Task 2): id + fingerprint (first 8 hex of the
+/// hash) + creation time + revoke flag — from the locally applied
+/// config view (authoritative, like the S3-user list). Never the plaintext, never
+/// the full hash (anti-target rule).
 async fn admin_token_list(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1070,9 +1070,9 @@ async fn admin_token_list(
 }
 
 /// Admin-Token revocieren (Plan 4, Task 2): 204 = revoked; 404 `not_found` —
-/// unbekannte id UND bereits revoked lehnt die Apply mit demselben Code ab,
-/// daher committet die Route blind (Task-1-Vertrag, kein Precheck noetig).
-/// Revoked tötet die UI-Sessions dieser id sofort (Task 3).
+/// unknown id AND already revoked: the apply rejects both with the same code,
+/// so the route commits blindly (Task-1 contract, no precheck needed).
+/// Revoked kills the UI sessions of this id at once (Task 3).
 async fn admin_token_revoke(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1112,11 +1112,11 @@ async fn admin_token_revoke(
     }
 }
 
-/// Request fuer `POST /v1/config/buckets` (Plan 3, Task 9): Bucket-Name;
-/// Faktor optional (Default 3; validiert in der SM gegen das committete
-/// Mitgliederregister — T14-Lehre: nicht die Watcher-Kopie). Owner defaultet
-/// auf "admin": die Admin-Flaeche hat keinen Benutzer-Kontext, die S3-Ebene
-/// (Task 10) reicht den echten Owner nach.
+/// Request for `POST /v1/config/buckets` (Plan 3, Task 9): bucket name;
+/// factor optional (default 3; validated in the SM against the committed
+/// member register — T14 lesson: not the watcher copy). Owner defaults
+/// to "admin": the admin surface has no user context, the S3 level
+/// (Task 10) passes the real owner up.
 #[derive(Debug, Deserialize)]
 pub(crate) struct BucketCreateRequest {
     pub name: String,
@@ -1126,9 +1126,9 @@ pub(crate) struct BucketCreateRequest {
     pub owner: Option<String>,
 }
 
-/// Ablehnung einer Bucket-Apply auf HTTP mappen: der Code ist der Vertrag,
-/// der Reason-String der Menschentext (Plan 3, Task 9; Ledger T6->T9:
-/// fehlt -> 404, Duplikat -> 409). Interne Details leaken nie.
+/// Map a bucket-apply rejection to HTTP: the code is the contract,
+/// the reason string is the human text (Plan 3, Task 9; ledger T6->T9:
+/// missing -> 404, duplicate -> 409). Internal details never leak.
 fn bucket_rejection(resp: &nodaric_config::ConfigResponse) -> Response {
     let code = resp
         .code
@@ -1146,10 +1146,10 @@ fn bucket_rejection(resp: &nodaric_config::ConfigResponse) -> Response {
         .into_response()
 }
 
-/// ConfigError auf 503/500 mappen (wie beim S3-User-Write: kein Leader /
-/// Redirect ist wiederholbar, der Rest ein Server-Problem).
+/// Map ConfigError to 503/500 (like the S3-user write: no leader /
+/// redirect is retryable, the rest a server problem).
 fn config_err_response(verb: &str, e: &nodaric_config::ConfigError) -> Response {
-    tracing::warn!("{verb} fehlgeschlagen: {e}");
+    tracing::warn!("{verb} failed: {e}");
     let unavailable = matches!(
         e,
         nodaric_config::ConfigError::NoLeader | nodaric_config::ConfigError::ForwardToLeader(_)
@@ -1165,10 +1165,10 @@ fn config_err_response(verb: &str, e: &nodaric_config::ConfigError) -> Response 
         .into_response()
 }
 
-/// Bucket anlegen (Plan 3, Task 9) hinter G1 + Config-Leaderschaft (gleiches
-/// Gate wie die Split-Seams): 201 = angelegt; 409 `already_exists`; 400
-/// `invalid_factor` / `invalid`. Der Faktor wird in der SM gegen das
-/// committete Mitgliederregister validiert (>= 3, <= Daten-Gewichts-Mit-
+/// Create bucket (Plan 3, Task 9) behind G1 + config leadership (same
+/// gate like the split seams): 201 = created; 409 `already_exists`; 400
+/// `invalid_factor` / `invalid`. The factor is validated in the SM against the
+/// committed member register (>= 3, <= data weight minus
 /// glieder).
 async fn bucket_create(
     State(state): State<Arc<AppState>>,
@@ -1184,7 +1184,7 @@ async fn bucket_create(
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "code": nodaric_config::code::INVALID,
-                "error": "name fehlt",
+                "error": "name missing",
             })),
         )
             .into_response();
@@ -1219,10 +1219,10 @@ async fn bucket_create(
     }
 }
 
-/// Bucket loeschen (Plan 3, Task 9): 204 = geloescht; 404 `not_found`. Die
-/// Leere-Bucket-Regel (409 bei nicht-leerem Bucket) liegt bewusst NICHT hier:
-/// die Config-SM kennt keine Objekte — das Mapping landed Task 10 auf der
-/// S3-Ebene (Ledger-Split, Ruling Task 9).
+/// Delete bucket (Plan 3, Task 9): 204 = deleted; 404 `not_found`. The
+/// empty-bucket rule (409 on a non-empty bucket) is deliberately NOT here:
+/// the config SM knows no objects — the mapping landed in Task 10 on the
+/// S3 level (ledger split, Ruling Task 9).
 async fn bucket_delete(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1242,8 +1242,8 @@ async fn bucket_delete(
     }
 }
 
-/// Request fuer `PATCH /v1/config/buckets/{name}` (Plan 4, Task 4): Faktor
-/// und/oder Owner aendern; beide Felder optional, mindestens eins.
+/// Request for `PATCH /v1/config/buckets/{name}` (Plan 4, Task 4): factor
+/// and/or owner change; both fields optional, at least one.
 #[derive(Debug, Deserialize)]
 pub(crate) struct BucketPatchRequest {
     #[serde(default)]
@@ -1252,14 +1252,14 @@ pub(crate) struct BucketPatchRequest {
     pub owner: Option<String>,
 }
 
-/// Bucket-Faktor/-Owner patchen (Plan 4, Task 4): die UI-Bucket-Routen haben
-/// auf Followern keinen eigenen Konsenspfad — dieser Endpunkt ist deren
-/// Forward-Ziel (gleiche `split_guard`-Ordnung wie create/delete: G1 +
-/// Leaderschaft). Beide Felder werden NACHEINANDER committet (Faktor
-/// zuerst); faellt der zweite Teil ab, bleibt der erste angewandt (Teil-
-/// Anwendung — der Client sieht den Code des abgelehnten Teils). Ein leerer
-/// Owner wird FRUEH abgefangen, damit die haeufigste Teil-Anwendung (Faktor
-/// ja, Owner leer) gar nicht erst entsteht; die SM bleibt die letzte
+/// Patch bucket factor/owner (Plan 4, Task 4): the UI bucket routes have
+/// no own consensus path on followers — this endpoint is their
+/// forward target (same `split_guard` order as create/delete: G1 +
+/// leadership). Both fields are committed one AFTER the other (factor
+/// first); if the second part fails, the first stays applied (partial
+/// apply — the client sees the code of the rejected part). An empty
+/// owner is caught EARLY so the most common partial apply (factor
+/// yes, owner empty) never happens; the SM stays the last
 /// Instanz (`invalid_owner`).
 async fn bucket_patch(
     State(state): State<Arc<AppState>>,
@@ -1276,7 +1276,7 @@ async fn bucket_patch(
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "code": nodaric_config::code::INVALID,
-                "error": "weder factor noch owner angegeben",
+                "error": "neither factor nor owner given",
             })),
         )
             .into_response();
@@ -1286,7 +1286,7 @@ async fn bucket_patch(
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "code": nodaric_config::code::INVALID_OWNER,
-                "error": "owner darf nicht leer sein",
+                "error": "owner must not be empty",
             })),
         )
             .into_response();
@@ -1320,8 +1320,8 @@ async fn bucket_patch(
     StatusCode::NO_CONTENT.into_response()
 }
 
-/// Bucket-Liste (Plan 3, Task 9): Name, Faktor, Owner, created_at — aus der
-/// lokal angewandten Config-Sicht (authoritative, wie beim S3-User-List).
+/// Bucket list (Plan 3, Task 9): name, factor, owner, created_at — from the
+/// locally applied config view (authoritative, like the S3-user list).
 async fn bucket_list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
     let (_meta, role) = match split_guard(&state, &headers) {
         Ok(v) => v,
@@ -1347,32 +1347,32 @@ async fn bucket_list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
 // S3-Oberflaeche (Plan 3, Task 10): knotenseitiges Backend
 // ---------------------------------------------------------------------------
 
-/// Backend der S3-Handler: Config-Rolle (client_write fuer die Bucket-
-/// Kommandos — derselbe Pfad wie die G1-Admin-Route) + MetaService (Leere-
-/// Check von DeleteBucket, Ledger H-a; Objekt-Register + Merge-Engine) +
-/// Chunk-Store/Ring (Task-5/6-Pipelines, Task 11). Die Schicht-Regel
-/// zwingt hierher: nodaric-s3 kennt Config/Meta/Data nicht (Zyklus ueber
-/// `S3User`), der Knoten ist der Adapter (Muster wie das
+/// Backend of the S3 handlers: config role (client_write for the bucket
+/// commands — same path as the G1-admin route) + MetaService (empty-check
+/// of DeleteBucket, ledger H-a; object register + merge engine) +
+/// chunk store/ring (Task-5/6 pipelines, Task 11). The layer rule
+/// forces this here: nodaric-s3 does not know Config/Meta/Data (cycle via
+/// `S3User`), the node is the adapter (pattern like the
 /// `RaftInstance`-Trait in raftbase).
 ///
-/// Schreibt der Knoten auf einem FOLLOWER, geht der Write genau einmal per
-/// HTTP an die G1-Admin-Route des Leaders (Haus-Muster fuer client-facing
-/// Writes — die Meta-API leitet ebenfalls genau einmal weiter; die G1-Route
-/// selbst leitet nicht weiter, daher keine Hop-Schleife). fuer Objek-
-/// Writes das Register-Commit (die Daten-Fragmente sind bereits repliziert
-/// — content-addressed); der S3-Client braucht den Leader nicht zu kennen:
-/// "S3-Gateway auf jedem Node".
+/// When the node writes on a FOLLOWER, the write goes exactly once via
+/// HTTP to the G1-admin route of the leader (house pattern for client-facing
+/// writes — the meta API also forwards exactly once; the G1 route
+/// itself does not forward, so no hop loop). For object
+/// writes the register commit (the data fragments are already replicated
+/// — content-addressed); the S3 client does not need to know the leader:
+/// "S3 gateway on every node".
 #[derive(Clone)]
 pub(crate) struct S3NodeBackend {
     role: Arc<nodaric_config::ConfigRole>,
     meta: Arc<nodaric_meta::MetaService>,
-    /// Chunk-Store dieses Knotens (WriteDeps-Feld `data` — reserviert fuer
-    /// T12/T14, wie in der Pipeline-Doku).
+    /// Chunk store of this node (WriteDeps field `data` — reserved for
+    /// T12/T14, as in the pipeline docs).
     chunks: Arc<ChunkStore>,
-    /// `[cluster]`-id — cluster_id des Daten-Rings (Ledger M1: der Ring
-    /// wird aus der committeten Mitgliedschaft gebaut, data_e2e `ring_of`).
+    /// `[cluster]` id — cluster_id of the data ring (ledger M1: the ring
+    /// is built from the committed membership, data_e2e `ring_of`).
     cluster_id: String,
-    /// Kanonisches Secret-Hex (G1-Header) fuer den Weiterleitungs-Client.
+    /// Canonical secret hex (G1 header) for the forwarding client.
     secret_hex: String,
 }
 
@@ -1394,12 +1394,12 @@ impl S3NodeBackend {
     }
 }
 
-/// Kontext einer Objekt-Operation: Bucket-FAKTOR (Ledger H2 — aus der
-/// committeten Config-Map) + Daten-Ring aus DERSELBEN Map
+/// Context of an object operation: bucket FACTOR (ledger H2 — from the
+/// committed config map) + data ring from the SAME map
 /// (Mitgliedschaft -> RingMember, data_e2e `ring_of`-Muster: public_key
-/// WORTVERSTAENDLICH aus PeerWire, Base64). `None` = Bucket nicht im
-/// Register (NoSuchBucket-Semantik). Freie Funktion (nicht Methode):
-/// die Trait-Methoden boxed ihre Futures ueber Klone.
+/// LITERALLY from PeerWire, Base64). `None` = bucket not in the
+/// register (NoSuchBucket semantics). Free function (not method):
+/// the trait methods box their futures over clones.
 async fn object_ctx_for(
     role: &Arc<nodaric_config::ConfigRole>,
     cluster_id: &str,
@@ -1428,15 +1428,15 @@ async fn object_ctx_for(
     })
 }
 
-/// Kontext einer Objekt-Operation (siehe `object_ctx_for`).
+/// Context of an object operation (see `object_ctx_for`).
 struct ObjectCtx {
     factor: usize,
     ring: nodaric_data::write::RingInfo,
 }
 
-/// WriteDeps fuer die Task-5/6-Pipelines aus dem Kontext + den
-/// Backend-Referenzen (der Chunk-Store ist das `data`-Feld — die Pipeline
-/// spricht die Owner per HTTP, das Feld ist T12/T14-reserviert).
+/// WriteDeps for the Task-5/6 pipelines from the context + the
+/// backend references (the chunk store is the `data` field — the pipeline
+/// talks to the owners via HTTP, the field is reserved for T12/T14).
 fn write_deps(
     meta: &Arc<nodaric_meta::MetaService>,
     chunks: &Arc<ChunkStore>,
@@ -1449,11 +1449,11 @@ fn write_deps(
     }
 }
 
-/// AsyncRead-Adapter ueber einen axum-Body (Task 11: der Put-Handler
-/// streamt den Client-Koerper unangebrochen in die Task-5-Pipeline —
-/// kein Puffern ueber Fragment-Groesse hinaus, die 16-MiB-Regel bleibt
-/// in der Pipeline). Pro Stream-Chuck ein Stück Puffer; die Pipeline
-/// liest mit ihrem eigenen 16-MiB-Buffer.
+/// AsyncRead adapter over an axum body (Task 11: the put handler
+/// streams the client body unbroken into the Task-5 pipeline —
+/// no buffering beyond fragment size, the 16-MiB rule stays
+/// in the pipeline). One buffer piece per stream chuck; the pipeline
+/// reads with its own 16-MiB buffer.
 struct AxumBodyReader {
     stream: Option<futures::stream::BoxStream<'static, Result<axum::body::Bytes, axum::Error>>>,
     buf: Vec<u8>,
@@ -1489,8 +1489,7 @@ impl futures::AsyncRead for AxumBodyReader {
                 return std::task::Poll::Ready(std::io::Result::Ok(0));
             }
             use futures::stream::StreamExt;
-            let mut pinned =
-                std::pin::Pin::new(this.stream.as_mut().expect("stream bis eof gesetzt"));
+            let mut pinned = std::pin::Pin::new(this.stream.as_mut().expect("stream set to eof"));
             match pinned.poll_next_unpin(cx) {
                 std::task::Poll::Ready(Some(Ok(chunk))) => {
                     this.buf.extend_from_slice(&chunk);
@@ -1511,8 +1510,8 @@ impl futures::AsyncRead for AxumBodyReader {
     }
 }
 
-/// Kleinbuchstaben-Hex (Register-Zeilen reisen als Hex ueber den
-/// Forward-Body — kompakt und eindeutig).
+/// Lowercase hex (register rows travel as hex over the
+/// forward body — compact and unambiguous).
 fn hex_bytes(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -1530,19 +1529,19 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// Zufallsbytes als Klein-Hex — derselbe OS-Zufallspfad wie `generate_user`
-/// (nodaric-s3): getrandom 0.4. 8 Bytes = Admin-Token-id (16 Zeichen, Route),
-/// 32 Bytes = Admin-Token-Klartext (64 Zeichen, CLI-Seite).
+/// Random bytes as lowercase hex — same OS random path as `generate_user`
+/// (nodaric-s3): getrandom 0.4. 8 bytes = admin token id (16 chars, route),
+/// 32 bytes = admin token plaintext (64 chars, CLI side).
 pub(crate) fn random_hex(len: usize) -> String {
     let mut buf = vec![0u8; len];
-    getrandom::fill(&mut buf).expect("kein Zufallsgenerator verfügbar");
+    getrandom::fill(&mut buf).expect("no random generator available");
     hex_bytes(&buf)
 }
 
-/// Leader-Adresse aus der committeten Membership (gleiche Quelle wie die
-/// Redirects der Node-Runtime); unbekannt/leer -> None. pub(crate) seit
-/// Plan 4 Task 4: die UI-Bucket-Routen (ui/buckets.rs) forwarden nach dem
-/// gleichen Muster an die G1-Admin-Route des Leaders.
+/// Leader address from the committed membership (same source as the
+/// redirects of the node runtime); unknown/empty -> None. pub(crate) since
+/// Plan 4 Task 4: the UI bucket routes (ui/buckets.rs) forward with the
+/// same pattern to the G1-admin route of the leader.
 pub(crate) async fn leader_addr(
     role: &Arc<nodaric_config::ConfigRole>,
     id: nodaric_raftbase::NodeId,
@@ -1554,11 +1553,11 @@ pub(crate) async fn leader_addr(
         .filter(|a| !a.is_empty())
 }
 
-/// Einmaliger Weiterleitungs-Versuch eines Bucket-Writes an die G1-Admin-
-/// Route des Leaders. Die Antwort-Codes der Admin-Route (201/204, 409, 404,
-/// 400, 503) werden auf S3-Codes gemappt — dieselbe Ordnung wie
-/// `config_rejection_to_s3`. Ein Versuch, kein Retry-Loop: ein toter Leader
-/// ist ein wiederholbarer 503-Fall fuer den S3-Client.
+/// One-shot forwarding attempt of a bucket write to the G1-admin
+/// route of the leader. The response codes of the admin route (201/204, 409, 404,
+/// 400, 503) are mapped to S3 codes — same order as
+/// `config_rejection_to_s3`. One attempt, no retry loop: a dead leader
+/// is a retryable 503 case for the S3 client.
 async fn forward_bucket_write(
     secret_hex: &str,
     addr: &str,
@@ -1590,8 +1589,8 @@ async fn forward_bucket_write(
     }
 }
 
-/// Sekunden seit der Epoch (wie beim G1-Bucket-Create). pub(crate) seit
-/// Plan 4 Task 4: die UI-Bucket-Routen schreiben dieselbe Register-Einheit.
+/// Seconds since the epoch (like the G1 bucket create). pub(crate) since
+/// Plan 4 Task 4: the UI bucket routes write the same register unit.
 pub(crate) fn now_epoch_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1599,9 +1598,9 @@ pub(crate) fn now_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Config-Apply-Ablehnung -> S3-Code (Ledger H-c; Tabelle im
-/// task-10-report): Duplikat -> BucketAlreadyExists, fehlt -> NoSuchBucket,
-/// der Rest (invalid_factor/invalid) -> InvalidRequest.
+/// Config-apply rejection -> S3 code (ledger H-c; table in the
+/// task-10-report): duplicate -> BucketAlreadyExists, missing -> NoSuchBucket,
+/// the rest (invalid_factor/invalid) -> InvalidRequest.
 fn config_rejection_to_s3(resp: &nodaric_config::ConfigResponse) -> S3Error {
     match resp.code.as_deref() {
         Some(nodaric_config::code::ALREADY_EXISTS) => S3Error::BucketAlreadyExists,
@@ -1610,9 +1609,9 @@ fn config_rejection_to_s3(resp: &nodaric_config::ConfigResponse) -> S3Error {
     }
 }
 
-/// Konsensfehler -> S3-Code: kein Leader / Redirect ist wiederholbar (503),
-/// der Rest ein Server-Problem (500) — gleiche Ordnung wie
-/// `config_err_response` an der G1-Flaeche.
+/// Consensus error -> S3 code: no leader / redirect is retryable (503),
+/// the rest a server problem (500) — same order as
+/// `config_err_response` on the G1 surface.
 fn config_error_to_s3(e: &nodaric_config::ConfigError) -> S3Error {
     match e {
         nodaric_config::ConfigError::NoLeader | nodaric_config::ConfigError::ForwardToLeader(_) => {
@@ -1636,8 +1635,8 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
         let role = self.role.clone();
         let secret_hex = self.secret_hex.clone();
         Box::pin(async move {
-            // S3 sendet keinen Faktor: Default 3 (die Admin-Route setzt den
-            // echten Faktor). Owner = Access-Key des Benutzers (Ledger H-b).
+            // S3 sends no factor: default 3 (the admin route sets the
+            // real factor). Owner = access key of the user (ledger H-b).
             let cmd = nodaric_config::ConfigCmd::AddBucketWithFactor {
                 name: name.clone(),
                 owner: owner.clone(),
@@ -1647,8 +1646,8 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
             match role.execute(cmd).await {
                 Ok(resp) if resp.ok => Ok(()),
                 Ok(resp) => Err(config_rejection_to_s3(&resp)),
-                // Follower: genau ein Forward an die G1-Admin-Route des
-                // Leaders (owner/factor wie lokal gebaut — gleiche Semantik).
+                // Follower: exactly one forward to the G1-admin route of the
+                // leader (owner/factor built like locally — same semantics).
                 Err(nodaric_config::ConfigError::ForwardToLeader(Some(id))) => {
                     match leader_addr(&role, id).await {
                         Some(addr) => {
@@ -1678,34 +1677,34 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
         let meta = self.meta.clone();
         let secret_hex = self.secret_hex.clone();
         Box::pin(async move {
-            // Ledger H-a: Leere-Check VOR RemoveBucket. Objektregister-Key-
-            // Praefix `bucket\0` (Kodierung wie object_key/MetaKey). Nach
-            // einem Auto-Split kann die Bucket-Range MEHRERE Meta-Shards
-            // spannen — ein einzelner shard_for(prefix)-Shard uebersieht
-            // Zeilen im rechten Shard (stilles Loeschen eines vollen
-            // Buckets; Review-Befund Task 10). Darum Scan ueber alle
+            // Ledger H-a: empty check BEFORE RemoveBucket. Object-register-key
+            // prefix `bucket\0` (encoding like object_key/MetaKey). After
+            // an auto-split the bucket range can span SEVERAL meta shards
+            // — a single shard_for(prefix) shard misses
+            // rows in the right shard (silent deletion of a full
+            // bucket; Task 10 review finding). So scan over all
             // Shards, deren Range [prefix, upper) schneidet; limit=1 pro
-            // Shard genuegt fuer die Leerheits-Frage. Leeres Ergebnis +
-            // Bucket in der Map => nirgends eine Zeile => leer (dokumentierter
-            // Fall); NoSuchBucket kommt weiter von RemoveBucket.
+            // shards is enough for the emptiness question. Empty result +
+            // bucket in the map => no row anywhere => empty (documented
+            // case); NoSuchBucket still comes from RemoveBucket.
             let prefix = nodaric_meta::object_key(&name, "");
-            // Exklusive Obergrenze: letztes Byte ist NUL (valid_bucket_name
-            // an der Kante schliesst leere/NUL-haltige Namen aus), +1 => 0x01,
-            // kein Ueberlauf. (shortcut: prefix_upper der Meta-API deckt
-            // 0xFF-Ketten ab, ist aber privat — fuer einen \0-Praefix genuegt
-            // diese Zeile; kein pub noetig.)
+            // Exclusive upper bound: last byte is NUL (valid_bucket_name
+            // at the edge excludes empty/NUL-containing names), +1 => 0x01,
+            // no overflow. (shortcut: prefix_upper of the meta API covers
+            // 0xFF chains, but is private — for a \0 prefix this line is enough;
+            // no pub needed.)
             let mut upper = prefix.clone();
-            *upper.last_mut().expect("prefix endet auf NUL") += 1;
+            *upper.last_mut().expect("prefix ends on NUL") += 1;
             for shard in meta.shards_intersecting(&prefix, Some(&upper)) {
-                // Shard nicht lokal repliziert: 503 — Leerheit laesst sich
-                // nicht belegen (fail-closed, nichts geloescht).
+                // Shard not replicated locally: 503 — emptiness cannot be
+                // proven (fail-closed, nothing deleted).
                 let Some(handle) = meta.pinned_handle(shard.id).await else {
                     return Err(S3Error::ServiceUnavailable);
                 };
-                // Lokaler Read der replizierten SM: pinned_handle hat KEINE
-                // Leader-Semantik; Apply-Lag toleriert (die Zeile trifft per
-                // Replikation ein, der naechste Check sieht sie). Leader-
-                // Lesart wie list_h waere fuer diese Ja/Nein-Frage
+                // Local read of the replicated SM: pinned_handle has NO
+                // leader semantics; apply lag tolerated (the row arrives via
+                // replication, the next check sees it). Leader-
+                // read like list_h would be for this yes/no question
                 // ueberdimensioniert.
                 match handle.sm.list(&prefix, None, 1) {
                     Ok(rows) if !rows.is_empty() => return Err(S3Error::BucketNotEmpty),
@@ -1719,9 +1718,9 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
             {
                 Ok(resp) if resp.ok => Ok(()),
                 Ok(resp) => Err(config_rejection_to_s3(&resp)),
-                // Follower: Leer-Check lief bereits HIER (Objektregister ist
-                // repliziert); die Admin-Route ist bewusst lenzend (Remove-
-                // Bucket kennt keine Objekte) — genau ein Forward.
+                // Follower: empty check already ran HERE (object register is
+                // replicated); the admin route is deliberately lenient (Remove-
+                // bucket knows no objects) — exactly one forward.
                 Err(nodaric_config::ConfigError::ForwardToLeader(Some(id))) => {
                     match leader_addr(&role, id).await {
                         Some(addr) => {
@@ -1729,10 +1728,10 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                                 &secret_hex,
                                 &addr,
                                 reqwest::Method::DELETE,
-                                // Review-Minor: Name als percent-kodiertes
-                                // Pfad-Segment — / ? # % wuerden den Forward
-                                // umleiten (Segment-/Fragment-Grenze). Die
-                                // G1-Route (axum Path) dekodiert zurueck.
+                                // Review-minor: name as a percent-encoded
+                                // path segment — / ? # % would redirect the forward
+                                // (segment/fragment boundary). The
+                                // G1 route (axum Path) decodes back.
                                 format!(
                                     "/v1/config/buckets/{}",
                                     percent_encoding::utf8_percent_encode(
@@ -1773,9 +1772,9 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
         })
     }
 
-    // -- Objekt-Operationen (Plan 3, Task 11) — gegen die Task-5/6-
-    // Pipelines; der Bucket-FAKTOR aus der Config-Map geht als
-    // `replication` in die Pipeline (Ledger H2).
+    // -- Object operations (Plan 3, Task 11) — against the Task-5/6-
+    // pipelines; the bucket FACTOR from the config map goes as
+    // `replication` into the pipeline (ledger H2).
 
     fn put_object(
         &self,
@@ -1790,7 +1789,7 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
         let cluster_id = self.cluster_id.clone();
         let secret_hex = self.secret_hex.clone();
         Box::pin(async move {
-            // Bucket-Register: Faktor + Existenz (Ledger H2) — ein Map-Read.
+            // Bucket register: factor + existence (ledger H2) — one map read.
             let Some(ctx) = object_ctx_for(&role, &cluster_id, &bucket).await else {
                 return Err(S3Error::NoSuchBucket);
             };
@@ -1812,10 +1811,10 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                     mtime_ms: out.mtime_ms,
                     version: out.version,
                 }),
-                // Follower: die Daten-Fragmente sind bereits repliziert
-                // (content-addressed); nur das Register-Commit forwardet
-                // genau einmal an die G1-Route des Leaders (Haus-Muster,
-                // task-10-report §6 — ein Versuch, keine Hop-Schleife).
+                // Follower: the data fragments are already replicated
+                // (content-addressed); only the register commit forwards
+                // exactly once to the G1 route of the leader (house pattern,
+                // task-10-report §6 — one attempt, no hop loop).
                 Err(WriteError::Follower {
                     key: rkey,
                     value,
@@ -1846,17 +1845,17 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
             };
             let deps = write_deps(&meta, &chunks, &ctx);
             // S3-Wire-Range -> Pipeline-Typ (Schicht-Regel: nodaric-s3
-            // kennt nodaric-data nicht — Uebersetzung hier).
+            // does not know nodaric-data — translation here).
             let pipeline_range = range.map(|r| match r {
                 ByteRange::FromTo(a, b) => nodaric_data::write::ByteRange::FromTo(a, b),
                 ByteRange::From(a) => nodaric_data::write::ByteRange::From(a),
                 ByteRange::Suffix(n) => nodaric_data::write::ByteRange::Suffix(n),
             });
-            // Register-Zeile: lokal linearisierbar, oder — auf einem Meta-
+            // Register row: locally linearizable, or — on a meta-
             // Follower — einmalig forwardet (Task 13, Read-Forwarding).
-            // Danach laufen Manifest + Fragmente LOkal (der Daten-Ring ist
-            // knotenuebergreifend; nur die Register-Lesung braucht den
-            // Leader der Meta-Gruppe).
+            // Then manifest + fragments run LOCALLY (the data ring is
+            // node-crossing; only the register read needs the
+            // leader of the meta group).
             let rkey = nodaric_meta::object_key(&bucket, &key);
             let register = match nodaric_data::write::head_object(&deps, &bucket, &key).await {
                 Ok(register) => Ok(register),
@@ -1905,10 +1904,10 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                 return Err(S3Error::NoSuchBucket);
             };
             let deps = write_deps(&meta, &chunks, &ctx);
-            // head_object braucht keinen Faktor (kein Chunk-Fetch) — der
-            // Kontext liefert die Bucket-Existenz (NoSuchBucket-Semantik).
-            // Read-Forwarding wie beim GET (Task 13): ein Follower forwardt
-            // die Zeilen-Lesung an den Meta-Shard-Leader.
+            // head_object needs no factor (no chunk fetch) — the
+            // context provides bucket existence (NoSuchBucket semantics).
+            // Read-forwarding like the GET (Task 13): a follower forwards
+            // the row read to the meta-shard leader.
             let rkey = nodaric_meta::object_key(&bucket, &key);
             match nodaric_data::write::head_object(&deps, &bucket, &key).await {
                 Ok(register) => Ok(ObjectMeta {
@@ -1955,10 +1954,10 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
             let deps = write_deps(&meta, &chunks, &ctx);
             match nodaric_data::write::delete_object(&deps, &bucket, &key).await {
                 Ok(existed) => Ok(existed),
-                // Follower: genau ein Forward des Deletes an die G1-Route
-                // des Leaders (Vor-Lesen oder Commit — beide melden
-                // Follower strukturiert). Das Key-Feld ist der VOLLE
-                // Register-Key (`bucket\0key`) — nicht der S3-Key.
+                // Follower: exactly one forward of the delete to the G1 route
+                // of the leader (pre-read or commit — both report
+                // follower in a structured way). The key field is the FULL
+                // register key (`bucket\0key`) — not the S3 key.
                 Err(DeleteError::Follower { key, leader }) => {
                     match forward_target(&role, leader).await {
                         Some(addr) => forward_register_delete(&secret_hex, &addr, &key).await,
@@ -1978,27 +1977,27 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
         let role = self.role.clone();
         let meta = self.meta.clone();
         Box::pin(async move {
-            // Bucket-Existenz (ein Map-Read; NoSuchBucket-Semantik).
+            // bucket existence (one map read; NoSuchBucket semantics).
             if !role.local_shard_map().await.buckets.contains_key(&bucket) {
                 return Err(S3Error::NoSuchBucket);
             }
             // S3-Form -> Register-Keys: `bucket\0` + prefix (object_key —
-            // gleiche Kodierung wie die Pipeline).
+            // same encoding as the pipeline).
             let prefix = nodaric_meta::object_key(&bucket, &params.prefix);
-            // Exklusive Obergrenze: letztes Byte +1 (shortcut wie im
-            // delete_bucket-Leere-Check — der prefix ist gueltiges UTF-8
-            // und endet fruehestens auf dem NUL-Separator, kein 0xFF-
-            // Ueberlauf moeglich; prefix_upper der Meta-API deckt
-            // 0xFF-Ketten ab, ist aber privat).
+            // Exclusive upper bound: last byte +1 (shortcut like in the
+            // delete_bucket empty check — the prefix is valid UTF-8
+            // and ends at the NUL separator at the earliest, no 0xFF-
+            // overflow possible; prefix_upper of the meta API covers
+            // 0xFF chains, but is private).
             let mut upper = prefix.clone();
-            *upper.last_mut().expect("objektschluessel nicht leer") += 1;
-            // Cursor: continuation-token hat Vorrang vor start-after
-            // (S3-Semantik); beide in S3-Form -> zurueckkodiert.
+            *upper.last_mut().expect("object key not empty") += 1;
+            // Cursor: continuation-token has priority over start-after
+            // (S3 semantics); both in S3 form -> re-encoded.
             let start_after = params
                 .continuation_token
                 .or(params.start_after)
                 .map(|s| nodaric_meta::object_key(&bucket, &s));
-            // delimiter: an der Wire-Kante auf '/' geklemmt (parse_list_params).
+            // delimiter: clamped to '/' at the wire edge (parse_list_params).
             let delimiter = params
                 .delimiter
                 .as_deref()
@@ -2013,7 +2012,7 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
             )
             .await
             .map_err(|_| S3Error::ServiceUnavailable)?;
-            // Roh-Treffer -> S3-Form: `bucket\0` absneiden, Record lesen.
+            // Raw hit -> S3 form: cut off `bucket\0`, read record.
             let strip = bucket.len() + 1;
             let mut contents = Vec::new();
             let mut common_prefixes = Vec::new();
@@ -2023,11 +2022,11 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                         let Some(key) = raw_to_s3_key(&l.key, strip) else {
                             continue;
                         };
-                        // shortcut: Zeilen, die kein Objekt-Register
-                        // parsen, sind keine S3-Objekte — sie koennen nur
-                        // via Direkt-Schreib auf die Meta-API (Test/Admin)
-                        // existieren; still uebersprungen statt die ganze
-                        // Seite failen zu lassen.
+                        // shortcut: rows that do not parse as an object register
+                        // are not S3 objects — they can only exist via
+                        // direct write to the meta API (test/admin)
+                        // skipped quietly instead of failing the whole
+                        // page.
                         let Ok(register) = nodaric_meta::parse_register(&l.value) else {
                             continue;
                         };
@@ -2055,15 +2054,14 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
         })
     }
 
-    // -- Multipart-Operationen (Plan 3, Task 12) — gegen die Task-12-
-    // Pipeline (Session-Zeile unter `!uploads/...`, Part-Chunks,
-    // Manifest-Montage). Der Bucket-FAKTOR geht als `replication` in die
-    // Pipeline (Ledger H2 — auch fuer die Part-Platzierung). Follower:
-    // die Session-Zeilen-LESUNG forwardet einmal an den Meta-Shard-Leader
-    // (Task 13 — Read-Forwarding, `read_session_or_forward`); die
-    // Zeilen-COMMITS forwarden wie beim PUT/DELETE genau einmal an die G1-
-    // Register-Route (das berechnete Resultat liegt im Follower-Fehler
-    // bereit).
+    // -- Multipart operations (Plan 3, Task 12) — against the Task-12-
+    // pipeline (session row under `!uploads/...`, part chunks,
+    // manifest assembly). The bucket FACTOR goes as `replication` into the
+    // pipeline (ledger H2 — also for part placement). Follower:
+    // the session row READ forwards once to the meta-shard leader
+    // (Task 13 — read-forwarding, `read_session_or_forward`); the
+    // row COMMITS forward like PUT/DELETE exactly once to the G1-
+    // register route (the computed result sits in the follower error).
 
     fn create_multipart_upload(
         &self,
@@ -2114,8 +2112,8 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                 return Err(S3Error::NoSuchBucket);
             };
             let deps = write_deps(&meta, &chunks, &ctx);
-            // Vor-Check: Session existiert + offen (fruehes NoSuchUpload —
-            // kein Chunk fuer eine tote Session; Read-Forwarding wie beim
+            // Pre-check: session exists + open (early NoSuchUpload —
+            // no chunk for a dead session; read-forwarding like the
             // GET, Task 13).
             let Some(row) =
                 read_session_or_forward(&secret_hex, &meta, &deps, &bucket, &key, &upload_id)
@@ -2126,8 +2124,8 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
             if row.phase != nodaric_meta::SessionPhase::Open {
                 return Err(S3Error::NoSuchUpload);
             }
-            // Body -> Chunk + PartMeta (Replikation; KEIN Zeilen-Commit
-            // hier — der sitzt atomar am Leader).
+            // body -> chunk + part meta (replication; NO row commit
+            // here — it sits atomically at the leader).
             let part = nodaric_data::multipart::stage_part(
                 &deps,
                 &bucket,
@@ -2139,8 +2137,8 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
             )
             .await
             .map_err(|e| upload_error_to_s3(&e))?;
-            // Zeilen-Update atomar am Leader (Task 13: parallele Parts —
-            // der loser Read-Modify-Write verlor Updates).
+            // Row update atomically at the leader (Task 13: parallel parts —
+            // the loser read-modify-write lost updates).
             let skey = nodaric_meta::session_key(&bucket, &key, &upload_id);
             add_session_part_via_leader(&secret_hex, &meta, &skey, &part).await?;
             Ok(PartPut {
@@ -2161,13 +2159,13 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
         let cluster_id = self.cluster_id.clone();
         let secret_hex = self.secret_hex.clone();
         Box::pin(async move {
-            // list_parts braucht keinen Faktor (kein Chunk-Fetch) — der
-            // Kontext liefert die Bucket-Existenz (NoSuchBucket-Semantik).
+            // list_parts needs no factor (no chunk fetch) — the
+            // context provides bucket existence (NoSuchBucket semantics).
             let Some(ctx) = object_ctx_for(&role, &cluster_id, &bucket).await else {
                 return Err(S3Error::NoSuchBucket);
             };
             let deps = write_deps(&meta, &chunks, &ctx);
-            // Session-Zeile: lokal oder Forward (Task 13 — Read-Forwarding).
+            // Session row: local or forward (Task 13 — read-forwarding).
             let Some(row) =
                 read_session_or_forward(&secret_hex, &meta, &deps, &bucket, &key, &upload_id)
                     .await?
@@ -2216,10 +2214,10 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                     etag: p.etag,
                 })
                 .collect();
-            // Session-Zeile: lokal oder Forward (Task 13 — Read-Forwarding).
+            // Session row: local or forward (Task 13 — read-forwarding).
             let row = read_session_or_forward(&secret_hex, &meta, &deps, &bucket, &key, &upload_id)
                 .await?;
-            // Task 6: der Session-Key fuer die Lock-Eviction am Ende.
+            // Task 6: the session key for the lock eviction at the end.
             let skey = nodaric_meta::session_key(&bucket, &key, &upload_id);
             match row {
                 Some(r) if r.phase == nodaric_meta::SessionPhase::Open => {
@@ -2243,14 +2241,14 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                         }) => match forward_target(&role, leader).await {
                             Some(addr) => {
                                 if value.is_empty() {
-                                    // Nur der Zeilen-Loeser haengt (Register
-                                    // steht): Forward des Deletes.
+                                    // Only the row deleter hangs (register
+                                    // stands): forward of the delete.
                                     forward_register_delete(&secret_hex, &addr, &rkey).await?;
                                 } else {
-                                    // Register-Zeile forwarden, danach die
-                                    // Session-Zeile loeschen (beide an den
-                                    // Leader — der kennt die Session-Zeile
-                                    // nicht anders).
+                                    // forward the register row, then delete the
+                                    // session row (both to the
+                                    // leader — it knows the session row
+                                    // no other way).
                                     forward_register_put(&secret_hex, &addr, &rkey, &value).await?;
                                     forward_register_delete(&secret_hex, &addr, &skey).await?;
                                 }
@@ -2268,15 +2266,15 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                         Err(e) => Err(upload_error_to_s3(&e)),
                     }
                 }
-                // Idempotenz (Task 12): Zeile weg oder completed -> das
-                // Register ist die Wahrheit (Read-Forwarding wie immer).
-                // Task 6: beide Zweige bedeuten Session-Ende — Eviction.
+                // Idempotency (Task 12): row gone or completed -> the
+                // register is the truth (read-forwarding as always).
+                // Task 6: both branches mean session end — eviction.
                 Some(r) if r.phase == nodaric_meta::SessionPhase::Completed => {
                     evict_session_lock(&skey);
                     idempotent_complete_from_register(&secret_hex, &meta, &deps, &bucket, &key)
                         .await
                 }
-                // Aborted (oder andere Phase): NoSuchUpload — Task-12-Semantik.
+                // Aborted (or other phase): NoSuchUpload — Task-12 semantics.
                 Some(_) => {
                     evict_session_lock(&skey);
                     Err(S3Error::NoSuchUpload)
@@ -2306,15 +2304,15 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                 return Err(S3Error::NoSuchBucket);
             };
             let deps = write_deps(&meta, &chunks, &ctx);
-            // Task 6: der Session-Key fuer die Lock-Eviction am Ende.
+            // Task 6: the session key for the lock eviction at the end.
             let skey = nodaric_meta::session_key(&bucket, &key, &upload_id);
-            // Session-Zeile: lokal oder Forward (Task 13 — Read-Forwarding).
-            // Zeile weg = Gone (die S3-Schicht antwortet 404 NoSuchUpload).
+            // Session row: local or forward (Task 13 — read-forwarding).
+            // Row gone = Gone (the S3 layer answers 404 NoSuchUpload).
             let Some(row) =
                 read_session_or_forward(&secret_hex, &meta, &deps, &bucket, &key, &upload_id)
                     .await?
             else {
-                evict_session_lock(&skey); // Zeile schon weg — Eintrag ist verwaist
+                evict_session_lock(&skey); // Row already gone — entry is orphaned
                 return Ok(false);
             };
             match nodaric_data::multipart::abort_upload_with_session(
@@ -2336,9 +2334,9 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                     leader,
                     result,
                 }) => {
-                    // Der Abort-Forward ist immer ein Zeilen-Loescher (die
-                    // Part-Chunks bleiben als Waisen liegen — die
-                    // Waisen-GC holt sie referenzgeprueft ein, Ledger H1).
+                    // The abort forward is always a row deleter (the
+                    // part chunks stay as orphans — the
+                    // orphan GC collects them with reference checks, ledger H1).
                     match forward_target(&role, leader).await {
                         Some(addr) => {
                             forward_register_delete(&secret_hex, &addr, &key).await?;
@@ -2357,10 +2355,10 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
     }
 }
 
-/// Pipeline-Multipart-Fehler -> S3-Code (Tabelle im task-12-report):
+/// Pipeline multipart error -> S3 code (table in the task-12 report):
 /// Kante -> 400er-Codes, Fenster/Replikate/Platzierung -> 503 (wiederholbar),
-/// Korruption/Stream -> 500. `Follower` wird in den Zweigen gefangen
-/// (Forward) — defensiv ebenfalls 503.
+/// Corruption/stream -> 500. `Follower` is caught in the branches
+/// (forward) — defensively also 503.
 fn upload_error_to_s3(e: &UploadError) -> S3Error {
     match e {
         UploadError::InvalidKey => S3Error::InvalidRequest,
@@ -2382,10 +2380,10 @@ fn raw_to_s3_key(raw: &[u8], strip: usize) -> Option<String> {
     String::from_utf8(raw.get(strip..)?.to_vec()).ok()
 }
 
-/// Pipeline-Schreibfehler -> S3-Code (Tabelle im task-11-report):
+/// Pipeline write error -> S3 code (table in the task-11 report):
 /// Wiederholbares (Fenster, Replikate, Platzierung) -> 503, Kante -> 400,
-/// Korruption/Stream -> 500. `Follower` wird im put-Zweig gefangen
-/// (Forward) — defensiv ebenfalls 503.
+/// Corruption/stream -> 500. `Follower` is caught in the put branch
+/// (forward) — defensively also 503.
 fn put_error_to_s3(e: &WriteError) -> S3Error {
     match e {
         WriteError::InvalidKey => S3Error::InvalidRequest,
@@ -2397,7 +2395,7 @@ fn put_error_to_s3(e: &WriteError) -> S3Error {
     }
 }
 
-/// Pipeline-Lesefehler -> S3-Code: fehlendes Objekt -> NoSuchKey (404),
+/// pipeline read error -> S3 code: missing object -> NoSuchKey (404),
 /// unerfuellbare Range -> InvalidRange (416), Fenster/Chunks -> 503
 /// (wiederholbar), Korruption -> 500, Kante -> 400.
 fn read_error_to_s3(e: &ReadError) -> S3Error {
@@ -2410,7 +2408,7 @@ fn read_error_to_s3(e: &ReadError) -> S3Error {
     }
 }
 
-/// Pipeline-Loeschefehler -> S3-Code (Follower wird im delete-Zweig
+/// Pipeline delete error -> S3 code (Follower is caught in the delete branch
 /// gefangen — Forward; defensiv 503).
 fn delete_error_to_s3(e: &DeleteError) -> S3Error {
     match e {
@@ -2419,7 +2417,7 @@ fn delete_error_to_s3(e: &DeleteError) -> S3Error {
     }
 }
 
-/// Leader-Adresse fuer ein ForwardToLeader (dieselbe Quelle wie die
+/// Leader address for a ForwardToLeader (same source as the
 /// Bucket-Forwards); None = unbekannt -> wiederholbarer 503.
 async fn forward_target(
     role: &Arc<nodaric_config::ConfigRole>,
@@ -2428,11 +2426,11 @@ async fn forward_target(
     leader_addr(role, leader?).await
 }
 
-/// Einmaliger Forward einer Register-Zeile an die G1-Register-Route des
-/// Leaders (`POST /v1/object/register`): die Antwort (200 + etag/size/
-/// mtime_ms aus der Zeile) wird zurueckgemappt — gleiche Ordnung wie
-/// `forward_bucket_write`. Ein Versuch, kein Retry-Loop: ein toter Leader
-/// ist ein wiederholbarer 503-Fall fuer den S3-Client.
+/// One-shot forward of a register row to the G1 register route of the
+/// leader (`POST /v1/object/register`): the response (200 + etag/size/
+/// mtime_ms from the row) is mapped back — same order as
+/// `forward_bucket_write`. One attempt, no retry loop: a dead leader
+/// is a retryable 503 case for the S3 client.
 async fn forward_register_put(
     secret_hex: &str,
     addr: &str,
@@ -2462,13 +2460,13 @@ async fn forward_register_put(
         etag: body["etag"].as_str().unwrap_or_default().to_string(),
         size: body["size"].as_u64().unwrap_or(0),
         mtime_ms: body["mtime_ms"].as_u64().unwrap_or(0),
-        // Die G1-Register-Route liefert den Commit-Log-Index als
-        // `version` mit (T9-Konvention).
+        // The G1 register route returns the commit-log index as
+        // `version` (T9 convention).
         version: body["version"].as_u64().unwrap_or(0),
     })
 }
 
-/// Einmaliger Forward eines Deletes an die G1-Register-Route des
+/// One-shot forward of a delete to the G1 register route of the
 /// Leaders (`DELETE /v1/object/register?key_hex=`); 200 + `existed`.
 async fn forward_register_delete(
     secret_hex: &str,
@@ -2494,11 +2492,11 @@ async fn forward_register_delete(
     Ok(body["existed"].as_bool().unwrap_or(false))
 }
 
-/// Einmaliger Forward einer linearisierbaren Register-Lesung an die G1-Route
-/// des Meta-Shard-Leaders (Task 13 — Read-Forwarding: GET/HEAD auf einem
-/// Meta-Follower). `Ok(None)` = Zeile fehlt (NoSuchKey-Semantik); `Err` =
-/// Leader unbekannt/unerreichbar/Fehler (wiederholbarer 503). Ein Versuch,
-/// kein Retry-Loop — gleiche Ordnung wie die Write-Forwards.
+/// One-shot forward of a linearizable register read to the G1 route
+/// of the meta-shard leader (Task 13 — read-forwarding: GET/HEAD on a
+/// meta follower). `Ok(None)` = row missing (NoSuchKey semantics); `Err` =
+/// leader unknown/unreachable/error (retryable 503). One attempt,
+/// no retry loop — same order as the write forwards.
 async fn forward_register_read(
     secret_hex: &str,
     meta: &Arc<nodaric_meta::MetaService>,
@@ -2532,10 +2530,10 @@ async fn forward_register_read(
         .ok_or(S3Error::InternalError)
 }
 
-/// Einmaliger Forward des Part-Zeilen-Updates an die G1-Session-Part-Route
-/// des Meta-Shard-Leaders (Task 13 — atomarer Merge paralleler Parts unter
-/// Leader-Mutex). Ein Versuch, kein Retry-Loop: 404 -> NoSuchUpload,
-/// 503/Transport -> wiederholbarer 503 (der Client wiederholt den Part —
+/// One-shot forward of the part row update to the G1 session-part route
+/// of the meta-shard leader (Task 13 — atomic merge of parallel parts under
+/// leader mutex). One attempt, no retry loop: 404 -> NoSuchUpload,
+/// 503/transport -> retryable 503 (the client retries the part —
 /// gleiche PartNumber ueberschreibt, idempotent).
 async fn add_session_part_via_leader(
     secret_hex: &str,
@@ -2569,10 +2567,10 @@ async fn add_session_part_via_leader(
     }
 }
 
-/// Session-Zeile einer Multipart-Operation: lokal lesen; auf einem Meta-
-/// Follower (ReadIndex-Scheitern) genau einmal forwarden (Task 13 —
-/// Read-Forwarding; die Session-Zeile ist eine Register-Zeile, dieselbe G1-
-/// Route wie die Objekt-Zeilen). `Ok(None)` = Zeile fehlt.
+/// Session row of a multipart operation: read locally; on a meta-
+/// follower (ReadIndex failing) forward exactly once (Task 13 —
+/// read-forwarding; the session row is a register row, same G1-
+/// route as the object rows). `Ok(None)` = row missing.
 async fn read_session_or_forward(
     secret_hex: &str,
     meta: &Arc<nodaric_meta::MetaService>,
@@ -2595,9 +2593,9 @@ async fn read_session_or_forward(
     }
 }
 
-/// Idempotente Complete-Antwort aus der Objekt-Register-Zeile (Session-Zeile
-/// weg oder completed — das Register ist die Wahrheit, Task-12-Semantik).
-/// Die Register-Lesung forwardet auf einem Follower an den Meta-Shard-Leader
+/// Idempotent complete answer from the object register row (session row
+/// gone or completed — the register is the truth, Task-12 semantics).
+/// The register read forwards on a follower to the meta-shard leader
 /// (Task 13 — Read-Forwarding).
 async fn idempotent_complete_from_register(
     secret_hex: &str,
@@ -2629,7 +2627,7 @@ async fn idempotent_complete_from_register(
     }
 }
 
-/// Status der G1-Register-Route -> S3-Code (gleiche Ordnung wie
+/// Status of the G1 register route -> S3 code (same order as
 /// `forward_bucket_write`).
 fn register_route_status(status: reqwest::StatusCode) -> S3Error {
     match status.as_u16() {
@@ -2641,15 +2639,15 @@ fn register_route_status(status: reqwest::StatusCode) -> S3Error {
 }
 
 // ---------------------------------------------------------------------------
-// Interne Register-Route (Plan 3, Task 11): das Forward-Ziel der S3-
-// Schicht — laeuft ein Objekt-Write auf einem Meta-FOLLOWER an, forwardet
-// das Backend die Register-Zeile (oder den Delete) genau einmal hierher
-// (Haus-Muster, task-10-report §6: ein Versuch, die Route leitet selbst
-// NICHT weiter). G1 (`x-nodar-raft`, gleiche Vertrauensdominanz wie die
-// Daten-Routen — Ledger-Entscheidung Task 2).
+// Internal register route (Plan 3, Task 11): the forward target of the
+// S3 layer — when an object write hits a meta FOLLOWER, the backend
+// forwards the register row (or the delete) exactly once here
+// (house pattern, task-10-report §6: one attempt, the route itself does
+// NOT forward). G1 (`x-nodar-raft`, same trust domain as the
+// data routes — ledger decision Task 2).
 // ---------------------------------------------------------------------------
 
-/// Request-Body von `POST /v1/object/register` (Register-Zeile als Hex).
+/// Request body of `POST /v1/object/register` (register row as hex).
 #[derive(Debug, Deserialize)]
 struct RegisterPutRequest {
     key_hex: String,
@@ -2662,7 +2660,7 @@ struct ObjectRouteState {
     http: RaftHttpState,
 }
 
-/// Mountet die interne Register-Route.
+/// Mounts the internal register route.
 fn object_router(meta: Arc<nodaric_meta::MetaService>, http: RaftHttpState) -> Router {
     Router::new()
         .route(
@@ -2675,8 +2673,8 @@ fn object_router(meta: Arc<nodaric_meta::MetaService>, http: RaftHttpState) -> R
         .with_state(ObjectRouteState { meta, http })
 }
 
-/// G1-Prolog (Muster data_router / raftbase `dispatch`): 401 erreicht nie
-/// den Handler-Koerper.
+/// G1 prologue (pattern data_router / raftbase `dispatch`): 401 never reaches
+/// the handler body.
 fn object_g1_denied(state: &ObjectRouteState, headers: &HeaderMap) -> bool {
     let given = headers
         .get(nodaric_raftbase::http::RAFT_AUTH_HEADER)
@@ -2685,11 +2683,11 @@ fn object_g1_denied(state: &ObjectRouteState, headers: &HeaderMap) -> bool {
     !state.http.verify_secret(given)
 }
 
-/// GET /v1/object/register?key_hex=: linearisierbare Einzel-Zeilen-Lesung
-/// (ReadIndex) — das Forward-Ziel der READS auf Meta-Followern (Task 13,
-/// Read-Forwarding der S3-Schicht). 200 `{found, value_hex?}`; Zeile fehlt ->
-/// `found: false` (der Forwarder mappt auf NoSuchKey). Kein Leader/Fehler ->
-/// 503 (die Route leitet nicht weiter — der Forwarder kennt den Leader).
+/// GET /v1/object/register?key_hex=: linearizable single-row read
+/// (ReadIndex) — the forward target of READS on meta followers (Task 13,
+/// read-forwarding of the S3 layer). 200 `{found, value_hex?}`; row missing ->
+/// `found: false` (the forwarder maps to NoSuchKey). No leader/error ->
+/// 503 (the route does not forward — the forwarder knows the leader).
 async fn object_register_get(
     State(state): State<ObjectRouteState>,
     headers: HeaderMap,
@@ -2698,7 +2696,7 @@ async fn object_register_get(
     if object_g1_denied(&state, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    // key_hex aus dem rohen Query (gleiche Form wie der Delete-Zweig).
+    // key_hex from the raw query (same form as the delete branch).
     let key_hex = q
         .as_deref()
         .and_then(|q| q.split('&').find_map(|pair| pair.strip_prefix("key_hex=")));
@@ -2719,35 +2717,35 @@ async fn object_register_get(
     }
 }
 
-/// Request-Body von `POST /v1/object/session-part` (Task 13).
+/// Request body of `POST /v1/object/session-part` (Task 13).
 #[derive(Debug, Deserialize)]
 struct SessionPartRequest {
     session_key_hex: String,
     part: nodaric_meta::PartMeta,
 }
 
-/// Lock-Map der Per-Session-Mutexe (Task 13): Schluessel = Session-Zeilen-
-/// Key. Eviction (Plan 5, Task 6): Eintraege werden bei Session-Ende
+/// Lock map of the per-session mutexes (Task 13): key = session-row
+/// key. Eviction (Plan 5, Task 6): entries are removed at session end
 /// entfernt (complete/abort -> [`evict_session_lock`], Sweep -> Hook
-/// `SweepDeps::on_session_reaped`) und ein Idle-TTL faellt Verwaiste
-/// ([`sweep_idle_session_locks`]). Ein Eintrag MIT aktivem Holder wird
-/// nie entfernt (Holder-Zaehler unter dem Map-Lock; `retire`-Flag: die
-/// Loeschung haengt am Release des letzten Holders).
+/// (`SweepDeps::on_session_reaped`) and an idle TTL drops orphans
+/// ([`sweep_idle_session_locks`]). An entry WITH an active holder is
+/// never removed (holder counter under the map lock; `retire` flag: the
+/// deletion hangs on the release of the last holder).
 type SessionLockMap = std::collections::HashMap<Vec<u8>, SessionLockEntry>;
 
-/// Ein Map-Eintrag: Mutex + Holder-Zaehler + letzter Zugriff. Alle Felder
-/// werden NUR unter dem Map-Lock ([`std::sync::Mutex`], kein Await wahrend
-/// der halten) angefasst — der tokio-Mutex selbst lebt in einem Arc und
-/// ueberlebt die Map-Eviction, solange Holder aktiv sind.
+/// One map entry: mutex + holder counter + last access. All fields
+/// are touched ONLY under the map lock ([`std::sync::Mutex`], no await while
+/// holding) — the tokio mutex itself lives in an Arc and
+/// survives map eviction while holders are active.
 struct SessionLockEntry {
     mutex: Arc<tokio::sync::Mutex<()>>,
-    /// Laufende Part-Add-Requests fuer die Session (Inkrement bei
-    /// [`session_part_lock`], Dekrement bei [`SessionLock`]::drop).
+    /// Running part-add requests for the session (increment at
+    /// [`session_part_lock`], decrement at [`SessionLock`]::drop).
     holders: usize,
-    /// Letzte Registrierung (Idle-TTL-Basis).
+    /// Last registration (idle-TTL basis).
     last_use: Instant,
-    /// Eviction war beantragt, waehrend Holder aktiv waren (Session-Ende):
-    /// [`SessionLock`]::drop loescht den Eintrag beim letzten Release.
+    /// Eviction was requested while holders were active (session end):
+    /// [`SessionLock`]::drop deletes the entry at the last release.
     retire: bool,
 }
 
@@ -2757,19 +2755,19 @@ fn session_lock_map() -> &'static std::sync::Mutex<SessionLockMap> {
     LOCKS.get_or_init(|| std::sync::Mutex::new(SessionLockMap::new()))
 }
 
-/// Idle-TTL in Millisekunden (0 = Default). Geteilt zwischen Lese-
-/// [`session_lock_ttl`] und Schreib-[`set_session_lock_ttl`]-Seam.
+/// Idle TTL in milliseconds (0 = default). Shared between the read-
+/// [`session_lock_ttl`] and write-[`set_session_lock_ttl`] seam.
 static SESSION_LOCK_TTL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Idle-TTL fuer verwaiste Eintraege (Plan 5, Task 6): ein Eintrag, der
-/// laenger als diese Frist nicht registriert wurde, faellt dem naechsten
-/// Sweep. Default: 2× [`nodaric_meta::gc_chunks::UPLOAD_SWEEP_AGE`] — der Sweeper holt die
-/// Session-Zeile nach 1× Frist ein und evictiert (Hook) den lokalen
-/// Eintrag; alles laenger idle als 2× ist definitiv verwaist (Zeile laengst
-/// weg, ein neuer Part-Add waere NoSuchUpload). Laufende Holder registrieren
-/// bei jedem Request neu — eine einzelne Part-Uebertragung dauert nie
-/// annaehernd die TTL. Runtime-Seam: der Chunk-GC-Loop setzt die TTL auf
-/// das Doppelte des konfigurierten `upload_sweep_age`
+/// Idle TTL for orphaned entries (Plan 5, Task 6): an entry that was
+/// not registered for longer than this deadline goes to the next
+/// sweep. Default: 2× [`nodaric_meta::gc_chunks::UPLOAD_SWEEP_AGE`] — the sweeper collects the
+/// session row after 1× deadline and evicts (hook) the local
+/// entry; anything idle longer than 2× is definitely orphaned (row long
+/// gone, a new part-add would be NoSuchUpload). Running holders re-register
+/// on every request — a single part transfer never takes
+/// nearly the TTL. Runtime seam: the chunk-GC loop sets the TTL to
+/// double of the configured `upload_sweep_age`
 /// ([`set_session_lock_ttl`]); Test-Seam: dieselbe Funktion.
 fn session_lock_ttl() -> std::time::Duration {
     let ms = SESSION_LOCK_TTL_MS.load(std::sync::atomic::Ordering::Relaxed);
@@ -2780,18 +2778,18 @@ fn session_lock_ttl() -> std::time::Duration {
     }
 }
 
-/// Seam fuer die Idle-TTL (Plan 5, Task 6): der Chunk-GC-Loop setzt das
-/// Doppelte des konfigurierten Session-Sweep-Alters; Tests setzen eine
-/// kleine Frist. `Duration::ZERO` stellt den Default wieder her.
+/// Seam for the idle TTL (Plan 5, Task 6): the chunk-GC loop sets the
+/// double of the configured session sweep age; tests set a
+/// small deadline. `Duration::ZERO` restores the default.
 pub(crate) fn set_session_lock_ttl(ttl: std::time::Duration) {
     SESSION_LOCK_TTL_MS.store(ttl.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Per-Session-Mutex fuer den atomaren Part-Add (Task 13): ein Kritischer
-/// Abschnitt pro Session-Zeile auf diesem Knoten (Leader) — Read + Merge +
-/// Commit serialisiert. Der Handle registriert den Eintrag (Holder +
-/// letzter Zugriff) und gibt bei Drop den Holder frei; war waehrenddessen
-/// Eviction beantragt (Session-Ende), loescht der Drop den Eintrag.
+/// Per-session mutex for the atomic part-add (Task 13): a critical
+/// section per session row on this node (leader) — read + merge +
+/// commit serialized. The handle registers the entry (holder +
+/// last access) and releases the holder on drop; if eviction was
+/// requested meanwhile (session end), drop deletes the entry.
 fn session_part_lock(key: &[u8]) -> SessionLock {
     let mut map = session_lock_map().lock().expect("session-lock map");
     sweep_idle_locked(&mut map);
@@ -2809,10 +2807,10 @@ fn session_part_lock(key: &[u8]) -> SessionLock {
     }
 }
 
-/// Handle fuer den Per-Session-Mutex: Drop dekrementiert den Holder-Zaehler;
-/// `retire` (Session-Ende bei aktivem Holder) loescht den Eintrag beim
-/// letzten Release. Der Mutex selbst (Arc) lebt weiter, solange noch ein
-/// Holder ihn fest haelt — Eviction zerstoert nie einen laufenden Upload.
+/// Handle for the per-session mutex: drop decrements the holder counter;
+/// `retire` (session end with active holder) deletes the entry at the
+/// last release. The mutex itself (Arc) lives on while a holder
+/// still holds it — eviction never destroys a running upload.
 struct SessionLock {
     key: Vec<u8>,
     mutex: Arc<tokio::sync::Mutex<()>>,
@@ -2836,13 +2834,13 @@ impl Drop for SessionLock {
     }
 }
 
-/// Eviction bei Session-Ende (Plan 5, Task 6): entfernt den node-lokalen
-/// Lock-Eintrag der Session-Zeile. Laufende Holder (Part-Upload in der
-/// Luft) werden NIE entfernt — der Eintrag wird nur als `retire` markiert,
-/// die Loeschung haengt am Drop des letzten Holders. Aufrufer: die
-/// complete/abort-Handler (S3-Schicht) und der Sweeper (via
-/// `SweepDeps::on_session_reaped`). Ein unknown Key ist kein Fehler (die
-/// Session lief vielleicht auf einem anderen Knoten).
+/// Eviction at session end (Plan 5, Task 6): removes the node-local
+/// lock entry of the session row. Running holders (part upload in
+/// flight) are NEVER removed — the entry is only marked `retire`,
+/// the deletion hangs on the drop of the last holder. Callers: the
+/// complete/abort handlers (S3 layer) and the sweeper (via
+/// `SweepDeps::on_session_reaped`). An unknown key is not an error (the
+/// session may have run on another node).
 pub(crate) fn evict_session_lock(key: &[u8]) {
     let mut map = session_lock_map().lock().expect("session-lock map");
     match map.get_mut(key) {
@@ -2854,11 +2852,11 @@ pub(crate) fn evict_session_lock(key: &[u8]) {
     }
 }
 
-/// Idle-TTL-Sweep (Plan 5, Task 6): entfernt Eintraege, die laenger als
-/// [`session_lock_ttl`] nicht registriert wurden UND keinen aktiven Holder
-/// haben. Lazy — kein Background-Task: im Produkt laeuft der Sweep bei
-/// jeder [`session_part_lock`] (unten); diese freie Variante dient den
-/// Tests; Eintraege sind durch die Session-Zahl begrenzt, jedes nur ein
+/// Idle-TTL sweep (Plan 5, Task 6): removes entries that were not
+/// registered for longer than [`session_lock_ttl`] AND have no active holder
+/// . Lazy — no background task: in production the sweep runs at
+/// every [`session_part_lock`] (below); this free variant serves the
+/// tests; entries are bounded by the session count, each only one
 /// Arc.
 #[cfg(test)]
 fn sweep_idle_session_locks() {
@@ -2872,21 +2870,21 @@ fn sweep_idle_locked(map: &mut SessionLockMap) {
     map.retain(|_, entry| entry.holders > 0 || now.duration_since(entry.last_use) < ttl);
 }
 
-/// Sonde fuer die Unit-Tests der Eviction (Plan 5, Task 6): Holder-Zaehler
-/// des Eintrags — `None` = Eintrag nicht mehr in der Map, `Some(n)` =
-/// anwesend mit n aktiven Holdern.
+/// Probe for the eviction unit tests (Plan 5, Task 6): holder counter
+/// of the entry — `None` = entry no longer in the map, `Some(n)` =
+/// present with n active holders.
 #[cfg(test)]
 fn session_lock_holders(key: &[u8]) -> Option<usize> {
     let map = session_lock_map().lock().expect("session-lock map");
     map.get(key).map(|entry| entry.holders)
 }
 
-/// POST /v1/object/session-part (G1): fuegt ein Part atomar zur Session-
-/// Zeile hinzu — Read + Merge + Commit unter Per-Session-Mutex AM Leader
-/// (Task 13: aws-cli laedt Parts parallel; ein loser Read-Modify-Write
-/// pro Request verlor Updates). 200 `{ok}`; Session fehlt/tot -> 404
-/// `{nosuchupload}`; Konsensfehler -> 503 (wiederholbar — der Client
-/// wiederholt den Part, gleiche PartNumber ueberschreibt).
+/// POST /v1/object/session-part (G1): adds a part atomically to the session
+/// row — read + merge + commit under per-session mutex AT the leader
+/// (Task 13: aws-cli uploads parts in parallel; a loser read-modify-write
+/// per request lost updates). 200 `{ok}`; session missing/dead -> 404
+/// `{nosuchupload}`; consensus error -> 503 (retryable — the client
+/// retries the part, same PartNumber overwrites).
 async fn object_session_part_post(
     State(state): State<ObjectRouteState>,
     headers: HeaderMap,
@@ -2907,9 +2905,9 @@ async fn object_session_part_post(
     let value = match state.meta.linearizable_get(&skey).await {
         Ok(Some(value)) => value,
         Ok(None) => {
-            // Session-Ende gesehen: der eigene Handle traegt die
-            // Eviction (Task 6) — Drop loescht den Eintrag nach dem
-            // Release unten.
+            // Session end seen: the own handle carries the
+            // eviction (Task 6) — drop deletes the entry after the
+            // release below.
             evict_session_lock(&skey);
             return (
                 StatusCode::NOT_FOUND,
@@ -2946,11 +2944,11 @@ async fn object_session_part_post(
     }
 }
 
-/// POST /v1/object/register: committet die Register-Zeile (das
-/// Forward-Ziel fuer Follower-Writes). 200 + version/existed +
-/// etag/size/mtime_ms (best effort aus der Zeile — die S3-Schicht braucht
-/// den ETag fuer die PUT-Antwort). Follower (veraltete Fuehrungs-Sicht)
-/// oder Meta-Fehler -> 503 (die Route leitet nicht weiter).
+/// POST /v1/object/register: commits the register row (the
+/// forward target for follower writes). 200 + version/existed +
+/// etag/size/mtime_ms (best effort from the row — the S3 layer needs
+/// the ETag for the PUT answer). Follower (outdated leadership view)
+/// or meta error -> 503 (the route does not forward).
 async fn object_register_put(
     State(state): State<ObjectRouteState>,
     headers: HeaderMap,
@@ -2993,8 +2991,8 @@ async fn object_register_put(
     }
 }
 
-/// DELETE /v1/object/register?key_hex=: committet das Loeschen
-/// (idempotent — 200 + `existed`, nie 404).
+/// DELETE /v1/object/register?key_hex=: commits the delete
+/// (idempotent — 200 + `existed`, never 404).
 async fn object_register_delete(
     State(state): State<ObjectRouteState>,
     headers: HeaderMap,
@@ -3003,8 +3001,8 @@ async fn object_register_delete(
     if object_g1_denied(&state, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    // key_hex aus dem rohen Query (nur unser eigenes Forward-Format —
-    // Hex ist prozent-kodierungsfest).
+    // key_hex from the raw query (only our own forward format —
+    // hex is percent-encoding-safe).
     let key_hex = q
         .as_deref()
         .and_then(|q| q.split('&').find_map(|pair| pair.strip_prefix("key_hex=")));
@@ -3028,8 +3026,8 @@ async fn shuffle(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(req): Json<ShuffleRequest>,
 ) -> impl IntoResponse {
-    // Review-Fix #2: Shuffle ist nur zwischen bekannten Mitgliedern offen.
-    // Der Erstkontakt läuft ausschliesslich über /v1/join mit Token.
+    // Review-Fix #2: shuffle is only open between known members.
+    // First contact runs exclusively over /v1/join with token.
     let known = state
         .view
         .snapshot()
@@ -3057,8 +3055,8 @@ async fn shuffle(
         .into_response()
 }
 
-/// UI-Port: API-Endpunkte plus die /v1/ui/*-Flaeche (Plan 4, Task 3) plus
-/// ausgelieferte SPA; ohne Build-Ordner 503-Hinweis.
+/// UI port: API endpoints plus the /v1/ui/* surface (Plan 4, Task 3) plus
+/// the built SPA; without build folder a 503 note.
 pub fn ui_app(state: Arc<AppState>) -> Router {
     use tower_http::services::{ServeDir, ServeFile};
     let ui_dir = state.config.node.ui_dir.clone();
@@ -3070,7 +3068,7 @@ pub fn ui_app(state: Arc<AppState>) -> Router {
         api.fallback(|| async {
             (
                 StatusCode::SERVICE_UNAVAILABLE,
-                "UI nicht gebaut: cd ui && npm run build",
+                "UI not built: cd ui && npm run build",
             )
         })
     }
@@ -3154,8 +3152,8 @@ mod tests {
         router(state).layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 5555))))
     }
 
-    /// Task 10: Config-Code -> S3-Code (Ledger H-c) und Konsensfehler ->
-    /// S3-Code: die Mapping-Tabelle des task-10-report, unit-gepinnt.
+    /// Task 10: config code -> S3 code (ledger H-c) and consensus error ->
+    /// S3 code: the mapping table of the task-10 report, unit-pinned.
     #[test]
     fn s3_code_mapping() {
         let rejection = |code: &str| nodaric_config::ConfigResponse {
@@ -3183,17 +3181,17 @@ mod tests {
             ));
         }
         // Kein Code-Feld (Altdaten): InvalidRequest.
-        let ohne = nodaric_config::ConfigResponse {
+        let without = nodaric_config::ConfigResponse {
             ok: false,
             reason: None,
             code: None,
         };
         assert!(matches!(
-            config_rejection_to_s3(&ohne),
+            config_rejection_to_s3(&without),
             S3Error::InvalidRequest
         ));
 
-        // Konsensfehler: Leader-Wechsel ist wiederholbar (503), Rest 500.
+        // Consensus error: leader change is retryable (503), rest 500.
         assert!(matches!(
             config_error_to_s3(&nodaric_config::ConfigError::NoLeader),
             S3Error::ServiceUnavailable
@@ -3222,10 +3220,10 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["members"].as_array().unwrap().len(), 1);
         assert_eq!(body["writable"], false);
-        // Shape-Migration Task 9: `buckets` war der Plan-1-Placeholder (null)
-        // und ist jetzt die echte Liste — ohne [raft] leer.
+        // Shape migration Task 9: `buckets` was the Plan-1 placeholder (null)
+        // and is now the real list — empty without [raft].
         assert_eq!(body["buckets"], serde_json::json!([]));
-        // ohne [raft]: null-artige Raft-Felder, Plan-1-Verhalten
+        // without [raft]: null-like raft fields, Plan-1 behavior
         assert_eq!(body["shards"], 0);
         assert_eq!(body["shard_map_version"], 0);
         assert!(body["config_leader"].is_null());
@@ -3233,7 +3231,7 @@ mod tests {
 
     #[tokio::test]
     async fn rpc_app_without_raft_mounts_no_raft_routes() {
-        // G1 am Mount: ohne [raft] existieren die Raft-Routen gar nicht erst.
+        // G1 at mount: without [raft] the raft routes do not exist at all.
         let state = test_state();
         let res = rpc_app(state)
             .oneshot(
@@ -3250,8 +3248,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
-        // Daten-Routen (Plan 3, Task 2) folgen derselben Mount-Disziplin:
-        // ohne [raft] existieren sie gar nicht erst.
+        // Data routes (Plan 3, Task 2) follow the same mount discipline:
+        // without [raft] they do not exist at all.
         let res = rpc_app(test_state())
             .oneshot(
                 Request::get("/v1/data/inventory")
@@ -3261,8 +3259,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
-        // CARRY Task-3-M1: die UI-Flaeche lebt AUF dem UI-Port, nicht auf
-        // dem RPC-Port — /v1/ui/login existiert dort gar nicht.
+        // CARRY Task-3-M1: the UI surface lives ON the UI port, not on
+        // the RPC port — /v1/ui/login does not exist there at all.
         let res = rpc_app(test_state())
             .oneshot(
                 Request::post("/v1/ui/login")
@@ -3341,8 +3339,8 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let snap = state.view.snapshot();
         assert_eq!(snap.len(), 2);
-        // Review-Fix #1: Port kommt aus advertise_addr (9100), nicht aus dem
-        // Verbindungs-Ephemeral-Port (5555); Generation aus dem Request.
+        // Review-Fix #1: port comes from advertise_addr (9100), not from the
+        // connection ephemeral port (5555); generation from the request.
         let joined = snap
             .iter()
             .find(|p| p.node_id != state.self_entry.node_id)
@@ -3385,7 +3383,7 @@ mod tests {
         let state = test_state();
         let other_identity = NodeIdentity::generate();
         let other = entry_of(&other_identity, state.config.weights);
-        // Bekanntheit entsteht regulär durch Join; hier direkt gesetzt.
+        // Awareness normally comes from join; here set directly.
         state.view.merge(vec![other.clone()]);
         let third_identity = NodeIdentity::generate();
         let third = entry_of(&third_identity, state.config.weights);
@@ -3430,68 +3428,68 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // Plan 5, Task 6: Session-Lock-Eviction der Per-Session-Mutex-Map.
-    // Sonde: `session_lock_holders` (None = Eintrag weg, Some(n) =
-    // anwesend mit n Holdern).
+    // Plan 5, Task 6: session-lock eviction of the per-session mutex map.
+    // probe: `session_lock_holders` (None = entry gone, Some(n) =
+    // present with n holders).
     // ------------------------------------------------------------------
 
-    /// Session-Ende ohne laufenden Upload: Eviction entfernt den Eintrag.
+    /// Session end without running upload: eviction removes the entry.
     #[test]
-    fn evict_session_lock_entfernt_inaktiven_eintrag() {
-        let key = b"task6-evict-inaktiv";
+    fn evict_session_lock_removes_inactive_entry() {
+        let key = b"task6-evict-inactive";
         let lock = session_part_lock(key);
         assert_eq!(
             session_lock_holders(key),
             Some(1),
-            "Eintrag nach Registrierung"
+            "entry after registration"
         );
-        drop(lock); // kein Holder mehr — wie nach dem letzten Part
+        drop(lock); // no holder left — like after the last part
         assert_eq!(
             session_lock_holders(key),
             Some(0),
-            "Holder frei, Eintrag noch da"
+            "holder free, entry still there"
         );
         evict_session_lock(key);
-        assert_eq!(session_lock_holders(key), None, "Eviction bei session-Ende");
+        assert_eq!(session_lock_holders(key), None, "eviction at session end");
     }
 
-    /// Laufender Part-Upload: Eviction entfernt NIEMALS den Lock — der
-    /// Eintrag bleibt (retire) und faellt erst mit dem letzten Holder.
+    /// Running part upload: eviction NEVER removes the lock — the
+    /// entry stays (retire) and goes only with the last holder.
     #[test]
-    fn evict_session_lockschuetzt_aktiven_holder() {
+    fn evict_session_lock_protects_active_holder() {
         let key = b"task6-evict-holder";
         let lock = session_part_lock(key);
         assert_eq!(session_lock_holders(key), Some(1));
-        evict_session_lock(key); // Holder aktiv -> Entry bleibt stehen
+        evict_session_lock(key); // holder active -> entry stays
         assert_eq!(session_lock_holders(key), Some(1), "Lock waehrend Upload");
-        drop(lock); // letzter Holder gibt frei -> retire loest Loeschung
-        assert_eq!(session_lock_holders(key), None, "Eviction nach Release");
+        drop(lock); // last holder releases -> retire triggers deletion
+        assert_eq!(session_lock_holders(key), None, "eviction after release");
     }
 
-    /// Idle-TTL-Seam: ein verwaister Eintrag (Session abandoned ohne
-    /// complete/abort/sweep) faellt nach der TTL — ein Eintrag MIT
-    /// aktivem Holder uebersteht (In-Flight-Schutz wie bei der Eviction).
-    /// Ein Test (globale Seam): die beiden Faelle laufen sequenziell.
+    /// Idle-TTL seam: an orphaned entry (session abandoned without
+    /// complete/abort/sweep) goes after the TTL — an entry WITH an
+    /// active holder survives (in-flight protection like eviction).
+    /// One test (global seam): the two cases run sequentially.
     #[test]
-    fn idle_ttl_sweep_entfernt_verwaiste_eintraege() {
+    fn idle_ttl_sweep_removes_orphaned_entries() {
         set_session_lock_ttl(std::time::Duration::from_millis(60));
-        let orphan = b"task6-ttl-verwaist";
+        let orphan = b"task6-ttl-orphan";
         let held = b"task6-ttl-holder";
-        let lock = session_part_lock(held); // Holder bleibt stehen
+        let lock = session_part_lock(held); // holder stays
         {
             let _ohne_holder = session_part_lock(orphan);
-        } // Block-Ende: Holder frei, Eintrag idle
+        } // block end: holder free, entry idle
         std::thread::sleep(std::time::Duration::from_millis(90));
         sweep_idle_session_locks();
         assert_eq!(
             session_lock_holders(orphan),
             None,
-            "Idle-TTL holt den Waisen"
+            "idle TTL collects the orphan"
         );
         assert_eq!(
             session_lock_holders(held),
             Some(1),
-            "Holder bleibt trotz TTL"
+            "holder stays despite TTL"
         );
         drop(lock);
         set_session_lock_ttl(std::time::Duration::ZERO); // Seam zuruecksetzen

@@ -19,18 +19,18 @@ import { uiFetch, uiJson } from "./ui-api";
 import type { UiBucket, UiDeleteJob, UiDeleteJobState } from "./types";
 
 /**
- * Poll-Takt fuer Loesch-Jobs: ~2 s sequentiel (await-then-schedule — wie
- * RebuildPanel; Pflichtregel aus Plan 3: NIEMALS setInterval, der Endpunkt
- * soll nie parallel stapeln).
+ * Poll tick for delete jobs: ~2 s sequential (await-then-schedule — like
+ * RebuildPanel; mandatory rule from Plan 3: NEVER setInterval, the endpoint
+ * must never stack in parallel).
  */
 const POLL_MS = 2000;
 
 const JOB_STATE_LABEL: Record<UiDeleteJobState, string> = {
-  queued: "wartend",
-  running: "läuft",
-  done: "abgeschlossen",
-  failed: "fehlgeschlagen",
-  cancelled: "abgebrochen",
+  queued: "queued",
+  running: "running",
+  done: "done",
+  failed: "failed",
+  cancelled: "cancelled",
 };
 
 const JOB_STATE_COLOR: Record<UiDeleteJobState, string> = {
@@ -41,7 +41,7 @@ const JOB_STATE_COLOR: Record<UiDeleteJobState, string> = {
   cancelled: "warning",
 };
 
-/** Endzustaende (Task-6-Vertrag): nach diesen States wird nicht mehr gepollt. */
+/** End states (Task-6 contract): no more polling after these states. */
 const TERMINAL_STATES: ReadonlySet<UiDeleteJobState> = new Set<UiDeleteJobState>([
   "done",
   "failed",
@@ -49,10 +49,10 @@ const TERMINAL_STATES: ReadonlySet<UiDeleteJobState> = new Set<UiDeleteJobState>
 ]);
 
 /**
- * Fortschritt in Prozent, geklemmt auf [0, 100] (Ledger M4): unter Concurrent
- * Writes kann `deleted_keys` `total_keys` uebersteigen — die Anzeige folgt dem
- * Ist-Stand, nie > 100 % und nie negativ. `done` ist immer 100 % (auch bei
- * 0 Keys — ein leeres Bucket ist vollstaendig geloescht).
+ * Progress in percent, clamped to [0, 100] (ledger M4): under concurrent
+ * writes `deleted_keys` can exceed `total_keys` — the display follows the
+ * actual state, never > 100 % and never negative. `done` is always 100 % (also at
+ * 0 keys — an empty bucket is fully deleted).
  */
 export function jobPct(job: UiDeleteJob): number {
   if (job.state === "done") return 100;
@@ -62,11 +62,11 @@ export function jobPct(job: UiDeleteJob): number {
 }
 
 /**
- * Polling-Container fuer einen Loesch-Job (Task-6-Vertrag):
- * GET /v1/ui/deletes/{id} sequentiel alle ~2 s. Endzustaende beenden das
- * Polling; `done` meldet der Parent-Liste (Bucket ist dann weg). `failed`
- * zeigt den Server-Fehlertext + den ehrlichen Stand, `cancelled` den
- * ehrlichen Stand (der Rest bleibt erhalten).
+ * Polling container for one delete job (Task-6 contract):
+ * GET /v1/ui/deletes/{id} sequential every ~2 s. End states end the
+ * polling; `done` reports to the parent list (bucket is then gone). `failed`
+ * shows the server error text + the honest state, `cancelled` the
+ * honest state (the rest stays).
  */
 export function DeleteJobView({
   jobId,
@@ -91,12 +91,12 @@ export function DeleteJobView({
           setError(null);
         }
         if (!cancelled && TERMINAL_STATES.has(data.state)) {
-          if (data.state === "done") onDone(); // Bucket weg — Liste neu laden
+          if (data.state === "done") onDone(); // bucket gone — reload list
           return;
         }
       } catch (e) {
-        // Transiente Fehler (Netz/503) lassen das Polling laufen — wie
-        // RebuildPanel; der letzte bekannte Stand bleibt sichtbar.
+        // Transient errors (network/503) keep the polling running — like
+        // RebuildPanel; the last known state stays visible.
         if (!cancelled) setError(e instanceof Error ? e.message : String(e));
       }
       if (!cancelled) timer = window.setTimeout(load, POLL_MS);
@@ -106,13 +106,13 @@ export function DeleteJobView({
       cancelled = true;
       window.clearTimeout(timer);
     };
-    // bewusst nur jobId: onDone/onClose sind stabil (useCallback im Parent).
+    // deliberately only jobId: onDone/onClose are stable (useCallback in parent).
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [jobId]);
 
   const cancel = async () => {
     try {
-      // Vertrag Task 6: 202 {} — das Flag wird zwischen den Batches geprueft.
+      // Contract Task 6: 202 {} — the flag is checked between batches.
       await uiFetch(`/v1/ui/deletes/${jobId}/cancel`, { method: "POST" });
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -120,10 +120,10 @@ export function DeleteJobView({
   };
 
   if (error && !job) {
-    return <p className="text-danger mt-3">Loesch-Job nicht erreichbar: {error}</p>;
+    return <p className="text-danger mt-3">Delete job unreachable: {error}</p>;
   }
   if (!job) {
-    return <p className="text-medium-emphasis mt-3">Lade Loesch-Job…</p>;
+    return <p className="text-medium-emphasis mt-3">Loading delete job…</p>;
   }
 
   const pct = jobPct(job);
@@ -133,7 +133,7 @@ export function DeleteJobView({
     <CCard className="mt-3" data-testid={`delete-job-${job.id}`}>
       <CCardBody>
         <p>
-          Job {job.id} · {job.kind === "bucket_recursive" ? "Bucket" : "Ordner"} «{job.bucket}
+          Job {job.id} · {job.kind === "bucket_recursive" ? "Bucket" : "Folder"} «{job.bucket}
           {job.prefix}» ·{" "}
           <CBadge color={JOB_STATE_COLOR[job.state]}>{JOB_STATE_LABEL[job.state]}</CBadge>
         </p>
@@ -142,23 +142,23 @@ export function DeleteJobView({
             {pct} %
           </CProgressBar>
         </div>
-        {/* Ehrliche Rohezahlen (Ledger M4): auch 5/3 bleibt sichtbar — nur der
+        {/* Honest raw numbers (ledger M4): even 5/3 stays visible — only the
             Balken klemmt. */}
         <p className="text-medium-emphasis">
-          {job.deleted_keys} / {job.total_keys} Keys gelöscht
+          {job.deleted_keys} / {job.total_keys} keys deleted
         </p>
         {job.state === "failed" && job.error && <p className="text-danger">{job.error}</p>}
         {job.state === "cancelled" && (
-          <p className="text-medium-emphasis">Abgebrochen — der Rest bleibt erhalten.</p>
+          <p className="text-medium-emphasis">Cancelled — the rest stays.</p>
         )}
         {active && (
           <CButton color="danger" size="sm" onClick={cancel}>
-            Abbrechen
+            Cancel
           </CButton>
         )}
         {terminal && (
           <CButton color="secondary" size="sm" className="ms-2" onClick={onClose}>
-            Schliessen
+            Close
           </CButton>
         )}
       </CCardBody>
@@ -166,7 +166,7 @@ export function DeleteJobView({
   );
 }
 
-/** Anlegen-Dialog (Task 4): POST /v1/ui/buckets {"name", "factor"?}. */
+/** Create-Dialog (Task 4): POST /v1/ui/buckets {"name", "factor"?}. */
 function CreateDialog({
   onClose,
   onSubmit,
@@ -187,7 +187,7 @@ function CreateDialog({
   return (
     <CCard className="mt-3" data-testid="create-dialog">
       <CCardBody>
-        <h2 className="h5">Bucket anlegen</h2>
+        <h2 className="h5">Create bucket</h2>
         <form onSubmit={submit}>
           <div className="mb-2">
             <CFormLabel htmlFor="create-name">Name</CFormLabel>
@@ -210,10 +210,10 @@ function CreateDialog({
           </div>
           {error && <p className="text-danger">{error}</p>}
           <CButton type="submit" color="primary" size="sm">
-            Anlegen
+            Create
           </CButton>
           <CButton type="button" color="secondary" size="sm" className="ms-2" onClick={onClose}>
-            Abbrechen
+            Cancel
           </CButton>
         </form>
       </CCardBody>
@@ -223,8 +223,8 @@ function CreateDialog({
 
 /**
  * Patch-Dialog (Task 4): PATCH /v1/ui/buckets/{name} {"factor"?, "owner"?>.
- * Prefill mit dem aktuellen Wert; leere Felder werden weggelassen (der
- * Server committet Faktor und Owner nacheinander — leere Owner ware ein
+ * Prefill with the current value; empty fields are omitted (the
+ * server commits factor and owner one after another — an empty owner would be a
  * 400 invalid_owner).
  */
 function PatchDialog({
@@ -271,10 +271,10 @@ function PatchDialog({
           </div>
           {error && <p className="text-danger">{error}</p>}
           <CButton type="submit" color="primary" size="sm">
-            Speichern
+            Save
           </CButton>
           <CButton type="button" color="secondary" size="sm" className="ms-2" onClick={onClose}>
-            Abbrechen
+            Cancel
           </CButton>
         </form>
       </CCardBody>
@@ -289,17 +289,17 @@ type BucketDialog =
   | { kind: "recursive"; bucket: UiBucket; count: number };
 
 /**
- * Bucket-Seite (Plan 4, Task 7; Vertraege Task 4 + Task 6): Liste, Anlegen,
- * Faktor/Owner-Patch, Leer-Loesch-Confirm und der rekursive Loesch-Flow
- * (trockene Vorlage mit Count -> Confirm -> Job-Polling alle 2 s).
+ * bucket page (plan 4, task 7; contracts task 4 + task 6): list, create,
+ * factor/owner patch, empty-delete confirm and the recursive delete flow
+ * (dry run with count -> confirm -> job polling every 2 s).
  *
- * House-Muster: ein Container mit Fetch + reine Darstellung inline; kein
- * State-Kit, Dialoge sind Inline-Karten (keine Portale).
+ * House pattern: one container with fetch + pure rendering inline; no
+ * state kit, dialogs are inline cards (no portals).
  */
 export function BucketsPanel({
   onOpenBrowser,
 }: {
-  /** Task 8: oeffnet den Datei-Browser fuer ein Bucket (App verdrahtet). */
+  /** Task 8: opens the file browser for a bucket (App wires it). */
   onOpenBrowser?: (bucket: UiBucket) => void;
 } = {}) {
   const [buckets, setBuckets] = useState<UiBucket[] | null>(null);
@@ -327,8 +327,8 @@ export function BucketsPanel({
     setDialogError(null);
   };
 
-  /** Dialog-Aktion: Erfolg schliesst den Dialog + laedt die Liste neu;
-   *  Fehler bleibt im Dialog sichtbar (Nutzer korrigiert und wiederholt). */
+  /** Dialog action: success closes the dialog + reloads the list;
+   *  error stays visible in the dialog (user corrects and repeats). */
   const runDialogAction = async (action: () => Promise<void>) => {
     setDialogError(null);
     try {
@@ -365,13 +365,13 @@ export function BucketsPanel({
 
   const deleteEmpty = (name: string) =>
     runDialogAction(async () => {
-      // Nur leere Buckets: der Server antwortet 409 bucket_not_empty, wenn
-      // doch Keys drin sind — der Fehler bleibt im Dialog sichtbar.
+      // Only empty buckets: the server answers 409 bucket_not_empty if
+      // there are keys after all — the error stays visible in the dialog.
       await uiFetch(`/v1/ui/buckets/${encodeURIComponent(name)}`, { method: "DELETE" });
     });
 
-  /** Trockene Vorlage (Task 4/6): DELETE ?dry_run=true zaehlt ohne
-   *  Loeschaktion — der Count steht erst im Confirm-Dialog. */
+  /** Dry run (Task 4/6): DELETE ?dry_run=true counts without
+   *  delete action — the count only appears in the confirm dialog. */
   const startRecursive = async (bucket: UiBucket) => {
     setDialogError(null);
     try {
@@ -398,13 +398,13 @@ export function BucketsPanel({
     <div>
       <div className="mb-2">
         <CButton color="primary" size="sm" onClick={() => setDialog({ kind: "create" })}>
-          Bucket anlegen
+          Create bucket
         </CButton>
       </div>
-      {error && <p className="text-danger">Buckets nicht erreichbar: {error}</p>}
-      {buckets === null && !error && <p className="text-medium-emphasis">Lade Buckets…</p>}
+      {error && <p className="text-danger">Buckets unreachable: {error}</p>}
+      {buckets === null && !error && <p className="text-medium-emphasis">Loading buckets…</p>}
       {buckets !== null && buckets.length === 0 && !error && (
-        <p className="text-medium-emphasis">Keine Buckets vorhanden</p>
+        <p className="text-medium-emphasis">No buckets</p>
       )}
       {buckets !== null && buckets.length > 0 && (
         <CTable striped>
@@ -430,7 +430,7 @@ export function BucketsPanel({
                     size="sm"
                     onClick={() => setDialog({ kind: "patch", bucket: b })}
                   >
-                    Bearbeiten
+                    Edit
                   </CButton>
                   {onOpenBrowser && (
                     <CButton
@@ -448,13 +448,13 @@ export function BucketsPanel({
                     className="ms-1"
                     onClick={() => setDialog({ kind: "delete", bucket: b })}
                   >
-                    Löschen
+                    Delete
                   </CButton>
-                  {/* M2/B1 (Final-Review): laeuft bzw. ist ein Job in der
-                      Ansicht, bleibt die Taste gesperrt — ein zweiter
-                      rekursiver Loeschlauf verliess die erste Job-Sicht
-                      verwaist (Server loescht weiter, kein Re-Track-Pfad).
-                      Symmetrisch zu FileBrowser.tsx. */}
+                  {/* M2/B1 (final review): while a job is running in the
+                      view, the button stays locked — a second
+                      recursive delete run would leave the first job view
+                      orphaned (server keeps deleting, no re-track path).
+                      Symmetric to FileBrowser.tsx. */}
                   <CButton
                     color="danger"
                     size="sm"
@@ -462,7 +462,7 @@ export function BucketsPanel({
                     disabled={job !== null}
                     onClick={() => startRecursive(b)}
                   >
-                    Rekursiv löschen
+                    Delete recursively
                   </CButton>
                 </CTableDataCell>
               </CTableRow>
@@ -486,15 +486,15 @@ export function BucketsPanel({
         <CCard className="mt-3" data-testid="delete-dialog">
           <CCardBody>
             <p>
-              Bucket «{dialog.bucket.name}» wirklich löschen? Nur leere Buckets lassen sich so
-              löschen — nicht-leere zeigen 409 und bleiben erhalten.
+              Delete bucket «{dialog.bucket.name}»? Only empty buckets can be deleted
+              this way — non-empty show 409 and stay.
             </p>
             {dialogError && <p className="text-danger">{dialogError}</p>}
             <CButton color="danger" size="sm" onClick={() => deleteEmpty(dialog.bucket.name)}>
-              Endgültig löschen
+              Delete permanently
             </CButton>
             <CButton color="secondary" size="sm" className="ms-2" onClick={closeDialog}>
-              Abbrechen
+              Cancel
             </CButton>
           </CCardBody>
         </CCard>
@@ -503,12 +503,12 @@ export function BucketsPanel({
         <CCard className="mt-3" data-testid="recursive-dialog">
           <CCardBody>
             <p>
-              Bucket «{dialog.bucket.name}» enthält {dialog.count} Keys. Rekursiv löschen — alle
-              Keys und das Bucket verschwinden?
+              Bucket «{dialog.bucket.name}» contains {dialog.count} keys. Delete recursively — all
+              keys and the bucket disappear?
             </p>
             {dialogError && <p className="text-danger">{dialogError}</p>}
             <CButton color="danger" size="sm" onClick={() => confirmRecursive(dialog.bucket)}>
-              Ja, rekursiv löschen
+              Yes, delete recursively
             </CButton>
             <CButton color="secondary" size="sm" className="ms-2" onClick={closeDialog}>
               Nein

@@ -1,5 +1,5 @@
-//! E2E mit echten Node-Prozessen: Cluster bilden, Node töten, rejoinen.
-//! Kein Docker — `std::process::Command` gegen das gebaute Binary.
+//! E2E with real node processes: form cluster, kill node, rejoin.
+//! No Docker — `std::process::Command` against the built binary.
 
 mod support;
 
@@ -22,7 +22,7 @@ async fn three_processes_form_cluster_and_survive_restart() {
         cluster.count(0).await == 2 && cluster.status(1).await["writable"] == false
     })
     .await;
-    // Lesen geht weiter, Schreiben ist gesperrt
+    // Reads continue, writes are locked
     assert_eq!(
         cluster.status(0).await["members"].as_array().unwrap().len(),
         2

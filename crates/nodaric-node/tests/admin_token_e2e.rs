@@ -1,9 +1,9 @@
-//! Plan 4, Task 2: die Admin-Token-Flaeche am ECHTEN Node-Router (`rpc_app`),
-//! Muster wie bucket_e2e. Abgedeckt: G1 am Mount (401 vor dem Handler,
-//! Follower -> 503), der Create/List/Revoke-Zyklus mit den stabilen Codes
-//! (200, 204, 404 `not_found`) und die Anti-Ziel-Regel (Liste zeigt nur
-//! Fingerprints — nie Klartext, nie den vollen Hash). Ausserdem der
-//! Login-Vertrag fuer Task 3: der committete Hash ist exakt
+//! Plan 4, Task 2: the admin token surface on the REAL node router (`rpc_app`),
+//! pattern like bucket_e2e. Covered: G1 at mount (401 before the handler,
+//! follower -> 503), the create/list/revoke cycle with the stable codes
+//! (200, 204, 404 `not_found`) and the anti-target rule (list shows only
+//! fingerprints — never plaintext, never the full hash). Also the
+//! login contract for Task 3: the committed hash is exactly
 //! `admin_token_hash(id, token)`.
 
 mod support;
@@ -18,7 +18,7 @@ use support::{
     config_version, members_of, plan_node, raft_node_config, status, wait_until, SECRET,
 };
 
-/// Drei [raft]-Nodes mit committeten Config-Mitgliedern (Muster bucket_e2e
+/// Three [raft] nodes with committed config members (pattern bucket_e2e
 /// `boot_3`).
 async fn boot_3() -> (tempfile::TempDir, Vec<NodeHandle>) {
     let dir = tempfile::tempdir().unwrap();
@@ -74,14 +74,14 @@ async fn config_leader_idx(handles: &[NodeHandle]) -> usize {
             return i;
         }
     }
-    panic!("kein config-leader bekannt");
+    panic!("no config leader known");
 }
 
 fn url(h: &NodeHandle, path: &str) -> String {
     format!("http://{}{}", h.rpc_addr, path)
 }
 
-/// 64-Zeichen-Klein-Hex wie die CLI-Erzeugung (Body-Vertrag der Route).
+/// 64-character lowercase hex like the CLI creation (body contract of the route).
 fn test_token(fill: u8) -> String {
     format!("{fill:02x}").repeat(32)
 }
@@ -93,8 +93,8 @@ async fn admin_token_routes_require_secret() {
     let leader = &handles[l];
     let client = reqwest::Client::new();
 
-    // G1 am Mount: ohne/falsches Secret 401 — vor dem Handler, alle drei
-    // Routen (Muster bucket_e2e).
+    // G1 at mount: without/wrong secret 401 — before the handler, all three
+    // Routes (pattern bucket_e2e).
     for secret in [
         None,
         Some("0808080808080808080808080808080808080808080808080808080808080808"),
@@ -118,21 +118,21 @@ async fn admin_token_routes_require_secret() {
                 .unwrap()
                 .status(),
             401,
-            "create ohne/falsches Secret: 401"
+            "create without/wrong secret: 401"
         );
         assert_eq!(
             list.send().await.unwrap().status(),
             401,
-            "list ohne/falsches Secret: 401"
+            "list without/wrong secret: 401"
         );
         assert_eq!(
             revoke.send().await.unwrap().status(),
             401,
-            "revoke ohne/falsches Secret: 401"
+            "revoke without/wrong secret: 401"
         );
     }
 
-    // Leaderschaft: ein Follower kennt die Route, ist aber kein Leader -> 503.
+    // Leadership: a follower knows the route, but is not the leader -> 503.
     let follower = &handles[(l + 1) % 3];
     let follower_reqs = [
         client
@@ -167,7 +167,7 @@ async fn create_list_revoke_cycle() {
     let client = reqwest::Client::new();
     let token = test_token(0xab);
 
-    // Create -> 200 mit id + token (EINMALIG); die id ist 16 Klein-Hex.
+    // Create -> 200 with id + token (ONCE); the id is 16 lowercase hex.
     let res = client
         .post(url(leader, "/v1/config/admin-tokens"))
         .header("x-nodar-raft", SECRET)
@@ -179,15 +179,15 @@ async fn create_list_revoke_cycle() {
     let body: Value = res.json().await.unwrap();
     let id = body["id"].as_str().unwrap().to_string();
     assert_eq!(body["token"].as_str(), Some(token.as_str()));
-    assert_eq!(id.len(), 16, "id = 8 Zufalls-Bytes als Hex");
+    assert_eq!(id.len(), 16, "id = 8 random bytes as hex");
     assert!(
         id.bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
-        "id ist Klein-Hex"
+        "id is lowercase hex"
     );
 
-    // Token-Form an der Kante: leer / zu kurz / Grossbuchstaben -> 400.
-    for bad in ["", "zu-kurz", &"AB".repeat(32)] {
+    // Token form at the edge: empty / too short / uppercase -> 400.
+    for bad in ["", "too-short", &"AB".repeat(32)] {
         let res = client
             .post(url(leader, "/v1/config/admin-tokens"))
             .header("x-nodar-raft", SECRET)
@@ -195,10 +195,10 @@ async fn create_list_revoke_cycle() {
             .send()
             .await
             .unwrap();
-        assert_eq!(res.status(), 400, "Token {bad:?} muss ablehnen");
+        assert_eq!(res.status(), 400, "token {bad:?} must reject");
     }
 
-    // Liste -> Fingerprint (erste 8 Hex des Hashes), NIE Klartext/voller Hash.
+    // List -> fingerprint (first 8 hex of the hash), NEVER plaintext/full hash.
     let res = client
         .get(url(leader, "/v1/config/admin-tokens"))
         .header("x-nodar-raft", SECRET)
@@ -207,9 +207,9 @@ async fn create_list_revoke_cycle() {
         .unwrap();
     assert_eq!(res.status(), 200);
     let text = res.text().await.unwrap();
-    assert!(!text.contains(&token), "Liste leakt den Klartext");
+    assert!(!text.contains(&token), "list leaks the plaintext");
     let full_hash = admin_token_hash(&id, &token);
-    assert!(!text.contains(&full_hash), "Liste leakt den vollen Hash");
+    assert!(!text.contains(&full_hash), "list leaks the full hash");
     let body: Value = serde_json::from_str(&text).unwrap();
     let tokens = body["tokens"].as_array().unwrap();
     assert_eq!(tokens.len(), 1);
@@ -220,7 +220,7 @@ async fn create_list_revoke_cycle() {
     assert!(tokens[0]["created_at_ms"].as_u64().unwrap() > 0);
     assert_eq!(tokens[0]["revoked"], json!(false));
 
-    // Zweites Create -> neue id (kein Ueberschreiben des Registers).
+    // Second create -> new id (no overwrite of the register).
     let res = client
         .post(url(leader, "/v1/config/admin-tokens"))
         .header("x-nodar-raft", SECRET)
@@ -232,7 +232,7 @@ async fn create_list_revoke_cycle() {
     let second = res.json::<Value>().await.unwrap();
     assert_ne!(second["id"].as_str(), Some(id.as_str()));
 
-    // Revoke -> 204; die Liste zeigt revoked=true (Record bleibt stehen).
+    // Revoke -> 204; the list shows revoked=true (record stays).
     let res = client
         .post(url(leader, &format!("/v1/config/admin-tokens/{id}/revoke")))
         .header("x-nodar-raft", SECRET)
@@ -249,16 +249,16 @@ async fn create_list_revoke_cycle() {
     assert_eq!(res.status(), 200);
     let body: Value = res.json().await.unwrap();
     let tokens = body["tokens"].as_array().unwrap();
-    assert_eq!(tokens.len(), 2, "Revoke loescht nichts");
+    assert_eq!(tokens.len(), 2, "revoke deletes nothing");
     let revoked = tokens
         .iter()
         .find(|t| t["id"] == json!(id))
-        .expect("Record bleibt fuer die Liste stehen");
+        .expect("record stays for the list");
     assert_eq!(revoked["revoked"], json!(true));
     assert_eq!(revoked["fingerprint"].as_str(), Some(fingerprint));
 
-    // Zweiter Revoke derselben id -> 404 not_found (die Apply lehnt ab —
-    // die Route committet blind, Task-1-Vertrag).
+    // Second revoke of the same id -> 404 not_found (the apply rejects —
+    // the route commits blindly, Task-1 contract).
     let res = client
         .post(url(leader, &format!("/v1/config/admin-tokens/{id}/revoke")))
         .header("x-nodar-raft", SECRET)
@@ -269,7 +269,7 @@ async fn create_list_revoke_cycle() {
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["code"], json!("not_found"));
 
-    // Revoke einer unbekannten id -> ebenfalls 404 not_found.
+    // Revoke of an unknown id -> also 404 not_found.
     let res = client
         .post(url(
             leader,
@@ -308,9 +308,9 @@ async fn login_hash_verifies() {
         .unwrap()
         .to_string();
 
-    // Login-Vertrag (Task 3): der committete Hash ist exakt die
-    // `admin_token_hash(id, token)`-Ableitung — die UI-Middleware vergleicht
-    // beim Login gegen dieselbe Funktion.
+    // Login contract (Task 3): the committed hash is exactly the
+    // `admin_token_hash(id, token)` derivation — the UI middleware compares
+    // at login against the same function.
     wait_until(Duration::from_secs(10), || async {
         let Some(role) = handles[l].config_role() else {
             return false;
@@ -323,7 +323,7 @@ async fn login_hash_verifies() {
     .await;
     let role = handles[l].config_role().expect("config-Rolle");
     let records = role.local_admin_tokens().await;
-    let record = records.get(&id).expect("Token committet");
+    let record = records.get(&id).expect("token committed");
     assert_eq!(record.token_hash, admin_token_hash(&id, &token));
     assert!(!record.revoked);
     assert!(record.created_at_ms > 0);

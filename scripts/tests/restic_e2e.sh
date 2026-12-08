@@ -1,47 +1,47 @@
 #!/usr/bin/env bash
-# restic-Akzeptanz (Plan 5, Task 1): ECHTES restic (apt 0.18.1) gegen einen
-# frisch booteten Dev-Cluster — beide Datenklassen des Betreibers:
-# Home-Baum (~50.000 kleine Dateien) + 300-MiB-Dump-Datei. backup, snapshots,
-# restore, Byte-Vergleich (sha256-Listen), restic check und der
-# Parallel-Lock-Versuch (Review Focus 1).
+# restic acceptance (Plan 5, Task 1): REAL restic (apt 0.18.1) against a
+# freshly booted dev cluster — both data classes of the operator:
+# Home tree (~50,000 small files) + 300-MiB dump file. backup, snapshots,
+# restore, byte comparison (sha256 lists), restic check and the
+# Parallel lock attempt (Review Focus 1).
 #
 #   bash scripts/tests/restic_e2e.sh
 #
-# restic-Umgebung (empirisch verifiziert, Plan 5 Task 1):
+# restic environment (empirically verified, Plan 5 Task 1):
 #   RESTIC_REPOSITORY=s3:http://127.0.0.1:9001/<bucket>/
-#     — Plain HTTP genuegt: das Projekt hat ueberall Kern-HTTP, restic
-#       akzeptiert das Schema http ohne jedes TLS-Flag (kein
-#       --no-check-certificate-Artiges noetig, es gibt kein Zertifikat).
-#   RESTIC_PASSWORD=<Test-Passwort>  (Repo stirbt mit dem Cluster)
-#   AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY  (aus `nodaric s3-user create`)
+#     — plain HTTP is enough: the project has core HTTP everywhere, restic
+#       accepts the http scheme without any TLS flag (no
+#       --no-check-certificate-like needed, there is no certificate).
+#   RESTIC_PASSWORD=<test password>  (repo dies with the cluster)
+#   AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY  (from `nodaric s3-user create`)
 #   AWS_REGION + AWS_DEFAULT_REGION = us-east-1, AWS_EC2_METADATA_DISABLED=true
-#     (minio-go ohne IMDS-Probe; Config-Datei zeigt auf ein Temp-Profil —
-#      nie das echte ~/.aws anfassen).
+#     (minio-go without IMDS probe; config file points to a temp profile —
+#      never touch the real ~/.aws).
 #   Path-Style: restic 0.18.1 nutzt minio-go v7.0.95; BucketLookupAuto waehlt
-#   fuer eine IP-Endpoint-URL automatisch Path-Style — keine Client-Flag
-#   noetig. KEINE Client-Flags als Workaround (Plan-3-Task-13-Disziplin):
-#   das Skript faehrt restic unbearbeitet.
+#   for an IP endpoint URL automatically path style — no client flag
+#   needed. NO client flags as workaround (Plan-3-Task-13 discipline):
+#   the script runs restic unmodified.
 #
-# Fixtures (mktemp, Cleanup ueber Trap):
-#   home/…   50.000 Dateien x 4 KiB, gesester PRNG (deterministisch je
-#            Seed+Index — reproduzierbar), 10 Benutzer x 5 Verzeichnisse x
-#            1000 Dateien. Inkompressibel: restic packt + komprimiert
-#            (auto/zstd) — echte ~200 MiB gehen ueber die S3-Oberflaeche.
-#   dump.img 300 MiB aus /dev/urandom: HOHE ENTROPIE ist hier Pflicht —
-#            restic packt + komprimiert; ein Kompressibles (Nullen, Text)
-#            liessen den Dump als Mini-Pack herauskommen und das
-#            Grosse-Datei-Objekt liefere nie.
-#   locksrc  4096 Dateien x 128 KiB = 512 MiB, gesester PRNG
-#            (inkompressibel) — nur fuer den Parallel-Lock-Versuch (gross
-#            genug, damit der Holder-Backup laeuft, wenn der Zweite startet).
+# Fixtures (mktemp, cleanup via trap):
+#   home/…   50,000 files x 4 KiB, seeded PRNG (deterministic per
+#            Seed+Index — reproducible), 10 users x 5 directories x
+#            1000 files. Incompressible: restic packs + compresses
+#            (auto/zstd) — real ~200 MiB go over the S3 surface.
+#   dump.img 300 MiB from /dev/urandom: HIGH ENTROPY is required here —
+#            restic packs + compresses; something compressible (zeros, text)
+#            would let the dump come out as a mini-pack and the
+#            large-file object never deliver.
+#   locksrc  4096 files x 128 KiB = 512 MiB, seeded PRNG
+#            (incompressible) — only for the parallel lock attempt (large
+#            enough so the holder backup is still running when the second starts).
 #
-# Lock-Verhalten (Empirie Task 1, im Report dokumentiert): restic backup
-# nimmt ein NON-EXKLUSIVES (append) Lock — zwei Backups koennen parallel
-# laufen (restic-Intention). Ablehnung zeigt sich bei einer EXKLUSIVEN
-# Anfrage (restic check/forget/prune): die muss einen laufenden Backup-Lock
-# vorfinden und sich sauber ablehnen (so der Versuch hier).
+# Lock behavior (Task 1 empirics, documented in the report): restic backup
+# takes a NON-EXCLUSIVE (append) lock — two backups can run in parallel
+# (restic intention). Rejection shows on an EXCLUSIVE
+# request (restic check/forget/prune): it must find a running backup lock
+# and reject cleanly (as the attempt here does).
 #
-# Begrenzte Wartezeiten ueberall; bei Fehler werden die Node-Logs gedumpt.
+# Bounded wait times everywhere; on error the node logs are dumped.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
@@ -56,8 +56,8 @@ CLUSTER_PID=""
 cleanup() {
   trap '' EXIT INT TERM
   set +e
-  # Der Hintergrund-Backup aus dem Lock-Versuch darf einen roten Lauf nicht
-  # ueberleben (sonst laeuft er bis zum 300-s-Timeout weiter).
+  # The background backup from the lock attempt must not survive a red run
+  # (otherwise it keeps running until the 300 s timeout).
   if [ -n "${LOCK_A:-}" ]; then
     kill "$LOCK_A" 2>/dev/null
     wait "$LOCK_A" 2>/dev/null
@@ -70,15 +70,15 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# Fehler = Node-Logs mitteilen (Haus-Muster: Log-Dump statt stiller Rot).
+# Error = share node logs (house pattern: log dump instead of silent red).
 fail() {
   echo
-  echo "--- Node-Logs (letzte 15 Zeilen je Node) ---"
+  echo "--- node logs (last 15 lines per node) ---"
   for i in 1 2 3; do
     echo "-- node-$i --"
     tail -15 ".dev-cluster/logs/node-$i.log" 2>/dev/null || true
   done
-  echo "FEHLER: $*" >&2
+  echo "ERROR: $*" >&2
   exit 1
 }
 step() { echo; echo "== $*"; }
@@ -86,20 +86,20 @@ step() { echo; echo "== $*"; }
 # ---------------------------------------------------------------------------
 # 0. Voraussetzungen
 # ---------------------------------------------------------------------------
-command -v restic >/dev/null 2>&1 || fail "restic fehlt — apt-Paket 0.18.1 installiert? (docs/runbook-dev-cluster.md, Abschnitt restic)"
-command -v python3 >/dev/null 2>&1 || fail "python3 fehlt (Fixture-Erzeugung)"
-command -v jq >/dev/null 2>&1 || fail "jq fehlt (Snapshot-Auswertung)"
+command -v restic >/dev/null 2>&1 || fail "restic missing — apt package 0.18.1 installed? (docs/runbook-dev-cluster.md, section restic)"
+command -v python3 >/dev/null 2>&1 || fail "python3 missing (fixture generation)"
+command -v jq >/dev/null 2>&1 || fail "jq missing (snapshot evaluation)"
 
 # ---------------------------------------------------------------------------
-# 1. Frischer Cluster
+# 1. Fresh cluster
 # ---------------------------------------------------------------------------
-step "frischer Dev-Cluster"
-# Port-Check VOR dem rm (ein laufender Cluster mit geloeschtem State wuerde
-# die Readiness-Pruefung beluegen) — inklusive UI-Ports (dev-cluster bindet
-# auch 8091-8093).
+step "fresh dev cluster"
+# Port check BEFORE the rm (a running cluster with deleted state would
+# lie about the readiness check) — including UI ports (dev-cluster binds
+# also 8091-8093).
 for p in 9101 9102 9103 8091 8092 8093 9001 9002 9003; do
   if (echo >/dev/tcp/127.0.0.1/"$p") 2>/dev/null; then
-    fail "Port $p belegt — laeuft schon ein Cluster? Erst beenden."
+    fail "port $p in use — is a cluster already running? Stop it first."
   fi
 done
 rm -rf .dev-cluster
@@ -108,32 +108,32 @@ rm -rf .dev-cluster
 bash scripts/dev-cluster.sh >"$WORK/cluster.log" 2>&1 &
 CLUSTER_PID=$!
 
-# Readiness wie s3_clients.sh: Config-Leader + Init-Shard + Prozess lebt +
-# raft.secret existiert.
+# Readiness like s3_clients.sh: config leader + init shard + process alive +
+# raft.secret exists.
 DEADLINE=$((SECONDS + 120))
 until curl -fsS --max-time 2 "http://$RPC1/v1/status" 2>/dev/null \
   | jq -e 'select(.writable == true and .shards >= 1)' >/dev/null 2>&1 \
   && kill -0 "$CLUSTER_PID" 2>/dev/null \
   && [ -s .dev-cluster/raft.secret ]; do
   if (( SECONDS >= DEADLINE )); then
-    echo "--- cluster.log (letzte 20) ---"; tail -20 "$WORK/cluster.log"
-    fail "Cluster nicht bereit in 120 s"
+    echo "--- cluster.log (last 20) ---"; tail -20 "$WORK/cluster.log"
+    fail "cluster not ready in 120 s"
   fi
   kill -0 "$CLUSTER_PID" 2>/dev/null || {
-    echo "--- cluster.log (letzte 20) ---"; tail -20 "$WORK/cluster.log"
-    fail "Cluster-Prozess gestorben"
+    echo "--- cluster.log (last 20) ---"; tail -20 "$WORK/cluster.log"
+    fail "cluster process died"
   }
   sleep 1
 done
-echo "Cluster bereit (RPC 9101-9103, S3 9001-9003). restic $(restic version | head -1)"
+echo "Cluster ready (RPC 9101-9103, S3 9001-9003). restic $(restic version | head -1)"
 
 # ---------------------------------------------------------------------------
-# 2. Bucket + S3-Benutzer via CLI
+# 2. bucket + S3 user via CLI
 # ---------------------------------------------------------------------------
-step "Bucket + S3-Benutzer anlegen"
+step "create bucket + S3 user"
 SECRET=$(cat .dev-cluster/raft.secret)
-# Die G1-Config-Route lehnt Followern mit 503 ab — den Config-Leader kennen
-# wir nicht vorab: alle drei Adressen probieren (wie s3_clients.sh).
+# The G1 config route rejects followers with 503 — we do not know the
+# config leader in advance: try all three addresses (like s3_clients.sh).
 BUCKET_OK=""
 for addr in 9101 9102 9103; do
   if "$BIN" bucket create --addr "127.0.0.1:$addr" --secret "$SECRET" --name "$BUCKET" >/dev/null 2>&1; then
@@ -141,25 +141,25 @@ for addr in 9101 9102 9103; do
     break
   fi
 done
-[ -n "$BUCKET_OK" ] || fail "bucket create fehlgeschlagen an allen Nodes"
+[ -n "$BUCKET_OK" ] || fail "bucket create failed on all nodes"
 USER_OUT=""
 for addr in 9101 9102 9103; do
-  # Access-Key-Charset (Plan 5, Task 9): nur a-z A-Z 0-9 — der fruehere
-  # Name "restic-e2e" (mit Bindestrich) faellt durch die neue Validierung.
-  # Der Key-Name ist fuer diese Suite zufaellig; geprueft wird restic.
+  # Access-key charset (Plan 5, Task 9): only a-z A-Z 0-9 — the former
+  # name "restic-e2e" (with hyphen) falls through the new validation.
+  # The key name is random for this suite; restic is what is checked.
   if USER_OUT=$("$BIN" s3-user create --addr "127.0.0.1:$addr" --secret "$SECRET" --access-key restice2e 2>&1); then
     break
   fi
 done
-[ -n "$USER_OUT" ] || fail "s3-user create fehlgeschlagen an allen Nodes"
-# Nie die rohe Ausgabe loggen — sie traegt das Secret.
+[ -n "$USER_OUT" ] || fail "s3-user create failed on all nodes"
+# Never log the raw output — it carries the secret.
 printf '%s\n' "$USER_OUT" | grep -q "^access_key:" ||
-  fail "s3-user create ohne access_key/secret: $(printf '%s\n' "$USER_OUT" | grep -v '^secret:' | tr '\n' ' ')"
+  fail "s3-user create without access_key/secret: $(printf '%s\n' "$USER_OUT" | grep -v '^secret:' | tr '\n' ' ')"
 AK=$(printf '%s\n' "$USER_OUT" | sed -n 's/^access_key: //p')
 SEC=$(printf '%s\n' "$USER_OUT" | sed -n 's/^secret: //p')
-echo "Bucket $BUCKET + Benutzer $AK angelegt."
+echo "bucket $BUCKET + user $AK created."
 
-# restic-Umgebung (siehe Kopf: empirisch verifizierte Form, keine Flags).
+# restic environment (see header: empirically verified form, no flags).
 export RESTIC_REPOSITORY="s3:$S3_1/$BUCKET/"
 export RESTIC_PASSWORD="restic-e2e-testpw"
 export AWS_ACCESS_KEY_ID="$AK"
@@ -174,18 +174,18 @@ EOF
 export AWS_CONFIG_FILE="$WORK/aws.config"
 
 # ---------------------------------------------------------------------------
-# 3. Fixtures (gemessen — Report braucht die Zeiten)
+# 3. Fixtures (measured — the report needs the times)
 # ---------------------------------------------------------------------------
-step "Fixtures erzeugen"
+step "create fixtures"
 FIX_T0=$SECONDS
 python3 - "$WORK/src" <<'PYEOF'
 import os, random, sys
 root = sys.argv[1]
 seed = "nodaric-plan5-task1"
-# Home-Baum: 10 Benutzer x 5 Verzeichnisse x 1000 Dateien = 50.000 x 4 KiB.
-# Inhalt deterministisch (gesester PRNG ueber Seed+Index — reproduzierbar)
-# und inkompressibel (restic packt + komprimiert: echte 200 MiB gehen ueber
-# die S3-Oberflaeche, kein Mini-Pack).
+# home tree: 10 users x 5 directories x 1000 files = 50,000 x 4 KiB.
+# Content deterministic (seeded PRNG over seed+index — reproducible)
+# and incompressible (restic packs + compresses: real 200 MiB go over
+# the S3 surface, no mini-pack).
 base = os.path.join(root, "home")
 i = 0
 for u in range(1, 11):
@@ -198,15 +198,15 @@ for u in range(1, 11):
                 fh.write(data)
             i += 1
 assert i == 50_000, i
-print(f"home-Baum: {i} Dateien x 4 KiB (~200 MiB)")
+print(f"home tree: {i} files x 4 KiB (~200 MiB)")
 PYEOF
 dd if=/dev/urandom of="$WORK/src/dump.img" bs=1M count=300 status=none
 python3 - "$WORK/src" <<'PYEOF'
 import os, random, sys
 root = sys.argv[1]
-# locksrc: 4096 x 128 KiB = 512 MiB, gesester PRNG (deterministisch je
-# Seed) und inkompressibel — der Holder-Backup muss lange genug laufen,
-# damit der zweite (exklusive) Prozess den Lock vorfindet.
+# locksrc: 4096 x 128 KiB = 512 MiB, seeded PRNG (deterministic per
+# seed) and incompressible — the holder backup must run long enough,
+# so the second (exclusive) process finds the lock.
 seed = "nodaric-plan5-task1-lock"
 d = os.path.join(root, "locksrc")
 os.makedirs(d, exist_ok=True)
@@ -214,135 +214,135 @@ for i in range(4096):
     data = random.Random(f"{seed}:{i}").randbytes(131072)
     with open(os.path.join(d, f"blob-{i:04d}.img"), "wb") as fh:
         fh.write(data)
-print("locksrc: 4096 Dateien x 128 KiB (512 MiB)")
+print("locksrc: 4096 files x 128 KiB (512 MiB)")
 PYEOF
-echo "Fixtures in $((SECONDS - FIX_T0)) s erzeugt."
+echo "fixtures created in $((SECONDS - FIX_T0)) s."
 
 # ---------------------------------------------------------------------------
 # 4. restic init
 # ---------------------------------------------------------------------------
 step "restic init"
-timeout 60 restic init >/dev/null || fail "restic init fehlgeschlagen"
+timeout 60 restic init >/dev/null || fail "restic init failed"
 echo "Repo initialisiert: $RESTIC_REPOSITORY"
 
 # ---------------------------------------------------------------------------
-# 5. backup: Home-Baum (50.000 Dateien) + Dump (300 MiB)
+# 5. backup: home tree (50,000 files) + dump (300 MiB)
 # ---------------------------------------------------------------------------
-step "restic backup: home-Baum (50.000 Dateien)"
+step "restic backup: home tree (50,000 files)"
 BK_T0=$SECONDS
 ( cd "$WORK/src" && timeout 420 restic backup home --tag home-fixture ) \
-  || fail "restic backup home fehlgeschlagen/Timeout"
+  || fail "restic backup home failed/timeout"
 echo "home-Backup in $((SECONDS - BK_T0)) s."
 
 step "restic backup: dump.img (300 MiB)"
 BK_T0=$SECONDS
 ( cd "$WORK/src" && timeout 240 restic backup dump.img --tag dump-fixture ) \
-  || fail "restic backup dump.img fehlgeschlagen/Timeout"
+  || fail "restic backup dump.img failed/timeout"
 echo "dump-Backup in $((SECONDS - BK_T0)) s."
 
 # ---------------------------------------------------------------------------
 # 6. snapshots + Snapshot-IDs (per Tag)
 # ---------------------------------------------------------------------------
 step "restic snapshots"
-timeout 60 restic snapshots || fail "restic snapshots fehlgeschlagen"
-# || fail statt stiller Exit unter set -e (Haus-Muster: Log-Dump bei Rot).
+timeout 60 restic snapshots || fail "restic snapshots failed"
+# || fail instead of silent exit under set -e (house pattern: log dump on red).
 SNAP_HOME=$(timeout 60 restic snapshots --json | jq -r '[.[] | select(.tags | index("home-fixture"))] | last | .id') \
-  || fail "restic snapshots --json (home-fixture) fehlgeschlagen"
+  || fail "restic snapshots --json (home fixture) failed"
 SNAP_DUMP=$(timeout 60 restic snapshots --json | jq -r '[.[] | select(.tags | index("dump-fixture"))] | last | .id') \
-  || fail "restic snapshots --json (dump-fixture) fehlgeschlagen"
-[ -n "$SNAP_HOME" ] && [ "$SNAP_HOME" != null ] || fail "Snapshot home-fixture nicht gefunden"
-[ -n "$SNAP_DUMP" ] && [ "$SNAP_DUMP" != null ] || fail "Snapshot dump-fixture nicht gefunden"
+  || fail "restic snapshots --json (dump fixture) failed"
+[ -n "$SNAP_HOME" ] && [ "$SNAP_HOME" != null ] || fail "snapshot home fixture not found"
+[ -n "$SNAP_DUMP" ] && [ "$SNAP_DUMP" != null ] || fail "snapshot dump fixture not found"
 echo "Snapshots: home=$SNAP_HOME dump=$SNAP_DUMP"
 
 # ---------------------------------------------------------------------------
-# 7. restore + Byte-Vergleich (sha256-Listen, beide Fixtures)
+# 7. restore + byte comparison (sha256 lists, both fixtures)
 # ---------------------------------------------------------------------------
-step "restic restore: home-Baum"
+step "restic restore: home tree"
 timeout 240 restic restore "$SNAP_HOME" --target "$WORK/restore-home" >/dev/null \
-  || fail "restic restore home fehlgeschlagen/Timeout"
-# Restored layout empirisch finden (restic stellt den Pfad unter --target
-# nach — Form hier nicht hart verdrahtet).
+  || fail "restic restore home failed/timeout"
+# Find the restored layout empirically (restic puts the path under --target
+# — shape not hardwired here).
 RHOME=$(find "$WORK/restore-home" -type d -name home 2>/dev/null | head -1)
-[ -n "$RHOME" ] || fail "restored home-Baum nicht gefunden in $WORK/restore-home"
+[ -n "$RHOME" ] || fail "restored home tree not found in $WORK/restore-home"
 
 step "restic restore: dump.img"
 timeout 240 restic restore "$SNAP_DUMP" --target "$WORK/restore-dump" >/dev/null \
-  || fail "restic restore dump fehlgeschlagen/Timeout"
+  || fail "restic restore dump failed/timeout"
 RDUMP=$(find "$WORK/restore-dump" -type f -name dump.img 2>/dev/null | head -1)
-[ -n "$RDUMP" ] || fail "restored dump.img nicht gefunden in $WORK/restore-dump"
+[ -n "$RDUMP" ] || fail "restored dump.img not found in $WORK/restore-dump"
 
-step "Byte-Vergleich (sha256-Listen)"
+step "byte comparison (sha256 lists)"
 sha_tree() { (cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum); }
-sha_tree "$WORK/src/home" >"$WORK/sha-src-home.txt" || fail "sha256-Liste (src home) fehlgeschlagen"
-sha_tree "$RHOME" >"$WORK/sha-rest-home.txt" || fail "sha256-Liste (restored home) fehlgeschlagen"
+sha_tree "$WORK/src/home" >"$WORK/sha-src-home.txt" || fail "sha256 list (src home) failed"
+sha_tree "$RHOME" >"$WORK/sha-rest-home.txt" || fail "sha256 list (restored home) failed"
 if ! diff -q "$WORK/sha-src-home.txt" "$WORK/sha-rest-home.txt" >"$WORK/home-diff.txt" 2>&1; then
   head -5 "$WORK/home-diff.txt"
-  fail "home-Baum nach restore nicht byte-identisch"
+  fail "home tree not byte-identical after restore"
 fi
-echo "home-Baum: $(wc -l <"$WORK/sha-src-home.txt") Dateien byte-identisch."
+echo "home tree: $(wc -l <"$WORK/sha-src-home.txt") files byte-identical."
 SHA_SRC=$(sha256sum "$WORK/src/dump.img" | cut -d' ' -f1)
 SHA_REST=$(sha256sum "$RDUMP" | cut -d' ' -f1)
-[ "$SHA_SRC" = "$SHA_REST" ] || fail "dump.img nach restore nicht byte-identisch ($SHA_SRC vs $SHA_REST)"
+[ "$SHA_SRC" = "$SHA_REST" ] || fail "dump.img not byte-identical after restore ($SHA_SRC vs $SHA_REST)"
 echo "dump.img: byte-identisch (sha256 $SHA_SRC)"
 
 # ---------------------------------------------------------------------------
-# 8. restic check (Integritaets-Nachweis, kein Produkt-Feature)
+# 8. restic check (integrity proof, not a product feature)
 # ---------------------------------------------------------------------------
 step "restic check"
-timeout 420 restic check || fail "restic check fehlgeschlagen/Timeout"
+timeout 420 restic check || fail "restic check failed/timeout"
 echo "restic check: ok"
 
 # ---------------------------------------------------------------------------
-# 9. Parallel-Lock-Versuch (Review Focus 1)
-#    Zwei restic-Prozesse gegen dasselbe Repo. Beobachtetes restic-Verhalten
-#    (Task-1-Empirie, im Report dokumentiert): `restic backup` nimmt ein
+# 9. parallel lock attempt (Review Focus 1)
+#    Two restic processes against the same repo. Observed restic behavior
+#    (Task-1 empirics, documented in the report): `restic backup` takes a
 #    NON-EXKLUSIVES (append) Lock (cmd/restic/lock.go: openWithAppendLock ->
-#    exclusive=false) — zwei Backups duerfen parallel laufen (restic-
-#    Intention). Die Ablehnung zeigt sich bei einer EXKLUSIVEN Anfrage:
-#    Prozess A = backup locksrc (haelt den non-exclusiven Lock), Prozess B =
-#    `restic check` (exklusiv) muss den Lock VORFINDET und sich sauber
-#    ablehnen — kein Corrupt-State, kein beidseitiges Weiterlaufen. Danach:
-#    der Holder laeuft durch, und ein check nachfolgt (Lock sauber freigegeben).
+#    exclusive=false) — two backups may run in parallel (restic-
+#    intention). The rejection shows on an EXCLUSIVE request:
+#    process A = backup locksrc (holds the non-exclusive lock), process B =
+#    `restic check` (exclusive) must FIND the lock and reject cleanly
+#    — no corrupt state, no both-sides keep-running. After that:
+#    the holder runs through, and a check follows (lock cleanly released).
 # ---------------------------------------------------------------------------
-step "Parallel-Lock-Versuch (zwei restic-Prozesse, ein Repo)"
+step "Parallel lock attempt (two restic processes, one repo)"
 ( cd "$WORK/src" && timeout 300 restic backup locksrc --tag lock-a ) >"$WORK/lock-a.log" 2>&1 &
 LOCK_A=$!
 sleep 1
-# B laeuft aus demselben cwd wie A (restic prueft Quellen/Repo VOR dem Lock —
-# ein falscher cwd liesse B mit Pfad-Fehler statt Lock-Ablehnung scheitern).
+# B runs from the same cwd as A (restic checks sources/repo BEFORE the lock —
+# a wrong cwd would make B fail with a path error instead of lock rejection).
 set +e
 ( cd "$WORK/src" && timeout 120 restic check ) >"$WORK/lock-b.log" 2>&1
 LOCK_B_RC=$?
 set -e
-# Ablehnungs-Code festgepinnt: restic endet mit 11 bei IsAlreadyLocked
-# (Kontrolle gegen restic main.go: exitCode 11; Suite ist auf restic
-# 0.18.1/apt gepinnt — ein geaenderter Code in einem restic-Update soll
-# von diesem Abnahme-Lauf genau markiert werden).
+# Rejection code pinned: restic ends with 11 on IsAlreadyLocked
+# (checked against restic main.go: exitCode 11; the suite is pinned to restic
+# 0.18.1/apt — a changed code in a restic update should
+# be marked exactly by this acceptance run).
 if [ "$LOCK_B_RC" -ne 11 ]; then
-  echo "--- lock-a.log (letzte 10) ---"; tail -10 "$WORK/lock-a.log" || true
-  echo "--- lock-b.log (letzte 10) ---"; tail -10 "$WORK/lock-b.log" || true
-  fail "restic check nicht mit Exit 11 (IsAlreadyLocked) abgewiesen, stattdessen: $LOCK_B_RC"
+  echo "--- lock-a.log (last 10) ---"; tail -10 "$WORK/lock-a.log" || true
+  echo "--- lock-b.log (last 10) ---"; tail -10 "$WORK/lock-b.log" || true
+  fail "restic check not rejected with exit 11 (IsAlreadyLocked), instead: $LOCK_B_RC"
 fi
 grep -qi "lock" "$WORK/lock-b.log" \
   || { echo "--- lock-b.log ---"; cat "$WORK/lock-b.log"; \
-       fail "restic check scheiterte ohne Lock-Meldung (andere Ursache?)"; }
-echo "Beobachtung: restic check (exklusiver Lock) mit Exit-Code $LOCK_B_RC abgewiesen:"
+       fail "restic check failed without lock message (other cause?)"; }
+echo "Observation: restic check (exclusive lock) rejected with exit code $LOCK_B_RC:"
 grep -i "lock" "$WORK/lock-b.log" | head -3 || true
-# Holder muss erfolgreich durchgelaufen sein (der Lock-Test darf den
-# Hauptpfad nicht gefaerdet haben).
+# Holder must have run successfully (the lock test must not have
+# harmed the main path).
 if ! wait "$LOCK_A"; then
   tail -10 "$WORK/lock-a.log" || true
-  fail "erster Lock-Holder-Backup fehlgeschlagen"
+  fail "first lock holder backup failed"
 fi
-echo "Holder-Backup (locksrc) erfolgreich abgeschlossen."
+echo "holder backup (locksrc) completed successfully."
 
-step "restic check nach dem Lock-Versuch (Lock freigegeben?)"
-timeout 420 restic check || fail "restic check nach Lock-Versuch fehlgeschlagen (Lock nicht freigegeben?)"
-echo "check nach dem Lock-Versuch: ok (Lock sauber freigegeben)."
+step "restic check after the lock attempt (lock released?)"
+timeout 420 restic check || fail "restic check after lock attempt failed (lock not released?)"
+echo "check after the lock attempt: ok (lock cleanly released)."
 
 # ---------------------------------------------------------------------------
 # 10. Ende
 # ---------------------------------------------------------------------------
-step "ERFOLG"
-echo "restic-Akzeptanz gruen: init, backup x2, snapshots, restore x2,"
-echo "Byte-Vergleich (sha256), check, Parallel-Lock-Versuch."
+step "SUCCESS"
+echo "restic acceptance green: init, backup x2, snapshots, restore x2,"
+echo "byte comparison (sha256), check, parallel lock attempt."

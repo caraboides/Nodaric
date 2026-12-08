@@ -1,4 +1,4 @@
-//! Node-Binary: CLI-Argumente parsen und ausführen.
+//! Node binary: parse CLI arguments and run.
 
 use clap::Parser;
 
@@ -9,7 +9,7 @@ async fn main() {
         .init();
     let cli = nodaric_node::cli::Cli::parse();
     if let Err(e) = nodaric_node::cli::run(cli.command).await {
-        eprintln!("Fehler: {e}");
+        eprintln!("error: {e}");
         std::process::exit(1);
     }
 }

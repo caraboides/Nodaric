@@ -1,5 +1,5 @@
-/* Task 17: Rebuild-Ring — Node-Kreis + animierte Flow-Kanten.
-   Reines CSS (keine neuen Deps); Farben = CoreUI/Bootstrap-Tokens. */
+/* Task 17: rebuild ring — node circle + animated flow edges.
+   Pure CSS (no new deps); colors = CoreUI/Bootstrap tokens. */
 
 .rebuild-ring {
   display: block;
@@ -19,8 +19,8 @@
   fill: #212529;
 }
 
-/* Objekt-Hex (bucket\0key) kann lang sein: visuell kuerzen, Vollstandiges
-   im title-Tooltip. */
+/* Object hex (bucket\0key) can be long: truncate visually, full
+   value in the title tooltip. */
 .rebuild-object {
   display: inline-block;
   max-width: 14rem;
@@ -35,7 +35,7 @@
   fill: none;
 }
 
-/* running: gruen, gestrichelte Kante fliesst von source nach target + Pulsieren */
+/* running: green, dashed edge flows from source to target + pulsing */
 .rebuild-edge-running {
   stroke: #198754;
   stroke-dasharray: 6 6;
@@ -66,7 +66,7 @@
   }
 }
 
-/* done: blau, blendet aus (Historie-Badge) */
+/* done: blue, fades out (history badge) */
 .rebuild-state-done {
   animation: rebuild-fade 2.4s ease-out forwards;
 }

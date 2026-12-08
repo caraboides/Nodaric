@@ -1,10 +1,10 @@
-//! Node-Runtime: Listener, Beitritt, Gossip-Schleifen, Raft-Ebene.
+//! Node runtime: listener, join, gossip loops, raft layer.
 //!
-//! Intervalle aus dem XtreemOS-Bericht (D3.2.7): Cyclon-Shuffle 4,9 s,
-//! T-Man 10 s (hier: Dead-Check), Failure-Timeout 3 s. Mit konfigurierter
-//! `[raft]`-Sektion kommt die Konsens-Ebene dazu: eine Config-Gruppe
-//! (`ConfigRole`) und pro Meta-Shard eine Raft-Gruppe (`MetaService`) auf einer
-//! gemeinsamen `meta.redb`, alles über denselben RPC-Listener (G1 hinter
+//! Intervals from the XtreemOS report (D3.2.7): Cyclon shuffle 4.9 s,
+//! T-Man 10 s (here: dead check), failure timeout 3 s. With a configured
+//! `[raft]` section the consensus layer comes: one config group
+//! (`ConfigRole`) and per meta shard one raft group (`MetaService`) on one
+//! shared `meta.redb`, everything over the same RPC listener (G1 behind
 //! Secret-Header).
 
 use std::collections::BTreeMap;
@@ -45,48 +45,48 @@ use crate::ui::deletes::DeleteRegistry;
 pub const CYCLON_INTERVAL: Duration = Duration::from_millis(4900);
 pub const DEAD_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 pub const PING_INTERVAL: Duration = Duration::from_secs(1);
-/// Watcher-Takt: Config-Map -> MetaService (Plan-2-Ruling: Poll statt Push).
+/// Watcher tick: config map -> MetaService (Plan-2 ruling: poll instead of push).
 pub const SHARD_SYNC_INTERVAL: Duration = Duration::from_secs(2);
-/// Planner-Takt (Spec §6): Init-Shard-Prüfung auf dem Config-Leader. Kein
-/// Test-Override nötig — die e2e-Budgets (wait_until) sind auf 10 s Takt
+/// Planner tick (Spec §6): init-shard check on the config leader. No
+/// test override needed — the e2e budgets (wait_until) are set for a 10 s tick
 /// plus 2 s Watcher ausgelegt.
 pub const PLANNER_INTERVAL: Duration = Duration::from_secs(10);
-/// Gruppen-GC-Takt (Task 15): Waisen-Karenz + Mutter-Residuen + Learner-Nachlass.
-/// Der Pass selbst ist billig (Map-Vergleich + gebundene Loeschungen); der Takt
-/// muss die 60-s-Karenz im GC-Pass NICHT unterschreiten (Karenz ist zeitbasiert,
-/// nicht taktdaehlend) — ein grober 10-s-Takt reicht, um Residuen zeitnah, aber
-/// ohne heissen Loop zu tilgen.
+/// Group-GC tick (Task 15): orphan grace + mother residues + learner aftermath.
+/// The pass itself is cheap (map compare + bounded deletes); the tick
+/// must NOT undercut the 60 s grace in the GC pass (grace is time-based,
+/// not tick-driven) — a coarse 10 s tick is enough to remove residues in time, but
+/// without a hot loop.
 pub const GC_INTERVAL: Duration = Duration::from_secs(10);
-/// Chunk-GC-Takt (Task 7): Planner-Takt — der Waisen-Sweep ist auf v1-Skala
-/// billig (Register-Scan + Manifest-Holung + Inventory je Daten-Knoten), und
-/// die 3600-s-Grace dominiert die Wiedererkennungs-Latenz beliebig. Laeuft
-/// NUR auf dem Config-Leader (Leader-Guard im Takt, wie der Planner): ein
-/// Referenz-Scan pro Takt, nicht einer pro Knoten.
+/// Chunk-GC tick (Task 7): planner tick — the orphan sweep is cheap at v1 scale
+/// (register scan + manifest fetch + inventory per data node), and
+/// the 3600 s grace dominates the detection latency by any amount. Runs
+/// ONLY on the config leader (leader guard in the tick, like the planner): one
+/// reference scan per tick, not one per node.
 pub const CHUNK_GC_INTERVAL: Duration = PLANNER_INTERVAL;
-/// Rebuild-Erkennungs-Takt (Task 14): Planner-Takt — der Scan ist auf
-/// v1-Skala billig (Register-Scan ueber alle Gruppen + Manifest-Holung je
-/// Objekt), und die Erkennung ist idempotent (Dedupe ueber die persistierte
-/// Queue). Laeuft NUR auf dem Config-Leader (Leader-Guard im Takt, wie der
-/// Planner/Chunk-GC): ein Scan pro Takt, nicht einer pro Knoten.
-/// Test-Seam: die Konstante (Muster PLANNER_INTERVAL/CHUNK_GC_INTERVAL).
+/// Rebuild detection tick (Task 14): planner tick — the scan is cheap at
+/// v1 scale (register scan over all groups + manifest fetch per
+/// object), and detection is idempotent (dedupe over the persisted
+/// queue). Runs ONLY on the config leader (leader guard in the tick, like the
+/// planner/chunk-GC): one scan per tick, not one per node.
+/// Test seam: the constant (pattern PLANNER_INTERVAL/CHUNK_GC_INTERVAL).
 /// `[data]`-Feld (Task 18): `rebuild_interval_s`.
 pub const REBUILD_INTERVAL: Duration = PLANNER_INTERVAL;
-/// Einzel-Request-Frist des Stats-Polls (Task 12): deutlich unter dem 10-s-
-/// Takt — ein toter Shard-Leader blockiert hoechstens seine Replika-Sweep-
-/// Runde, nie den Planner selbst.
+/// Single-request deadline of the stats poll (Task 12): well under the 10 s-
+/// tick — a dead shard leader blocks at most its replica-sweep
+/// round, never the planner itself.
 const STAT_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, thiserror::Error)]
 pub enum NodeError {
-    #[error("Netzwerkfehler: {0}")]
+    #[error("network error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("Seed gesetzt, aber kein join_token konfiguriert")]
+    #[error("seed set, but no join_token configured")]
     MissingJoinToken,
-    #[error("Beitritt fehlgeschlagen: {0}")]
+    #[error("join failed: {0}")]
     Join(String),
-    #[error("Raft-Konfiguration unvollständig: {0}")]
+    #[error("raft configuration incomplete: {0}")]
     RaftConfig(String),
-    #[error("Raft-Ebene: {0}")]
+    #[error("raft layer: {0}")]
     Raft(String),
 }
 
@@ -94,55 +94,55 @@ pub struct NodeHandle {
     pub node_id: nodaric_core::identity::NodeId,
     pub rpc_addr: SocketAddr,
     pub ui_addr: SocketAddr,
-    /// Dedizierter S3-Port (Plan 3, Task 10): `None` wenn kein `s3_listen`
-    /// konfiguriert ist. Die S3-Flaeche lebt AUF diesem Port (SigV4-Auth,
-    /// kein G1-Secret).
+    /// Dedicated S3 port (Plan 3, Task 10): `None` if no `s3_listen`
+    /// is configured. The S3 surface lives ON this port (SigV4 auth,
+    /// no G1 secret).
     pub s3_addr: Option<SocketAddr>,
     tasks: Vec<JoinHandle<()>>,
-    /// Nur mit `[raft]`: Config-Rolle + MetaService auf geteiltem Store.
+    /// Only with `[raft]`: config role + MetaService on a shared store.
     raft: Option<Arc<RaftPlane>>,
 }
 
 impl NodeHandle {
-    /// Beendet alles sauber: Gossip-/Server-Tasks abbrechen, dann Config-Gruppe
-    /// und alle Meta-Gruppen stoppen und die Store-Datei freigeben.
+    /// Shuts everything down cleanly: cancel gossip/server tasks, then stop the config group
+    /// and all meta groups and release the store file.
     pub async fn shutdown(self) {
         for t in self.tasks {
             t.abort();
         }
         if let Some(plane) = self.raft {
             if let Err(e) = RaftPlane::shutdown(plane).await {
-                tracing::warn!("Raft-Ebene Shutdown: {e}");
+                tracing::warn!("raft layer shutdown: {e}");
             }
         }
     }
 
-    /// Lokale Rolle der Config-Gruppe (None ohne `[raft]`). Naht fuer Tests
-    /// und spaetere Admin-Pfade: T9-e2e committet damit einen Shard von Hand;
-    /// im Normalbetrieb legt der Planner (T11) den Init-Shard automatisch an.
+    /// Local role of the config group (None without `[raft]`). Seam for tests
+    /// and later admin paths: T9-e2e commits a shard by hand with it;
+    /// in normal operation the planner (T11) creates the init shard automatically.
     #[doc(hidden)]
     pub fn config_role(&self) -> Option<&ConfigRole> {
         self.raft.as_ref().map(|p| p.role.as_ref())
     }
 
-    /// MetaService-Referenz dieses Nodes. Test-/Admin-Seam (Task 14): die
-    /// Fencing-e2e-Pfade brauchen Zugriff auf `set_map_frozen` (Stale-Map-
-    /// Simulation) und die Gruppe-Handles; Normalbetrieb laeuft ueber HTTP.
+    /// MetaService reference of this node. Test/admin seam (Task 14): the
+    /// fencing e2e paths need access to `set_map_frozen` (stale-map
+    /// simulation) and the group handles; normal operation runs over HTTP.
     #[doc(hidden)]
     pub fn meta(&self) -> Option<&MetaService> {
         self.raft.as_ref().map(|p| p.meta.as_ref())
     }
 
-    /// Arc auf den MetaService dieses Nodes (Test-Seam, Task 5: die
-    /// Objekt-Pipeline-e2e bauen `WriteDeps{meta, data, ring}`; Normalbetrieb
-    /// laeuft ueber HTTP).
+    /// Arc to the MetaService of this node (test seam, Task 5: the
+    /// build object-pipeline e2e `WriteDeps{meta, data, ring}`; normal operation
+    /// runs over HTTP).
     #[doc(hidden)]
     pub fn meta_arc(&self) -> Option<Arc<MetaService>> {
         self.raft.as_ref().map(|p| p.meta.clone())
     }
 
-    /// Arc auf den Chunk-Store dieses Nodes (Test-Seam, Task 5: `WriteDeps`
-    /// der Pipeline-e2e; im Normalbetrieb bedienen die Daten-Routen den
+    /// Arc to the chunk store of this node (test seam, Task 5: `WriteDeps`
+    /// of the pipeline e2e; in normal operation the data routes use the
     /// Store).
     #[doc(hidden)]
     pub fn chunks(&self) -> Option<Arc<ChunkStore>> {
@@ -154,8 +154,8 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
     let identity = NodeIdentity::load_or_create(&config.node.identity_path)?;
     let rpc_listener = tokio::net::TcpListener::bind(config.node.listen).await?;
     let ui_listener = tokio::net::TcpListener::bind(config.node.ui_listen).await?;
-    // Dedizierter S3-Listener (Plan 3, Task 10): fehlendes s3_listen = keine
-    // S3-Flaeche. Fail-fast beim Binden wie die anderen Listener.
+    // Dedicated S3 listener (Plan 3, Task 10): missing s3_listen = no
+    // S3 surface. Fail-fast on bind like the other listeners.
     let s3_listener = match config.node.s3_listen {
         Some(addr) => Some(tokio::net::TcpListener::bind(addr).await?),
         None => None,
@@ -164,7 +164,7 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
     let rpc_addr = rpc_listener.local_addr()?;
     let ui_addr = ui_listener.local_addr()?;
     let s3_addr = s3_listener.as_ref().map(|l| l.local_addr()).transpose()?;
-    // Advertise: Ports übernehmen, die tatsächlich gebunden wurden.
+    // Advertise: ports that were actually bound.
     let advertise = {
         let mut a = config.node.advertise_addr;
         if a.port() == 0 {
@@ -174,8 +174,8 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
     };
 
     use base64::Engine;
-    // Review-Fix #3: Generation = Boot-Zeit. Neustart mit neuer Adresse/Gewicht
-    // überschreibt den alten Eintrag, statt auf Dead-Erkennung zu warten.
+    // Review-Fix #3: generation = boot time. Restart with new address/weight
+    // overwrites the old entry instead of waiting for dead detection.
     let generation = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -191,8 +191,8 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
     };
 
     let view = Arc::new(SharedView::new(8, self_entry.clone()));
-    // [raft] gesetzt -> Konsens-Ebene hochfahren (fail-fast bei inkonsistenter
-    // Konfiguration, bevor Verkehr angenommen wird).
+    // [raft] set -> bring up the consensus layer (fail-fast on inconsistent
+    // configuration, before traffic is accepted).
     let plane = match config.raft.as_ref() {
         Some(section) => Some(Arc::new(
             RaftPlane::start(
@@ -205,11 +205,11 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
         )),
         None => None,
     };
-    // Task 16: die Rebuild-Queue wird mit der HTTP-Seite geteilt — der
-    // Telemetrie-Endpunkt `/api/v1/rebuild` liest auf dem Koordinator den
-    // Live-Stand; der Koordinator-Task bleibt der einzige Writer
-    // (Single-Writer-Invariant, Task 14). Nur mit `[raft]`: ohne
-    // Config-Gruppe gibt es keinen Koordinator.
+    // Task 16: the rebuild queue is shared with the HTTP side — the
+    // telemetry endpoint `/api/v1/rebuild` reads the live state on the coordinator;
+    // the coordinator task stays the only writer
+    // (single-writer invariant, Task 14). Only with `[raft]`: without
+    // config group there is no coordinator.
     let rebuild_queue: Option<Arc<tokio::sync::Mutex<RebuildQueue>>> = plane.as_ref().map(|_| {
         Arc::new(tokio::sync::Mutex::new(RebuildQueue::load(
             config.node.data_dir.join("rebuild-queue.json"),
@@ -232,11 +232,11 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
         .build()
         .map_err(|e| NodeError::Join(e.to_string()))?;
 
-    // Beitritt zu Seeds, bevor der eigene Dienst Verkehr annimmt.
+    // join to seeds before the own service accepts traffic.
     if let Some(token) = &config.cluster.join_token {
         for seed in &config.cluster.seed {
             let url = format!("http://{seed}/v1/join");
-            let mut last_err = String::from("kein Versuch");
+            let mut last_err = String::from("no attempt");
             for _ in 0..6 {
                 match client
                     .post(&url)
@@ -285,9 +285,9 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
         axum::serve(ui_listener, ui_app).await.ok();
     }));
     if let Some(listener) = s3_listener {
-        // S3-Oberflaeche (Plan 3, Task 10): das Backend braucht die
-        // [raft]-Ebene (Benutzer-/Bucket-Register + Objektregister). Ohne
-        // [raft] antwortet der Router 503 auf alle Routen (dokumentiert).
+        // S3 surface (Plan 3, Task 10): the backend needs the
+        // [raft] layer (user/bucket register + object register). Without
+        // [raft] the router answers 503 on all routes (documented).
         let backend: Option<Arc<dyn nodaric_s3::S3Backend>> = plane.as_ref().map(|p| {
             let role = p.role.clone();
             let meta = p.meta.clone();
@@ -305,8 +305,8 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
     }
     tasks.push(spawn_shuffle(client.clone(), state.clone()));
     tasks.push(spawn_ping(client.clone(), state.clone()));
-    // Rebuild-Erkennung (Task 14) braucht die Gossip-Sicht (Dead-Check-
-    // Naht) — herausziehen, bevor `state` in den Dead-Check wandert.
+    // Rebuild detection (Task 14) needs the gossip view (dead-check
+    // seam) — pull out before `state` moves into the dead check.
     let rebuild_view = state.view.clone();
     let rebuild_cluster_id = config.cluster.id.clone();
     tasks.push(spawn_dead_check(client, state));
@@ -325,7 +325,7 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
             p.clone(),
             rebuild_view,
             rebuild_cluster_id,
-            rebuild_queue.expect("[raft]-Plane -> Queue vorhanden"),
+            rebuild_queue.expect("[raft] plane -> queue present"),
             config.data.clone(),
         ));
     }
@@ -355,8 +355,8 @@ fn spawn_shuffle(client: reqwest::Client, state: Arc<AppState>) -> JoinHandle<()
                 continue;
             }
             let target = &peers[rand::rng().random_range(0..peers.len())];
-            // Review-Fix #4: Sample nach T-Man-Ringordnung (k/2 Pred, k/2 Succ),
-            // damit Shuffles die Nachbarschaft pflegen und nicht nur verteilen.
+            // Review-Fix #4: sample per T-Man ring order (k/2 pred, k/2 succ),
+            // so shuffles maintain the neighborhood and not only spread it.
             let mut sample = nodaric_membership::topology::tman_select(
                 &state.self_entry.node_id,
                 &state.view.snapshot(),
@@ -374,7 +374,7 @@ fn spawn_shuffle(client: reqwest::Client, state: Arc<AppState>) -> JoinHandle<()
                 .await
             {
                 Ok(res) if res.status() == reqwest::StatusCode::FORBIDDEN => {
-                    // Bekanntheit verloren (z. B. nach Dead-Erklärung): regulär nachjoinen.
+                    // Awareness lost (e.g. after dead declaration): rejoin normally.
                     rejoin_with_seeds(&client, &state).await;
                 }
                 Ok(res) => {
@@ -390,7 +390,7 @@ fn spawn_shuffle(client: reqwest::Client, state: Arc<AppState>) -> JoinHandle<()
     })
 }
 
-/// Join bei Seeds wiederholen; nutzt Token und Adressen aus der Konfiguration.
+/// Repeat the join at seeds; uses token and addresses from the configuration.
 async fn rejoin_with_seeds(client: &reqwest::Client, state: &AppState) {
     let Some(token) = &state.config.cluster.join_token else {
         return;
@@ -461,28 +461,28 @@ fn spawn_dead_check(client: reqwest::Client, state: Arc<AppState>) -> JoinHandle
 }
 
 // ---------------------------------------------------------------------------
-// Raft-Ebene ([raft]-Sektion)
+// raft layer ([raft] section)
 // ---------------------------------------------------------------------------
 
-/// Die Konsens-Ebene eines Nodes: Config-Rolle + MetaService auf EINER
-/// `meta.redb` (Gruppen-Präfixe halten die Tabellen getrennt, in T7 bewiesen),
-/// dazu die geteilte Route-Registry und die HTTP-Leseansicht.
+/// The consensus layer of a node: config role + MetaService on ONE
+/// `meta.redb` (group prefixes keep the tables separate, proven in T7),
+/// plus the shared route registry and the HTTP read view.
 struct RaftPlane {
     role: Arc<ConfigRole>,
     meta: Arc<MetaService>,
     view: Arc<RaftView>,
     store: Arc<Store>,
-    /// Task 16: Auto-Split-Schwellen aus `[raft]` (Defaults 64 MiB / 500/s).
+    /// Task 16: auto-split thresholds from `[raft]` (defaults 64 MiB / 500/s).
     split_th: SplitThresholds,
-    /// Task 16: Handle des laufenden Split-Flugs — SINGLE-FLIGHT (Ledger T14
-    /// Regel B): waehrend ein Flug laeuft, ueberspringt der Planner-Takt alle
-    /// Split-Entscheidungen; der erledigte Flug wird beim naechsten Takt
-    /// abgeerntet (ok -> info, Fehler -> warn, naechster Takt retryt mit dem
-    /// natuerlichen Backoff von einem Intervall; die Abort-Pfade des Drivers
-    /// haben den Cluster schon zurueck in den Bedienzustand gebracht, keine
-    /// Planner-Seitige Nachraeumarbeit). Kein zweiter Treiberpfad: der Flug
+    /// Task 16: handle of the running split flight — SINGLE-FLIGHT (ledger T14
+    /// rule B): while a flight runs, the planner tick skips all
+    /// split decisions; the finished flight is harvested at the next tick
+    /// (ok -> info, error -> warn, next tick retries with the
+    /// natural backoff of one interval; the driver's abort paths
+    /// already brought the cluster back to serving state, no
+    /// planner-side cleanup. No second driver path: the flight
     /// ruft ausschliesslich `SplitDriver::run` — dieselbe prepare+commit-
-    /// Pipeline wie POST /v1/config/split.
+    /// pipeline like POST /v1/config/split.
     split_task: tokio::sync::Mutex<Option<JoinHandle<Result<SplitPlan, String>>>>,
 }
 
@@ -493,7 +493,7 @@ impl RaftPlane {
         config: &NodeConfig,
         section: &RaftSection,
     ) -> Result<Self, NodeError> {
-        // Fail-fast ohne Seiteneffekte: Secret und Mitglieder vor jedem Öffnen.
+        // Fail-fast without side effects: secret and members before any open.
         let secret = section
             .secret_bytes()
             .map_err(|e| NodeError::RaftConfig(e.to_string()))?;
@@ -514,13 +514,13 @@ impl RaftPlane {
         }
         if members.len() < 3 {
             return Err(NodeError::RaftConfig(format!(
-                "[raft] braucht mindestens 3 Mitglieder (Konsens-Mehrheit), gesetzt: {}",
+                "[raft] needs at least 3 members (consensus majority), set: {}",
                 members.len()
             )));
         }
         if !members.contains_key(&self_node) {
             return Err(NodeError::RaftConfig(
-                "[raft] eigener Node ist nicht in den Mitgliedern".into(),
+                "[raft] own node is not in the members".into(),
             ));
         }
 
@@ -533,9 +533,9 @@ impl RaftPlane {
             Store::open(&store_dir.join("meta.redb"))
                 .map_err(|e| NodeError::Raft(e.to_string()))?,
         );
-        // MetaService zuerst: sein RaftHttpState ist die gemeinsame Registry,
-        // in die sich auch die Config-Gruppe einträgt (ein Router, ein Port).
-        // Arc, damit die `/v1/meta`-API denselben Dienst teilen (Task 9).
+        // MetaService first: its RaftHttpState is the shared registry,
+        // which the config group also enters (one router, one port).
+        // Arc, so the `/v1/meta` API shares the same service (Task 9).
         let meta = Arc::new(MetaService::new(
             self_node,
             self_addr,
@@ -563,15 +563,15 @@ impl RaftPlane {
             self_addr,
             secret,
         );
-        // Bring-up-Regel Spec §4: nur die niedrigste ID stiftet, genau einmal.
+        // Bring-up rule Spec §4: only the lowest ID founds, exactly once.
         role.maybe_bootstrap(true)
             .await
             .map_err(|e| NodeError::Raft(format!("bootstrap: {e}")))?;
         let role = Arc::new(role);
-        // Chunk-Store der Datenbene (Plan 3, Task 2): Ablage unter
-        // `data_dir/chunks/` (Vertrag aus nodaric-data). Der Daten-Router
-        // wird nur im [raft]-Zweig gemountet und teilt das Raft-Secret —
-        // eine Vertrauensdominanz (Ledger-Entscheidung Task 2).
+        // Chunk store of the data plane (Plan 3, Task 2): storage under
+        // `data_dir/chunks/` (contract from nodaric-data). The data router
+        // is mounted only in the [raft] branch and shares the raft secret —
+        // one trust domain (ledger decision Task 2).
         let chunks = Arc::new(
             ChunkStore::open(&config.node.data_dir.join("chunks"))
                 .map_err(|e| NodeError::Raft(format!("chunk store: {e}")))?,
@@ -596,18 +596,18 @@ impl RaftPlane {
         })
     }
 
-    /// Reihenfolge: Kerne stoppen, dann alle Referenzen fallen lassen (auch die
-    /// Registry-Handles), zuletzt auf die frei gegebene Store-Datei warten —
-    /// wie in `ConfigRole::shutdown`, aber über die geteilte Registry hinweg
-    /// (deren Arc<Raft>-Handles sonst bis zum letzten Drop leben).
+    /// Order: stop the cores, then drop all references (also the
+    /// registry handles), last wait for the freed store file —
+    /// like in `ConfigRole::shutdown`, but across the shared registry
+    /// (whose Arc<Raft> handles would otherwise live until the last drop).
     async fn shutdown(plane: Arc<Self>) -> Result<(), NodeError> {
         let weak = Arc::downgrade(&plane.store);
-        // Task 16: einen laufenden Split-Flug abbrechen, ehe die Gruppen
-        // sterben — der Treiber wuerde sonst gegen Shutdown-Handles laufen.
-        // Ein mitten im Prepare gekillter Flug hinterlaesst geoeffnete Gates
-        // ueber die Gate-TTL (T14-Backstop) und rechte Genesis-Reste ueber
-        // den Orphan-GC (T15); beides eingepasste Raeumwege, kein Planner-
-        // Nachlauf noetig.
+        // Task 16: abort a running split flight before the groups
+        // die — the driver would otherwise run into shutdown handles.
+        // A flight killed mid-prepare leaves opened gates
+        // over the gate TTL (T14 backstop) and right genesis residues over
+        // the orphan GC (T15); both are fitted cleanup paths, no planner-
+        // catch-up needed.
         if let Some(h) = plane.split_task.lock().await.take() {
             h.abort();
         }
@@ -620,7 +620,7 @@ impl RaftPlane {
         while weak.strong_count() > 0 {
             if tokio::time::Instant::now() >= deadline {
                 return Err(NodeError::Raft(
-                    "Store-Referenzen nach Shutdown nicht frei".into(),
+                    "store references not freed after shutdown".into(),
                 ));
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -629,7 +629,7 @@ impl RaftPlane {
     }
 }
 
-/// eigener Eintrag als PeerWire — dieselben Felder wie der Gossip-Eintrag.
+/// own entry as PeerWire — same fields as the gossip entry.
 fn config_wire(entry: &PeerEntry) -> PeerWire {
     PeerWire {
         node_id: entry.node_id.to_string(),
@@ -641,12 +641,12 @@ fn config_wire(entry: &PeerEntry) -> PeerWire {
     }
 }
 
-/// Reihenfolge Spec §4: erst der Gossip-Join (in `start`), dann commitet der
-/// Node seinen eigenen Eintrag in der Config-Gruppe — am Leader. Leader ist
-/// dieser Node selbst -> direkter `ConfigRole::join`; sonst POST auf
-/// `/v1/config/join` des bekannten Leaders (Adresse aus der committeten
-/// Membership). Kein Leader (noch) keine Mehrheit -> Wiederholen bis Frist.
-/// Ein Doppel-Join ist als Idempotent-Insert harmlos.
+/// Order Spec §4: first the gossip join (in `start`), then the node
+/// commits its own entry in the config group — at the leader. Leader is
+/// this node itself -> direct `ConfigRole::join`; else POST to
+/// `/v1/config/join` of the known leader (address from the committed
+/// membership). No leader (yet) no majority -> repeat until deadline.
+/// A double join is harmless as an idempotent insert.
 fn spawn_config_self_join(
     plane: Arc<RaftPlane>,
     self_entry: PeerEntry,
@@ -654,17 +654,17 @@ fn spawn_config_self_join(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let wire = config_wire(&self_entry);
-        // Gebundener Client: ein haengender Leader-POST darf den Join-Loop
-        // nicht blockieren (Frist 1 s, ohnehin bis 60 s Wiederholung).
+        // Bounded client: a hanging leader POST must not block the join loop
+        // (deadline 1 s, anyway up to 60 s of repetition).
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .build()
-            .expect("client-Bau mit fester Frist");
+            .expect("client build with fixed deadline");
         let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
             if plane.role.is_leader().await {
                 if plane.role.join(wire.clone()).await.is_ok() {
-                    tracing::info!(node = %wire.node_id, "config-join committet");
+                    tracing::info!(node = %wire.node_id, "config-join committed");
                     return;
                 }
             } else if let (Some(leader), Some(token)) = (plane.role.leader_id().await, &token) {
@@ -679,7 +679,7 @@ fn spawn_config_self_join(
                         .send()
                         .await;
                     if matches!(&res, Ok(r) if r.status().is_success()) {
-                        tracing::info!(node = %wire.node_id, leader = %leader, "config-join am Leader committet");
+                        tracing::info!(node = %wire.node_id, leader = %leader, "config-join committed at the leader");
                         return;
                     }
                     tracing::debug!("config-join via Leader {leader}: {res:?}");
@@ -687,14 +687,14 @@ fn spawn_config_self_join(
             }
             tokio::time::sleep(Duration::from_millis(1000)).await;
         }
-        tracing::warn!("config-join nach 60 s nicht committet (keine Mehrheit?)");
+        tracing::warn!("config-join not committed after 60 s (no majority?)");
     })
 }
 
-/// Konsument des `/v1/config/join`-Endpunkts: committet den geprüften Eintrag
-/// an der lokalen Rolle (nur als Leader erfolgreich; sonst Antwort 503 — der
-/// Klient wiederholt gegen die Leader-Adresse). Timeout, weil `client_write`
-/// ohne Mehrheit blocken würde.
+/// Consumer of the `/v1/config/join` endpoint: commits the checked entry
+/// on the local role (only succeeds as leader; else answer 503 — the
+/// client retries against the leader address). Timeout, because `client_write`
+/// would block without a majority.
 fn spawn_config_join_server(plane: Arc<RaftPlane>) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut rx = plane.view.join_rx.lock().await;
@@ -706,19 +706,19 @@ fn spawn_config_join_server(plane: Arc<RaftPlane>) -> JoinHandle<()> {
 }
 
 /// Planner (Task 11, Spec §6) plus Stats-Poll (Task 12) plus Auto-Split
-/// (Task 16): alle 10 s ein Takt gegen die Config-Rolle — nur der Leader
-/// pollt und plant, alle anderen sind No-op (und leeren den Stats-Cache,
-/// damit nach Fuehrungsuebergabe keine veralteten Zahlen im Status stehen).
-/// Fehler (Fuehrungswechsel, keine Mehrheit) werden nur protokolliert; der
-/// naechste Takt versucht erneut. Shutdown: wie beim Watcher —
-/// `NodeHandle::shutdown` bricht den Task ab (und raeumt den Split-Flug,
+/// (Task 16): every 10 s one tick against the config role — only the leader
+/// polls and plans, all others are no-op (and empty the stats cache,
+/// so that after a leadership transfer no stale numbers stand in the status).
+/// Errors (leadership change, no majority) are only logged; the
+/// next tick tries again. Shutdown: like the watcher —
+/// `NodeHandle::shutdown` cancels the task (and cleans up the split flight,
 /// siehe `RaftPlane::shutdown`).
 fn spawn_planner(plane: Arc<RaftPlane>) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(PLANNER_INTERVAL);
-        // Nach einem langen Takt (Split-Pipeline bis ~15 s) nicht sofort
-        // nachholen: Delay = garantierter Ein-Intervall-Backoff fuer den
-        // naechsten Beschluss (auch nach einem Split-Flug mit Fehler).
+        // After a long tick (split pipeline up to ~15 s) do not catch up
+        // immediately: delay = guaranteed one-interval backoff for the
+        // next decision (also after a split flight with an error).
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let client = reqwest::Client::builder()
             .timeout(STAT_POLL_TIMEOUT)
@@ -742,32 +742,32 @@ fn spawn_planner(plane: Arc<RaftPlane>) -> JoinHandle<()> {
     })
 }
 
-/// Auto-Split-Taktphase (Task 16): erledigten Flug aberten, dann bei
-/// ueberschrittener Schwelle den Flug starten. SINGLE-FLIGHT (Ledger T14
-/// Regel B): ein laufender Flug ueberspringt ALLE Split-Entscheidungen
-/// (`plan_split` mit `inflight`); der Init-Beschluss ist unberuehrt — er
-/// laeuft in `Planner::tick` vor dieser Phase und no-oppt bei nicht-leerer
-/// Map. Ein Split pro Takt hoechstens (plan_split); Kinder ueber Schwelle
-/// splitten spaeter erneut — log2, gewollt (Split-Sturm-Schutz: die Map muss
-/// sich erst ueber den Watcher <= 2 s und einen frischen Stats-Takt
-/// bestaetigen).
+/// Auto-split tick phase (Task 16): harvest the finished flight, then at
+/// exceeded threshold start the flight. SINGLE-FLIGHT (ledger T14
+/// rule B): a running flight skips ALL split decisions
+/// (`plan_split` with `inflight`); the init decision is untouched — it
+/// runs in `Planner::tick` before this phase and no-ops on a non-empty
+/// map. One split per tick at most (plan_split); children over threshold
+/// split again later — log2, intended (split-storm protection: the map must
+/// first update over the watcher <= 2 s and a fresh stats tick
+/// to confirm).
 async fn auto_split_tick(plane: &RaftPlane, stats: &[ShardStats]) {
     let mut flight = plane.split_task.lock().await;
     if flight.as_ref().is_some_and(|h| h.is_finished()) {
         if let Some(h) = flight.take() {
             match h.await {
                 Ok(Ok(plan)) => tracing::info!(
-                    "planner: auto-split committet: {} + {} — split-key {:?} (median), stable applied {}",
+                    "planner: auto-split committed: {} + {} — split-key {:?} (median), stable applied {}",
                     plan.left.id.0,
                     plan.right.id.0,
                     String::from_utf8_lossy(&plan.left.end),
                     plan.stable_applied
                 ),
                 Ok(Err(e)) => {
-                    tracing::warn!("planner: auto-split fehlgeschlagen — naechster takt retryt (backoff = ein intervall): {e}")
+                    tracing::warn!("planner: auto-split failed — next tick retries (backoff = one interval): {e}")
                 }
                 Err(e) => {
-                    tracing::warn!("planner: auto-split-task abgebrochen (shutdown/fuhrungswechsel?): {e}")
+                    tracing::warn!("planner: auto-split task aborted (shutdown/leadership change?): {e}")
                 }
             }
         }
@@ -781,22 +781,22 @@ async fn auto_split_tick(plane: &RaftPlane, stats: &[ShardStats]) {
     }
 }
 
-/// Ausfuehrung eines Auto-Split-Flugs (Task 16) auf dem Config-Leader:
-/// Loesung des Mutter-Leaders per Stats-Sweep (wiederverwendet T13s
-/// `find_leader` ueber dieselbe `MetaService`; Replika-Adressen aus dem
-/// Mitglieder-Register — keine zweite Erkundungslogik), dann Median-Split-Key
-/// per G1-Route `GET /raft/{group}/split-key` AM LEADER mit kurzer Frist
-/// (2 s) — ein unerreichbarer Leader beendet den Flug, der Cluster bleibt
-/// unveraendert bedienbar.
+/// Running an auto-split flight (Task 16) on the config leader:
+/// Finding the mother leader via stats sweep (reuses T13s
+/// `find_leader` over the same `MetaService`; replica addresses from the
+/// member register — no second discovery logic), then median split key
+/// via G1 route `GET /raft/{group}/split-key` AT THE LEADER with a short deadline
+/// (2 s) — an unreachable leader ends the flight, the cluster stays
+/// unchanged servable.
 ///
-/// Ausfuehrung durch `SplitDriver::run` — dieselbe One-Shot-Pipeline
-/// (prepare+commit) wie POST /v1/config/split, in-process auf der eigenen
-/// Rolle (der Driver uebernimmt cross-node HTTP selbst; keine
-/// Parallelimplementierung). Rechte Replikate = Mutter-Replikate (Spec §2:
-/// kein Rebalancing in Plan 2). Fehlerpfade: der Driver raeumt selbst ab
-/// (Gate-TTL-Backstop, T14); der Planner wiederholt beim naechsten Takt,
-/// solange die Schwelle ueberschritten bleibt — kontinuierliches
-/// Nachsplitten ist intendiert.
+/// Execution by `SplitDriver::run` — same one-shot pipeline
+/// (prepare+commit) as POST /v1/config/split, in-process on the own
+/// role (the driver takes over cross-node HTTP itself; no
+/// parallel implementation). Right replicas = mother replicas (Spec §2:
+/// no rebalancing in Plan 2). Error paths: the driver cleans up itself
+/// (gate-TTL backstop, T14); the planner repeats at the next tick,
+/// as long as the threshold stays exceeded — continuous
+/// re-splitting is intended.
 async fn run_auto_split(
     meta: Arc<MetaService>,
     role: Arc<ConfigRole>,
@@ -807,7 +807,7 @@ async fn run_auto_split(
         .shards
         .get(&gid)
         .cloned()
-        .ok_or_else(|| format!("shard {gid:?} fehlt in der committeten map"))?;
+        .ok_or_else(|| format!("shard {gid:?} missing from the committed map"))?;
     let addrs: Vec<String> = shard
         .replicas
         .iter()
@@ -826,27 +826,27 @@ async fn run_auto_split(
         .timeout(Duration::from_secs(2))
         .send()
         .await
-        .map_err(|e| format!("split-key-abfrage an {leader}: {e}"))?;
+        .map_err(|e| format!("split-key query at {leader}: {e}"))?;
     let code = res.status();
     if code == reqwest::StatusCode::CONFLICT {
-        // Degeneriert: unter zwei verschiedenen Schluesseln in der Range
-        // (z. B. ein einzelnes Riesenobjekt) — ein Split gewaehre ein leeres
-        // Kind und brächte nichts. Als Fehler gemeldet: der naechste Takt
-        // entscheidet neu, warn macht die Lage sichtbar.
+        // Degenerate: fewer than two distinct keys in the range
+        // (e.g. a single giant object) — a split would grant an empty
+        // child and bring nothing. Reported as an error: the next tick
+        // decides again, warn makes the situation visible.
         return Err(format!(
-            "kein split-key fuer {gid:?}: unter zwei schluesseln in der range (409)"
+            "no split-key for {gid:?}: fewer than two keys in the range (409)"
         ));
     }
     if !code.is_success() {
-        return Err(format!("split-key-route an {leader}: HTTP {code}"));
+        return Err(format!("split-key route at {leader}: HTTP {code}"));
     }
     let body: serde_json::Value = res
         .json()
         .await
-        .map_err(|e| format!("split-key-antwort unlesbar: {e}"))?;
+        .map_err(|e| format!("split-key answer unreadable: {e}"))?;
     use base64::Engine as _;
     let Some(b64) = body["split_key_b64"].as_str() else {
-        return Err("split-key-antwort ohne split_key_b64".into());
+        return Err("split-key answer without split_key_b64".into());
     };
     let split_key = base64::prelude::BASE64_STANDARD
         .decode(b64)
@@ -856,9 +856,9 @@ async fn run_auto_split(
         .map_err(|e| e.to_string())
 }
 
-/// Letzter erfolgreicher Poll-Tastbefund je Gruppe: Zeitstempel und
-/// kumulative Zaehler fuer die Rate, dazu die zuletzt gemeldeten Werte fuer
-/// die ein-Takt-Ueberbrueckung (siehe `poll_shard_stats`).
+/// Last successful poll reading per group: timestamp and
+/// cumulative counters for the rate, plus the last reported values for
+/// the one-tick bridge (see `poll_shard_stats`).
 #[derive(Clone)]
 struct PollSample {
     at: Instant,
@@ -868,10 +868,10 @@ struct PollSample {
     writes_1s: u64,
 }
 
-/// Rate aus Delta und verstrichener Zeit (e2e-unabhaengig testbar):
-/// Zaehler-Ruecklauf (Neustart/Install mit Snapshot eines aelteren Stands,
-/// Gruppe neu angelegt) => 0, keine negative Zeitstrahl-Rate; keine verstrichene
-/// Zeit => 0; nach oben saettigend statt Panic.
+/// Rate from delta and elapsed time (testable e2e-independently):
+/// counter regression (restart/install with a snapshot of an older state,
+/// group recreated) => 0, no negative time-line rate; no elapsed
+/// time => 0; saturating upward instead of panic.
 fn writes_per_sec(prev_total: u64, cur_total: u64, elapsed: Duration) -> u64 {
     if elapsed.is_zero() {
         return 0;
@@ -880,18 +880,18 @@ fn writes_per_sec(prev_total: u64, cur_total: u64, elapsed: Duration) -> u64 {
     u64::try_from(u128::from(delta) * 1_000_000 / elapsed.as_micros()).unwrap_or(u64::MAX)
 }
 
-/// Pollt die Stats aller Shards der (leader-gelesenen) Config-Map und macht aus
-/// den kumulativen Zaehlern Schreibraten pro Sekunde. Ausfall-Politik (Report):
-/// kein erreichbarer Leader -> ueberspringen mit Warnung; der letzte bekannte
-/// Wert ueberbrueckt GENAU EINEN Takt, danach faellt die Probe und die Rate
-/// startet aus zwei frischen Tastbefunden neu.
+/// Polls the stats of all shards of the (leader-read) config map and turns
+/// the cumulative counters into write rates per second. Failure policy (report):
+/// no reachable leader -> skip with a warning; the last known
+/// value bridges EXACTLY ONE tick, then the probe drops and the rate
+/// restarts from two fresh readings.
 async fn poll_shard_stats(
     plane: &RaftPlane,
     client: &reqwest::Client,
     samples: &mut BTreeMap<nodaric_raftbase::GroupId, PollSample>,
 ) -> Vec<ShardStats> {
     let map = plane.role.local_shard_map().await;
-    // Shards, die die Map verlassen haben (Drop/Split), nehmen ihre Proben mit.
+    // Shards that left the map (drop/split) take their probes with them.
     samples.retain(|g, _| map.shards.contains_key(g));
     let mut out = Vec::with_capacity(map.shards.len());
     for shard in map.shards.values() {
@@ -922,14 +922,14 @@ async fn poll_shard_stats(
                 );
             }
             None => {
-                tracing::warn!("stats-poll: shard {gid:?} ohne erreichbaren Leader");
+                tracing::warn!("stats-poll: shard {gid:?} without reachable leader");
                 match samples.get_mut(&gid) {
                     Some(p) if p.misses == 0 => {
-                        // shortcut: Die ein-Takt-Ueberbrueckung kann nach einem
-                        // frischen Split den ALTEN (uebergrossen) Wert der Mutter
-                        // fuer die Links-Kind-Gruppe (alte ID bleibt) zeigen ->
-                        // ein zusaetzlicher Split des linken Kindes moeglich;
-                        // selbstlimitierend (Kinder werden kleiner), keine
+                        // shortcut: The one-tick bridge can after a
+                        // fresh split show the OLD (oversized) value of the mother
+                        // for the left-child group (old id stays) ->
+                        // an extra split of the left child possible;
+                        // self-limiting (children get smaller), no
                         // Plan-2-Korrektur.
                         p.misses = 1;
                         out.push(ShardStats {
@@ -948,12 +948,12 @@ async fn poll_shard_stats(
     out
 }
 
-/// Fuehrende Stats einer Shard-Gruppe: erst ueber den lokalen Handle-Befund
-/// (current_leader + committete Membership-Adresse — dasselbe Muster wie die
-/// T9-Forwards), unbekannte Fuehrung oder kein lokaler Handle -> Sweep der
-/// Replika-Adressen, bis eine `is_leader` meldet. Die Zaehler sind auf allen
-/// Replikaten gleich (identische Entries), gefragt wird trotzdem der Leader:
-/// neuester Stand und ein klares Fuehrungs-Zeugnis fuer den Planner.
+/// Leading stats of a shard group: first via the local handle reading
+/// (current_leader + committed membership address — same pattern as the
+/// T9 forwards), unknown leadership or no local handle -> sweep of the
+/// replica addresses until one `is_leader` reports. The counters are equal on all
+/// replicas (identical entries), but the leader is still asked:
+/// newest state and a clear leadership certificate for the planner.
 async fn fetch_leader_stats(
     client: &reqwest::Client,
     plane: &RaftPlane,
@@ -997,14 +997,14 @@ async fn fetch_leader_stats(
                     return Some(gs);
                 }
             }
-            Err(e) => tracing::debug!("stats-antwort von {addr}: {e}"),
+            Err(e) => tracing::debug!("stats answer from {addr}: {e}"),
         }
     }
     None
 }
 
-/// Watcher (Ruling: kein Push in Plan 2): lokal angewandte Config-Map alle 2 s
-/// holen, dem MetaService zum Sync geben und die Status-Sicht aktualisieren.
+/// Watcher (ruling: no push in Plan 2): fetch the locally applied config map every 2 s,
+/// give it to the MetaService for sync and update the status view.
 fn spawn_shard_watcher(plane: Arc<RaftPlane>) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(SHARD_SYNC_INTERVAL);
@@ -1024,13 +1024,13 @@ fn spawn_shard_watcher(plane: Arc<RaftPlane>) -> JoinHandle<()> {
     })
 }
 
-/// Gruppen-GC (Task 15, Spec §5 Residuen): jeder Node raumt lokal auf — Waisen
-/// (lokal vorhanden, aber nicht in der AUTHORITATIVEN committeten Map) nach der
-/// Karenz, Mutter-Residuen-Zeilen und feststeckende Split-Learner. Laeuft auf
-/// JEDER Rolle (nicht nur dem Leader): die Waisen-Sicht ist pro Node lokal. Die
-/// Karenz im GC-Pass schuetzt einen laufenden Treiber (Ein-Flug-Annahme); der
-/// Config-Leader selbst wird nicht gebraucht, nur die committete Map — die hat
-/// jeder Node mit Apply-Lag Millisekunden.
+/// Group GC (Task 15, Spec §5 residues): every node cleans up locally — orphans
+/// (present locally, but not in the AUTHORITATIVE committed map) after the
+/// grace, mother residue rows and stuck split learners. Runs on
+/// EVERY role (not only the leader): the orphan view is local per node. The
+/// grace in the GC pass protects a running driver (one-flight assumption); the
+/// config leader itself is not needed, only the committed map — every
+/// node has it with apply lag of milliseconds.
 fn spawn_group_gc(plane: Arc<RaftPlane>) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(GC_INTERVAL);
@@ -1039,7 +1039,7 @@ fn spawn_group_gc(plane: Arc<RaftPlane>) -> JoinHandle<()> {
             let rep = plane.meta.gc_tick(&plane.role).await;
             if !rep.orphans.is_empty() || rep.residue_rows > 0 || !rep.learners.is_empty() {
                 tracing::info!(
-                    "group-gc: {} waisen, {} residuen-zeilen, {} learner",
+                    "group-gc: {} orphans, {} residue rows, {} learners",
                     rep.orphans.len(),
                     rep.residue_rows,
                     rep.learners.len()
@@ -1049,34 +1049,34 @@ fn spawn_group_gc(plane: Arc<RaftPlane>) -> JoinHandle<()> {
     })
 }
 
-/// Task-18-Reihenfolge (Config > Konstante > Test-Seam): ein `[data]`-Feld
-/// oder sein Runtime-Wert. Die Konstante ist zugleich der Test-Seam-Wert —
-/// Tests fuellen die Deps-Strukturen (SweepDeps/RebuildWorkerDeps) direkt und
-/// umgehen Config wie Konstante.
+/// Task-18 order (config > constant > test seam): a `[data]` field
+/// or its runtime value. The constant is also the test-seam value —
+/// tests fill the deps structures (SweepDeps/RebuildWorkerDeps) directly and
+/// bypass config and constant.
 fn data_secs(field: Option<u64>, fallback: Duration) -> Duration {
     field.map(Duration::from_secs).unwrap_or(fallback)
 }
 
-/// Chunk-GC (Task 7): der Waisen-Sweep der Datenbene — NUR auf dem Config-
-/// Leader (Leader-Guard wie der Planner/Auto-Split: ein Referenz-Scan pro
-/// Takt). Der Sweep liest die Register ueber alle Shard-Gruppen, laedt die
-/// Manifeste der lebenden Register und tilgt pro Daten-Knoten die
-/// unreferenzierten, reifen Chunks (Grace am Ort via `?max_age_ms=`).
-/// Fehler (Fuehrungswechsel, unerreichbare Knoten) werden im Sweep selbst
-/// fail-closed abgefangen (Null-Loeschungen + Warnung); der naechste Takt
-/// versucht erneut. Shutdown: wie beim Watcher — `NodeHandle::shutdown`
-/// bricht den Task ab. Karenz/Sweep-Alter kommen aus `[data]` (Task 18);
-/// fehlt ein Feld, gilt die Runtime-Konstante (zugleich Test-Seam-Wert).
-/// Task 5 (Plan 5): jeder Pass wird in den Health-Zustand des Nodes
-/// gefaltet (`record_gc`) — Abbrueche zaehlen je Ursachen-Klasse, ein
-/// erfolgreicher Pass resetzt; sichtbar als `gc_health` im Status (nur
-/// hier auf dem Leader, RAM-only).
+/// Chunk GC (Task 7): the orphan sweep of the data plane — ONLY on the config
+/// leader (leader guard like the planner/auto-split: one reference scan per
+/// tick). The sweep reads the registers over all shard groups, loads the
+/// manifests of the live registers and removes per data node the
+/// unreferenced, ripe chunks (grace at place via `?max_age_ms=`).
+/// Errors (leadership change, unreachable nodes) are caught fail-closed
+/// inside the sweep itself (zero deletions + warning); the next tick
+/// tries again. Shutdown: like the watcher — `NodeHandle::shutdown`
+/// cancels the task. Grace/sweep age come from `[data]` (Task 18);
+/// if a field is missing, the runtime constant applies (also the test-seam value).
+/// Task 5 (Plan 5): every pass is folded into the node's health state
+/// (`record_gc`) — aborts count per cause class, a
+/// successful pass resets; visible as `gc_health` in the status (only
+/// here on the leader, RAM-only).
 fn spawn_chunk_gc(plane: Arc<RaftPlane>, data: DataSection) -> JoinHandle<()> {
     let grace = data_secs(data.orphan_grace_s, ORPHAN_GRACE);
     let upload_sweep_age = data_secs(data.upload_sweep_age_s, UPLOAD_SWEEP_AGE);
-    // Task 6 (Plan 5): Idle-TTL der Session-Lock-Map = 2× das Session-
-    // Sweep-Alter — der Sweeper holt die Zeile nach 1× ein und evictiert
-    // (Hook unten) den lokalen Eintrag; laenger idle ist verwaist.
+    // Task 6 (Plan 5): idle TTL of the session lock map = 2× the session
+    // sweep age — the sweeper collects the row after 1× and evicts
+    // (hook below) the local entry; idle longer is orphaned.
     set_session_lock_ttl(upload_sweep_age * 2);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(CHUNK_GC_INTERVAL);
@@ -1090,20 +1090,20 @@ fn spawn_chunk_gc(plane: Arc<RaftPlane>, data: DataSection) -> JoinHandle<()> {
                 meta: &plane.meta,
                 grace,
                 upload_sweep_age,
-                // Task 6 (Plan 5): eingesammelte Session-Zeilen evicten
-                // auch den node-lokalen Lock-Eintrag (Holder-Schutz intern).
+                // Task 6 (Plan 5): collected session rows
+                // also evict the node-local lock entry (holder protection internal).
                 on_session_reaped: Some(&evict_session_lock),
             })
             .await;
-            // Task 5 (Plan 5): Pass-Ergebnis in den Health-Zustand falten —
-            // Abbrueche zaehlen je Ursachen-Klasse (Freezer-Eskalation),
-            // ein erfolgreicher Pass resetzt. RAM-only; der Status-
-            // Endpunkt zeigt den Stand als `gc_health` (nur hier, auf dem
-            // Leader, wo der Loop laeuft).
+            // Task 5 (Plan 5): fold the pass result into the health state —
+            // aborts count per cause class (freezer escalation),
+            // a successful pass resets. RAM-only; the status
+            // endpoint shows the state as `gc_health` (only here, on the
+            // leader, where the loop runs).
             plane.view.record_gc(&rep);
             if rep.deleted > 0 || rep.bytes_freed > 0 || rep.sessions_expired > 0 {
                 tracing::info!(
-                    "chunk-gc: {} waisen-chunks getilgt, {} bytes frei, {} sessions eingesammelt (referiert {} behalten, frisch {}; davon {} ownership-verwertete Kopien)",
+                    "chunk-gc: {} orphan chunks deleted, {} bytes freed, {} sessions collected ({} referenced kept, {} fresh; of which {} ownership-reclaimed copies)",
                     rep.deleted,
                     rep.bytes_freed,
                     rep.sessions_expired,
@@ -1116,25 +1116,25 @@ fn spawn_chunk_gc(plane: Arc<RaftPlane>, data: DataSection) -> JoinHandle<()> {
     })
 }
 
-/// Rebuild-Erkennung (Task 14) + Worker (Task 15): der Koordinator-Scan der
-/// Datenbene — NUR auf dem Config-Leader (Leader-Guard wie Planner/Chunk-GC).
-/// Ein Takt = Erkennung + Worker-Pass (Retry-Policy, Claim, Ausfuehrung,
-/// Owner-Migration). Der Task besitzt die persistierte Queue (einziger
-/// Writer; der Neustart laedt `data_dir/rebuild-queue.json` — Re-Admission
-/// von queued UND running, running-Jobs fuehrt der Worker idempotent erneut
-/// aus). Die Queue wird in `start()` geladen und mit dem HTTP-Endpunkt
-/// `/api/v1/rebuild` (Task 16) geteilt. Dead-Check-Naht: der Plan-1-
-/// Dead-Node-Cache aus der Gossip-Sicht (SharedView) — nur `PeerState::Dead`
-/// zaehlt (Suspect ist ein einzelner Ping-Fehlschlag, zu aggressiv fuer einen
-/// Rebuild); die committete Mitgliedschaft bleibt die Autoritaet fuer
-/// Mitglieder/Adressen. Fuehrungswechsel: der neue Leader leitet die Jobs aus
-/// seinem eigenen data_dir neu ab (die Erkennung ist re-ableitbar; das Dedupe
-/// haelt doppelte Einreihungen fern). Fehler (Fuehrungswechsel, unerreichbare
-/// Knoten) faengt Erkennung und Worker selbst ab (warn, naechster Takt
-/// retryt); Shutdown: wie beim Watcher — `NodeHandle::shutdown` bricht den
-/// Task ab. Takt/Parallelitaet/Bandbreiten-Deckel kommen aus `[data]`
-/// (Task 18); fehlt ein Feld, gilt die Runtime-Konstante (zugleich
-/// Test-Seam-Wert der Worker-Deps).
+/// Rebuild detection (Task 14) + worker (Task 15): the coordinator scan of the
+/// data plane — ONLY on the config leader (leader guard like planner/chunk-GC).
+/// One tick = detection + worker pass (retry policy, claim, execution,
+/// owner migration). The task owns the persisted queue (only
+/// writer; restart loads `data_dir/rebuild-queue.json` — re-admission
+/// of queued AND running, running jobs are run again idempotently by the worker
+/// ). The queue is loaded in `start()` and shared with the HTTP endpoint
+/// `/api/v1/rebuild` (Task 16). Dead-check seam: the Plan-1-
+/// dead-node cache from the gossip view (SharedView) — only `PeerState::Dead`
+/// counts (suspect is a single ping failure, too aggressive for a
+/// rebuild); the committed membership stays the authority for
+/// members/addresses. Leadership change: the new leader restarts the jobs from
+/// its own data_dir (detection is re-derivable; the dedupe
+/// keeps double enqueues away). Errors (leadership change, unreachable
+/// node) catches detection and worker itself (warn, next tick
+/// retries); shutdown: like the watcher — `NodeHandle::shutdown` cancels the
+/// task. Tick/parallelism/bandwidth cap come from `[data]`
+/// (Task 18); if a field is missing, the runtime constant applies (also
+/// the test-seam value of the worker deps).
 fn spawn_rebuild(
     plane: Arc<RaftPlane>,
     view: Arc<SharedView>,
@@ -1147,11 +1147,11 @@ fn spawn_rebuild(
     let cap_mib_per_s = data.rebuild_max_mib_per_s.unwrap_or(REBUILD_MAX_MIB_PER_S);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(interval);
-        // Nach einem langen Takt nicht sofort nachholen (Muster Planner).
+        // After a long tick do not catch up immediately (planner pattern).
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // Geteilte Queue (in `start()` geladen, Task 16): Erkennung und
-        // Worker-Pass desselben Tasks; der Worker aktualisiert `bytes_done`
-        // live (Task-16-Telemetrie) — alle Writes laufen ueber das Lock
+        // Shared queue (loaded in `start()`, Task 16): detection and
+        // worker pass of the same task; the worker updates `bytes_done`
+        // live (Task-16 telemetry) — all writes run over the lock
         // (Single-Writer-Invariant, Task 14).
         let dead = move |hex: &str| -> bool {
             hex.parse::<nodaric_core::identity::NodeId>()
@@ -1214,15 +1214,15 @@ mod tests {
     use nodaric_meta::gc_chunks::{ORPHAN_GRACE, UPLOAD_SWEEP_AGE};
     use std::time::Duration;
 
-    /// Task 12: Rate aus Delta/verstrichener Zeit — Inklusive Gegenprobe auf
-    /// Zaehler-Ruecklauf (Neustart/Install mit jüngerem Snapshot) und
-    /// Sättigung statt Panic.
+    /// Task 12: rate from delta/elapsed time — including a counter-check on
+    /// counter regression (restart/install with a newer snapshot) and
+    /// saturation instead of panic.
     #[test]
-    fn writes_per_sec_delta_reset_und_saettigung() {
+    fn writes_per_sec_delta_reset_and_saturation() {
         assert_eq!(writes_per_sec(100, 150, Duration::from_secs(10)), 5);
         assert_eq!(writes_per_sec(50, 50, Duration::from_secs(10)), 0);
         assert_eq!(writes_per_sec(0, 5, Duration::from_millis(500)), 10);
-        // Counter-Reset (restart/reinstall) -> 0, nie negativ.
+        // Counter reset (restart/reinstall) -> 0, never negative.
         assert_eq!(writes_per_sec(150, 100, Duration::from_secs(10)), 0);
         // No elapsed time, no rate (division guard).
         assert_eq!(writes_per_sec(0, 5, Duration::ZERO), 0);
@@ -1232,34 +1232,34 @@ mod tests {
         );
     }
 
-    /// Task 18: Reihenfolge-Beweis Config > Konstante > Test-Seam. Leere
-    /// `[data]`-Felder fallen auf die Runtime-Konstanten zurueck (die zugleich
-    /// die Test-Seam-Werte der Deps-Strukturen sind); gesetzte Felder
-    /// gewinnen. Die Konstanten muessen damit die dokumentierten Defaults
-    /// bleiben (Runbook/Spec) — hier mitgepinnt, damit kein stiller Drift.
+    /// Task 18: order proof Config > constant > test seam. Empty
+    /// `[data]` fields fall back to the runtime constants (which are also
+    /// the test-seam values of the deps structures); set fields
+    /// win. The constants must therefore stay the documented defaults
+    /// (runbook/spec) — pinned here so there is no silent drift.
     #[test]
-    fn data_felder_fallen_auf_konstanten_zurueck() {
-        let leer = DataSection::default();
-        assert_eq!(data_secs(leer.orphan_grace_s, ORPHAN_GRACE), ORPHAN_GRACE);
+    fn data_fields_fall_back_to_constants() {
+        let empty = DataSection::default();
+        assert_eq!(data_secs(empty.orphan_grace_s, ORPHAN_GRACE), ORPHAN_GRACE);
         assert_eq!(
-            data_secs(leer.upload_sweep_age_s, UPLOAD_SWEEP_AGE),
+            data_secs(empty.upload_sweep_age_s, UPLOAD_SWEEP_AGE),
             UPLOAD_SWEEP_AGE
         );
         assert_eq!(
-            data_secs(leer.rebuild_interval_s, REBUILD_INTERVAL),
+            data_secs(empty.rebuild_interval_s, REBUILD_INTERVAL),
             REBUILD_INTERVAL
         );
         assert_eq!(
-            leer.rebuild_max_parallel.unwrap_or(REBUILD_MAX_PARALLEL),
+            empty.rebuild_max_parallel.unwrap_or(REBUILD_MAX_PARALLEL),
             REBUILD_MAX_PARALLEL
         );
         assert_eq!(
-            leer.rebuild_max_mib_per_s.unwrap_or(REBUILD_MAX_MIB_PER_S),
+            empty.rebuild_max_mib_per_s.unwrap_or(REBUILD_MAX_MIB_PER_S),
             REBUILD_MAX_MIB_PER_S
         );
-        // Gesetzter Wert gewinnt gegen die Konstante.
+        // A set value wins against the constant.
         assert_eq!(data_secs(Some(60), ORPHAN_GRACE), Duration::from_secs(60));
-        // Konstanten == dokumentierte Defaults (3600/86400/200/2/10 s).
+        // constants == documented defaults (3600/86400/200/2/10 s).
         assert_eq!(ORPHAN_GRACE, Duration::from_secs(3600));
         assert_eq!(UPLOAD_SWEEP_AGE, Duration::from_secs(86400));
         assert_eq!(REBUILD_MAX_MIB_PER_S, 200);

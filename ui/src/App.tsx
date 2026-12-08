@@ -8,8 +8,8 @@ import { LoginPanel } from "./LoginPanel";
 import { setUnauthorizedHandler } from "./ui-api";
 import type { StatusResponse, UiBucket } from "./types";
 
-/** Navigation (Plan 4, Task 7): Status und Rebuild laufen ohne UI-Session;
- *  Buckets geht hinter das Login-Gate (401 aus ui-api flippt aufs Panel). */
+/** Navigation (Plan 4, Task 7): status and rebuild run without a UI session;
+ *  buckets goes behind the login gate (401 from ui-api flips to the panel). */
 type Tab = "status" | "rebuild" | "buckets";
 
 export function App() {
@@ -19,8 +19,8 @@ export function App() {
   const [showLogin, setShowLogin] = useState(false);
   const [browserBucket, setBrowserBucket] = useState<UiBucket | null>(null);
 
-  // 401-Event aus ui-api (Session abgelaufen oder Token revoked — Task 3:
-  // sofortiger Tod) flippt die App aufs LoginPanel.
+  // 401 event from ui-api (session expired or token revoked — Task 3:
+  // immediate death) flips the app to the LoginPanel.
   useEffect(() => {
     setUnauthorizedHandler(() => setShowLogin(true));
     return () => setUnauthorizedHandler(null);
@@ -47,8 +47,8 @@ export function App() {
     return <LoginPanel onLoggedIn={() => setShowLogin(false)} />;
   }
 
-  if (error && !status) return <p>Status nicht erreichbar: {error}</p>;
-  if (!status) return <p>Lade Status…</p>;
+  if (error && !status) return <p>Status unreachable: {error}</p>;
+  if (!status) return <p>Loading status…</p>;
 
   const up = status.members.filter((m) => m.state === "alive").length;
   return (
@@ -56,7 +56,7 @@ export function App() {
       <h1>Nodaric — {status.cluster_id}</h1>
       <p>
         Node {status.node_id} · Version {status.version} · Uptime {status.uptime_s}s ·{" "}
-        {status.members.length} Mitglieder ({up} alive)
+        {status.members.length} members ({up} alive)
       </p>
       <div className="btn-group mb-3" role="group" aria-label="Navigation">
         <CButton
@@ -86,7 +86,7 @@ export function App() {
           <CRow className="mb-3">
             <CCol md={6}>
               <CProgressBar color={status.writable ? "success" : "warning"} value={status.writable ? 100 : 30}>
-                {status.writable ? "Cluster beschreibbar" : "Cluster nur lesend"}
+                {status.writable ? "Cluster writable" : "Cluster read-only"}
               </CProgressBar>
             </CCol>
           </CRow>

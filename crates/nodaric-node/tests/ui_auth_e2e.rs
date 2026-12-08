@@ -1,14 +1,14 @@
-//! Plan 4, Task 3: UI-Auth am ECHTEN Node — `ui_app` auf `ui_addr`, Muster
-//! wie admin_token_e2e (boot_3). Abgedeckt: Login gegen das G1-Register
-//! (gueltig/ungueltig/revoked, Uppercase-Normalisierung laut Controller-
-//! Ruling), der SOFORTIGE Tod bestehender Sessions bei Revocation
-//! (Betreiber-Entscheid), der CSRF-Header fuer Schreib-Routen, die Cookie-
-//! Flags, das Pro-IP-Rate-Limit und das 503 ohne `[raft]`.
+//! Plan 4, Task 3: UI auth on the REAL node — `ui_app` on `ui_addr`, pattern
+//! like admin_token_e2e (boot_3). Covered: login against the G1 register
+//! (valid/invalid/revoked, uppercase normalization per controller-
+//! ruling), the IMMEDIATE death of existing sessions on revocation
+//! (operator decision), the CSRF header for write routes, the cookie
+//! flags, the per-IP rate limit and the 503 without `[raft]`.
 //!
-//! Der TTL-Seam-Test (`session_ttl_seam_laesst_ablaufen`) lebt als Unit in
-//! `src/ui/auth.rs`: der Seam ist bewusst NICHT ueber HTTP injizierbar
-//! (keine Prod-Config-Flaeche) — Plan-3-Muster (Tests fuellen den Wert
-//! direkt).
+//! The TTL seam test (`session_ttl_seam_expires`) lives as a unit in
+//! `src/ui/auth.rs`: the seam is deliberately NOT injectable over HTTP
+//! (no prod config surface) — Plan-3 pattern (tests fill the value
+//! directly).
 
 mod support;
 
@@ -22,7 +22,7 @@ use support::{
     SECRET,
 };
 
-/// Drei [raft]-Nodes mit committeten Config-Mitgliedern (Muster
+/// Three [raft] nodes with committed config members (pattern
 /// admin_token_e2e `boot_3`).
 async fn boot_3() -> (tempfile::TempDir, Vec<NodeHandle>) {
     let dir = tempfile::tempdir().unwrap();
@@ -78,7 +78,7 @@ async fn config_leader_idx(handles: &[NodeHandle]) -> usize {
             return i;
         }
     }
-    panic!("kein config-leader bekannt");
+    panic!("no config leader known");
 }
 
 fn rpc(h: &NodeHandle, path: &str) -> String {
@@ -89,12 +89,12 @@ fn ui(h: &NodeHandle, path: &str) -> String {
     format!("http://{}{}", h.ui_addr, path)
 }
 
-/// 64-Zeichen-Klein-Hex wie die CLI-Erzeugung (G1-Vertrag der Token-Route).
+/// 64-character lowercase hex like the CLI creation (G1 contract of the token route).
 fn test_token(fill: u8) -> String {
     format!("{fill:02x}").repeat(32)
 }
 
-/// Token ueber die G1-Route anlegen; liefert die id (16 Klein-Hex).
+/// Create a token via the G1 route; returns the id (16 lowercase hex).
 async fn create_token(leader: &NodeHandle, token: &str) -> String {
     let res = reqwest::Client::new()
         .post(rpc(leader, "/v1/config/admin-tokens"))
@@ -110,7 +110,7 @@ async fn create_token(leader: &NodeHandle, token: &str) -> String {
         .to_string()
 }
 
-/// Auf den lokalen Blick des Knotens warten (Apply-Lag-frei auf dem Leader).
+/// Wait for the local view of the node (apply-lag-free on the leader).
 async fn wait_leader_token(h: &NodeHandle, id: &str, revoked: bool) {
     wait_until(Duration::from_secs(20), || async {
         let Some(role) = h.config_role() else {
@@ -124,7 +124,7 @@ async fn wait_leader_token(h: &NodeHandle, id: &str, revoked: bool) {
     .await;
 }
 
-/// Login erzwingen und die Session-Cookie-Werte zurueckgeben.
+/// Force a login and return the session cookie values.
 async fn login_cookie(client: &reqwest::Client, leader: &NodeHandle, token: &str) -> String {
     let res = client
         .post(ui(leader, "/v1/ui/login"))
@@ -132,11 +132,11 @@ async fn login_cookie(client: &reqwest::Client, leader: &NodeHandle, token: &str
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 200, "login muss gelingen");
+    assert_eq!(res.status(), 200, "login must succeed");
     session_cookie_of(&res)
 }
 
-/// Den `nodaric_ui_session`-Wert aus den Set-Cookie-Headern ziehen.
+/// Pull the `nodaric_ui_session` value from the Set-Cookie headers.
 fn session_cookie_of(res: &reqwest::Response) -> String {
     res.headers()
         .get_all(reqwest::header::SET_COOKIE)
@@ -148,11 +148,11 @@ fn session_cookie_of(res: &reqwest::Response) -> String {
                 .find(|p| p.starts_with("nodaric_ui_session="))
                 .map(|p| p["nodaric_ui_session=".len()..].to_string())
         })
-        .expect("Set-Cookie mit nodaric_ui_session")
+        .expect("Set-Cookie with nodaric_ui_session")
 }
 
 #[tokio::test]
-async fn login_gueltig_ungueltig_revoked() {
+async fn login_valid_invalid_revoked() {
     let (dir, handles) = boot_3().await;
     let l = config_leader_idx(&handles).await;
     let leader = &handles[l];
@@ -162,8 +162,8 @@ async fn login_gueltig_ungueltig_revoked() {
     wait_leader_token(leader, &id, false).await;
 
     // Gueltiger Token -> 200 + Session-Cookie. Uppercase funktioniert
-    // ebenfalls: die Route normalisiert VOR dem Hash (Controller-Ruling —
-    // eine kanonische Form; die CLI erzeugt immer Klein-Hex).
+    // likewise: the route normalizes BEFORE hashing (controller ruling —
+    // one canonical form; the CLI always creates lowercase hex).
     let res = client
         .post(ui(leader, "/v1/ui/login"))
         .json(&json!({"token": token.to_uppercase()}))
@@ -173,7 +173,7 @@ async fn login_gueltig_ungueltig_revoked() {
     assert_eq!(res.status(), 200);
     assert!(!session_cookie_of(&res).is_empty());
 
-    // Falscher Token -> generisches 401 (keine Benutzer-Enumeration).
+    // wrong token -> generic 401 (no user enumeration).
     let res = client
         .post(ui(leader, "/v1/ui/login"))
         .json(&json!({"token": test_token(0xcd)}))
@@ -184,7 +184,7 @@ async fn login_gueltig_ungueltig_revoked() {
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["code"], json!("unauthorized"));
 
-    // Revoked -> Login sofort 401 (Revoke ueber die G1-Route).
+    // Revoked -> login immediately 401 (revoke via the G1 route).
     let res = client
         .post(rpc(leader, &format!("/v1/config/admin-tokens/{id}/revoke")))
         .header("x-nodar-raft", SECRET)
@@ -208,7 +208,7 @@ async fn login_gueltig_ungueltig_revoked() {
 }
 
 #[tokio::test]
-async fn revoke_tuetet_bestehende_session_sofort() {
+async fn revoke_kills_existing_session_at_once() {
     let (dir, handles) = boot_3().await;
     let l = config_leader_idx(&handles).await;
     let leader = &handles[l];
@@ -217,7 +217,7 @@ async fn revoke_tuetet_bestehende_session_sofort() {
     let id = create_token(leader, &token).await;
     wait_leader_token(leader, &id, false).await;
 
-    // Zwei Sessions desselben Tokens (Logout von A tötet nur A).
+    // Two sessions of the same token (logout of A kills only A).
     let a = login_cookie(&client, leader, &token).await;
     let b = login_cookie(&client, leader, &token).await;
 
@@ -231,7 +231,7 @@ async fn revoke_tuetet_bestehende_session_sofort() {
         .unwrap();
     assert_eq!(res.status(), 204);
 
-    // Revoke ueber die G1-Route.
+    // Revoke via the G1 route.
     let res = client
         .post(rpc(leader, &format!("/v1/config/admin-tokens/{id}/revoke")))
         .header("x-nodar-raft", SECRET)
@@ -241,8 +241,8 @@ async fn revoke_tuetet_bestehende_session_sofort() {
     assert_eq!(res.status(), 204);
     wait_leader_token(leader, &id, true).await;
 
-    // Session B stirbt SOFORT (Betreiber-Entscheid): Request -> 401, nicht
-    // erst nach TTL.
+    // session B dies AT ONCE (operator decision): request -> 401, not
+    // only after TTL.
     let res = client
         .post(ui(leader, "/v1/ui/logout"))
         .header("cookie", format!("nodaric_ui_session={b}"))
@@ -261,7 +261,7 @@ async fn revoke_tuetet_bestehende_session_sofort() {
 }
 
 #[tokio::test]
-async fn schreib_routen_verlangen_ui_header() {
+async fn write_routes_require_ui_header() {
     let (dir, handles) = boot_3().await;
     let l = config_leader_idx(&handles).await;
     let leader = &handles[l];
@@ -271,7 +271,7 @@ async fn schreib_routen_verlangen_ui_header() {
     wait_leader_token(leader, &id, false).await;
     let cookie = login_cookie(&client, leader, &token).await;
 
-    // Schreib-Route ohne UI-Header -> 400 csrf_guard (Handler nie erreicht).
+    // Write route without UI header -> 400 csrf_guard (handler never reached).
     let res = client
         .post(ui(leader, "/v1/ui/logout"))
         .header("cookie", format!("nodaric_ui_session={cookie}"))
@@ -282,7 +282,7 @@ async fn schreib_routen_verlangen_ui_header() {
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["code"], json!("csrf_guard"));
 
-    // Mit Header -> 204 + Cookie Loeschung (Max-Age=0).
+    // With header -> 204 + cookie deletion (Max-Age=0).
     let res = client
         .post(ui(leader, "/v1/ui/logout"))
         .header("cookie", format!("nodaric_ui_session={cookie}"))
@@ -297,9 +297,9 @@ async fn schreib_routen_verlangen_ui_header() {
         .iter()
         .filter_map(|v| v.to_str().ok())
         .any(|c| c.contains("nodaric_ui_session=") && c.contains("Max-Age=0"));
-    assert!(cleared, "logout muss das Cookie kappen");
+    assert!(cleared, "logout must cut the cookie");
 
-    // Ohne Session -> 401 (Auth vor dem CSRF-Check).
+    // Without session -> 401 (auth before the CSRF check).
     let res = client
         .post(ui(leader, "/v1/ui/logout"))
         .send()
@@ -314,7 +314,7 @@ async fn schreib_routen_verlangen_ui_header() {
 }
 
 #[tokio::test]
-async fn cookie_flags_setzt() {
+async fn cookie_flags_set() {
     let (dir, handles) = boot_3().await;
     let l = config_leader_idx(&handles).await;
     let leader = &handles[l];
@@ -341,7 +341,7 @@ async fn cookie_flags_setzt() {
     assert!(set_cookie.contains("HttpOnly"));
     assert!(set_cookie.contains("SameSite=Strict"));
     assert!(set_cookie.contains("Path=/"));
-    // Session-ID = 32 Zufalls-Bytes als Klein-Hex.
+    // Session id = 32 random bytes as lowercase hex.
     let value = session_cookie_of(&res);
     assert_eq!(value.len(), 64);
     assert!(value
@@ -355,7 +355,7 @@ async fn cookie_flags_setzt() {
 }
 
 #[tokio::test]
-async fn rate_limit_nach_zehn_fehlschlaegen() {
+async fn rate_limit_after_ten_failures() {
     let (dir, handles) = boot_3().await;
     let l = config_leader_idx(&handles).await;
     let leader = &handles[l];
@@ -374,7 +374,7 @@ async fn rate_limit_nach_zehn_fehlschlaegen() {
             .unwrap();
         assert_eq!(res.status(), 401, "Fehlschlag {i} -> 401");
     }
-    // Elfter Request -> 429 (auch mit gueltigem Token waehrend der Sperre).
+    // Eleventh request -> 429 (also with a valid token during the lockout).
     let res = client
         .post(ui(leader, "/v1/ui/login"))
         .json(&json!({"token": test_token(0x11)}))
@@ -390,7 +390,7 @@ async fn rate_limit_nach_zehn_fehlschlaegen() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 429, "Sperre gilt auch fuer gueltige Tokens");
+    assert_eq!(res.status(), 429, "lockout applies to valid tokens too");
 
     for h in handles {
         h.shutdown().await;
@@ -399,12 +399,12 @@ async fn rate_limit_nach_zehn_fehlschlaegen() {
 }
 
 #[tokio::test]
-async fn ohne_raft_kein_ui_write() {
-    // Ein Knoten ohne [raft]-Ebene: kein Token-Register — jede /v1/ui/*-
-    // Route (einschliesslich Login) antwortet 503.
+async fn without_raft_no_ui_write() {
+    // A node without [raft] layer: no token register — every /v1/ui/*-
+    // route (including login) answers 503.
     let dir = tempfile::tempdir().unwrap();
     let cluster = ClusterKey::generate();
-    let handle = start(base_config("nur-ui", dir.path(), &cluster))
+    let handle = start(base_config("ui-only", dir.path(), &cluster))
         .await
         .unwrap();
     let client = reqwest::Client::new();

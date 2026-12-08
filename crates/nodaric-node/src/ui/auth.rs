@@ -1,12 +1,12 @@
-//! UI-Auth (Plan 4, Task 3): Admin-Token-Login, RAM-Session-Store und die
-//! `ui_auth`-Middleware fuer die gesamte /v1/ui/*-Flaeche.
+//! UI auth (Plan 4, Task 3): admin-token login, RAM session store and the
+//! `ui_auth` middleware for the whole /v1/ui/* surface.
 //!
-//! Revocation tötet bestehende Sessions SOFORT (Betreiber-Entscheid): die
-//! Middleware liest den Token-Status bei JEDEM Request gegen die lokal
-//! angewandte Config-Sicht (`local_admin_tokens`) — nicht erst nach TTL.
-//! Der Login-Check vergleicht `admin_token_hash(id, token)` pro id gegen das
-//! Register (Task-1-Vertrag); Uppercase wird VOR dem Hash normalisiert
-//! (Controller-Ruling: eine kanonische Form, die CLI erzeugt immer Klein-Hex).
+//! Revocation kills existing sessions AT ONCE (operator decision): the
+//! middleware reads the token status on EVERY request against the locally
+//! applied config view (`local_admin_tokens`) — not only after TTL.
+//! The login check compares `admin_token_hash(id, token)` per id against the
+//! register (Task-1 contract); uppercase is normalized BEFORE hashing
+//! (controller ruling: one canonical form, the CLI always creates lowercase hex).
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -23,30 +23,30 @@ use serde::Deserialize;
 
 use crate::http::{random_hex, AppState};
 
-/// Cookie-Name der UI-Session (Plan-Pin).
+/// Cookie name of the UI session (plan pin).
 pub const SESSION_COOKIE: &str = "nodaric_ui_session";
-/// CSRF-Header fuer UI-Schreib-Routen (alles ausser GET/HEAD).
+/// CSRF header for UI write routes (everything except GET/HEAD).
 pub const UI_HEADER: &str = "x-nodar-ui";
-/// Default-TTL einer UI-Session: 12 h (Test-Seam: [`UiSessionStore::with_ttl`]).
+/// Default TTL of a UI session: 12 h (test seam: [`UiSessionStore::with_ttl`]).
 pub const SESSION_TTL_MS_DEFAULT: u64 = 43_200_000;
 
-/// Rate-Limit des Logins (RAM): 10 Fehlschläge je IP in 60 s -> 60 s Sperre.
+/// Login rate limit (RAM): 10 failures per IP in 60 s -> 60 s lockout.
 const LOGIN_FAIL_LIMIT: u32 = 10;
 const LOGIN_FAIL_WINDOW_MS: u64 = 60_000;
 const LOGIN_BLOCK_MS: u64 = 60_000;
 
-/// Eine UI-Session: Token-id + absolute Ablaufzeit (Epoch-ms).
+/// One UI session: token id + absolute expiry time (epoch ms).
 #[derive(Debug, Clone)]
 pub struct UiSession {
     pub token_id: String,
     pub expires_ms: u64,
 }
 
-/// RAM-Session-Store (Plan 4, Task 3): Session-ID (32 Zufalls-Bytes als Hex)
-/// -> Session. `Arc<Mutex<HashMap>>` wie im Brief; die kritischen Sektionen
-/// sind kurz und nie ueber einem Await (std-Mutex reicht). Der TTL-Seam ist
-/// `with_ttl` — keine Prod-Config-Flaeche (Plan-3-Muster: Tests fuellen den
-/// Wert direkt).
+/// RAM session store (Plan 4, Task 3): session id (32 random bytes as hex)
+/// -> session. `Arc<Mutex<HashMap>>` as in the brief; the critical sections
+/// are short and never over an await (std mutex is enough). The TTL seam is
+/// `with_ttl` — no prod config surface (Plan-3 pattern: tests fill the
+/// value directly).
 pub struct UiSessionStore {
     sessions: Arc<Mutex<HashMap<String, UiSession>>>,
     ttl_ms: u64,
@@ -59,7 +59,7 @@ impl Default for UiSessionStore {
 }
 
 impl UiSessionStore {
-    /// Store mit abweichender TTL (Test-Seam).
+    /// Store with a different TTL (test seam).
     pub fn with_ttl(ttl_ms: u64) -> Self {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -71,7 +71,7 @@ impl UiSessionStore {
         self.ttl_ms
     }
 
-    /// Neue Session fuer `token_id`; liefert die Session-ID (64 Klein-Hex).
+    /// New session for `token_id`; returns the session id (64 lowercase hex).
     pub fn insert(&self, token_id: &str, now_ms: u64) -> String {
         let id = random_hex(32);
         let session = UiSession {
@@ -82,9 +82,9 @@ impl UiSessionStore {
         id
     }
 
-    /// Gueltige Session holen: TTL-Pruefung + gleitender Refresh (jeder
-    /// authentifizierte Request laedt ab). Abgelaufene Sessions werden
-    /// entfernt — der RAM bleibt knapp.
+    /// Get a valid session: TTL check + sliding refresh (every
+    /// authenticated request reloads). Expired sessions are
+    /// removed — RAM stays tight.
     pub fn valid_session(&self, id: &str, now_ms: u64) -> Option<UiSession> {
         let mut sessions = self.lock();
         let session = sessions.get(id)?;
@@ -98,7 +98,7 @@ impl UiSessionStore {
         Some(session)
     }
 
-    /// Session entfernen (Logout oder Revocierungs-Tod).
+    /// Remove a session (logout or revoke death).
     pub fn remove(&self, id: &str) {
         self.lock().remove(id);
     }
@@ -108,8 +108,8 @@ impl UiSessionStore {
     }
 }
 
-/// Pro-IP-Zaehler fuer fehlgeschlagene UI-Logins (RAM): 10 Fehlschläge in
-/// 60 s sperren 60 s. Gespeichert wird NUR die IP — nie Token-Material.
+/// Per-IP counter for failed UI logins (RAM): 10 failures in
+/// 60 s lock 60 s. Only the IP is stored — never token material.
 #[derive(Default)]
 pub struct UiLoginRates {
     entries: Mutex<HashMap<IpAddr, RateEntry>>,
@@ -123,10 +123,10 @@ struct RateEntry {
 }
 
 impl UiLoginRates {
-    /// Sperre-Zustand der IP (429): `Some(Sperre-Ende, Epoch-ms)`, wenn die IP
-    /// gerade gesperrt ist, sonst `None`. Das Sperre-Ende geht ins Warn-Log
-    /// (Spec design-plan4: die Rate-Limit-Sperre emittiert ein Warn-Log — IP +
-    /// Sperre-Ende, NIE Token-Material).
+    /// Lockout state of the IP (429): `Some(lockout end, epoch ms)` if the IP
+    /// is currently locked out, else `None`. The lockout end goes into the warn log
+    /// (spec design-plan4: the rate-limit lockout emits a warn log — IP +
+    /// lockout end, NEVER token material).
     pub fn blocked(&self, ip: IpAddr, now_ms: u64) -> Option<u64> {
         self.lock()
             .get(&ip)
@@ -134,7 +134,7 @@ impl UiLoginRates {
             .map(|e| e.blocked_until_ms)
     }
 
-    /// Fehlschlag records; der zehnte innerhalb von 60 s sperrt fuer 60 s.
+    /// Failure records; the tenth within 60 s locks out for 60 s.
     pub fn failure(&self, ip: IpAddr, now_ms: u64) {
         let mut entries = self.lock();
         let entry = entries.entry(ip).or_insert(RateEntry {
@@ -142,8 +142,8 @@ impl UiLoginRates {
             window_start_ms: now_ms,
             blocked_until_ms: 0,
         });
-        // saturating_sub: Systemzeit kann per NTP zuruecksetzen — kein
-        // Debug-Panic; das Fenster laeuft (fail-closed) weiter.
+        // saturating_sub: system time can be reset via NTP — no
+        // debug panic; the window keeps running (fail-closed).
         if now_ms.saturating_sub(entry.window_start_ms) > LOGIN_FAIL_WINDOW_MS {
             entry.fails = 0;
             entry.window_start_ms = now_ms;
@@ -155,7 +155,7 @@ impl UiLoginRates {
         }
     }
 
-    /// Erfolg setzt den Zaehler zurueck.
+    /// Success resets the counter.
     pub fn success(&self, ip: IpAddr) {
         self.lock().remove(&ip);
     }
@@ -165,16 +165,16 @@ impl UiLoginRates {
     }
 }
 
-/// Authentifizierter UI-Kontext — von [`ui_auth`] eingesteckt (Muster
-/// `AuthUser` in nodaric-s3). Tasks 4-6 ziehen ihn per `Extension` — wer ihn
-/// nicht braucht, ignoriert ihn.
+/// Authenticated UI context — inserted by [`ui_auth`] (pattern
+/// `AuthUser` in nodaric-s3). Tasks 4-6 pull it via `Extension` — whoever
+/// does not need it, ignores it.
 #[derive(Debug, Clone)]
 pub struct UiAdmin {
     pub session_id: String,
     pub token_id: String,
 }
 
-/// UI-eigene Fehlerform (NICHT S3-XML): `{"error": …, "code": …}`.
+/// UI's own error shape (NOT S3-XML): `{"error": …, "code": …}`.
 fn ui_error(status: StatusCode, code: &str, error: &str) -> Response {
     (
         status,
@@ -183,35 +183,35 @@ fn ui_error(status: StatusCode, code: &str, error: &str) -> Response {
         .into_response()
 }
 
-/// Ohne `[raft]`-Ebene gibt es kein Token-Register — die ganze UI-Flaeche ist
-/// nicht bedienbar (Plan-Constraint: /v1/ui/* -> 503).
+/// Without the `[raft]` layer there is no token register — the whole UI surface is
+/// not servable (plan constraint: /v1/ui/* -> 503).
 fn ui_unavailable() -> Response {
     ui_error(
         StatusCode::SERVICE_UNAVAILABLE,
         "unavailable",
-        "UI braucht einen Knoten mit konfiguriertem [raft]",
+        "UI needs a node with configured [raft]",
     )
 }
 
-/// Generisches 401 — ohne Hinweis darauf, WARUM (keine Enumeration).
+/// Generic 401 — without a hint WHY (no enumeration).
 fn ui_unauthorized() -> Response {
     ui_error(
         StatusCode::UNAUTHORIZED,
         "unauthorized",
-        "Sitzung fehlt oder ist abgelaufen",
+        "session missing or expired",
     )
 }
 
-/// Body von `POST /v1/ui/login`: der Klartext des Admin-Tokens.
+/// Body of `POST /v1/ui/login`: the plaintext of the admin token.
 #[derive(Debug, Deserialize)]
 pub struct UiLoginRequest {
     pub token: String,
 }
 
-/// POST /v1/ui/login — Token gegen das lokal angewandte Register pruefen
-/// (non-revoked, `admin_token_hash(id, token)`-Vergleich pro id, Task-1-
-/// Vertrag). Falscher Token: generisches 401 + Pro-IP-Zaehler. Uppercase
-/// wird VOR dem Hash normalisiert (Controller-Ruling).
+/// POST /v1/ui/login — check the token against the locally applied register
+/// (non-revoked, `admin_token_hash(id, token)` comparison per id, Task-1-
+/// contract). Wrong token: generic 401 + per-IP counter. Uppercase
+/// is normalized BEFORE hashing (controller ruling).
 async fn login(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -220,21 +220,21 @@ async fn login(
     let now_ms = nodaric_data::rebuild::now_ms();
     let ip = addr.ip();
     if let Some(blocked_until_ms) = state.ui_login_rates.blocked(ip, now_ms) {
-        // Spec design-plan4:94 — die Sperre emittiert ein Warn-Log: IP +
-        // Sperre-Ende; der Zaehler haelt nie Token-Material.
+        // spec design-plan4:94 — the lockout emits a warn log: IP +
+        // lockout end; the counter never holds token material.
         tracing::warn!(
             ip = %ip,
             blocked_until_ms,
-            "UI-Login: Rate-Limit-Sperre aktiv (429)"
+            "UI login: rate-limit lockout active (429)"
         );
         return ui_error(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limited",
-            "zu viele fehlgeschlagene Logins — bitte kurz warten",
+            "too many failed logins — please wait a moment",
         );
     }
-    // Die Middleware hat das 503 ohne [raft] schon gefiltert; diese
-    // Absicherung kostet zwei Zeilen und schliesst jeden Panic-Pfad.
+    // The middleware already filtered the 503 without [raft]; this
+    // safeguard costs two lines and closes every panic path.
     let Some(view) = state.raft.as_ref() else {
         return ui_unavailable();
     };
@@ -265,8 +265,8 @@ async fn login(
         .into_response()
 }
 
-/// POST /v1/ui/logout — Session loeschen + Cookie kappen. Auth und
-/// CSRF-Header hat die Middleware schon geprueft.
+/// POST /v1/ui/logout — delete session + cut cookie. Auth and
+/// CSRF header was already checked by the middleware.
 async fn logout(
     State(state): State<Arc<AppState>>,
     Extension(admin): Extension<UiAdmin>,
@@ -279,20 +279,20 @@ async fn logout(
         .into_response()
 }
 
-/// Login/Logout als Router<Arc<AppState>> — [`crate::ui::ui_router`] mergt
-/// spatere Sub-Routen (Tasks 4-6) VOR dem Auth-Layer.
+/// Login/logout as Router<Arc<AppState>> — [`crate::ui::ui_router`] merges
+/// later sub-routes (Tasks 4-6) BEFORE the auth layer.
 pub fn login_logout() -> Router<Arc<AppState>> {
     Router::new()
         .route("/v1/ui/login", post(login))
         .route("/v1/ui/logout", post(logout))
 }
 
-/// UI-Auth-Middleware (Muster `sigv4_auth` in nodaric-s3): ohne `[raft]` 503
-/// auf ALLEN /v1/ui/*-Pfaden (einschliesslich Login); ausser Login:
-/// Cookie -> Session (TTL + gleitender Refresh) -> Token-Status gegen die
-/// aktuelle lokale Register-Sicht bei JEDEM Request (sofortiger Tod) -> fuer
-/// Nicht-GET/HEAD der CSRF-Header `x-nodar-ui: 1`. Erfolg steckt den
-/// [`UiAdmin`]-Kontext als Extension.
+/// UI auth middleware (pattern `sigv4_auth` in nodaric-s3): without `[raft]` 503
+/// on ALL /v1/ui/* paths (including login); except login:
+/// cookie -> session (TTL + sliding refresh) -> token status against the
+/// current local register view on EVERY request (immediate death) -> for
+/// non-GET/HEAD the CSRF header `x-nodar-ui: 1`. Success inserts the
+/// [`UiAdmin`] context as extension.
 pub async fn ui_auth(
     State(state): State<Arc<AppState>>,
     mut req: Request,
@@ -311,8 +311,8 @@ pub async fn ui_auth(
     let Some(session) = state.ui_sessions.valid_session(&session_id, now_ms) else {
         return ui_unauthorized();
     };
-    // Sofortiger Tod: Token-Status bei JEDEM Request gegen die lokal
-    // angewandte Sicht (Betreiber-Entscheid) — revoked tötet die Session.
+    // Immediate death: token status on EVERY request against the locally
+    // applied view (operator decision) — revoked kills the session.
     let records = view.role.local_admin_tokens().await;
     let alive = records
         .get(&session.token_id)
@@ -325,15 +325,15 @@ pub async fn ui_auth(
             "Zugriff verweigert",
         );
     }
-    // CSRF: Schreib-Routen (alles ausser GET/HEAD) verlangen den UI-Header —
-    // der Handler wird ohne ihn nie erreicht.
+    // CSRF: write routes (everything except GET/HEAD) require the UI header —
+    // the handler is never reached without it.
     if !matches!(*req.method(), Method::GET | Method::HEAD)
         && req.headers().get(UI_HEADER).and_then(|v| v.to_str().ok()) != Some("1")
     {
         return ui_error(
             StatusCode::BAD_REQUEST,
             "csrf_guard",
-            "Schreib-Routen verlangen den Header x-nodar-ui: 1",
+            "write routes require the header x-nodar-ui: 1",
         );
     }
     req.extensions_mut().insert(UiAdmin {
@@ -343,9 +343,9 @@ pub async fn ui_auth(
     next.run(req).await
 }
 
-/// Den `nodaric_ui_session`-Wert aus dem Cookie-Header holen (mehrere
-/// Cookies koennen vorkommen). Fremde Werte fallen ohnehin durch die
-/// Store-Suche — keine eigene Form-Validierung noetig.
+/// Get the `nodaric_ui_session` value from the cookie header (multiple
+/// cookies can occur). Foreign values fall through the
+/// Store lookup — no own form validation needed.
 fn cookie_session_id(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get(header::COOKIE)?.to_str().ok()?;
     raw.split(';').find_map(|pair| {
@@ -355,17 +355,17 @@ fn cookie_session_id(headers: &HeaderMap) -> Option<String> {
 }
 
 /// Set-Cookie-Wert: HttpOnly + SameSite=Strict + Path=/ (Plan-Pins);
-/// `max_age_s` setzt Max-Age (Logout: 0 kapt das Cookie).
+/// `max_age_s` sets Max-Age (logout: 0 cuts the cookie).
 fn session_cookie(value: &str, max_age_s: Option<u64>) -> HeaderValue {
     let mut header = format!("{SESSION_COOKIE}={value}; HttpOnly; SameSite=Strict; Path=/");
     if let Some(age) = max_age_s {
         header.push_str(&format!("; Max-Age={age}"));
     }
-    HeaderValue::from_str(&header).expect("Cookie-Header ist reines ASCII")
+    HeaderValue::from_str(&header).expect("cookie header is pure ASCII")
 }
 
-/// Vergleich ohne Early-Exit auf die erste Abweichung (Haus-Muster wie in
-/// nodaric-data/nodaric-raftbase): Hash-Vergleich ohne Timing-Leck.
+/// Comparison without early exit on the first deviation (house pattern like in
+/// nodaric-data/nodaric-raftbase): hash comparison without timing leak.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -381,44 +381,44 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 mod tests {
     use super::*;
 
-    /// TTL-Seam (Plan-3-Muster: Tests fuellen den Wert direkt — keine Prod-
-    /// Config-Flaeche): Mini-TTL laeuft ab, gleitender Refresh haelt lebendig.
+    /// TTL seam (Plan-3 pattern: tests fill the value directly — no prod
+    /// config surface): mini TTL expires, sliding refresh keeps it alive.
     #[test]
-    fn session_ttl_seam_laesst_ablaufen() {
+    fn session_ttl_seam_expires() {
         let store = UiSessionStore::with_ttl(100);
         assert_eq!(store.ttl_ms(), 100);
         let id = store.insert("tok1", 1_000);
-        assert_eq!(id.len(), 64, "Session-ID = 32 Zufalls-Bytes als Hex");
+        assert_eq!(id.len(), 64, "session id = 32 random bytes as hex");
         assert!(store.valid_session(&id, 1_050).is_some());
-        // Gleitender Refresh: der Request bei 1_090 laedt auf 1_190 nach vorn.
+        // Sliding refresh: the request at 1_090 reloads to 1_190 forward.
         assert!(store.valid_session(&id, 1_090).is_some());
-        // Nach Ablauf faellt die Session raus — und ist entfernt (RAM bleibt
-        // knapp): der alte Zeitpunkt findet sie nicht mehr.
+        // After expiry the session drops out — and is removed (RAM stays
+        // tight): the old time no longer finds it.
         assert!(store.valid_session(&id, 1_200).is_none());
         assert!(store.valid_session(&id, 1_000).is_none());
-        // Unbekannte ID: nie gueltig.
+        // Unknown id: never valid.
         assert!(store.valid_session("neue-id", 1_000).is_none());
         // Prod-Default = 12 h.
         assert_eq!(UiSessionStore::default().ttl_ms(), SESSION_TTL_MS_DEFAULT);
     }
 
-    /// Rate-Limit-Logik (RAM): 10 Fehlschläge in 60 s sperren 60 s; ein
-    /// Erfolg setzt zurueck; ausserhalb des Fensters zaehlt nicht.
+    /// Rate-limit logic (RAM): 10 failures in 60 s lock 60 s; a
+    /// success resets; outside the window does not count.
     #[test]
-    fn login_rates_sperren_nach_zehn_fehlschlaegen() {
+    fn login_rates_lock_after_ten_failures() {
         let rates = UiLoginRates::default();
         let ip = "127.0.0.1".parse::<IpAddr>().unwrap();
         for i in 0..10u64 {
             assert!(rates.blocked(ip, 1_000 + i).is_none());
             rates.failure(ip, 1_000 + i);
         }
-        // Zehnter Fehlschlag (bei 1_009) sperrt bis 61_009.
+        // Tenth failure (at 1_009) locks until 61_009.
         assert_eq!(rates.blocked(ip, 1_000), Some(1_009 + LOGIN_BLOCK_MS));
         assert!(rates.blocked(ip, 1_009 + LOGIN_BLOCK_MS + 1).is_none());
-        // Erfolg setzt zurueck.
+        // Success resets.
         rates.success(ip);
         assert!(rates.blocked(ip, 0).is_none());
-        // Neues Fenster: 9 Fehlschläge + einer ausserhalb von 60 s sperren nicht.
+        // New window: 9 failures + one outside 60 s do not lock out.
         for i in 0..9u64 {
             rates.failure(ip, 10_000 + i);
         }
@@ -428,7 +428,7 @@ mod tests {
 
     /// Cookie-Parser + Set-Cookie-Flags (Plan-Pins).
     #[test]
-    fn cookie_findung_und_set_cookie_flags() {
+    fn cookie_finding_and_set_cookie_flags() {
         let mut headers = HeaderMap::new();
         headers.insert(
             header::COOKIE,

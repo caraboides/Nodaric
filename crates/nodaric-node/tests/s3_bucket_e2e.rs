@@ -1,15 +1,15 @@
-//! Plan 3, Task 10: die S3-Bucket-Oberflaeche (Bucket-Operationen + XML-
-//! Fehlerformat) e2e am ECHTEN Node-Router (Muster bucket_e2e/meta_e2e):
-//! dedizierter [s3]-Port, SigV4-Auth (KEIN G1-Secret — SigV4 ist die Auth
-//! dieser Public-Flaeche), Lifecycle, die Leere-Regel (409 BucketNotEmpty
-//! vor RemoveBucket) und die Ablehnung ungesignter/verfalschter Requests als
+//! Plan 3, Task 10: the S3 bucket surface (bucket operations + XML-
+//! error format) e2e on the REAL node router (pattern bucket_e2e/meta_e2e):
+//! dedicated [s3] port, SigV4 auth (NO G1 secret — SigV4 is the auth
+//! of this public surface), lifecycle, the empty rule (409 BucketNotEmpty
+//! before RemoveBucket) and the rejection of unsigned/forged requests as
 //! S3-XML.
 //!
-//! Der Test-Signer unten ist absichtlich EIGENSTAENDIG (nutzt nicht die
-//! nodaric-s3-Internas) — die Verankerung bleibt wie bei Task 8 auf der
-//! Implementierungsseite. Dynamisches Datum (Plan 5, Task 9): das
-//! ±15-Minuten-Skew-Fenster lehnt fruehere Fix-Daten (20200101) ab; der
-//! Stempel stammt jetzt-orientiert aus `support::now_amz_stamp`.
+//! The test signer below is deliberately SELF-CONTAINED (does not use the
+//! nodaric-s3 internals) — the anchoring stays like Task 8 on the
+//! implementation side. Dynamic date (Plan 5, Task 9): the
+//! ±15-minute skew window rejects older fixed dates (20200101); the
+//! stamp comes now-oriented from `support::now_amz_stamp`.
 
 mod support;
 
@@ -31,7 +31,7 @@ use support::{
 // ---------------------------------------------------------------------------
 
 const REGION: &str = "us-east-1";
-/// Hash des leeren Koerpers — alle Bucket-Operationen hier haben leeren Body.
+/// Hash of the empty body — all bucket operations here have an empty body.
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 fn t_sha256_hex(bytes: &[u8]) -> String {
@@ -59,10 +59,10 @@ fn t_hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
     Sha256::digest(&outer).into()
 }
 
-/// Signiert `method path?query` gegen den Benutzer; `host` ist der Header-
-/// Wert, den reqwest aus der URL sendet. Liefert den Authorization-Wert +
-/// den verwendeten x-amz-date-Stempel (Plan 5, Task 9: dynamisches Datum —
-/// das Skew-Fenster akzeptiert nur aktuelle Zeit, Fix-Datum faellt durch).
+/// Signs `method path?query` against the user; `host` is the header
+/// value reqwest sends from the URL. Returns the Authorization value +
+/// the used x-amz-date stamp (Plan 5, Task 9: dynamic date —
+/// the skew window accepts only current time, a fixed date falls through).
 fn sign(
     method: &str,
     path: &str,
@@ -72,9 +72,9 @@ fn sign(
     secret: &str,
 ) -> (String, String) {
     let (date, amz_date) = now_amz_stamp();
-    // Kanonische Query: rohe Wire-Paare 1:1 (kein Re-Encode), sortiert —
-    // Paar ohne '=' folgt botocore: Schluessel mit leerem Wert ("a" -> "a=").
-    // Gleiche Regel wie die Verifikationsseite (Task-8-Wire-Fix).
+    // Canonical query: raw wire pairs 1:1 (no re-encode), sorted —
+    // Pair without '=' follows botocore: key with empty value ("a" -> "a=").
+    // Same rule as the verification side (Task-8 wire fix).
     let mut pairs: Vec<(&str, &str)> = if query.is_empty() {
         vec![]
     } else {
@@ -115,7 +115,7 @@ fn sign(
     )
 }
 
-/// Signierter Request gegen den S3-Port eines Nodes (`query` roh ohne "?").
+/// Signed request against the S3 port of a node (`query` raw without "?").
 fn s3_req(
     client: &reqwest::Client,
     method: reqwest::Method,
@@ -140,8 +140,8 @@ fn s3_req(
 }
 
 // ---------------------------------------------------------------------------
-// Cluster-Basis: drei [raft]-Nodes mit S3-Port + Init-Shard (deterministisch,
-// wie meta_e2e `cluster_with_shard` — nicht auf den Planner-Takt warten)
+// Cluster base: three [raft] nodes with S3 port + init shard (deterministic,
+// like meta_e2e `cluster_with_shard` — do not wait for the planner tick)
 // ---------------------------------------------------------------------------
 
 async fn boot_3() -> (tempfile::TempDir, Vec<NodeHandle>) {
@@ -153,7 +153,7 @@ async fn boot_3() -> (tempfile::TempDir, Vec<NodeHandle>) {
         plan_node(dir.path(), "s3"),
     ];
     let members = members_of(&nodes);
-    // Sequenziell wie bucket_e2e: Seed = rpc-Adresse von node-1.
+    // Sequential like bucket_e2e: seed = rpc address of node-1.
     let mut cfg_a = raft_node_config(&nodes[0], dir.path(), &cluster, &members, vec![]);
     cfg_a.node.s3_listen = Some("127.0.0.1:0".parse().unwrap());
     let a = start(cfg_a).await.unwrap();
@@ -174,9 +174,9 @@ async fn boot_3() -> (tempfile::TempDir, Vec<NodeHandle>) {
     (dir, handles)
 }
 
-/// Init-Shard ueber die volle Range von Hand seeden (Muster meta_e2e
-/// `cluster_with_shard`): danach routet jeder Key dorthin und die Meta-
-/// Gruppen starten mit dem Watcher-Takt.
+/// Seed the init shard over the full range by hand (pattern meta_e2e
+/// `cluster_with_shard`): after that every key routes there and the meta-
+/// groups start with the watcher tick.
 async fn seed_init_shard(handles: &[NodeHandle]) {
     let replicas = [
         RaftNodeId::from(&handles[0].node_id),
@@ -232,11 +232,11 @@ async fn config_leader_idx(handles: &[NodeHandle]) -> usize {
             return i;
         }
     }
-    panic!("kein config-leader bekannt");
+    panic!("no config leader known");
 }
 
-/// S3-Benutzer ueber die G1-Admin-Route anlegen (Task 8): liefert
-/// (access_key, secret) — das Secret kommt genau einmal zurueck.
+/// Create an S3 user via the G1-admin route (Task 8): returns
+/// (access_key, secret) — the secret comes back exactly once.
 async fn create_s3_user(leader: &NodeHandle) -> (String, String) {
     let res = reqwest::Client::new()
         .post(format!("http://{}/v1/config/s3-users", leader.rpc_addr))
@@ -253,9 +253,9 @@ async fn create_s3_user(leader: &NodeHandle) -> (String, String) {
     )
 }
 
-/// Objekt-Register-Zeile ueber die oeffentliche Meta-API schreiben
-/// (Key = `bucket\0pfad`, wie die Objekt-Pipeline Task 5/6). Wiederholt bis
-/// Erfolg — die Meta-Gruppe startet mit dem Watcher-Takt (<= 2 s).
+/// Write an object register row via the public meta API
+/// (key = `bucket\0path`, like the object pipeline Task 5/6). Repeats until
+/// success — the meta group starts with the watcher tick (<= 2 s).
 async fn put_register(h: &NodeHandle, bucket: &str, path: &str) {
     wait_until(Duration::from_secs(20), || async {
         let res = reqwest::Client::new()
@@ -280,15 +280,15 @@ async fn delete_register(h: &NodeHandle, bucket: &str, path: &str) {
     .await;
 }
 
-/// Base64 fuer den Split-Seam (split_key_b64) — wie meta_e2e `b64`.
+/// Base64 for the split seam (split_key_b64) — like meta_e2e `b64`.
 fn b64(bytes: &[u8]) -> String {
     use base64::Engine as _;
     base64::prelude::BASE64_STANDARD.encode(bytes)
 }
 
-/// Liegt `key` in der Range der Meta-Gruppe `gkey`? (G1-/raft-Route, wie
-/// meta_e2e `owns_in_range`.) Zeuge fuer die Shard-Zugehoerigkeit einer
-/// Register-Zeile nach einem Split.
+/// Is `key` in the range of the meta group `gkey`? (G1/raft route, like
+/// meta_e2e `owns_in_range`.) Witness for the shard membership of a
+/// register row after a split.
 async fn owns_in_range(h: &NodeHandle, gkey: &str, key: &[u8]) -> bool {
     let res = reqwest::Client::new()
         .get(format!("http://{}/raft/{gkey}/owns", h.rpc_addr))
@@ -306,7 +306,7 @@ async fn owns_in_range(h: &NodeHandle, gkey: &str, key: &[u8]) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Brief Step 1: create -> head -> list -> delete -> head 404; dup create ->
-/// 409 mit XML-Code BucketAlreadyExists.
+/// 409 with XML code BucketAlreadyExists.
 #[tokio::test]
 async fn s3_bucket_lifecycle() {
     let (dir, handles) = boot_3().await;
@@ -321,7 +321,7 @@ async fn s3_bucket_lifecycle() {
         &client,
         reqwest::Method::PUT,
         s3,
-        "/v1/s3/medien",
+        "/v1/s3/media",
         "",
         &ak,
         &secret,
@@ -331,10 +331,10 @@ async fn s3_bucket_lifecycle() {
     .unwrap();
     assert_eq!(res.status(), 200);
     let body = res.text().await.unwrap();
-    assert!(body.is_empty(), "CreateBucket hat keinen Body");
+    assert!(body.is_empty(), "CreateBucket has no body");
 
-    // Review-Minor 3 (Ledger H-b): Owner-Readback ueber die G1-Liste — der
-    // Bucket muss den authentifizierten Access-Key als Owner tragen.
+    // Review-minor 3 (ledger H-b): owner readback via the G1 list — the
+    // bucket must carry the authenticated access key as owner.
     let res = reqwest::Client::new()
         .get(format!("http://{}/v1/config/buckets", node.rpc_addr))
         .header("x-nodar-raft", SECRET)
@@ -347,8 +347,8 @@ async fn s3_bucket_lifecycle() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|b| b["name"] == json!("medien"))
-        .expect("Bucket in der G1-Liste");
+        .find(|b| b["name"] == json!("media"))
+        .expect("bucket in the G1 list");
     assert_eq!(
         entry["owner"],
         json!(ak),
@@ -360,7 +360,7 @@ async fn s3_bucket_lifecycle() {
         &client,
         reqwest::Method::HEAD,
         s3,
-        "/v1/s3/medien",
+        "/v1/s3/media",
         "",
         &ak,
         &secret,
@@ -370,13 +370,13 @@ async fn s3_bucket_lifecycle() {
     .unwrap();
     assert_eq!(res.status(), 200);
 
-    // GetBucketLocation (?location=, wie botocore sie sendet) -> 200 +
+    // GetBucketLocation (?location=, as botocore sends it) -> 200 +
     // us-east-1-Constraint.
     let res = s3_req(
         &client,
         reqwest::Method::GET,
         s3,
-        "/v1/s3/medien",
+        "/v1/s3/media",
         "location=",
         &ak,
         &secret,
@@ -391,7 +391,7 @@ async fn s3_bucket_lifecycle() {
         "Location-XML: {body}"
     );
 
-    // ListBuckets (GET /v1/s3/) -> 200 + XML mit dem Namen.
+    // ListBuckets (GET /v1/s3/) -> 200 + XML with the name.
     let res = s3_req(
         &client,
         reqwest::Method::GET,
@@ -407,7 +407,7 @@ async fn s3_bucket_lifecycle() {
     assert_eq!(res.status(), 200);
     let body = res.text().await.unwrap();
     assert!(
-        body.contains("<ListAllMyBucketsResult") && body.contains("<Name>medien</Name>"),
+        body.contains("<ListAllMyBucketsResult") && body.contains("<Name>media</Name>"),
         "ListBuckets-XML: {body}"
     );
 
@@ -416,7 +416,7 @@ async fn s3_bucket_lifecycle() {
         &client,
         reqwest::Method::PUT,
         s3,
-        "/v1/s3/medien",
+        "/v1/s3/media",
         "",
         &ak,
         &secret,
@@ -428,16 +428,16 @@ async fn s3_bucket_lifecycle() {
     let body = res.text().await.unwrap();
     assert!(
         body.contains("<Code>BucketAlreadyExists</Code>"),
-        "Fehler-XML: {body}"
+        "error XML: {body}"
     );
-    assert!(body.contains("<RequestId>"), "Fehler-XML braucht RequestId");
+    assert!(body.contains("<RequestId>"), "error XML needs RequestId");
 
-    // DeleteBucket (leer) -> 204.
+    // DeleteBucket (empty) -> 204.
     let res = s3_req(
         &client,
         reqwest::Method::DELETE,
         s3,
-        "/v1/s3/medien",
+        "/v1/s3/media",
         "",
         &ak,
         &secret,
@@ -447,12 +447,12 @@ async fn s3_bucket_lifecycle() {
     .unwrap();
     assert_eq!(res.status(), 204);
 
-    // HeadBucket danach -> 404.
+    // HeadBucket afterwards -> 404.
     let res = s3_req(
         &client,
         reqwest::Method::HEAD,
         s3,
-        "/v1/s3/medien",
+        "/v1/s3/media",
         "",
         &ak,
         &secret,
@@ -462,12 +462,12 @@ async fn s3_bucket_lifecycle() {
     .unwrap();
     assert_eq!(res.status(), 404);
 
-    // Loeschen eines fehlenden Buckets -> 404 NoSuchBucket.
+    // Deleting a missing bucket -> 404 NoSuchBucket.
     let res = s3_req(
         &client,
         reqwest::Method::DELETE,
         s3,
-        "/v1/s3/fehlt",
+        "/v1/s3/missing",
         "",
         &ak,
         &secret,
@@ -479,7 +479,7 @@ async fn s3_bucket_lifecycle() {
     let body = res.text().await.unwrap();
     assert!(
         body.contains("<Code>NoSuchBucket</Code>"),
-        "Fehler-XML: {body}"
+        "error XML: {body}"
     );
 
     for h in handles {
@@ -488,8 +488,8 @@ async fn s3_bucket_lifecycle() {
     drop(dir);
 }
 
-/// Brief Step 2: Objekt-Register-Zeile im Bucket -> S3 DELETE -> 409
-/// BucketNotEmpty, Bucket bleibt; Zeile weg -> DELETE -> 204.
+/// Brief Step 2: object register row in the bucket -> S3 DELETE -> 409
+/// BucketNotEmpty, bucket stays; row gone -> DELETE -> 204.
 #[tokio::test]
 async fn delete_nonempty_bucket_409() {
     let (dir, handles) = boot_3().await;
@@ -499,12 +499,12 @@ async fn delete_nonempty_bucket_409() {
     let node = &handles[l];
     let s3 = node.s3_addr.unwrap();
 
-    // Bucket anlegen + eine Register-Zeile direkt ueber die Meta-API.
+    // Create bucket + one register row directly via the meta API.
     let res = s3_req(
         &client,
         reqwest::Method::PUT,
         s3,
-        "/v1/s3/voll",
+        "/v1/s3/full",
         "",
         &ak,
         &secret,
@@ -513,14 +513,14 @@ async fn delete_nonempty_bucket_409() {
     .await
     .unwrap();
     assert_eq!(res.status(), 200);
-    put_register(node, "voll", "datei.txt").await;
+    put_register(node, "full", "file.txt").await;
 
     // S3 DELETE -> 409 BucketNotEmpty (Leere-Regel, Ledger H-a).
     let res = s3_req(
         &client,
         reqwest::Method::DELETE,
         s3,
-        "/v1/s3/voll",
+        "/v1/s3/full",
         "",
         &ak,
         &secret,
@@ -532,15 +532,15 @@ async fn delete_nonempty_bucket_409() {
     let body = res.text().await.unwrap();
     assert!(
         body.contains("<Code>BucketNotEmpty</Code>"),
-        "Fehler-XML: {body}"
+        "error XML: {body}"
     );
 
-    // Bucket ist noch da.
+    // Bucket is still there.
     let res = s3_req(
         &client,
         reqwest::Method::HEAD,
         s3,
-        "/v1/s3/voll",
+        "/v1/s3/full",
         "",
         &ak,
         &secret,
@@ -550,13 +550,13 @@ async fn delete_nonempty_bucket_409() {
     .unwrap();
     assert_eq!(res.status(), 200);
 
-    // Zeile loeschen -> DELETE succeeds (204).
-    delete_register(node, "voll", "datei.txt").await;
+    // delete row -> DELETE succeeds (204).
+    delete_register(node, "full", "file.txt").await;
     let res = s3_req(
         &client,
         reqwest::Method::DELETE,
         s3,
-        "/v1/s3/voll",
+        "/v1/s3/full",
         "",
         &ak,
         &secret,
@@ -572,13 +572,13 @@ async fn delete_nonempty_bucket_409() {
     drop(dir);
 }
 
-/// Review-FAIL-Fall (Task 10): Auto-Split mitten in der Bucket-Range — die
-/// Register-Zeilen eines Buckets koennen danach auf MEHREREN Meta-Shards
-/// liegen. Der Leere-Check muss alle schneidenden Shards scannen, sonst
-/// 204 auf einem vollen Bucket (und der Orphan-GC loescht die Daten spaeter
-/// still). Seam: One-Shot-Split (G1) auf dem Init-Shard; Zeile per echtem
-/// /v1/meta/put auf dem RECHTEN Shard — shard_for(prefix) sieht nur den
-/// linken, der Single-Shard-Check haeelte also 204.
+/// Review-FAIL case (Task 10): auto-split in the middle of the bucket range — the
+/// register rows of a bucket can afterwards lie on SEVERAL meta shards
+/// . The empty check must scan all intersecting shards, else
+/// 204 on a full bucket (and the orphan GC deletes the data later
+/// silently). Seam: one-shot split (G1) on the init shard; row via real
+/// /v1/meta/put on the RIGHT shard — shard_for(prefix) sees only the
+/// left, so the single-shard check would answer 204.
 #[tokio::test]
 async fn delete_nonempty_bucket_after_split_409() {
     let (dir, handles) = boot_3().await;
@@ -588,12 +588,12 @@ async fn delete_nonempty_bucket_after_split_409() {
     let node = &handles[l];
     let s3 = node.s3_addr.unwrap();
 
-    // Bucket anlegen — Register bleibt leer.
+    // Create bucket — register stays empty.
     let res = s3_req(
         &client,
         reqwest::Method::PUT,
         s3,
-        "/v1/s3/streuer",
+        "/v1/s3/scatter",
         "",
         &ak,
         &secret,
@@ -603,9 +603,9 @@ async fn delete_nonempty_bucket_after_split_409() {
     .unwrap();
     assert_eq!(res.status(), 200);
 
-    // Split mitten in die Bucket-Range: Split-Key `streuer\0m` — eigene
-    // Register-Keys (`streuer\0zeitung.txt` >= Split-Key) wandern rechts.
-    let split_key = b"streuer\x00m".to_vec();
+    // Split in the middle of the bucket range: split key `scatter\0m` — own
+    // register keys (`scatter\0newspaper.txt` >= split key) move right.
+    let split_key = b"scatter\x00m".to_vec();
     let left_gkey = nodaric_meta::meta_group_key(nodaric_raftbase::group_id_for_range(b""));
     let right_gkey = nodaric_meta::meta_group_key(nodaric_raftbase::group_id_for_range(&split_key));
     let replicas_r: Vec<String> = handles
@@ -627,8 +627,8 @@ async fn delete_nonempty_bucket_after_split_409() {
     let text = res.text().await.unwrap();
     assert_eq!(split_status.as_u16(), 200, "one-shot split: {text}");
 
-    // Frische Map ueberall abwarten (Watcher-Takt <= 2 s), damit der Put
-    // rechts landet — sonst pflaenzt die Zeile in den linken Shard.
+    // Wait for a fresh map everywhere (watcher tick <= 2 s), so the put
+    // lands on the right — otherwise the row plants into the left shard.
     wait_until(Duration::from_secs(30), || async {
         for h in handles.iter() {
             if status(h).await["shards"] != json!(2) {
@@ -639,25 +639,25 @@ async fn delete_nonempty_bucket_after_split_409() {
     })
     .await;
 
-    // Zeile auf dem RECHTEN Shard pflanzen (echter /v1/meta/put) + Zeuge,
-    // dass sie ausserhalb der linken Range liegt.
-    put_register(node, "streuer", "zeitung.txt").await;
-    let key = nodaric_meta::object_key("streuer", "zeitung.txt");
+    // Plant the row on the RIGHT shard (real /v1/meta/put) + witness,
+    // that it lies outside the left range.
+    put_register(node, "scatter", "newspaper.txt").await;
+    let key = nodaric_meta::object_key("scatter", "newspaper.txt");
     assert!(
         owns_in_range(node, &right_gkey, &key).await,
-        "Zeile muss im rechten Shard liegen"
+        "row must lie in the right shard"
     );
     assert!(
         !owns_in_range(node, &left_gkey, &key).await,
-        "linker Shard darf die Zeile nicht mehr besitzen"
+        "left shard must not own the row anymore"
     );
 
-    // S3 DELETE -> 409 BucketNotEmpty (Cross-Shard-Scan), Bucket ueberlebt.
+    // S3 DELETE -> 409 BucketNotEmpty (cross-shard scan), bucket survives.
     let res = s3_req(
         &client,
         reqwest::Method::DELETE,
         s3,
-        "/v1/s3/streuer",
+        "/v1/s3/scatter",
         "",
         &ak,
         &secret,
@@ -669,13 +669,13 @@ async fn delete_nonempty_bucket_after_split_409() {
     let body = res.text().await.unwrap();
     assert!(
         body.contains("<Code>BucketNotEmpty</Code>"),
-        "Fehler-XML: {body}"
+        "error XML: {body}"
     );
     let res = s3_req(
         &client,
         reqwest::Method::HEAD,
         s3,
-        "/v1/s3/streuer",
+        "/v1/s3/scatter",
         "",
         &ak,
         &secret,
@@ -683,15 +683,15 @@ async fn delete_nonempty_bucket_after_split_409() {
     .send()
     .await
     .unwrap();
-    assert_eq!(res.status(), 200, "Bucket ueberlebt die Ablehnung");
+    assert_eq!(res.status(), 200, "bucket survives the rejection");
 
-    // Zeile weg -> DELETE 204: der Scan blockiert nicht dauerhaft.
-    delete_register(node, "streuer", "zeitung.txt").await;
+    // Row gone -> DELETE 204: the scan does not block permanently.
+    delete_register(node, "scatter", "newspaper.txt").await;
     let res = s3_req(
         &client,
         reqwest::Method::DELETE,
         s3,
-        "/v1/s3/streuer",
+        "/v1/s3/scatter",
         "",
         &ak,
         &secret,
@@ -707,9 +707,9 @@ async fn delete_nonempty_bucket_after_split_409() {
     drop(dir);
 }
 
-/// Ein signierter Write auf einem FOLLOWER geht einmalig per Forward an die
-/// G1-Admin-Route des Config-Leaders und funktioniert trotzdem — "S3-Gateway
-/// auf jedem Node" (Haus-Muster fuer client-facing Writes, wie die Meta-API).
+/// A signed write on a FOLLOWER goes once via forward to the
+/// G1-admin route of the config leader and works anyway — "S3 gateway
+/// on every node" (house pattern for client-facing writes, like the meta API).
 #[tokio::test]
 async fn s3_write_on_follower_forwards_to_leader() {
     let (dir, handles) = boot_3().await;
@@ -719,9 +719,9 @@ async fn s3_write_on_follower_forwards_to_leader() {
     let follower = &handles[(l + 1) % 3];
     let s3 = follower.s3_addr.unwrap();
 
-    // Benutzer-Propagierung zum Follower absichern (Apply-Lag ms): ein
-    // signierter READ auf dem Follower geht erst durch, wenn die Middleware
-    // den Benutzer im lokalen Register findet.
+    // Secure user propagation to the follower (apply lag ms): a
+    // signed READ on the follower only goes through when the middleware
+    // finds the user in the local register.
     wait_until(Duration::from_secs(10), || async {
         let res = s3_req(
             &client,
@@ -738,7 +738,7 @@ async fn s3_write_on_follower_forwards_to_leader() {
     })
     .await;
 
-    // Create ueber den Follower -> 200 (geforwardet).
+    // Create via the follower -> 200 (forwarded).
     let res = s3_req(
         &client,
         reqwest::Method::PUT,
@@ -753,7 +753,7 @@ async fn s3_write_on_follower_forwards_to_leader() {
     .unwrap();
     assert_eq!(res.status(), 200);
 
-    // Der Bucket ist am Leader sichtbar (dort committet).
+    // The bucket is visible at the leader (there it commits).
     let leader_s3 = handles[l].s3_addr.unwrap();
     let res = s3_req(
         &client,
@@ -769,7 +769,7 @@ async fn s3_write_on_follower_forwards_to_leader() {
     .unwrap();
     assert_eq!(res.status(), 200);
 
-    // Delete ueber den Follower -> 204 (Leer-Check am Follower, Forward).
+    // Delete via the follower -> 204 (empty check at the follower, forward).
     let res = s3_req(
         &client,
         reqwest::Method::DELETE,
@@ -790,10 +790,10 @@ async fn s3_write_on_follower_forwards_to_leader() {
     drop(dir);
 }
 
-/// Auth-Ablehnungen als S3-XML: unsigniert -> 403 AccessDenied; falsches
+/// Auth rejections as S3-XML: unsigned -> 403 AccessDenied; wrong
 /// Secret -> 403 SignatureDoesNotMatch; unbekannter Access-Key -> 403
-/// InvalidAccessKeyId. Ein gueltig signierter Request erreicht den Handler
-/// (200er-Pfad, s. Lifecycle-Test).
+/// InvalidAccessKeyId. A validly signed request reaches the handler
+/// (200s path, see lifecycle test).
 #[tokio::test]
 async fn s3_auth_rejections() {
     let (dir, handles) = boot_3().await;
@@ -802,9 +802,9 @@ async fn s3_auth_rejections() {
     let client = reqwest::Client::new();
     let s3 = handles[l].s3_addr.unwrap();
 
-    // Unsignierter Request -> 403 AccessDenied-XML (vor jedem Handler).
+    // Unsigned request -> 403 AccessDenied-XML (before every handler).
     let res = client
-        .put(format!("http://{}/v1/s3/ohne-auth", s3))
+        .put(format!("http://{}/v1/s3/no-auth", s3))
         .send()
         .await
         .unwrap();
@@ -812,11 +812,11 @@ async fn s3_auth_rejections() {
     let body = res.text().await.unwrap();
     assert!(
         body.contains("<Code>AccessDenied</Code>"),
-        "Fehler-XML: {body}"
+        "error XML: {body}"
     );
 
     // Falsches Secret -> 403 SignatureDoesNotMatch.
-    let wrong = "FALSCH".repeat(10);
+    let wrong = "WRONG".repeat(10);
     let res = s3_req(
         &client,
         reqwest::Method::PUT,
@@ -833,7 +833,7 @@ async fn s3_auth_rejections() {
     let body = res.text().await.unwrap();
     assert!(
         body.contains("<Code>SignatureDoesNotMatch</Code>"),
-        "Fehler-XML: {body}"
+        "error XML: {body}"
     );
 
     // Unbekannter Access-Key -> 403 InvalidAccessKeyId.
@@ -853,10 +853,10 @@ async fn s3_auth_rejections() {
     let body = res.text().await.unwrap();
     assert!(
         body.contains("<Code>InvalidAccessKeyId</Code>"),
-        "Fehler-XML: {body}"
+        "error XML: {body}"
     );
 
-    // Gueltig signiert erreicht den Handler: GET /v1/s3/ -> 200 XML.
+    // Validly signed reaches the handler: GET /v1/s3/ -> 200 XML.
     let res = s3_req(
         &client,
         reqwest::Method::GET,
@@ -878,9 +878,9 @@ async fn s3_auth_rejections() {
 }
 
 /// Fixwave C1: GET /{bucket}?uploads = ListMultipartUploads (definierte
-/// S3-Operation) darf nicht zu ListObjects V1 durchfallen — explizites 501
-/// + NotImplemented-XML (Runbook-Zusage). Vor Fixwave C1 kam 200 +
-/// V1-List-XML (falsche Form) zurueck.
+/// S3 operation) must not fall through to ListObjects V1 — explicit 501
+/// + NotImplemented-XML (runbook promise). Before Fixwave C1 came 200 +
+/// V1 list XML (wrong shape) back.
 #[tokio::test]
 async fn s3_bucket_uploads_501() {
     let (dir, handles) = boot_3().await;
@@ -893,7 +893,7 @@ async fn s3_bucket_uploads_501() {
         &client,
         reqwest::Method::GET,
         s3,
-        "/medien",
+        "/media",
         "uploads",
         &ak,
         &secret,
@@ -904,7 +904,7 @@ async fn s3_bucket_uploads_501() {
     assert_eq!(
         res.status(),
         501,
-        "?uploads muss 501 sein, kein V1-Fall-Through"
+        "?uploads must be 501, no V1 fall-through"
     );
     let body = res.text().await.unwrap();
     assert!(body.contains("<Code>NotImplemented</Code>"), "XML: {body}");

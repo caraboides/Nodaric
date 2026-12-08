@@ -1,16 +1,16 @@
 /**
- * UI-Fetch-Helper (Plan 4, Task 7): der einzige Zugang zu den /v1/ui/*-Routen.
+ * UI fetch helper (Plan 4, Task 7): the only access to the /v1/ui/* routes.
  *
  * Vertrags-Fixpunkte (Task-3-Report):
- * - `credentials: "include"` — das Session-Cookie `nodaric_ui_session` reist
- *   mit (HttpOnly; der Browser fuehrt es ohnehin, der Helper stellt es sicher).
- * - Writes (alles ausser GET/HEAD) tragen `X-Nodar-UI: 1` — ohne den Header
- *   lehnt die Middleware mit 400 `csrf_guard` ab, bevor der Handler läuft.
- * - 401 (`unauthorized`) feuert den registrierten Handler — die App flippt
- *   damit aufs LoginPanel (House-Muster: kein State-Kit, ein Callback).
+ * - `credentials: "include"` — the session cookie `nodaric_ui_session` travels
+ *   with it (HttpOnly; the browser carries it anyway, the helper makes sure).
+ * - Writes (everything except GET/HEAD) carry `X-Nodar-UI: 1` — without the header
+ *   the middleware rejects with 400 `csrf_guard` before the handler runs.
+ * - 401 (`unauthorized`) fires the registered handler — the app flips
+ *   to the LoginPanel (house pattern: no state kit, one callback).
  *
- * Fehlerform der UI (Task-3/4/6): `{"error": <Menschentext>, "code": <stabiler
- * Code>}` — nicht-ok-Antworten werfen `UiError` mit geparstem Body.
+ * Error shape of the UI (Task-3/4/6): `{"error": <human text>, "code": <stable
+ * code>}` — non-ok answers throw `UiError` with parsed body.
  */
 
 export interface UiErrorBody {
@@ -18,7 +18,7 @@ export interface UiErrorBody {
   code: string;
 }
 
-/** Nicht-ok-Antwort einer UI-Route: HTTP-Status, stabiler Code, Menschatext. */
+/** Non-ok answer of a UI route: HTTP status, stable code, human text. */
 export class UiError extends Error {
   readonly status: number;
   readonly code: string | null;
@@ -34,17 +34,17 @@ export class UiError extends Error {
 let unauthorizedHandler: (() => void) | null = null;
 
 /**
- * Registriert den 401-Handler (App: Flip aufs LoginPanel); `null` meldet ab.
- * Bewusst ein einzelner Callback statt Event-Bus — nur die App lauscht.
+ * Registers the 401 handler (App: flip to LoginPanel); `null` unsubscribes.
+ * Deliberately a single callback instead of an event bus — only the app listens.
  */
 export function setUnauthorizedHandler(handler: (() => void) | null): void {
   unauthorizedHandler = handler;
 }
 
 /**
- * Fetch gegen die UI-Routen: Session-Cookie + CSRF-Header auf Writes +
- * 401-Event. Nicht-ok wirft `UiError` (der Body `{"error","code"}` wird hier
- * geschluckt und geparst — Aufrufer brauchen ihn sonst nicht).
+ * Fetch against the UI routes: session cookie + CSRF header on writes +
+ * 401 event. Non-ok throws `UiError` (the body `{"error","code"}` is swallowed
+ * and parsed here — callers do not need it otherwise).
  */
 export async function uiFetch(path: string, init: RequestInit = {}): Promise<Response> {
   const method = (init.method ?? "GET").toUpperCase();
@@ -61,33 +61,33 @@ export async function uiFetch(path: string, init: RequestInit = {}): Promise<Res
     try {
       body = (await res.json()) as UiErrorBody;
     } catch {
-      // leerer oder nicht-JSON-Body — der Status bleibt die ehrliche Quelle
+      // empty or non-JSON body — the status stays the honest source
     }
     throw new UiError(res.status, body?.error ?? `HTTP ${res.status}`, body?.code ?? null);
   }
   return res;
 }
 
-/** Komfort fuer Antworten mit Payload (200/201/202): uiFetch + JSON-Body. */
+/** Convenience for answers with payload (200/201/202): uiFetch + JSON body. */
 export async function uiJson<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await uiFetch(path, init);
   return (await res.json()) as T;
 }
 
 /**
- * Upload mit Fortschritts-Events (Plan 4, Task 8): PUT mit Stream-Body
- * (File/Blob — XHR streamt den Body, kein Puffern im JS-Heap; die Server-
- * Pipeline fragmentiert intern, Task-5-Vertrag). fetch kann Upload-
- * fortschritt nicht melden, darum lebt dieser Pfad neben uiFetch — mit
- * identischem Vertrag: Session-Cookie (`withCredentials`), `X-Nodar-UI: 1`
- * (Write/CSRF), 401 feuert den registrierten Handler, nicht-ok wirft
- * `UiError` (gleiche Fehlerform). Der Body geht unveraendert an `xhr.send`
- * (Stream, nicht Buffer).
+ * Upload with progress events (Plan 4, Task 8): PUT with stream body
+ * (File/Blob — XHR streams the body, no buffering in the JS heap; the server
+ * pipeline fragments internally, Task-5 contract). fetch cannot report upload
+ * progress, so this path lives next to uiFetch — with
+ * identical contract: session cookie (`withCredentials`), `X-Nodar-UI: 1`
+ * (write/CSRF), 401 fires the registered handler, non-ok throws
+ * `UiError` (same error shape). The body goes unchanged to `xhr.send`
+ * (stream, not buffer).
  */
 export function uiUpload<T = void>(
   path: string,
-  // XMLHttpRequestBodyInit (Blob/File/Buffer) — XHR kennt keinen
-  // ReadableStream-Body; der Blob-Stream geht unveraendert an xhr.send.
+  // XMLHttpRequestBodyInit (Blob/File/Buffer) — XHR knows no
+  // ReadableStream body; the blob stream goes unchanged to xhr.send.
   body: XMLHttpRequestBodyInit,
   onProgress?: (loaded: number, total: number) => void,
 ): Promise<T> {
@@ -116,12 +116,12 @@ export function uiUpload<T = void>(
         try {
           parsed = JSON.parse(xhr.responseText) as UiErrorBody;
         } catch {
-          // leerer oder nicht-JSON-Body — der Status bleibt die ehrliche Quelle
+          // empty or non-JSON body — the status stays the honest source
         }
         reject(new UiError(xhr.status, parsed?.error ?? `HTTP ${xhr.status}`, parsed?.code ?? null));
       }
     };
-    xhr.onerror = () => reject(new Error("Upload fehlgeschlagen (Netzwerkfehler)"));
+    xhr.onerror = () => reject(new Error("upload failed (network error)"));
     xhr.send(body);
   });
 }

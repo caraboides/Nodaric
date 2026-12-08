@@ -1,6 +1,6 @@
-//! UI-Plane (Plan 4): Mount + Middleware-Verkabelung der /v1/ui/*-Flaeche.
-//! Die Routen haengen am UI-Listener (`ui_app`, http.rs) — NICHT am RPC-Port;
-//! Knoten ohne `[raft]` bekommen von der Middleware ein 503.
+//! UI plane (Plan 4): mount + middleware wiring of the /v1/ui/* surface.
+//! The routes hang on the UI listener (`ui_app`, http.rs) — NOT on the RPC port;
+//! Nodes without `[raft]` get a 503 from the middleware.
 
 pub mod auth;
 pub mod buckets;
@@ -13,15 +13,15 @@ use axum::{middleware, Router};
 
 use crate::http::AppState;
 
-/// UI-Router: Login/Logout + Bucket-Routen (Task 4) + Objekt-Routen
-/// (Task 5) + Loesch-Jobs (Task 6) + Auth-Middleware. Sub-Routen werden als
-/// `merge` VOR dem Layer gehaengt (axum-Layer wirken nur auf Routen, die
-/// schon existieren; Muster s3 routes.rs): Sub-Routen als
-/// `Router<Arc<AppState>>` bauen (OHNE `with_state`) und hier mergen.
+/// UI router: login/logout + bucket routes (Task 4) + object routes
+/// (Task 5) + delete jobs (Task 6) + auth middleware. Sub-routes are built as
+/// `merge` BEFORE the layer (axum layers only act on routes that
+/// already exist; pattern s3 routes.rs): sub-routes as
+/// `Router<Arc<AppState>>` (WITHOUT `with_state`) and merge here.
 ///
-/// Die Middleware [`auth::ui_auth`] laeuft dann vor JEDEM dieser Routen:
-/// Session + Token-Status (sofortiger Tod) + CSRF-Header fuer Writes; der
-/// authentifizierte Kontext liegt als `Extension<auth::UiAdmin>` im Request.
+/// The middleware [`auth::ui_auth`] then runs before EVERY one of these routes:
+/// session + token status (immediate death) + CSRF header for writes; the
+/// authenticated context sits as `Extension<auth::UiAdmin>` in the request.
 pub fn ui_router(state: Arc<AppState>) -> Router {
     auth::login_logout()
         .merge(buckets::ui_routes())

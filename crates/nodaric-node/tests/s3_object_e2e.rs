@@ -1,37 +1,37 @@
-//! Plan 3, Task 11: die S3-Objekt-Oberflaeche e2e am ECHTEN Node-Router
+//! Plan 3, Task 11: the S3 object surface e2e on the REAL node router
 //! (Muster s3_bucket_e2e): Put/Get(+Range)/Head/Delete/Copy + ListObjectsV2
-//! durch den dedizierten [s3]-Port, signiert mit SigV4 (kein G1-Secret auf
-//! dieser Flaeche). Der Test-Signer ist absichtlich EIGENSTAENDIG (wie bei
-//! Task 10 — die Verankerung bleibt auf der Implementierungsseite);
-//! dynamisches Datum (Plan 5, Task 9): das ±15-Minuten-Skew-Fenster lehnt
-//! fruehere Fix-Daten (20200101) ab — Stempel aus `support::now_amz_stamp`.
+//! via the dedicated [s3] port, signed with SigV4 (no G1 secret on
+//! this surface). The test signer is deliberately SELF-CONTAINED (like in
+//! Task 10 — the anchoring stays on the implementation side);
+//! dynamic date (Plan 5, Task 9): the ±15-minute skew window rejects
+//! older fixed dates (20200101) — stamps from `support::now_amz_stamp`.
 //!
-//! Abgedeckt (Brief Steps 1-4 + Follower-Forward):
+//! Covered (brief steps 1-4 + follower forward):
 //! - s3_object_roundtrip_signed: put -> head (Last-Modified != 0, ETag=MD5,
 //!   Content-Length = Objektgroesse) -> get identische Bytes -> delete (204)
-//!   -> get 404 NoSuchKey; delete erneut -> 204 (idempotent).
-//! - range_get_across_chunk_boundary: 40-MiB-Objekt (3 Fragmente), Range quer
-//!   ueber die Chunk-1/2-Grenze -> exakte Bytes + 206 + Content-Range;
+//!   -> get 404 NoSuchKey; delete again -> 204 (idempotent).
+//! - range_get_across_chunk_boundary: 40-MiB object (3 fragments), range across
+//!   over the chunk-1/2 boundary -> exact bytes + 206 + Content-Range;
 //!   unerfuellbare Range -> 416 InvalidRange.
 //! - copy_object_works: gleiches Bucket (neue Version) + unterschiedliches
-//!   Bucket;Quelle fehlt -> 404 NoSuchKey.
-//! - list_objects_v2_prefix_delimiter_pagination: dir/-Struktur — cp-Gruppe
-//!   exakt einmal ueber Seiten, Continuation-Loop sammelt alle Keys genau
-//!   einmal, max-keys respektiert, start-after.
-//! - object_write_on_follower_forwards:PUT ueber einen Meta-Follower ->
-//!   einmaliger Forward an die G1-Register-Route des Leaders (Haus-Muster,
-//!   task-10-report §6); Delete ueber den Follower -> 204.
-//! - Task 13 (Client-Akzeptanz): root_mount_and_delete_objects (Root-Mount +
-//!   DeleteObjects-Batch), aws_chunked_put_decodes (Framing-Dekodierung,
-//!   auch UploadPart), read_on_follower_forwards (GET/HEAD/Range ueber
-//!   Meta-Follower), directory_marker_roundtrip (Key "dir/" = Objekt).
+//!   bucket;source missing -> 404 NoSuchKey.
+//! - list_objects_v2_prefix_delimiter_pagination: dir/ structure — cp group
+//!   exactly once over pages, continuation loop collects all keys exactly
+//!   once, max-keys respected, start-after.
+//! - object_write_on_follower_forwards: PUT via a meta follower ->
+//!   one-time forward to the G1 register route of the leader (house pattern,
+//!   task-10-report §6); delete via the follower -> 204.
+//! - Task 13 (client acceptance): root_mount_and_delete_objects (root mount +
+//!   DeleteObjects batch), aws_chunked_put_decodes (framing decoding,
+//!   also UploadPart), read_on_follower_forwards (GET/HEAD/Range via
+//!   Meta-Follower), directory_marker_roundtrip (Key "dir/" = object).
 
 mod support;
 
 use std::time::Duration;
 
-// `Digest` ist derselbe Trait (Re-Export aus `digest`) fuer MD5 und SHA256 —
-// einmal importiert, beide Typen bekommen ihre `digest`-Methoden.
+// `Digest` is the same trait (re-export from `digest`) for MD5 and SHA256 —
+// imported once, both types get their `digest` methods.
 use md5::{Digest, Md5};
 use nodaric_config::{ConfigCmd, ShardWire};
 use nodaric_core::identity::ClusterKey;
@@ -46,11 +46,11 @@ use support::{
 
 // ---------------------------------------------------------------------------
 // Eigenstaendiger SigV4-Test-Signer (AWS4-HMAC-SHA256, Service s3) —
-// gleiche Wire-Regeln wie s3_bucket_e2e (rohe Query-Paare 1:1, sortiert).
+// same wire rules as s3_bucket_e2e (raw query pairs 1:1, sorted).
 // ---------------------------------------------------------------------------
 
 const REGION: &str = "us-east-1";
-/// Hash des leeren Koerpers — Reads/Deletes/Copy haben leeren Body.
+/// Hash of the empty body — reads/deletes/copy have an empty body.
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 fn t_sha256_hex(bytes: &[u8]) -> String {
@@ -78,10 +78,10 @@ fn t_hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
     Sha256::digest(&outer).into()
 }
 
-/// Signiert `method path?query` gegen den Benutzer; `payload_sha256` ist der
-/// Wire-Wert von x-amz-content-sha256 (Hex des Koerpers oder leeren Body).
+/// Signs `method path?query` against the user; `payload_sha256` is the
+/// wire value of x-amz-content-sha256 (hex of the body or empty body).
 /// Liefert Authorization + verwendeten x-amz-date-Stempel (Plan 5, Task 9:
-/// dynamisches Datum — das Skew-Fenster akzeptiert nur aktuelle Zeit).
+/// dynamic date — the skew window accepts only current time).
 fn sign(
     method: &str,
     path: &str,
@@ -131,11 +131,11 @@ fn sign(
     )
 }
 
-/// Signierter Request gegen den S3-Port eines Nodes (`query` roh ohne "?").
-/// `body`: optionaler Koerper (der Payload-Hash wird dann ueber den Inhalt
-/// berechnet — Put-Tests signieren damit den echten Stream).
-// shortcut: 8 Argumente — der Signer spiegelt die Wire-Form 1:1; Aufteilen
-// waere hier weniger uebersichtlich (Test-Code, kein Produkt-Vertrag).
+/// Signed request against the S3 port of a node (`query` raw without "?").
+/// `body`: optional body (the payload hash is then computed over the content
+/// — put tests sign the real stream with it).
+// shortcut: 8 arguments — the signer mirrors the wire form 1:1; splitting
+// would be less clear here (test code, no product contract).
 #[allow(clippy::too_many_arguments)]
 fn s3_req(
     client: &reqwest::Client,
@@ -177,7 +177,7 @@ fn s3_req(
     req
 }
 
-/// MD5-Hex eines Inhalts (S3-Single-Part-Regel — Erwartung fuer ETag).
+/// MD5 hex of a content (S3 single-part rule — expectation for ETag).
 fn md5_hex(bytes: &[u8]) -> String {
     let mut h = Md5::new();
     h.update(bytes);
@@ -185,8 +185,8 @@ fn md5_hex(bytes: &[u8]) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Cluster-Basis: drei [raft]-Nodes mit S3-Port + Init-Shard (Muster
-// s3_bucket_e2e::boot_3 — deterministisch, nicht auf den Planner-Takt).
+// Cluster base: three [raft] nodes with S3 port + init shard (pattern
+// s3_bucket_e2e::boot_3 — deterministic, not waiting for the planner tick).
 // ---------------------------------------------------------------------------
 
 async fn boot_3() -> (tempfile::TempDir, Vec<NodeHandle>) {
@@ -218,7 +218,7 @@ async fn boot_3() -> (tempfile::TempDir, Vec<NodeHandle>) {
     (dir, handles)
 }
 
-/// Init-Shard ueber die volle Range von Hand seeden (Muster s3_bucket_e2e).
+/// Seed the init shard over the full range by hand (pattern s3_bucket_e2e).
 async fn seed_init_shard(handles: &[NodeHandle]) {
     let replicas = [
         RaftNodeId::from(&handles[0].node_id),
@@ -274,12 +274,12 @@ async fn config_leader_idx(handles: &[NodeHandle]) -> usize {
             return i;
         }
     }
-    panic!("kein config-leader bekannt");
+    panic!("no config leader known");
 }
 
-/// Index des Nodes, dessen lokale Meta-Gruppe den Init-Shard fuehrt — Reads
-/// (ReadIndex) und der Registerschrieb laufen dort; der Follower-Forward-
-/// Test nutzt einen anderen Knoten absichtlich.
+/// Index of the node whose local meta group leads the init shard — reads
+/// (ReadIndex) and the register write run there; the follower-forward
+/// test deliberately uses a different node.
 async fn meta_leader_idx(handles: &[NodeHandle]) -> usize {
     let gid = group_id_for_range(b"");
     let found = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
@@ -303,7 +303,7 @@ async fn meta_leader_idx(handles: &[NodeHandle]) -> usize {
     found.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// S3-Benutzer ueber die G1-Admin-Route anlegen (Task 8).
+/// Create an S3 user via the G1-admin route (Task 8).
 async fn create_s3_user(leader: &NodeHandle) -> (String, String) {
     let res = reqwest::Client::new()
         .post(format!("http://{}/v1/config/s3-users", leader.rpc_addr))
@@ -320,7 +320,7 @@ async fn create_s3_user(leader: &NodeHandle) -> (String, String) {
     )
 }
 
-/// Bucket via S3 anlegen (Vorbereitung der Objekt-Tests).
+/// Create a bucket via S3 (preparation of the object tests).
 async fn create_bucket(
     client: &reqwest::Client,
     s3: std::net::SocketAddr,
@@ -341,10 +341,10 @@ async fn create_bucket(
     .send()
     .await
     .unwrap();
-    assert_eq!(res.status(), 200, "Bucket {bucket} angelegt");
+    assert_eq!(res.status(), 200, "bucket {bucket} created");
 }
 
-/// Objekt via S3 PUT anlegen; liefert Status + ETag-Header.
+/// create object via S3 PUT; returns status + ETag header.
 async fn put_object(
     client: &reqwest::Client,
     s3: std::net::SocketAddr,
@@ -381,7 +381,7 @@ async fn put_object(
 // ---------------------------------------------------------------------------
 
 /// Brief Step 1: put -> head (LastModified != 0, ETag = MD5) -> get
-/// identische Bytes -> delete (204) -> get 404 NoSuchKey; delete erneut ->
+/// identical bytes -> delete (204) -> get 404 NoSuchKey; delete again ->
 /// 204 (S3-Idempotenz).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn s3_object_roundtrip_signed() {
@@ -390,27 +390,27 @@ async fn s3_object_roundtrip_signed() {
     let (ak, secret) = create_s3_user(&handles[l]).await;
     let client = reqwest::Client::new();
     let s3 = handles[meta_leader_idx(&handles).await].s3_addr.unwrap();
-    create_bucket(&client, s3, &ak, &secret, "medien").await;
+    create_bucket(&client, s3, &ak, &secret, "media").await;
 
-    let content = b"nodaric objekt inhalt 2026".to_vec();
+    let content = b"nodaric object content 2026".to_vec();
     let (status, etag) =
-        put_object(&client, s3, &ak, &secret, "medien", "hallo.txt", &content).await;
-    assert_eq!(status, 200, "PUT Objekt");
+        put_object(&client, s3, &ak, &secret, "media", "hello.txt", &content).await;
+    assert_eq!(status, 200, "PUT object");
     let etag = etag.expect("PUT liefert ETag-Header");
     let etag_unquoted = etag.trim_matches('"');
     assert_eq!(
         etag_unquoted,
         md5_hex(&content),
-        "ETag = MD5 des Inhalts (S3-Single-Part-Regel)"
+        "ETag = MD5 of the content (S3 single-part rule)"
     );
 
-    // HEAD: Metadata — Last-Modified != 0, ETag wie beim PUT, Groesse im
-    // Content-Length-Header (s3fs-Attribut-Caching liest genau diese).
+    // HEAD: metadata — Last-Modified != 0, ETag like the PUT, size in the
+    // Content-Length header (s3fs attribute caching reads exactly these).
     let res = s3_req(
         &client,
         reqwest::Method::HEAD,
         s3,
-        "/v1/s3/medien/hallo.txt",
+        "/v1/s3/media/hello.txt",
         "",
         &ak,
         &secret,
@@ -428,7 +428,7 @@ async fn s3_object_roundtrip_signed() {
         .to_string();
     assert!(
         last_modified.ends_with("GMT") && !last_modified.starts_with("Thu, 01 Jan 1970"),
-        "Last-Modified aus mtime_ms (nicht Epoch-Null): {last_modified}"
+        "Last-Modified from mtime_ms (not epoch zero): {last_modified}"
     );
     assert_eq!(
         res.headers().get("etag").map(|v| v.to_str().unwrap()),
@@ -448,7 +448,7 @@ async fn s3_object_roundtrip_signed() {
         &client,
         reqwest::Method::GET,
         s3,
-        "/v1/s3/medien/hallo.txt",
+        "/v1/s3/media/hello.txt",
         "",
         &ak,
         &secret,
@@ -460,12 +460,12 @@ async fn s3_object_roundtrip_signed() {
     assert_eq!(res.status(), 200);
     assert_eq!(res.bytes().await.unwrap(), content.as_slice());
 
-    // DELETE -> 204 (auch wenn es nichts zu loeschen gabe — s. unten).
+    // DELETE -> 204 (even if there is nothing to delete — see below).
     let res = s3_req(
         &client,
         reqwest::Method::DELETE,
         s3,
-        "/v1/s3/medien/hallo.txt",
+        "/v1/s3/media/hello.txt",
         "",
         &ak,
         &secret,
@@ -476,12 +476,12 @@ async fn s3_object_roundtrip_signed() {
     .unwrap();
     assert_eq!(res.status(), 204);
 
-    // GET danach -> 404 + NoSuchKey-XML.
+    // GET afterwards -> 404 + NoSuchKey-XML.
     let res = s3_req(
         &client,
         reqwest::Method::GET,
         s3,
-        "/v1/s3/medien/hallo.txt",
+        "/v1/s3/media/hello.txt",
         "",
         &ak,
         &secret,
@@ -492,17 +492,14 @@ async fn s3_object_roundtrip_signed() {
     .unwrap();
     assert_eq!(res.status(), 404);
     let body = res.text().await.unwrap();
-    assert!(
-        body.contains("<Code>NoSuchKey</Code>"),
-        "Fehler-XML: {body}"
-    );
+    assert!(body.contains("<Code>NoSuchKey</Code>"), "error XML: {body}");
 
-    // DELETE erneut -> weiterhin 204 (idempotent, S3-Semantik).
+    // DELETE again -> still 204 (idempotent, S3 semantics).
     let res = s3_req(
         &client,
         reqwest::Method::DELETE,
         s3,
-        "/v1/s3/medien/hallo.txt",
+        "/v1/s3/media/hello.txt",
         "",
         &ak,
         &secret,
@@ -519,9 +516,9 @@ async fn s3_object_roundtrip_signed() {
     drop(dir);
 }
 
-/// Brief Step 2: 40-MiB-Objekt (3 Fragmente: 16+16+8 MiB), Range quer ueber
-/// die Chunk-1/2-Grenze (bei 16 MiB) -> exakte Bytes + 206 + Content-Range;
-/// unerfuellbare Range (Start hinter dem Ende) -> 416 InvalidRange.
+/// Brief Step 2: 40-MiB object (3 fragments: 16+16+8 MiB), range across
+/// the chunk-1/2 boundary (at 16 MiB) -> exact bytes + 206 + Content-Range;
+/// unsatisfiable range (start behind the end) -> 416 InvalidRange.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn range_get_across_chunk_boundary() {
     let (dir, handles) = boot_3().await;
@@ -529,16 +526,16 @@ async fn range_get_across_chunk_boundary() {
     let (ak, secret) = create_s3_user(&handles[l]).await;
     let client = reqwest::Client::new();
     let s3 = handles[meta_leader_idx(&handles).await].s3_addr.unwrap();
-    create_bucket(&client, s3, &ak, &secret, "gross").await;
+    create_bucket(&client, s3, &ak, &secret, "large").await;
 
-    // Deterministischer 40-MiB-Inhalt (Muster data_e2e).
+    // Deterministic 40-MiB content (pattern data_e2e).
     let size = 40 * 1024 * 1024usize;
     let content: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
-    let (status, _) = put_object(&client, s3, &ak, &secret, "gross", "riesig.bin", &content).await;
-    assert_eq!(status, 200, "PUT 40-MiB-Objekt");
+    let (status, _) = put_object(&client, s3, &ak, &secret, "large", "giant.bin", &content).await;
+    assert_eq!(status, 200, "PUT 40-MiB object");
 
-    // Range quer ueber die Grenze zwischen Fragment 0 (0..16 MiB) und
-    // Fragment 1 (16..32 MiB): 17 Bytes um die 16-MiB-Marke.
+    // Range across the boundary between fragment 0 (0..16 MiB) and
+    // fragment 1 (16..32 MiB): 17 bytes around the 16-MiB mark.
     let boundary = 16 * 1024 * 1024u64;
     let (start, end) = (boundary - 8, boundary + 8); // inklusiv
     let range = format!("bytes={start}-{end}");
@@ -546,7 +543,7 @@ async fn range_get_across_chunk_boundary() {
         &client,
         reqwest::Method::GET,
         s3,
-        "/v1/s3/gross/riesig.bin",
+        "/v1/s3/large/giant.bin",
         "",
         &ak,
         &secret,
@@ -562,22 +559,22 @@ async fn range_get_across_chunk_boundary() {
             .get("content-range")
             .and_then(|v| v.to_str().ok()),
         Some(format!("bytes {start}-{end}/{size}").as_str()),
-        "Content-Range der 206-Antwort"
+        "Content-Range of the 206 answer"
     );
     let bytes = res.bytes().await.unwrap();
     assert_eq!(bytes.len(), (end - start + 1) as usize);
     assert_eq!(
         bytes,
         content[start as usize..=end as usize],
-        "Range ueber Chunk-Grenze hinweg: exakte Bytes"
+        "Range over the chunk boundary: exact bytes"
     );
 
-    // Offene Range bytes=<start>- : bis zum Ende.
+    // Open range bytes=<start>- : to the end.
     let res = s3_req(
         &client,
         reqwest::Method::GET,
         s3,
-        "/v1/s3/gross/riesig.bin",
+        "/v1/s3/large/giant.bin",
         "",
         &ak,
         &secret,
@@ -590,12 +587,12 @@ async fn range_get_across_chunk_boundary() {
     assert_eq!(res.status(), 206);
     assert_eq!(res.bytes().await.unwrap(), &content[size - 4..]);
 
-    // Unerfuellbar (Start == Groesse) -> 416 + InvalidRange-XML.
+    // unsatisfiable (start == size) -> 416 + InvalidRange-XML.
     let res = s3_req(
         &client,
         reqwest::Method::GET,
         s3,
-        "/v1/s3/gross/riesig.bin",
+        "/v1/s3/large/giant.bin",
         "",
         &ak,
         &secret,
@@ -609,7 +606,7 @@ async fn range_get_across_chunk_boundary() {
     let body = res.text().await.unwrap();
     assert!(
         body.contains("<Code>InvalidRange</Code>"),
-        "Fehler-XML: {body}"
+        "error XML: {body}"
     );
 
     for h in handles {
@@ -619,7 +616,7 @@ async fn range_get_across_chunk_boundary() {
 }
 
 /// Brief Step 3: CopyObject — gleiches Bucket (neue Version ueberschreibt)
-/// und unterschiedliches Bucket; Quelle fehlt -> 404 NoSuchKey.
+/// and different bucket; source missing -> 404 NoSuchKey.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn copy_object_works() {
     let (dir, handles) = boot_3().await;
@@ -627,26 +624,26 @@ async fn copy_object_works() {
     let (ak, secret) = create_s3_user(&handles[l]).await;
     let client = reqwest::Client::new();
     let s3 = handles[meta_leader_idx(&handles).await].s3_addr.unwrap();
-    create_bucket(&client, s3, &ak, &secret, "quelle").await;
-    create_bucket(&client, s3, &ak, &secret, "ziel").await;
+    create_bucket(&client, s3, &ak, &secret, "source").await;
+    create_bucket(&client, s3, &ak, &secret, "target").await;
 
-    let content = b"kopier-inhalt ueber bucket-grenzen".to_vec();
+    let content = b"copy content over bucket boundaries".to_vec();
     let (status, etag) =
-        put_object(&client, s3, &ak, &secret, "quelle", "datei.txt", &content).await;
+        put_object(&client, s3, &ak, &secret, "source", "file.txt", &content).await;
     assert_eq!(status, 200);
 
-    // Copy innerhalb des gleichen Buckets (neue Version an einem anderen Key).
+    // Copy within the same bucket (new version at a different key).
     let res = s3_req(
         &client,
         reqwest::Method::PUT,
         s3,
-        "/v1/s3/quelle/kopie.txt",
+        "/v1/s3/source/kopie.txt",
         "",
         &ak,
         &secret,
         None,
     )
-    .header("x-amz-copy-source", "quelle/datei.txt")
+    .header("x-amz-copy-source", "source/file.txt")
     .send()
     .await
     .unwrap();
@@ -655,7 +652,7 @@ async fn copy_object_works() {
         &client,
         reqwest::Method::GET,
         s3,
-        "/v1/s3/quelle/kopie.txt",
+        "/v1/s3/source/kopie.txt",
         "",
         &ak,
         &secret,
@@ -667,18 +664,18 @@ async fn copy_object_works() {
     assert_eq!(res.status(), 200);
     assert_eq!(res.bytes().await.unwrap(), content.as_slice());
 
-    // Copy ueber Bucket-Grenzen.
+    // Copy across bucket boundaries.
     let res = s3_req(
         &client,
         reqwest::Method::PUT,
         s3,
-        "/v1/s3/ziel/uebertragen.txt",
+        "/v1/s3/target/transferred.txt",
         "",
         &ak,
         &secret,
         None,
     )
-    .header("x-amz-copy-source", "quelle/datei.txt")
+    .header("x-amz-copy-source", "source/file.txt")
     .send()
     .await
     .unwrap();
@@ -687,7 +684,7 @@ async fn copy_object_works() {
         &client,
         reqwest::Method::GET,
         s3,
-        "/v1/s3/ziel/uebertragen.txt",
+        "/v1/s3/target/transferred.txt",
         "",
         &ak,
         &secret,
@@ -702,31 +699,28 @@ async fn copy_object_works() {
         .get("etag")
         .map(|v| v.to_str().unwrap().to_string());
     assert_eq!(res.bytes().await.unwrap(), content.as_slice());
-    // ETag des Kopie-Objekts = MD5 des Inhalts (put_object rechnet neu).
+    // ETag of the copy object = MD5 of the content (put_object recomputes).
     assert_eq!(etag_header, Some(format!("\"{}\"", md5_hex(&content))));
     let _ = etag;
 
-    // Quelle fehlt -> 404 NoSuchKey (Copy-Quelle wird linearisiert gelesen).
+    // Source missing -> 404 NoSuchKey (copy source is read linearized).
     let res = s3_req(
         &client,
         reqwest::Method::PUT,
         s3,
-        "/v1/s3/ziel/fehlt.txt",
+        "/v1/s3/target/missing.txt",
         "",
         &ak,
         &secret,
         None,
     )
-    .header("x-amz-copy-source", "quelle/gibt-es-nicht.txt")
+    .header("x-amz-copy-source", "source/does-not-exist.txt")
     .send()
     .await
     .unwrap();
     assert_eq!(res.status(), 404);
     let body = res.text().await.unwrap();
-    assert!(
-        body.contains("<Code>NoSuchKey</Code>"),
-        "Fehler-XML: {body}"
-    );
+    assert!(body.contains("<Code>NoSuchKey</Code>"), "error XML: {body}");
 
     for h in handles {
         h.shutdown().await;
@@ -734,11 +728,11 @@ async fn copy_object_works() {
     drop(dir);
 }
 
-/// Brief Step 4: ListObjectsV2 mit dir/-Struktur — Continuation-Loop
-/// (max-keys=2, delimiter=/) sammelt alle Keys genau einmal, die cp-Gruppe
-/// "dir/" erscheint exakt einmal ueber alle Seiten, jede Seite haelt sich an
-/// max-keys; prefix-Listing ohne Delimiter liefert die unterdrueckten Keys;
-/// start-after schneidet vorne ab; max-keys > 1000 -> 400.
+/// Brief Step 4: ListObjectsV2 with dir/ structure — continuation loop
+/// (max-keys=2, delimiter=/) collects all keys exactly once, the cp group
+/// "dir/" appears exactly once over all pages, each page sticks to
+/// max-keys; prefix listing without delimiter delivers the suppressed keys;
+/// start-after cuts at the front; max-keys > 1000 -> 400.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_objects_v2_prefix_delimiter_pagination() {
     let (dir, handles) = boot_3().await;
@@ -746,9 +740,9 @@ async fn list_objects_v2_prefix_delimiter_pagination() {
     let (ak, secret) = create_s3_user(&handles[l]).await;
     let client = reqwest::Client::new();
     let s3 = handles[meta_leader_idx(&handles).await].s3_addr.unwrap();
-    create_bucket(&client, s3, &ak, &secret, "verzeichnisse").await;
+    create_bucket(&client, s3, &ak, &secret, "directories").await;
 
-    // dir/-Struktur: 5 Keys, 3 davon unter "dir/".
+    // dir/ structure: 5 keys, 3 of them under "dir/".
     for key in [
         "root.txt",
         "dir/a.txt",
@@ -761,7 +755,7 @@ async fn list_objects_v2_prefix_delimiter_pagination() {
             s3,
             &ak,
             &secret,
-            "verzeichnisse",
+            "directories",
             key,
             key.as_bytes(),
         )
@@ -769,8 +763,8 @@ async fn list_objects_v2_prefix_delimiter_pagination() {
         assert_eq!(status, 200, "PUT {key}");
     }
 
-    // Eine ListObjectsV2-Seite holen; liefert (keys, cps, truncated, token,
-    // roher Body). Das async-move-Block bekommt eigene Kredenzen (Klone).
+    // Fetch one ListObjectsV2 page; returns (keys, cps, truncated, token,
+    // raw body). The async-move block gets own credentials (clones).
     let list_page = |query: String| {
         let client = client.clone();
         let ak = ak.clone();
@@ -780,7 +774,7 @@ async fn list_objects_v2_prefix_delimiter_pagination() {
                 &client,
                 reqwest::Method::GET,
                 s3,
-                "/v1/s3/verzeichnisse",
+                "/v1/s3/directories",
                 &query,
                 &ak,
                 &secret,
@@ -825,39 +819,39 @@ async fn list_objects_v2_prefix_delimiter_pagination() {
         }
         let (keys, cps, truncated, next, body) = list_page(query).await;
         pages += 1;
-        assert!(pages <= 10, "Pagination laeuft nicht ins Unermessliche");
+        assert!(pages <= 10, "pagination does not run into the infinite");
         assert!(
             keys.len() + cps.len() <= 2,
-            "max-keys respektiert (Seite: {body})"
+            "max-keys respected (page: {body})"
         );
         all_keys.extend(keys);
         all_cps.extend(cps);
         if !truncated {
-            assert!(next.is_none(), "ohne truncation kein Token: {body}");
+            assert!(next.is_none(), "without truncation no token: {body}");
             break;
         }
         token = Some(next.expect("truncated liefert NextContinuationToken"));
     }
 
-    // cp-Gruppe exakt einmal ueber alle Seiten; Keys genau einmal.
+    // cp group exactly once over all pages; keys exactly once.
     assert_eq!(
         all_cps.iter().filter(|p| *p == "dir/").count(),
         1,
-        "cp-Gruppe dir/ exakt einmal: {all_cps:?}"
+        "cp group dir/ exactly once: {all_cps:?}"
     );
     all_keys.sort();
     assert_eq!(
         all_keys,
         vec!["other.txt".to_string(), "root.txt".to_string()],
-        "Inhalts-Keys genau einmal (dir/* ist unter der cp-Gruppe)"
+        "content keys exactly once (dir/* is under the cp group)"
     );
 
-    // prefix-Listing ohne Delimiter: die unter dir/ untergedrueckten Keys,
-    // genau einmal, keine cp.
+    // prefix listing without delimiter: the keys suppressed under dir/,
+    // exactly once, no cp.
     let (keys, cps, truncated, _, _) =
         list_page("list-type=2&prefix=dir%2F&max-keys=10".to_string()).await;
     assert!(!truncated);
-    assert!(cps.is_empty(), "ohne delimiter keine cp: {cps:?}");
+    assert!(cps.is_empty(), "without delimiter no cp: {cps:?}");
     let mut keys = keys;
     keys.sort();
     assert_eq!(
@@ -869,19 +863,19 @@ async fn list_objects_v2_prefix_delimiter_pagination() {
         ]
     );
 
-    // start-after: hinter dir/b.txt bleibt nur dir/sub/c.txt uebrig.
+    // start-after: behind dir/b.txt only dir/sub/c.txt remains.
     let (keys, _, truncated, _, _) =
         list_page("list-type=2&prefix=dir%2F&start-after=dir%2Fb.txt&max-keys=10".to_string())
             .await;
     assert!(!truncated);
     assert_eq!(keys, vec!["dir/sub/c.txt".to_string()]);
 
-    // max-keys ueber der Obergrenze -> 400 InvalidRequest.
+    // max-keys over the upper bound -> 400 InvalidRequest.
     let res = s3_req(
         &client,
         reqwest::Method::GET,
         s3,
-        "/v1/s3/verzeichnisse",
+        "/v1/s3/directories",
         "list-type=2&max-keys=1001",
         &ak,
         &secret,
@@ -894,7 +888,7 @@ async fn list_objects_v2_prefix_delimiter_pagination() {
     let body = res.text().await.unwrap();
     assert!(
         body.contains("<Code>InvalidRequest</Code>"),
-        "Fehler-XML: {body}"
+        "error XML: {body}"
     );
 
     for h in handles {
@@ -903,8 +897,8 @@ async fn list_objects_v2_prefix_delimiter_pagination() {
     drop(dir);
 }
 
-/// Roh-Scan der Objekt-Gruppe am Leader (T9/T10-Muster wie data_e2e
-/// `scan_rows`): alle Zeilen unter `prefix` im G1-Header-Request.
+/// Raw scan of the object group at the leader (T9/T10 pattern like data_e2e
+/// `scan_rows`): all rows under `prefix` in the G1-header request.
 async fn scan_rows(h: &NodeHandle, prefix: &str) -> Vec<Value> {
     let gkey = nodaric_meta::meta_group_key(group_id_for_range(b""));
     let res = reqwest::Client::new()
@@ -913,14 +907,19 @@ async fn scan_rows(h: &NodeHandle, prefix: &str) -> Vec<Value> {
         .query(&[("prefix", prefix.to_string()), ("limit", "10".to_string())])
         .send()
         .await
-        .expect("leader-list antwortet");
-    assert_eq!(res.status(), 200, "Leader-Scan am Leader {}", h.rpc_addr);
+        .expect("leader-list answers");
+    assert_eq!(
+        res.status(),
+        200,
+        "leader scan at the leader {}",
+        h.rpc_addr
+    );
     let body: Value = res.json().await.unwrap();
     body["entries"].as_array().cloned().unwrap_or_default()
 }
 
-/// Percent-Escape fuer Query-Werte im Test (Minimalform: nur was die
-/// Wire-Form braucht — Buchstaben/Zahlen bleiben, alles andere %XX).
+/// Percent-escape for query values in the test (minimal form: only what the
+/// wire form needs — letters/digits stay, everything else %XX).
 fn percent_escape(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
@@ -933,9 +932,9 @@ fn percent_escape(s: &str) -> String {
     out
 }
 
-/// Deliverable 3 (Follower-Forward): PUT ueber den S3-Port eines Meta-
-/// FOLLOWERS -> genau ein Forward der Register-Zeile an die G1-Route des
-/// Leaders -> 200 + ETag; das Objekt ist am Leader lesbar; DELETE ueber den
+/// Deliverable 3 (follower forward): PUT via the S3 port of a meta
+/// FOLLOWER -> exactly one forward of the register row to the G1 route of the
+/// leader -> 200 + ETag; the object is readable at the leader; DELETE via the
 /// Follower -> 204.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn object_write_on_follower_forwards() {
@@ -945,12 +944,12 @@ async fn object_write_on_follower_forwards() {
     let client = reqwest::Client::new();
     let leader_idx = meta_leader_idx(&handles).await;
     let leader_s3 = handles[leader_idx].s3_addr.unwrap();
-    // Ein FOLLOWER der Meta-Gruppe (nicht der Config-Leader noetig — die
-    // Objekt-Pipeline laeuft ueber die Meta-Gruppe).
+    // A FOLLOWER of the meta group (not the config leader needed — the
+    // object pipeline runs via the meta group).
     let follower_idx = [0, 1, 2].into_iter().find(|i| *i != leader_idx).unwrap();
     let follower_s3 = handles[follower_idx].s3_addr.unwrap();
 
-    // Benutzer-Propagierung zum Follower absichern (Apply-Lag ms).
+    // Secure user propagation to the follower (apply lag ms).
     wait_until(Duration::from_secs(10), || async {
         let res = s3_req(
             &client,
@@ -970,9 +969,9 @@ async fn object_write_on_follower_forwards() {
 
     create_bucket(&client, leader_s3, &ak, &secret, "via-follower").await;
 
-    // Bucket-Sicht zum Follower absichern (Config-Apply-Lag ms — ohne das
-    // ist der PUT ein 404 NoSuchBucket vom lokalen Map-Read, kein
-    // Forward-Fehler; gleiche Regel wie die Benutzer-Propagierung oben).
+    // Secure bucket view to the follower (config apply lag ms — without it
+    // the PUT is a 404 NoSuchBucket from the local map read, not a
+    // forward error; same rule as the user propagation above).
     wait_until(Duration::from_secs(10), || async {
         let res = s3_req(
             &client,
@@ -990,7 +989,7 @@ async fn object_write_on_follower_forwards() {
     })
     .await;
 
-    // PUT ueber den Follower -> 200 (Forward der Register-Zeile).
+    // PUT via the follower -> 200 (forward of the register row).
     let content = b"follower-geschriebenes objekt".to_vec();
     let res = s3_req(
         &client,
@@ -1005,14 +1004,14 @@ async fn object_write_on_follower_forwards() {
     .send()
     .await
     .unwrap();
-    assert_eq!(res.status(), 200, "PUT ueber Follower (Forward)");
+    assert_eq!(res.status(), 200, "PUT via follower (forward)");
     assert_eq!(
         res.headers().get("etag").map(|v| v.to_str().unwrap()),
         Some(format!("\"{}\"", md5_hex(&content)).as_str()),
-        "Forward-Antwort traegt den ETag"
+        "forward answer carries the ETag"
     );
 
-    // Lesbar am Leader (dort committet).
+    // Readable at the leader (there it commits).
     let res = s3_req(
         &client,
         reqwest::Method::GET,
@@ -1029,15 +1028,15 @@ async fn object_write_on_follower_forwards() {
     assert_eq!(res.status(), 200);
     assert_eq!(res.bytes().await.unwrap(), content.as_slice());
 
-    // DELETE ueber den Follower -> 204 (Forward); danach am Leader weg
-    // (Zeugen-Scan der Objekt-Gruppe am Leader: Zeile vor dem Delete da,
-    // danach weg).
+    // DELETE via the follower -> 204 (forward); afterwards gone at the leader
+    // (witness scan of the object group at the leader: row present before the delete,
+    // gone afterwards).
     assert_eq!(
         scan_rows(&handles[leader_idx], "via-follower\u{0}")
             .await
             .len(),
         1,
-        "Zeile existiert vor dem Delete"
+        "row exists before the delete"
     );
     let res = s3_req(
         &client,
@@ -1057,7 +1056,7 @@ async fn object_write_on_follower_forwards() {
         scan_rows(&handles[leader_idx], "via-follower\u{0}")
             .await
             .is_empty(),
-        "Register-Zeile nach dem Follower-Delete weg"
+        "register row gone after the follower delete"
     );
     let res = s3_req(
         &client,
@@ -1081,14 +1080,14 @@ async fn object_write_on_follower_forwards() {
 }
 
 // ---------------------------------------------------------------------------
-// Task 13: Client-Akzeptanz-Wire-Formen — Root-Mount/Path-Style,
-// DeleteObjects-Batch, aws-chunked-Dekodierung, Read-Forwarding auf
-// Meta-Followern und Directory-Marker.
+// Task 13: client-acceptance wire shapes — root mount/path style,
+// DeleteObjects batch, aws-chunked decoding, read-forwarding on
+// meta followers and directory marker.
 // ---------------------------------------------------------------------------
 
-/// Signierter Request mit DEKLARIERTEM Payload-Hash + zusaetzlichen Headern
+/// Signed request with DECLARED payload hash + additional headers
 /// (aws-chunked: x-amz-content-sha256 = STREAMING-Wert, Content-Encoding-
-/// Header) — die Signatur steht ueber den deklarierten Wert, genau wie bei
+/// header) — the signature stands over the declared value, exactly like in
 /// botocore.
 #[allow(clippy::too_many_arguments)]
 fn s3_req_declared(
@@ -1132,9 +1131,9 @@ fn s3_req_declared(
     req
 }
 
-/// aws-chunked-Framing: Chunks der Groesse 4,7,7,... + Null-Chunk
-/// (Pseudosignaturen — der Dekodierer verifiziert sie nicht, die
-/// Request-Signatur steht ueber den STREAMING-Wert).
+/// aws-chunked framing: chunks of size 4,7,7,... + null chunk
+/// (pseudosignatures — the decoder does not verify them, the
+/// request signature stands over the STREAMING value).
 fn aws_chunk_framing(content: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut rest = content;
@@ -1153,8 +1152,8 @@ fn aws_chunk_framing(content: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Root-Mount (die Wire-Form echter Clients: GET / = ListBuckets,
-/// path-style `/{bucket}/{key}`) + DeleteObjects-Batch an beiden Mounts.
+/// Root mount (the wire form of real clients: GET / = ListBuckets,
+/// path-style `/{bucket}/{key}`) + DeleteObjects batch on both mounts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn root_mount_and_delete_objects() {
     let (dir, handles) = boot_3().await;
@@ -1163,7 +1162,7 @@ async fn root_mount_and_delete_objects() {
     let client = reqwest::Client::new();
     let s3 = handles[meta_leader_idx(&handles).await].s3_addr.unwrap();
 
-    // CreateBucket + ListBuckets auf dem Root-Pfad.
+    // CreateBucket + ListBuckets on the root path.
     let res = s3_req(
         &client,
         reqwest::Method::PUT,
@@ -1177,7 +1176,7 @@ async fn root_mount_and_delete_objects() {
     .send()
     .await
     .unwrap();
-    assert_eq!(res.status(), 200, "PUT auf den Bucket-Pfad (Root-Mount)");
+    assert_eq!(res.status(), 200, "PUT on the bucket path (root mount)");
     let res = s3_req(
         &client,
         reqwest::Method::GET,
@@ -1195,13 +1194,13 @@ async fn root_mount_and_delete_objects() {
     let body = res.text().await.unwrap();
     assert!(body.contains("<Name>acc-bucket</Name>"), "{body}");
 
-    // Objekt auf dem Root-Pfad: PUT/GET/DELETE.
-    let content = b"root mount inhalt".to_vec();
+    // Object on the root path: PUT/GET/DELETE.
+    let content = b"root mount content".to_vec();
     let res = s3_req(
         &client,
         reqwest::Method::PUT,
         s3,
-        "/acc-bucket/datei.txt",
+        "/acc-bucket/file.txt",
         "",
         &ak,
         &secret,
@@ -1215,7 +1214,7 @@ async fn root_mount_and_delete_objects() {
         &client,
         reqwest::Method::GET,
         s3,
-        "/acc-bucket/datei.txt",
+        "/acc-bucket/file.txt",
         "",
         &ak,
         &secret,
@@ -1230,7 +1229,7 @@ async fn root_mount_and_delete_objects() {
         &client,
         reqwest::Method::DELETE,
         s3,
-        "/acc-bucket/datei.txt",
+        "/acc-bucket/file.txt",
         "",
         &ak,
         &secret,
@@ -1266,7 +1265,7 @@ async fn root_mount_and_delete_objects() {
     assert!(body.contains("<DeleteResult"), "{body}");
     assert!(body.contains("<Key>a.txt</Key>"), "{body}");
     assert!(body.contains("<Key>dir/b.txt</Key>"), "{body}");
-    // Geloeschte Keys weg, uebriggebliebener da.
+    // Deleted keys gone, remaining one there.
     let res = s3_req(
         &client,
         reqwest::Method::GET,
@@ -1296,7 +1295,7 @@ async fn root_mount_and_delete_objects() {
     .unwrap();
     assert_eq!(res.status(), 200);
 
-    // Alter Mount (/v1/s3) fuer den letzten Key + Quiet-Variante.
+    // Old mount (/v1/s3) for the last key + quiet variant.
     let res = s3_req(
         &client,
         reqwest::Method::POST,
@@ -1314,7 +1313,7 @@ async fn root_mount_and_delete_objects() {
     let body = res.text().await.unwrap();
     assert!(
         !body.contains("<Deleted>"),
-        "Quiet laesst die Liste leer: {body}"
+        "Quiet leaves the list empty: {body}"
     );
     let res = s3_req(
         &client,
@@ -1377,9 +1376,9 @@ async fn root_mount_and_delete_objects() {
     drop(dir);
 }
 
-/// aws-chunked-Dekodierung: PUT mit Chunk-Framing + STREAMING-deklariertem
-/// Payload-Hash landet als dekodierte Bytes; der Multipart-Flow nimmt
-/// chunked UploadParts an.
+/// aws-chunked decoding: PUT with chunk framing + STREAMING-declared
+/// payload hash lands as decoded bytes; the multipart flow takes
+/// chunked UploadParts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn aws_chunked_put_decodes() {
     let (dir, handles) = boot_3().await;
@@ -1387,16 +1386,16 @@ async fn aws_chunked_put_decodes() {
     let (ak, secret) = create_s3_user(&handles[l]).await;
     let client = reqwest::Client::new();
     let s3 = handles[meta_leader_idx(&handles).await].s3_addr.unwrap();
-    create_bucket(&client, s3, &ak, &secret, "medien").await;
+    create_bucket(&client, s3, &ak, &secret, "media").await;
 
-    // Einzel-PUT: Inhalt > Chunk-Groessen 4/7 -> echtes Mehrfeld-Framing.
+    // Single PUT: content > chunk sizes 4/7 -> real multi-field framing.
     let content: Vec<u8> = (0..300u32).map(|i| (i % 251) as u8).collect();
     let framed = aws_chunk_framing(&content);
     let res = s3_req_declared(
         &client,
         reqwest::Method::PUT,
         s3,
-        "/v1/s3/medien/chunked.bin",
+        "/v1/s3/media/chunked.bin",
         "",
         &ak,
         &secret,
@@ -1412,7 +1411,7 @@ async fn aws_chunked_put_decodes() {
         &client,
         reqwest::Method::GET,
         s3,
-        "/v1/s3/medien/chunked.bin",
+        "/v1/s3/media/chunked.bin",
         "",
         &ak,
         &secret,
@@ -1425,15 +1424,15 @@ async fn aws_chunked_put_decodes() {
     assert_eq!(
         res.bytes().await.unwrap().as_ref(),
         content.as_slice(),
-        "dekodierte Bytes == Ursprung (Framing nie als Inhalt)"
+        "decoded bytes == origin (framing never as content)"
     );
 
-    // Multipart-Flow mit chunked UploadPart (aws-cli-Multipart-Sendeverhalten).
+    // Multipart flow with chunked UploadPart (aws-cli multipart send behavior).
     let res = s3_req_declared(
         &client,
         reqwest::Method::POST,
         s3,
-        "/v1/s3/medien/mp.bin",
+        "/v1/s3/media/mp.bin",
         "uploads",
         &ak,
         &secret,
@@ -1459,7 +1458,7 @@ async fn aws_chunked_put_decodes() {
         &client,
         reqwest::Method::PUT,
         s3,
-        "/v1/s3/medien/mp.bin",
+        "/v1/s3/media/mp.bin",
         &query,
         &ak,
         &secret,
@@ -1485,7 +1484,7 @@ async fn aws_chunked_put_decodes() {
         &client,
         reqwest::Method::POST,
         s3,
-        "/v1/s3/medien/mp.bin",
+        "/v1/s3/media/mp.bin",
         &format!("uploadId={upload_id}"),
         &ak,
         &secret,
@@ -1499,7 +1498,7 @@ async fn aws_chunked_put_decodes() {
         &client,
         reqwest::Method::GET,
         s3,
-        "/v1/s3/medien/mp.bin",
+        "/v1/s3/media/mp.bin",
         "",
         &ak,
         &secret,
@@ -1517,9 +1516,9 @@ async fn aws_chunked_put_decodes() {
     drop(dir);
 }
 
-/// Read-Forwarding (Task-11-Entscheidung): GET/HEAD/Range + ListBuckets auf
-/// einem Meta-Follower funktionieren — die Register-Zeilen-Lesung forwardet
-/// einmal an den Meta-Shard-Leader (G1), Manifest/Fragmente bleiben lokal.
+/// Read-forwarding (Task-11 decision): GET/HEAD/Range + ListBuckets on
+/// a meta follower work — the register row read forwards
+/// once to the meta-shard leader (G1), manifest/fragments stay local.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_on_follower_forwards() {
     let (dir, handles) = boot_3().await;
@@ -1530,22 +1529,20 @@ async fn read_on_follower_forwards() {
     let leader_s3 = handles[leader_idx].s3_addr.unwrap();
     let follower_idx = [0, 1, 2].into_iter().find(|i| *i != leader_idx).unwrap();
     let follower_s3 = handles[follower_idx].s3_addr.unwrap();
-    create_bucket(&client, leader_s3, &ak, &secret, "medien").await;
+    create_bucket(&client, leader_s3, &ak, &secret, "media").await;
     let content: Vec<u8> = (0..40u32).map(|i| (i % 23) as u8 + b'A').collect();
-    let (status, _) = put_object(
-        &client, leader_s3, &ak, &secret, "medien", "f.txt", &content,
-    )
-    .await;
+    let (status, _) =
+        put_object(&client, leader_s3, &ak, &secret, "media", "f.txt", &content).await;
     assert_eq!(status, 200);
 
-    // Bucket-Sicht zum Follower absichern (Config-Apply-Lag ms — sonst ist
-    // der erste Read ein 404 NoSuchBucket vom lokalen Map-Read).
+    // Secure bucket view to the follower (config apply lag ms — otherwise
+    // the first read is a 404 NoSuchBucket from the local map read).
     wait_until(Duration::from_secs(10), || async {
         let res = s3_req(
             &client,
             reqwest::Method::GET,
             follower_s3,
-            "/v1/s3/medien",
+            "/v1/s3/media",
             "list-type=2",
             &ak,
             &secret,
@@ -1557,13 +1554,13 @@ async fn read_on_follower_forwards() {
     })
     .await;
 
-    // GET ueber den Follower: 200 + identische Bytes (benoetigt den
-    // Forward — vor Task 13 war das ein wiederholbarer 503).
+    // GET via the follower: 200 + identical bytes (needs the
+    // forward — before Task 13 this was a retryable 503).
     let res = s3_req(
         &client,
         reqwest::Method::GET,
         follower_s3,
-        "/v1/s3/medien/f.txt",
+        "/v1/s3/media/f.txt",
         "",
         &ak,
         &secret,
@@ -1572,19 +1569,15 @@ async fn read_on_follower_forwards() {
     .send()
     .await
     .unwrap();
-    assert_eq!(
-        res.status(),
-        200,
-        "GET ueber Meta-Follower (Read-Forwarding)"
-    );
+    assert_eq!(res.status(), 200, "GET via meta follower (read-forwarding)");
     assert_eq!(res.bytes().await.unwrap().as_ref(), content.as_slice());
 
-    // HEAD ueber den Follower: Metadata-Header.
+    // HEAD via the follower: metadata headers.
     let res = s3_req(
         &client,
         reqwest::Method::HEAD,
         follower_s3,
-        "/v1/s3/medien/f.txt",
+        "/v1/s3/media/f.txt",
         "",
         &ak,
         &secret,
@@ -1605,12 +1598,12 @@ async fn read_on_follower_forwards() {
         content.len() as u64
     );
 
-    // Range-GET ueber den Follower: 206 + exakter Slice.
+    // Range-GET via the follower: 206 + exact slice.
     let res = s3_req(
         &client,
         reqwest::Method::GET,
         follower_s3,
-        "/v1/s3/medien/f.txt",
+        "/v1/s3/media/f.txt",
         "",
         &ak,
         &secret,
@@ -1623,13 +1616,13 @@ async fn read_on_follower_forwards() {
     assert_eq!(res.status(), 206);
     assert_eq!(res.bytes().await.unwrap().as_ref(), &content[10..20]);
 
-    // Fehlender Key ueber den Follower: 404 NoSuchKey (forwardierte Zeile
-    // fehlt — kein 503).
+    // Missing key via the follower: 404 NoSuchKey (forwarded row
+    // missing — no 503).
     let res = s3_req(
         &client,
         reqwest::Method::GET,
         follower_s3,
-        "/v1/s3/medien/fehlend.txt",
+        "/v1/s3/media/fehlend.txt",
         "",
         &ak,
         &secret,
@@ -1641,7 +1634,7 @@ async fn read_on_follower_forwards() {
     assert_eq!(res.status(), 404);
     assert!(res.text().await.unwrap().contains("<Code>NoSuchKey</Code>"));
 
-    // ListBuckets + ListObjectsV2 ueber den Follower (lokale Pfaeude).
+    // ListBuckets + ListObjectsV2 via the follower (local paths).
     let res = s3_req(
         &client,
         reqwest::Method::GET,
@@ -1660,7 +1653,7 @@ async fn read_on_follower_forwards() {
         &client,
         reqwest::Method::GET,
         follower_s3,
-        "/v1/s3/medien",
+        "/v1/s3/media",
         "list-type=2",
         &ak,
         &secret,
@@ -1678,10 +1671,10 @@ async fn read_on_follower_forwards() {
     drop(dir);
 }
 
-/// Directory-Marker: Key "dir/" (0 Bytes) ist ein vollwertiges Objekt —
-/// PUT/HEAD/GET funktionieren; LIST ohne Delimiter zeigt ihn als Key, mit
-/// Delimiter gruppiert die Merge-Engine ihn als Common-Prefix (Clients
-/// sehen das Verzeichnis — dokumentiert im task-13-report).
+/// Directory marker: key "dir/" (0 bytes) is a full object —
+/// PUT/HEAD/GET work; LIST without delimiter shows it as key, with
+/// delimiter the merge engine groups it as a common prefix (clients
+/// see the directory — documented in the task-13 report).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn directory_marker_roundtrip() {
     let (dir, handles) = boot_3().await;
@@ -1689,14 +1682,14 @@ async fn directory_marker_roundtrip() {
     let (ak, secret) = create_s3_user(&handles[l]).await;
     let client = reqwest::Client::new();
     let s3 = handles[meta_leader_idx(&handles).await].s3_addr.unwrap();
-    create_bucket(&client, s3, &ak, &secret, "medien").await;
+    create_bucket(&client, s3, &ak, &secret, "media").await;
 
-    // PUT "dir/" mit leerem Koerper (s3fs-mkdir-Semantik).
+    // PUT "dir/" with empty body (s3fs-mkdir semantics).
     let res = s3_req(
         &client,
         reqwest::Method::PUT,
         s3,
-        "/v1/s3/medien/dir/",
+        "/v1/s3/media/dir/",
         "",
         &ak,
         &secret,
@@ -1712,7 +1705,7 @@ async fn directory_marker_roundtrip() {
         &client,
         reqwest::Method::HEAD,
         s3,
-        "/v1/s3/medien/dir/",
+        "/v1/s3/media/dir/",
         "",
         &ak,
         &secret,
@@ -1733,12 +1726,12 @@ async fn directory_marker_roundtrip() {
         0
     );
 
-    // GET: leerer Inhalt.
+    // GET: empty content.
     let res = s3_req(
         &client,
         reqwest::Method::GET,
         s3,
-        "/v1/s3/medien/dir/",
+        "/v1/s3/media/dir/",
         "",
         &ak,
         &secret,
@@ -1750,12 +1743,12 @@ async fn directory_marker_roundtrip() {
     assert_eq!(res.status(), 200);
     assert!(res.bytes().await.unwrap().is_empty());
 
-    // LIST ohne Delimiter: Marker als Contents-Key.
+    // LIST without delimiter: marker as contents key.
     let res = s3_req(
         &client,
         reqwest::Method::GET,
         s3,
-        "/v1/s3/medien",
+        "/v1/s3/media",
         "list-type=2",
         &ak,
         &secret,
@@ -1768,13 +1761,13 @@ async fn directory_marker_roundtrip() {
     let body = res.text().await.unwrap();
     assert!(body.contains("<Key>dir/</Key>"), "{body}");
 
-    // LIST mit Delimiter: der Marker wird zur Prefix-Gruppe (Verzeichnis-
-    // Sicht der Clients).
+    // LIST with delimiter: the marker becomes a prefix group (directory
+    // view of the clients).
     let res = s3_req(
         &client,
         reqwest::Method::GET,
         s3,
-        "/v1/s3/medien",
+        "/v1/s3/media",
         "delimiter=%2F&list-type=2",
         &ak,
         &secret,
@@ -1794,9 +1787,9 @@ async fn directory_marker_roundtrip() {
     drop(dir);
 }
 
-/// ListObjects V1 (Task 13 — rclone/s3fs-Default fuer GET-Bucket):
-/// marker-Pagination ueber Seiten, NextMarker nur bei Truncation,
-/// prefix/delimiter wie bei V2.
+/// ListObjects V1 (Task 13 — rclone/s3fs default for GET bucket):
+/// marker pagination over pages, NextMarker only on truncation,
+/// prefix/delimiter like V2.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_objects_v1_marker_pagination() {
     let (dir, handles) = boot_3().await;
@@ -1810,7 +1803,7 @@ async fn list_objects_v1_marker_pagination() {
         assert_eq!(status, 200, "Vorbereitung {k}");
     }
 
-    /// Keys + Truncation + NextMarker + Body einer V1-Seite.
+    /// Keys + truncation + NextMarker + body of a V1 page.
     async fn v1_page(
         client: &reqwest::Client,
         s3: std::net::SocketAddr,
@@ -1847,28 +1840,28 @@ async fn list_objects_v1_marker_pagination() {
         (keys, truncated, next, body)
     }
 
-    // Seite 1: max-keys=2, ohne Marker.
+    // Page 1: max-keys=2, without marker.
     let (keys, trunc, next, body) = v1_page(&client, s3, &ak, &secret, "max-keys=2").await;
     assert_eq!(keys, vec!["a".to_string(), "b".to_string()], "{body}");
     assert!(trunc);
     assert_eq!(next.as_deref(), Some("b"), "{body}");
     assert!(body.contains("<Marker></Marker>"), "{body}");
-    assert!(!body.contains("<KeyCount>"), "V1 kennt kein KeyCount");
+    assert!(!body.contains("<KeyCount>"), "V1 knows no KeyCount");
 
-    // Seite 2: Marker = NextMarker (exklusiv).
+    // page 2: marker = NextMarker (exclusive).
     let (keys, trunc, next, body) = v1_page(&client, s3, &ak, &secret, "marker=b&max-keys=2").await;
     assert_eq!(keys, vec!["c".to_string(), "d".to_string()], "{body}");
     assert!(trunc);
     assert_eq!(next.as_deref(), Some("d"), "{body}");
 
-    // Seite 3: letzter Key, keine Truncation, kein NextMarker.
+    // page 3: last key, no truncation, no NextMarker.
     let (keys, trunc, next, body) = v1_page(&client, s3, &ak, &secret, "marker=d&max-keys=2").await;
     assert_eq!(keys, vec!["e".to_string()], "{body}");
     assert!(!trunc);
     assert_eq!(next, None, "{body}");
 
-    // prefix + delimiter: "dir/x" wird unter delimiter="/" als
-    // CommonPrefix-Gruppe "dir/" geschlossen (a..e bleiben Contents).
+    // prefix + delimiter: "dir/x" is closed under delimiter="/" as
+    // CommonPrefix group "dir/" (a..e stay contents).
     let (status, _) = put_object(&client, s3, &ak, &secret, "v1list", "dir/x", b"x").await;
     assert_eq!(status, 200);
     let (keys, _trunc, _next, body) = v1_page(&client, s3, &ak, &secret, "delimiter=%2F").await;

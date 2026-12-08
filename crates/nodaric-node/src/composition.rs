@@ -1,4 +1,4 @@
-//! Dienstkapseln: Ports und ein Shaku-Modul als Kompositionswurzel.
+//! Service capsules: ports and a Shaku module as the composition root.
 
 use std::sync::RwLock;
 use std::time::{Duration, Instant, SystemTime};
@@ -8,24 +8,24 @@ use nodaric_membership::failure::{DeadNodeCache, FailureDetector, PeerState};
 use nodaric_membership::view::{PeerEntry, PeerView};
 use shaku::{Component, Interface, Module, ModuleBuildContext};
 
-/// Zeitquelle, austauschbar für Tests.
+/// Time source, swappable for tests.
 pub trait Clock: Interface {
     fn now(&self) -> SystemTime;
 }
 
-/// Gemeinsame Sicht auf den Cluster: Peer-View plus Fehlerzustand.
+/// Shared view of the cluster: peer view plus failure state.
 pub trait ViewStore: Interface {
     fn snapshot(&self) -> Vec<PeerEntry>;
     fn merge(&self, incoming: Vec<PeerEntry>);
     fn shuffle_in(&self, sender: PeerEntry, incoming: Vec<PeerEntry>);
-    /// In Plan 1: beschreibbar, wenn >= 3 Mitglieder und alle erreichbar.
-    /// Später ersetzt durch Replikat-Health je Shard (Plan 2/3).
+    /// In Plan 1: writable when >= 3 members and all reachable.
+    /// Later replaced by replica health per shard (Plan 2/3).
     fn writable(&self) -> bool;
     fn state_of(&self, id: &NodeId) -> PeerState;
     fn record_success(&self, id: &NodeId);
-    /// true, wenn der Node dadurch auf Dead wechselt; er wird aus der View entfernt.
+    /// true, when the node switches to Dead as a result; it is removed from the view.
     fn record_failure(&self, entry: &PeerEntry) -> bool;
-    /// Zu überprüfende tote Nodes; setzt ihre Zeitmarke auf jetzt.
+    /// Dead nodes to check; sets their time mark to now.
     fn due_dead_nodes(&self) -> Vec<PeerEntry>;
     fn revive_dead_node(&self, entry: PeerEntry);
 }
@@ -40,7 +40,7 @@ impl Clock for SystemClock {
     }
 }
 
-/// Feste Zeitquelle für Tests; wird per `with_component_override` eingesetzt.
+/// Fixed time source for tests; set via `with_component_override`.
 #[derive(Debug)]
 pub struct FixedClock {
     pub at: SystemTime,
@@ -52,7 +52,7 @@ impl Clock for FixedClock {
     }
 }
 
-/// Von Shaku verwaltete Instanz der Peer-View.
+/// Shaku-managed instance of the peer view.
 #[derive(Debug)]
 pub struct SharedView {
     self_entry: PeerEntry,
@@ -131,8 +131,8 @@ impl ViewStore for SharedView {
         if view.len() < 3 {
             return false;
         }
-        // Review-Fix #2: nur lebende Mitglieder zählen; tote/unerreichbare
-        // erhöhen die Zahl nicht künstlich.
+        // Review-Fix #2: count only living members; dead/unreachable
+        // do not inflate the number.
         let detector = self.detector.read().unwrap();
         view.entries()
             .iter()

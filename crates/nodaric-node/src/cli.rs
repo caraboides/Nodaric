@@ -1,4 +1,4 @@
-//! CLI: node starten, Join-Tokens ausstellen, Status anzeigen.
+//! CLI: start node, issue join tokens, show status.
 
 use std::path::PathBuf;
 
@@ -17,30 +17,30 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Node mit Konfigurationsdatei starten
+    /// Start the node with a configuration file
     Node {
         #[arg(long)]
         config: PathBuf,
     },
-    /// Cluster-Schlüsselverwaltung
+    /// Cluster key management
     Cluster {
         #[command(subcommand)]
         action: ClusterAction,
     },
-    /// Join-Token für einen Node ausstellen
+    /// Issue a join token for a node
     Token {
         #[command(subcommand)]
         action: TokenAction,
     },
-    /// Status eines laufenden Nodes anzeigen
+    /// Show the status of a running node
     Status {
         #[arg(long)]
         addr: std::net::SocketAddr,
     },
-    /// Defektes Replikat eines Meta-Shards gegen einen neuen Knoten tauschen
-    /// (Member-Replace, Task 15). Setzt einen Config-Leader-Node voraus, der
-    /// erreichbar ist (`--addr`), plus sein Raft-Secret (`--secret`) fuer die
-    /// G1-Route. `--old` und `--new` sind Node-Ids (32 Hex); der neue Node muss
+    /// Swap a defective replica of a meta shard for a new node
+    /// (member replace, Task 15). Requires a config leader node that is
+    /// reachable (`--addr`), plus its raft secret (`--secret`) for the
+    /// G1 route. `--old` and `--new` are node ids (32 hex); the new node must
     /// bereits Clustermitglied sein.
     Replace {
         #[arg(long)]
@@ -48,13 +48,13 @@ pub enum Command {
         /// Shard-Gruppen-ID (u64).
         #[arg(long)]
         group: u64,
-        /// Zu ersetzender Node (Hex-NodeId).
+        /// Node to replace (hex node id).
         #[arg(long)]
         old: String,
         /// Neuer Replikat-Knoten (Hex-NodeId).
         #[arg(long)]
         new: String,
-        /// Raft-Secret (Hex, 64 Zeichen) — G1-Header der Admin-Route.
+        /// Raft secret (hex, 64 chars) — G1 header of the admin route.
         #[arg(long)]
         secret: String,
     },
@@ -63,20 +63,20 @@ pub enum Command {
         #[command(subcommand)]
         action: MetaAction,
     },
-    /// S3-Benutzerverwaltung (Plan 3, Task 8) ueber die G1-Route
-    /// `/v1/config/s3-users` des Config-Leaders.
+    /// S3 user management (Plan 3, Task 8) via the G1 route
+    /// `/v1/config/s3-users` of the config leader.
     S3User {
         #[command(subcommand)]
         action: S3UserAction,
     },
-    /// Bucket-Verwaltung (Plan 3, Task 9) ueber die G1-Route
-    /// `/v1/config/buckets` des Config-Leaders.
+    /// Bucket management (Plan 3, Task 9) via the G1 route
+    /// `/v1/config/buckets` of the config leader.
     Bucket {
         #[command(subcommand)]
         action: BucketAction,
     },
-    /// Admin-Token-Verwaltung der UI (Plan 4, Task 2) ueber die G1-Route
-    /// `/v1/config/admin-tokens` des Config-Leaders.
+    /// Admin token management of the UI (Plan 4, Task 2) via the G1 route
+    /// `/v1/config/admin-tokens` of the config leader.
     AdminToken {
         #[command(subcommand)]
         action: AdminTokenAction,
@@ -85,39 +85,39 @@ pub enum Command {
 
 #[derive(Debug, Subcommand)]
 pub enum BucketAction {
-    /// Neuen Bucket anlegen. `--factor` ist der Replikationsfaktor (Default
-    /// 3; Minimum 3, Maximum = Anzahl Mitglieder mit Daten-Gewicht — die
-    /// Validierung laeuft in der Config-SM).
+    /// Create a new bucket. `--factor` is the replication factor (default
+    /// 3; minimum 3, maximum = number of members with data weight — the
+    /// validation runs in the config SM).
     Create {
         #[arg(long)]
         addr: std::net::SocketAddr,
-        /// Raft-Secret (Hex, 64 Zeichen) — G1-Header der Admin-Route.
+        /// Raft secret (hex, 64 chars) — G1 header of the admin route.
         #[arg(long)]
         secret: String,
-        /// Name des Buckets.
+        /// Name of the bucket.
         #[arg(long)]
         name: String,
         /// Replikationsfaktor (Default 3).
         #[arg(long, default_value_t = 3)]
         factor: u16,
     },
-    /// Bucket loeschen. Die Leere-Regel (409 bei nicht-leerem Bucket)
-    /// erzwingt die S3-Ebene (Task 10) — diese Route ist die Config-Seite.
+    /// Delete a bucket. The empty rule (409 on a non-empty bucket)
+    /// is enforced by the S3 level (Task 10) — this route is the config side.
     Delete {
         #[arg(long)]
         addr: std::net::SocketAddr,
-        /// Raft-Secret (Hex, 64 Zeichen) — G1-Header der Admin-Route.
+        /// Raft secret (hex, 64 chars) — G1 header of the admin route.
         #[arg(long)]
         secret: String,
-        /// Zu loeschender Bucket-Name.
+        /// Bucket name to delete.
         #[arg(long)]
         name: String,
     },
-    /// Buckets mit Faktor, Owner und Erstellungszeit listen.
+    /// List buckets with factor, owner and creation time.
     List {
         #[arg(long)]
         addr: std::net::SocketAddr,
-        /// Raft-Secret (Hex, 64 Zeichen) — G1-Header der Admin-Route.
+        /// Raft secret (hex, 64 chars) — G1 header of the admin route.
         #[arg(long)]
         secret: String,
     },
@@ -125,35 +125,35 @@ pub enum BucketAction {
 
 #[derive(Debug, Subcommand)]
 pub enum S3UserAction {
-    /// Neuen S3-Benutzer anlegen; Access Key und Secret werden GENAU EINMAL
-    /// auf stdout gedruckt (das Secret gibt es nirgends sonst — Liste zeigt
-    /// nur Masken). `--access-key` leer = Server erzeugt einen (20 Zeichen).
+    /// Create a new S3 user; access key and secret are printed EXACTLY ONCE
+    /// to stdout (the secret exists nowhere else — the list shows
+    /// only masks). `--access-key` empty = server creates one (20 chars).
     Create {
         #[arg(long)]
         addr: std::net::SocketAddr,
-        /// Raft-Secret (Hex, 64 Zeichen) — G1-Header der Admin-Route.
+        /// Raft secret (hex, 64 chars) — G1 header of the admin route.
         #[arg(long)]
         secret: String,
-        /// Gewuenschter Access Key; leer lassen fuer Auto-Generierung.
+        /// Desired access key; leave empty for auto-generation.
         #[arg(long, default_value = "")]
         access_key: String,
     },
-    /// Access Keys mit maskierten Secrets listen (nie die vollen Secrets).
+    /// List access keys with masked secrets (never the full secrets).
     List {
         #[arg(long)]
         addr: std::net::SocketAddr,
-        /// Raft-Secret (Hex, 64 Zeichen) — G1-Header der Admin-Route.
+        /// Raft secret (hex, 64 chars) — G1 header of the admin route.
         #[arg(long)]
         secret: String,
     },
-    /// S3-Benutzer loeschen.
+    /// Delete S3 user.
     Delete {
         #[arg(long)]
         addr: std::net::SocketAddr,
-        /// Raft-Secret (Hex, 64 Zeichen) — G1-Header der Admin-Route.
+        /// Raft secret (hex, 64 chars) — G1 header of the admin route.
         #[arg(long)]
         secret: String,
-        /// Zu loeschender Access Key.
+        /// Access key to delete.
         #[arg(long)]
         access_key: String,
     },
@@ -161,33 +161,33 @@ pub enum S3UserAction {
 
 #[derive(Debug, Subcommand)]
 pub enum AdminTokenAction {
-    /// Neues Admin-Token erzeugen. Der 64-Zeichen-Klein-Hex-Klartext wird
-    /// hier (CLI) erzeugt und GENAU EINMAL auf stdout gedruckt — serverseitig
-    /// persistiert nur der keyed BLAKE3-Hash (die Liste zeigt Fingerprints).
+    /// Create a new admin token. The 64-character lowercase-hex plaintext is
+    /// created here (CLI) and printed EXACTLY ONCE to stdout — server-side
+    /// only the keyed BLAKE3 hash is persisted (the list shows fingerprints).
     Create {
         #[arg(long)]
         addr: std::net::SocketAddr,
-        /// Raft-Secret (Hex, 64 Zeichen) — G1-Header der Admin-Route.
+        /// Raft secret (hex, 64 chars) — G1 header of the admin route.
         #[arg(long)]
         secret: String,
     },
-    /// Admin-Tokens mit Fingerprint, Erstellungszeit und Revocierungs-Status
-    /// listen (nie der Klartext, nie der volle Hash).
+    /// List admin tokens with fingerprint, creation time and revoke status
+    /// (never the plaintext, never the full hash).
     List {
         #[arg(long)]
         addr: std::net::SocketAddr,
-        /// Raft-Secret (Hex, 64 Zeichen) — G1-Header der Admin-Route.
+        /// Raft secret (hex, 64 chars) — G1 header of the admin route.
         #[arg(long)]
         secret: String,
     },
-    /// Admin-Token revocieren — tötet die UI-Sessions dieser id sofort.
+    /// Revoke an admin token — kills the UI sessions of this id at once.
     Revoke {
         #[arg(long)]
         addr: std::net::SocketAddr,
-        /// Raft-Secret (Hex, 64 Zeichen) — G1-Header der Admin-Route.
+        /// Raft secret (hex, 64 chars) — G1 header of the admin route.
         #[arg(long)]
         secret: String,
-        /// Id des Tokens (16 Hex-Zeichen aus `create`).
+        /// Id of the token (16 hex chars from `create`).
         #[arg(long)]
         id: String,
     },
@@ -195,10 +195,10 @@ pub enum AdminTokenAction {
 
 #[derive(Debug, Subcommand)]
 pub enum MetaAction {
-    /// Objekt-Metadaten schreiben (`POST /v1/meta/put`). Die Bytes kommen aus
-    /// `--data-file`; etag = Hex-BLAKE3 des Inhalts, size = Bytezahl. Die
-    /// `/v1/meta`-Flaeche ist oeffentlich (kein Secret) — sie haengt am
-    /// RPC-Listener des Nodes.
+    /// Write object metadata (`POST /v1/meta/put`). The bytes come from
+    /// `--data-file`; etag = hex BLAKE3 of the content, size = byte count. The
+    /// `/v1/meta` surface is public (no secret) — it hangs on the
+    /// RPC listener of the node.
     Put {
         #[arg(long)]
         addr: std::net::SocketAddr,
@@ -209,8 +209,8 @@ pub enum MetaAction {
         #[arg(long)]
         data_file: PathBuf,
     },
-    /// Metadaten eines Schluessels anzeigen (`GET /v1/meta/get`) — gibt die
-    /// Node-Antwort als JSON zurueck (bucket, path, version, etag, size,
+    /// Show metadata of a key (`GET /v1/meta/get`) — returns the
+    /// node answer as JSON (bucket, path, version, etag, size,
     /// meta_json).
     Get {
         #[arg(long)]
@@ -220,8 +220,8 @@ pub enum MetaAction {
         #[arg(long)]
         path: String,
     },
-    /// Loescht einen Schluessel (`DELETE /v1/meta/delete`). 404 (Schluessel
-    /// fehlt) ist ein Fehler wie bei get — Roundtrip-Tests bleiben ehrlich.
+    /// Delete a key (`DELETE /v1/meta/delete`). 404 (key
+    /// missing) is an error like at get — roundtrip tests stay honest.
     Delete {
         #[arg(long)]
         addr: std::net::SocketAddr,
@@ -230,9 +230,9 @@ pub enum MetaAction {
         #[arg(long)]
         path: String,
     },
-    /// Schluessel eines Buckets listen (`GET /v1/meta/list`). Eine Seite pro
-    /// Aufruf; bei `truncated` zeigt der CLI den naechsten Cursor — erneut
-    /// aufrufen mit `--start-after <cursor>`.
+    /// List keys of a bucket (`GET /v1/meta/list`). One page per
+    /// call; on `truncated` the CLI shows the next cursor — call again
+    /// with `--start-after <cursor>`.
     List {
         #[arg(long)]
         addr: std::net::SocketAddr,
@@ -240,8 +240,8 @@ pub enum MetaAction {
         bucket: String,
         #[arg(long, default_value = "")]
         prefix: String,
-        /// Schalter: delimiter `/` — kollabiert Schluessel unter `praefix/`
-        /// zu Common-Prefixes (einziger vom Server unterstuetzter Wert).
+        /// Switch: delimiter `/` — collapses keys under `prefix/`
+        /// to common prefixes (only value supported by the server).
         #[arg(long)]
         delimiter: bool,
         #[arg(long)]
@@ -249,18 +249,18 @@ pub enum MetaAction {
         #[arg(long)]
         start_after: Option<String>,
     },
-    /// Median-Split-Key einer Shard-Gruppe abfragen (dieselbe G1-Route, die
-    /// der Auto-Split-Planner benutzt). `--addr` muss den GRUPPEN-Leader
-    /// treffen — ein Follower antwortet 503. Erfolg: JSON mit
-    /// `split_key_b64`; 409 = unter zwei verschiedenen Schluesseln in der
-    /// Range (ein Split waere ein leeres Kind).
+    /// Query the median split key of a shard group (same G1 route the
+    /// auto-split planner uses). `--addr` must hit the GROUP leader
+    /// — a follower answers 503. Success: JSON with
+    /// `split_key_b64`; 409 = fewer than two distinct keys in the
+    /// range (a split would be an empty child).
     SplitKey {
         #[arg(long)]
         addr: std::net::SocketAddr,
         /// Shard-Gruppen-ID (u64).
         #[arg(long)]
         group: u64,
-        /// Raft-Secret (Hex, 64 Zeichen) — G1-Header der internen Route.
+        /// Raft secret (hex, 64 chars) — G1 header of the internal route.
         #[arg(long)]
         secret: String,
     },
@@ -268,16 +268,16 @@ pub enum MetaAction {
 
 #[derive(Debug, Subcommand)]
 pub enum ClusterAction {
-    /// Neuen Cluster-Schlüssel erzeugen; Public Key (base64) auf stdout
+    /// Create a new cluster key; public key (base64) on stdout
     Keygen {
-        /// Zieldatei für den 32-Byte-Seed (wird nicht überschrieben, wenn vorhanden)
+        /// Target file for the 32-byte seed (not overwritten if present)
         #[arg(long)]
         out: PathBuf,
     },
-    /// Node-Id (32 Hex) aus einer bestehenden Identitaetsdatei lesen — so,
-    /// wie Plan 1 Identitaeten ableitet (SHA-256 über Public Key, 16 Bytes).
-    /// Dev-Cluster braucht das fuer die [raft] members-Liste, bevor der Node
-    /// startet (token create schreibt die Datei, liefert aber nur den Token).
+    /// Read the node id (32 hex) from an existing identity file — like
+    /// Plan 1 derives identities (SHA-256 over public key, 16 bytes).
+    /// The dev cluster needs this for the [raft] members list, before the node
+    /// starts (token create writes the file, but only delivers the token).
     NodeId {
         #[arg(long)]
         identity: PathBuf,
@@ -287,22 +287,22 @@ pub enum ClusterAction {
 #[derive(Debug, Subcommand)]
 pub enum TokenAction {
     Create {
-        /// Datei mit dem 32-Byte-Seed des Cluster-Schlüssels
+        /// File with the 32-byte seed of the cluster key
         #[arg(long)]
         cluster_key: PathBuf,
-        /// Datei mit dem 32-Byte-Seed des beitreenden Nodes (wird erzeugt, falls fehlend)
+        /// File with the 32-byte seed of the joining node (created if missing)
         #[arg(long)]
         identity: PathBuf,
         /// Metadaten-Gewicht in Basispunkten
         #[arg(long, default_value_t = 5000)]
         metadata: u16,
-        /// Daten-Gewicht in Basispunkten
+        /// Data weight in basis points
         #[arg(long, default_value_t = 5000)]
         data: u16,
-        /// Gültigkeit in Sekunden
+        /// Validity in seconds
         #[arg(long, default_value_t = 3600)]
         ttl: u64,
-        /// Cluster-ID (muss zur Konfiguration der Nodes passen)
+        /// Cluster id (must match the node configuration)
         #[arg(long, default_value = "default")]
         cluster_id: String,
     },
@@ -314,14 +314,14 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
             let text = std::fs::read_to_string(&config)?;
             let cfg = NodeConfig::from_toml_str(&text)?;
             let handle = crate::runtime::start(cfg).await?;
-            tracing::info!(node = %handle.node_id, rpc = %handle.rpc_addr, ui = %handle.ui_addr, "gestartet");
+            tracing::info!(node = %handle.node_id, rpc = %handle.rpc_addr, ui = %handle.ui_addr, "started");
             tokio::signal::ctrl_c().await?;
             handle.shutdown().await;
             Ok(())
         }
         Command::Cluster { action } => match action {
             ClusterAction::Keygen { out } => {
-                // Seed-Datei im identischen Format wie identity.key; vorhanden -> erhalten.
+                // Seed file in the identical format as identity.key; present -> kept.
                 let identity = NodeIdentity::load_or_create(&out)?;
                 let pk = base64::engine::general_purpose::STANDARD
                     .encode(identity.public_key().as_bytes());
@@ -329,12 +329,10 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                 Ok(())
             }
             ClusterAction::NodeId { identity } => {
-                // Fail-fast bei Tippfehler statt stiller Neuanlage: doppelte
-                // Identitaeten (gelesen vs. genutzt) sind die bose Variante.
+                // Fail-fast on a typo instead of silent recreation: duplicate
+                // identities (read vs. used) are the bad variant.
                 if !identity.exists() {
-                    return Err(
-                        format!("identity-Datei nicht gefunden: {}", identity.display()).into(),
-                    );
+                    return Err(format!("identity file not found: {}", identity.display()).into());
                 }
                 let node = NodeIdentity::load_or_create(&identity)?;
                 println!("{}", node.node_id());
@@ -355,7 +353,7 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
             let seed: [u8; 32] = std::fs::read(&cluster_key)?
                 .as_slice()
                 .try_into()
-                .map_err(|_| "cluster_key Datei muss 32 Bytes sein")?;
+                .map_err(|_| "cluster_key file must be 32 bytes")?;
             let key = ClusterKey::from_seed(seed);
             let node = NodeIdentity::load_or_create(&identity)?;
             let claims = JoinClaims {
@@ -397,7 +395,7 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                             .join(", ")
                     })
                     .unwrap_or_default();
-                println!("replika-getauscht: gruppe {group} → [{ids}]");
+                println!("replica swapped: group {group} → [{ids}]");
                 Ok(())
             } else {
                 Err(format!(
@@ -427,7 +425,7 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                     return Err(meta_err("meta put", status, &body).into());
                 }
                 println!(
-                    "gelegt: {bucket}/{path} · version {} · etag {etag} · size {size} B",
+                    "stored: {bucket}/{path} · version {} · etag {etag} · size {size} B",
                     body["version"]
                 );
                 Ok(())
@@ -442,7 +440,7 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                 if !status.is_success() {
                     return Err(meta_err("meta get", status, &body).into());
                 }
-                // Meta-JSON wie vom Server (version/etag/size/meta_json).
+                // Meta JSON like from the server (version/etag/size/meta_json).
                 println!("{body}");
                 Ok(())
             }
@@ -456,7 +454,7 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                 if !status.is_success() {
                     return Err(meta_err("meta delete", status, &body).into());
                 }
-                println!("geloescht: {bucket}/{path}");
+                println!("deleted: {bucket}/{path}");
                 Ok(())
             }
             MetaAction::List {
@@ -490,7 +488,7 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                     return Err(meta_err("meta list", status, &body).into());
                 }
                 let entries = body["entries"].as_array().cloned().unwrap_or_default();
-                println!("bucket {bucket} — {} eintraege", entries.len());
+                println!("bucket {bucket} — {} entries", entries.len());
                 for e in entries {
                     match e["key"].as_str() {
                         Some(key) => println!(
@@ -501,16 +499,16 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                         ),
                         None => {
                             if let Some(p) = e["prefix"].as_str() {
-                                println!("  {p}  (praefix)");
+                                println!("  {p}  (prefix)");
                             }
                         }
                     }
                 }
                 if body["truncated"].as_bool() == Some(true) {
-                    // Kein Cursor-Loop im CLI (minimal): der Nutzer rerunt mit
-                    // dem Zurueckgegebenen — single call + truncated-Anzeige.
+                    // No cursor loop in the CLI (minimal): the user reruns with
+                    // what is returned — single call + truncated display.
                     println!(
-                        "abgeschnitten — weiter mit: --start-after \"{}\"",
+                        "truncated — continue with: --start-after \"{}\"",
                         body["next_start_after"].as_str().unwrap_or("?")
                     );
                 }
@@ -559,10 +557,10 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                 if !status.is_success() {
                     return Err(meta_err("s3-user create", status, &body).into());
                 }
-                // Einzige Ausgabe des Secrets — danach nur noch die Maske.
+                // Only output of the secret — after that only the mask.
                 println!("access_key: {}", body["access_key"].as_str().unwrap_or("?"));
                 println!("secret: {}", body["secret"].as_str().unwrap_or("?"));
-                println!("(das Secret erscheint nur bei der Erzeugung)");
+                println!("(the secret appears only at creation)");
                 Ok(())
             }
             S3UserAction::List { addr, secret } => {
@@ -576,7 +574,7 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                     return Err(meta_err("s3-user list", status, &body).into());
                 }
                 let users = body["users"].as_array().cloned().unwrap_or_default();
-                println!("{} S3-Benutzer", users.len());
+                println!("{} S3 users", users.len());
                 for u in users {
                     println!(
                         "  {}  {}",
@@ -603,7 +601,7 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                 if !status.is_success() {
                     return Err(meta_err("s3-user delete", status, &body).into());
                 }
-                println!("geloescht: {access_key}");
+                println!("deleted: {access_key}");
                 Ok(())
             }
         },
@@ -624,16 +622,16 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                 if !status.is_success() {
                     return Err(meta_err("bucket create", status, &body).into());
                 }
-                println!("angelegt: {name} · faktor {factor}");
+                println!("created: {name} · factor {factor}");
                 Ok(())
             }
             BucketAction::Delete { addr, secret, name } => {
                 let res = reqwest::Client::new()
                     .delete(format!(
                         "http://{addr}/v1/config/buckets/{}",
-                        // Name als percent-kodiertes Pfad-Segment (Review-
-                        // Klasse wie der Forward-Fix in http.rs): / ? # %
-                        // wuerden den Pfad umlenken; die G1-Route dekodiert.
+                        // Name as a percent-encoded path segment (review
+                        // class like the forward fix in http.rs): / ? # %
+                        // would redirect the path; the G1 route decodes.
                         percent_encoding::utf8_percent_encode(
                             &name,
                             percent_encoding::NON_ALPHANUMERIC
@@ -646,7 +644,7 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                 if !status.is_success() {
                     return Err(meta_err("bucket delete", status, &body).into());
                 }
-                println!("geloescht: {name}");
+                println!("deleted: {name}");
                 Ok(())
             }
             BucketAction::List { addr, secret } => {
@@ -663,7 +661,7 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                 println!("{} Buckets", buckets.len());
                 for b in buckets {
                     println!(
-                        "  {}  faktor {}  owner {}  erstellt {}",
+                        "  {}  factor {}  owner {}  created {}",
                         b["name"].as_str().unwrap_or("?"),
                         b["factor"].as_u64().unwrap_or(0),
                         b["owner"].as_str().unwrap_or("?"),
@@ -675,8 +673,8 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
         },
         Command::AdminToken { action } => match action {
             AdminTokenAction::Create { addr, secret } => {
-                // Der Klartext entsteht nur hier — der Server sieht ihn einmal
-                // im Body und antwortet mit id + token (einzige Ausgabe).
+                // The plaintext is created only here — the server sees it once
+                // in the body and answers with id + token (only output).
                 let token = crate::http::random_hex(32);
                 let res = reqwest::Client::new()
                     .post(format!("http://{addr}/v1/config/admin-tokens"))
@@ -690,7 +688,7 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 println!("id: {}", body["id"].as_str().unwrap_or("?"));
                 println!("token: {}", body["token"].as_str().unwrap_or("?"));
-                println!("(das Token erscheint nur bei der Erzeugung)");
+                println!("(the token appears only at creation)");
                 Ok(())
             }
             AdminTokenAction::List { addr, secret } => {
@@ -707,7 +705,7 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                 println!("{} Admin-Tokens", tokens.len());
                 for t in tokens {
                     println!(
-                        "  {}  fingerprint {}  erstellt {}  revoked {}",
+                        "  {}  fingerprint {}  created {}  revoked {}",
                         t["id"].as_str().unwrap_or("?"),
                         t["fingerprint"].as_str().unwrap_or("?"),
                         t["created_at_ms"].as_u64().unwrap_or(0),
@@ -720,9 +718,9 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                 let res = reqwest::Client::new()
                     .post(format!(
                         "http://{addr}/v1/config/admin-tokens/{}/revoke",
-                        // Id als percent-kodiertes Pfad-Segment (Muster bucket
-                        // delete): die id ist normalerweise reiner Hex, aber
-                        // --id kommt vom Menschen.
+                        // Id as a percent-encoded path segment (pattern bucket
+                        // delete): the id is normally pure hex, but
+                        // --id comes from a human.
                         percent_encoding::utf8_percent_encode(
                             &id,
                             percent_encoding::NON_ALPHANUMERIC
@@ -746,7 +744,7 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                 .await?;
             let body: serde_json::Value = serde_json::from_str(&res)?;
             println!(
-                "Cluster {} · Node {} · writable={} · Mitglieder={} · Shards={}",
+                "Cluster {} · Node {} · writable={} · members={} · shards={}",
                 body["cluster_id"],
                 body["node_id"],
                 body["writable"],
@@ -756,7 +754,7 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
             if let Some(members) = body["members"].as_array() {
                 for m in members {
                     println!(
-                        "  {} {} {} (metadaten {}bp, daten {}bp)",
+                        "  {} {} {} (metadata {}bp, data {}bp)",
                         m["node_id"].as_str().unwrap_or("?"),
                         m["addr"].as_str().unwrap_or("?"),
                         m["state"].as_str().unwrap_or("?"),
@@ -770,9 +768,9 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-/// Gemeinsames Antwortlesen fuer `/v1/meta`: Status + Body. Nicht-JSON-Bodies
-/// (400/404/503 antworten am Server textuell) landen als String im Value —
-/// sonst ginge die eigentliche Fehlermeldung verloren.
+/// Shared answer reading for `/v1/meta`: status + body. Non-JSON bodies
+/// (400/404/503 answer textually at the server) land as a string in the value —
+/// otherwise the actual error message would be lost.
 async fn meta_body(res: reqwest::Response) -> (reqwest::StatusCode, serde_json::Value) {
     let status = res.status();
     let text = res.text().await.unwrap_or_default();
@@ -780,7 +778,7 @@ async fn meta_body(res: reqwest::Response) -> (reqwest::StatusCode, serde_json::
     (status, body)
 }
 
-/// Fehler-Stil wie `replace`/`split-key`: Verb + HTTP-Status + Meldung, Exit 1.
+/// Error style like `replace`/`split-key`: verb + HTTP status + message, exit 1.
 fn meta_err(verb: &str, status: reqwest::StatusCode, body: &serde_json::Value) -> String {
     let msg = body["error"]
         .as_str()
@@ -789,8 +787,8 @@ fn meta_err(verb: &str, status: reqwest::StatusCode, body: &serde_json::Value) -
     format!("{verb}: HTTP {status} — {msg}")
 }
 
-/// `meta put`-Pflichtmetadaten aus den Datei-Bytes: etag = Hex-BLAKE3
-/// (dieselbe Abhaengigkeit wie fuer Gruppen-IDs), size = Bytezahl.
+/// `meta put` required metadata from the file bytes: etag = hex BLAKE3
+/// (same dependency as for group ids), size = byte count.
 fn data_file_etag(path: &std::path::Path) -> Result<(String, u64), Box<dyn std::error::Error>> {
     let bytes = std::fs::read(path)?;
     Ok((
@@ -842,7 +840,7 @@ mod tests {
         assert_eq!(old, "ab".repeat(16));
         assert_eq!(new, "cd".repeat(16));
         assert_eq!(secret, "07".repeat(32));
-        // Node-Ids parsebar in der Kanon-Form (32 Hex).
+        // Node ids parseable in the canonical form (32 hex).
         assert!(old.parse::<nodaric_raftbase::NodeId>().is_ok());
     }
 
@@ -874,7 +872,7 @@ mod tests {
         assert_eq!(addr.port(), 9001);
         assert_eq!(group, 4242);
         assert_eq!(secret, "07".repeat(32));
-        // Secret ist Pflicht: die Route steckt hinter G1, ohne Header 401.
+        // Secret is required: the route sits behind G1, without header 401.
         assert!(Cli::try_parse_from([
             "nodaric",
             "meta",
@@ -914,7 +912,7 @@ mod tests {
         assert_eq!(
             (ttl, metadata, data),
             (3600, 5000, 5000),
-            "Default-Gewichte und -TTL"
+            "default weights and TTL"
         );
     }
 
@@ -940,7 +938,7 @@ mod tests {
                 action: MetaAction::Put { .. }
             }
         ));
-        // Datenquelle ist Pflicht: ohne Bytes kein ehrliches etag/size.
+        // Data source is required: without bytes no honest etag/size.
         assert!(Cli::try_parse_from([
             "nodaric",
             "meta",
@@ -993,7 +991,7 @@ mod tests {
                 action: MetaAction::Delete { .. }
             }
         ));
-        // List: nur bucket Pflicht, Rest optional (cursor wird umgeschaltet).
+        // List: only bucket required, rest optional (cursor is switched).
         let list = Cli::try_parse_from([
             "nodaric",
             "meta",
@@ -1068,7 +1066,7 @@ mod tests {
         else {
             panic!("falscher subcommand");
         };
-        assert_eq!(access_key, "", "Default: Server erzeugt den Access Key");
+        assert_eq!(access_key, "", "default: server creates the access key");
         // Expliziter Access Key.
         let cli = Cli::try_parse_from([
             "nodaric",
@@ -1088,7 +1086,7 @@ mod tests {
                 action: S3UserAction::Create { .. }
             }
         ));
-        // List: addr + secret Pflicht.
+        // List: addr + secret required.
         let cli = Cli::try_parse_from([
             "nodaric",
             "s3-user",
@@ -1109,7 +1107,7 @@ mod tests {
             Cli::try_parse_from(["nodaric", "s3-user", "list", "--addr", "127.0.0.1:9001"])
                 .is_err()
         );
-        // Delete: access_key Pflicht.
+        // Delete: access_key required.
         let cli = Cli::try_parse_from([
             "nodaric",
             "s3-user",
@@ -1142,7 +1140,7 @@ mod tests {
 
     #[test]
     fn parses_bucket_commands() {
-        // Create: name Pflicht, factor optional (Default 3).
+        // Create: name required, factor optional (default 3).
         let cli = Cli::try_parse_from([
             "nodaric",
             "bucket",
@@ -1152,7 +1150,7 @@ mod tests {
             "--secret",
             &"07".repeat(32),
             "--name",
-            "medien",
+            "media",
         ])
         .unwrap();
         let Command::Bucket {
@@ -1161,7 +1159,7 @@ mod tests {
         else {
             panic!("falscher subcommand");
         };
-        assert_eq!(name, "medien");
+        assert_eq!(name, "media");
         assert_eq!(factor, 3, "Default-Faktor 3 (design.md:164)");
         // Expliziter Faktor.
         let cli = Cli::try_parse_from([
@@ -1173,7 +1171,7 @@ mod tests {
             "--secret",
             &"07".repeat(32),
             "--name",
-            "medien",
+            "media",
             "--factor",
             "5",
         ])
@@ -1184,7 +1182,7 @@ mod tests {
                 action: BucketAction::Create { factor: 5, .. }
             }
         ));
-        // Ohne name laeuft create nicht.
+        // Without name create does not run.
         assert!(Cli::try_parse_from([
             "nodaric",
             "bucket",
@@ -1195,7 +1193,7 @@ mod tests {
             &"07".repeat(32),
         ])
         .is_err());
-        // Delete: name Pflicht.
+        // Delete: name required.
         let cli = Cli::try_parse_from([
             "nodaric",
             "bucket",
@@ -1205,7 +1203,7 @@ mod tests {
             "--secret",
             &"07".repeat(32),
             "--name",
-            "medien",
+            "media",
         ])
         .unwrap();
         assert!(matches!(
@@ -1224,7 +1222,7 @@ mod tests {
             &"07".repeat(32),
         ])
         .is_err());
-        // List: addr + secret Pflicht (G1).
+        // List: addr + secret required (G1).
         let cli = Cli::try_parse_from([
             "nodaric",
             "bucket",
@@ -1248,7 +1246,7 @@ mod tests {
 
     #[test]
     fn parses_admin_token_commands() {
-        // Create: addr + secret Pflicht (G1); der Klartext erzeugt die CLI.
+        // Create: addr + secret required (G1); the CLI creates the plaintext.
         let cli = Cli::try_parse_from([
             "nodaric",
             "admin-token",
@@ -1273,7 +1271,7 @@ mod tests {
             "127.0.0.1:9001",
         ])
         .is_err());
-        // List: addr + secret Pflicht.
+        // List: addr + secret required.
         let cli = Cli::try_parse_from([
             "nodaric",
             "admin-token",
@@ -1298,7 +1296,7 @@ mod tests {
             "127.0.0.1:9001"
         ])
         .is_err());
-        // Revoke: id Pflicht.
+        // Revoke: id required.
         let cli = Cli::try_parse_from([
             "nodaric",
             "admin-token",
@@ -1333,21 +1331,24 @@ mod tests {
     #[test]
     fn data_file_etag_is_blake3_hex_and_size() {
         let dir = tempfile::tempdir().unwrap();
-        // Offizieller BLAKE3-Vektor fuer leeren Input.
-        let leer = dir.path().join("leer.bin");
-        std::fs::write(&leer, b"").unwrap();
-        let (etag, size) = data_file_etag(&leer).unwrap();
+        // Official BLAKE3 vector for empty input.
+        let empty = dir.path().join("empty.bin");
+        std::fs::write(&empty, b"").unwrap();
+        let (etag, size) = data_file_etag(&empty).unwrap();
         assert_eq!(
             etag,
             "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
         );
         assert_eq!(size, 0);
-        let gefuellt = dir.path().join("daten.bin");
-        std::fs::write(&gefuellt, b"root-inhalt-0123").unwrap();
-        let (etag, size) = data_file_etag(&gefuellt).unwrap();
+        let filled = dir.path().join("data.bin");
+        std::fs::write(&filled, b"root-content-0123").unwrap();
+        let (etag, size) = data_file_etag(&filled).unwrap();
         assert_eq!(etag.len(), 64);
         assert!(etag.bytes().all(|b| b.is_ascii_hexdigit()));
-        assert!(etag.chars().all(|c| !c.is_ascii_uppercase()), "hex klein");
-        assert_eq!(size, 16);
+        assert!(
+            etag.chars().all(|c| !c.is_ascii_uppercase()),
+            "hex lowercase"
+        );
+        assert_eq!(size, 17);
     }
 }

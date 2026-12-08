@@ -1,4 +1,4 @@
-//! Geteilte Helfer für In-Process-E2E-Tests.
+//! Shared helpers for in-process E2E tests.
 
 #![allow(dead_code)]
 
@@ -18,8 +18,8 @@ pub fn base_config(name: &str, dir: &std::path::Path, cluster: &ClusterKey) -> N
             name: name.into(),
             listen: "127.0.0.1:0".parse().unwrap(),
             ui_listen: "127.0.0.1:0".parse().unwrap(),
-            // Plan 3, Task 10: S3-Port nur, wo der Test ihn setzt (s3_listen
-            // wird von den s3-e2e direkt am Config-Struct ueberschrieben).
+            // Plan 3, Task 10: S3 port only where the test sets it (s3_listen
+            // is overwritten directly on the config struct by the s3 e2e).
             s3_listen: None,
             advertise_addr: "127.0.0.1:0".parse().unwrap(),
             data_dir: dir.join(name),
@@ -37,24 +37,24 @@ pub fn base_config(name: &str, dir: &std::path::Path, cluster: &ClusterKey) -> N
             metadata: 5000,
             data: 5000,
         },
-        // Plan-1-Knoten: ohne [raft] laeuft der Node mitgliedschaftlich-only.
+        // Plan-1 node: without [raft] the node runs membership-only.
         raft: None,
         data: Default::default(),
     }
 }
 
-/// Aktuelle Zeit als SigV4-Paar (Scope-Datum, x-amz-date-Stempel) in der
+/// Current time as SigV4 pair (scope date, x-amz-date stamp) in the
 /// Form `YYYYMMDD` + `YYYYMMDDTHHMMSSZ` (UTC).
 ///
-/// Plan 5, Task 9: SigV4 hat ein ±15-Minuten-Skew-Fenster — fruehere Fix-
-/// Datumsvektoren (20200101) wurden mit RequestTimeTooSkewed abgelehnt.
-/// Die Signatur-Logik selbst bleibt unveraendert; nur das Datum wird
-/// dynamisch (jetzt-orientiert) berechnet. Ein Stempel pro Request (nicht
-/// pro Test-Start), damit auch lange Suiten im ±15-Minuten-Fenster bleiben.
+/// Plan 5, Task 9: SigV4 has a ±15-minute skew window — older fixed
+/// date vectors (20200101) were rejected with RequestTimeTooSkewed.
+/// The signature logic itself stays unchanged; only the date is
+/// computed dynamically (now-oriented). One stamp per request (not
+/// per test start), so even long suites stay inside the ±15-minute window.
 pub fn now_amz_stamp() -> (String, String) {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .expect("Systemuhr vor Epoch?")
+        .expect("system clock before epoch?")
         .as_secs();
     let days = (secs / 86_400) as i64;
     let rest = secs % 86_400;
@@ -120,7 +120,7 @@ pub async fn wait_until(max: Duration, f: impl AsyncFn() -> bool) {
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    panic!("Bedingung nicht erfüllt innerhalb {max:?}");
+    panic!("condition not met within {max:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -129,14 +129,14 @@ pub async fn wait_until(max: Duration, f: impl AsyncFn() -> bool) {
 
 use nodaric_core::config::RaftSection;
 
-/// Cluster-Raft-Secret (G1-Header) der In-Process-Tests.
+/// Cluster raft secret (G1 header) of the in-process tests.
 pub const SECRET: &str = "0707070707070707070707070707070707070707070707070707070707070707";
 
-/// Port reservieren (binden, lesen, fallen lassen) — fuer Adressen, die ohne
-/// Listener unreachable bleiben muessen (z. B. das tote Ghost-Mitglied in
-/// `meta_e2e::split_prepare_and_abort`, das explizit KEINEN Listener haben
-/// darf). Nodes, die starten, nutzen `plan_node`: dessen Listener bleibt bis
-/// kurz vor dem Start gehalten (Task 2 / Ledger E, bind-read-drop TOCTOU).
+/// Reserve a port (bind, read, drop) — for addresses that must stay
+/// listener-unreachable (e.g. the dead ghost member in
+/// `meta_e2e::split_prepare_and_abort`, which explicitly must NOT have a
+/// listener). Nodes that start use `plan_node`: its listener stays held until
+/// just before start (Task 2 / ledger E, bind-read-drop TOCTOU).
 pub fn reserve_port() -> std::net::SocketAddr {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let a = l.local_addr().unwrap();
@@ -148,20 +148,20 @@ pub struct Planned {
     pub name: &'static str,
     pub id_hex: String,
     pub rpc: std::net::SocketAddr,
-    /// Reservierter RPC-Listener, gehalten bis `raft_node_config` ihn direkt
-    /// vor dem Node-Start fallen laesst (Task 2 / Ledger E). Das fruehere
-    /// bind-read-drop liess einen Port zwischen Reservierung und Node-Bind
-    /// stehlen (paralleles Test-Binary oder Ephemeral-Allokator) -> AddrInUse.
-    /// Solange der Listener haelt, kann kein anderer Binder den Port bekommen;
-    /// das Restfenster misst nur noch den Weg bis zum Bind im Node.
+    /// Reserved RPC listener, held until `raft_node_config` drops it directly
+    /// before node start (Task 2 / ledger E). The earlier
+    /// bind-read-drop let a port be stolen between reservation and node bind
+    /// (parallel test binary or ephemeral allocator) -> AddrInUse.
+    /// As long as the listener holds, no other binder can get the port;
+    /// the remaining window only measures the way to the bind in the node.
     held: std::sync::Mutex<Option<std::net::TcpListener>>,
 }
 
-/// Identitaet vorab erzeugen (Identity-Datei im spaeteren data_dir) und RPC-Port
-/// reservieren, damit die Node-IDs der drei Mitglieder bekannt sind, bevor der
-/// erste Node mit statischer Member-Liste bootet. Der Listener des Ports wird
-/// hier GEBUNDEN UND GHALTEN (nicht fallen gelassen) — `raft_node_config` gibt
-/// ihn wieder frei, der letzte Helfer-Schritt vor `start()`.
+/// Create identity in advance (identity file in the later data_dir) and RPC port
+/// reserve, so the node ids of the three members are known before the
+/// first node with a static member list boots. The listener of the port is
+/// bound AND HELD here (not dropped) — `raft_node_config` releases
+/// it again, the last helper step before `start()`.
 pub fn plan_node(dir: &std::path::Path, name: &'static str) -> Planned {
     let data = dir.join(name);
     std::fs::create_dir_all(&data).unwrap();
@@ -192,8 +192,8 @@ pub fn raft_node_config(
 ) -> NodeConfig {
     let mut cfg = base_config(p.name, dir, cluster);
     cfg.node.listen = p.rpc;
-    // UI-Port braucht keine Reservierung (nichts advertiset ihn) — weniger
-    // Bind-Rennen mit parallel laufenden Test-Binaries.
+    // UI port needs no reservation (nothing advertises it) — fewer
+    // bind races with parallel test binaries.
     cfg.node.ui_listen = "127.0.0.1:0".parse().unwrap();
     cfg.node.advertise_addr = p.rpc;
     cfg.raft = Some(RaftSection {
@@ -201,18 +201,18 @@ pub fn raft_node_config(
         store_dir: None,
         members: members.to_vec(),
         // Task 16: Auto-Split-Defaults (64 MiB / 500/s); Tests ueberschreiben
-        // die Felder bei Bedarf direkt am zurueckgegebenen Config-Struct.
+        // the fields as needed directly on the returned config struct.
         meta_split_size_bytes: None,
         meta_split_writes_per_s: None,
     });
-    // [raft]-Nodes brauchen ein Token: der Config-Join laeuft ueber den Leader
-    // (Spec §4); ohne Seed ist der erste Node selbst moeglicher Leader.
+    // [raft] nodes need a token: the config join runs over the leader
+    // (Spec §4); without a seed the first node itself is possible leader.
     let identity = NodeIdentity::load_or_create(&cfg.node.identity_path).unwrap();
     cfg.cluster.join_token = Some(valid_token(cluster, &identity));
     cfg.cluster.seed = seed;
-    // Port hier freigeben: dieser Aufruf ist der letzte Helfer-Schritt vor dem
-    // Node-Start — ab jetzt gehoert der Port dem Kernel-Bind in `start()`.
-    // Mehrfach-Aufrufe fuer denselben Planned sind harmlos (take -> None).
+    // Release the port here: this call is the last helper step before the
+    // node start — from now on the port belongs to the kernel bind in `start()`.
+    // Multiple calls for the same plan are harmless (take -> None).
     p.held.lock().unwrap().take();
     cfg
 }
@@ -220,13 +220,13 @@ pub fn raft_node_config(
 pub async fn status(h: &NodeHandle) -> serde_json::Value {
     reqwest::get(format!("http://{}/v1/status", h.rpc_addr))
         .await
-        .expect("node antwortet")
+        .expect("node answers")
         .json()
         .await
         .unwrap()
 }
 
-/// Gesamtzahl der Eintraege in der committeten Config-Map (Sicht des Nodes).
+/// Total count of entries in the committed config map (view of the node).
 pub async fn config_version(h: &NodeHandle) -> u64 {
     status(h).await["shard_map_version"]
         .as_u64()
