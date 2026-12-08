@@ -1,185 +1,185 @@
-# Nodaric Plan 3: Objektdatenebene, S3-Oberfläche und automatischer Rebuild
+# Nodaric Plan 3: Object Data Plane, S3 Surface, and Automatic Rebuild
 
-- **Status:** Umgesetzt mit Amendement (Entwurf/Brainstorming mit Betreiber, 2026-12-05; Amendement s. Abschnitt D)
-- **Umfang:** Ein Plan, vier Abschnitte (A–D), implementiert als nummerierte Tasks im bestehenden Subagent-driven-Verfahren
-- **Grundlage:** `docs/design.md` (Systemspezifikation, Entscheidungen E1–E18), Plan-2-Ledger (`.superpowers/sdd/`, merged als PR #2)
+- **Status:** Implemented with amendment (draft/brainstorming with operator, 2026-12-05; amendment see section D)
+- **Scope:** one plan, four sections (A–D), implemented as numbered tasks in the existing subagent-driven process
+- **Basis:** `docs/design.md` (system specification, decisions E1–E18), Plan-2 ledger (`.superpowers/sdd/`, merged as PR #2)
 
-## Zweck
+## Purpose
 
-Der Betreiber will nach Plan 3 zwei konkrete Dinge tun können:
+After Plan 3 the operator wants to be able to do two concrete things:
 
-1. `aws cp` funktioniert gegen den dev-cluster (hochladen und herunterladen, auch grosse Dateien).
-2. Ein `s3fs`-Mount funktioniert für tägliche Dateisystem-Zugriffe.
-3. `rclone` funktioniert als dritter Client (Betreiber-Entscheid 2026-12-05: in Plan 3, akzeptiert).
-   `restic` ist bewusst verschoben (Betreiber-Entscheid: ignorieren; Anti-Ziel-Milderung: rclone
-   deckt Bulk-Deletes und Listing-Kanten ab, restic folgt als eigener Plan nach Plan 3).
+1. `aws cp` works against the dev cluster (upload and download, also large files).
+2. An `s3fs` mount works for daily filesystem access.
+3. `rclone` works as a third client (operator decision 2026-12-05: in Plan 3, accepted).
+   `restic` is deliberately deferred (operator decision: ignore; anti-goal mitigation: rclone
+   covers bulk deletes and listing edges, restic follows as its own plan after Plan 3).
 
-Alles darunter (Chunk-Plane, Manifeste, Multipart, S3-Gateway, Rebuilder mit sichtbarem
-Admin-Panel) dient diesem Ziel. Die Metadaten-Ebene aus Plan 2 steht bereits: linearisierbare
-Range-Shards, Multi-Raft, Auto-Split, Orphan-GC, Replace, Crash-Matrix grün.
+Everything below (chunk plane, manifests, multipart, S3 gateway, rebuilder with visible
+admin panel) serves this goal. The metadata plane from Plan 2 already stands: linearizable
+range shards, multi-Raft, auto-split, orphan GC, replace, crash matrix green.
 
-## Ziele
+## Goals
 
-1. Vertikaler Datenpfad: S3-Gateway (SigV4, XML, Streaming) → Objekt-/Manifest-Schicht → replizierte Chunks auf Nodes mit Daten-Gewicht.
-2. Multipart sofort vollständig (Initiate, UploadPart, Complete, Abort, ListParts) — kein Nachtrailen.
-3. Bucket-API-Fläche schliesst die Plan-2-Schuld: HTTP-Endpoints, CLI, Status-Feld, Leere-Regel (409) samt der verlegten Mappings.
-4. Automatischer Rebuilder-Daemon (Betreiber-Entscheid: Variante 2), plus Admin-Web-UI: Knoten als Ring, animierte Datenflüsse von wo nach wo, Bandbreite pro Fluss, Fortschritt und ETA bis Abschluss.
+1. Vertical data path: S3 gateway (SigV4, XML, streaming) → object/manifest layer → replicated chunks on nodes with data weight.
+2. Multipart complete and fully working from the start (Initiate, UploadPart, Complete, Abort, ListParts) — no trailing behind.
+3. Bucket API surface closes the Plan-2 debt: HTTP endpoints, CLI, status field, empty rule (409) together with the moved mappings.
+4. Automatic rebuilder daemon (operator decision: variant 2), plus admin web UI: nodes as a ring, animated data flows from where to where, bandwidth per flow, progress and ETA until completion.
 
-## Nicht-Ziele
+## Non-goals
 
-- Kein volles AWS-IAM (steht schon in `design.md`): keine Bucket-Policies, Rollen, STS. Auth = Access Key + Secret (SigV4), Verwaltung über CLI.
-- Keine Objekt-Versionierung, kein Object-Lock, keine Lifecycle-Regeln, keine Cross-Region-Replikation.
-- Keine objektübergreifende Deduplizierung (E12) und kein Erasure Coding: Replikation bleibt das Mittel.
-- Kein Rack-/Zonen-Failure-Domain-Modell (nur vorbereitet, sobald Rack-Information existiert — `design.md`).
-- Keine Mehr-Item-Transaktionen; ein Commit betrifft genau ein Objekt bzw. eine Bucket-Zeile.
+- No full AWS IAM (already stated in `design.md`): no bucket policies, roles, STS. Auth = access key + secret (SigV4), management via CLI.
+- No object versioning, no object lock, no lifecycle rules, no cross-region replication.
+- No cross-object deduplication (E12) and no erasure coding: replication stays the means.
+- No rack/zone failure-domain model (only prepared, as soon as rack information exists — `design.md`).
+- No multi-item transactions; one commit affects exactly one object or one bucket row.
 
-## Anti-Ziele
+## Anti-goals
 
-Wie in `design.md`: Datenverlust bei korrekt konfiguriertem Replicationsfaktor ist ein Fehlschlag —
-ebenso wie ein Node-Ausfall, der *Lesen* stoppt. Zusätzlich gilt für Plan 3:
+As in `design.md`: data loss with a correctly configured replication factor is a failure —
+as is a node failure that stops *reads*. Additionally for Plan 3:
 
-- Ein abgebrochener oder nie abgeschlossener Multipart-Upload darf niemals zu unsichtbaren, aber gezählten Rest-Chunks führen, die Storage auffressen (Orphan-GC Pflicht).
-- Der Rebuilder darf den Schreibpfad nicht erwürgen (Bandbreiten-Deckel, Priorität: Writes > Reads > Rebuild).
-- Die UI ist strikt read-only (Bestandsschutz aus `design.md`).
+- An aborted or never-completed multipart upload must never lead to invisible but counted leftover chunks that eat storage (orphan GC mandatory).
+- The rebuilder must not strangle the write path (bandwidth cap, priority: writes > reads > rebuild).
+- The UI is strictly read-only (grandfathered from `design.md`).
 
 ## Constraints
 
-- Jede bestehende Zusage bleibt: Plan-1- und Plan-2-Tests bleiben grün unverändert; Gate G1 (alle internen Cluster-Routen hinter Secret) gilt weiter und wird auf die neuen Daten-Routen erweitert.
-- Bestehende Primitive werden wiederverwendet statt neu gebaut: Meta-SM (`client_write`, Snapshot), raftbase-HTTP (`RaftHttpState`, `X-Nodar-Raft`), Store-Tabelle (`SM_TABLE`-Muster für neue Domänen), `strict_query_string`, applied-Poll (`wait_all_applied`), Watcher/Mapperneuerung (≤ 2 s), `split_guard`-Muster für Admin-Seams.
-- Zahlen aus `design.md` sind verbindlich: 16-MiB-Chunk, r ≥ 3 (kein r=2), ACK erst wenn alle r Replikate fsync-bestätigt haben (`PutObject` 200 danach), 503 statt unterrepliziertem Schreiben, Quorum = Mehrheit von r.
-- Deutsch/Schweiz in Doku/Kommentaren; englische Identifikatoren; Schweizer Rechtschreibung ohne Eszett-Ligatur.
+- Every existing promise stays: Plan-1 and Plan-2 tests stay green unchanged; gate G1 (all internal cluster routes behind a secret) still applies and is extended to the new data routes.
+- Existing primitives are reused instead of rebuilt: meta SM (`client_write`, snapshot), raftbase HTTP (`RaftHttpState`, `X-Nodar-Raft`), store table (`SM_TABLE` pattern for new domains), `strict_query_string`, applied poll (`wait_all_applied`), watcher/map refresh (≤ 2 s), `split_guard` pattern for admin seams.
+- Numbers from `design.md` are binding: 16-MiB chunk, r ≥ 3 (no r=2), ACK only when all r replicas have fsync-confirmed (`PutObject` 200 afterwards), 503 instead of under-replicated writing, quorum = majority of r.
+- German/Swiss in docs/comments; English identifiers; Swiss spelling without the eszett ligature. *(House language rule at the time of this spec; since Plan 6 all project text is simple English.)*
 
-## Ansätze
+## Approaches
 
-### Struktur: ein Plan, vier Abschnitte — gewählt
+### Structure: one plan, four sections — chosen
 
-| Ansatz | Trade-off | Urteil |
+| Approach | Trade-off | Verdict |
 |---|---|---|
-| **Ein Plan mit vier Abschnitten** (gewählt) | Ein Dokument, ein Ledger; Abschnitt-Reihenfolge erzwingt Abhängigkeiten; gross, aber der bewährte Takt (Plan 2: 18 Tasks) hat funktioniert | Gewählt vom Betreiber |
-| Zwei Pläne (Objekt+Gateway zuerst, Rebuilder+UI später) | Kleinerer erster Release-Zyklus; Risico: UI-Telemetrie wächst zweimal, Fundamente doppelt geplant | Verworfen: Abschnitt D lebt direkt von Telemetrie aus A/B |
-| Vertikaler Mini-Slice ohne Multipart zuerst | Schnellster demo-fähiger Stand | Vom Betreiber verworfen („sofort multipart") |
+| **One plan with four sections** (chosen) | One document, one ledger; section order enforces dependencies; large, but the proven cadence (Plan 2: 18 tasks) worked | Chosen by the operator |
+| Two plans (object+gateway first, rebuilder+UI later) | Smaller first release cycle; risk: UI telemetry grows twice, foundations planned twice | Rejected: section D lives directly off telemetry from A/B |
+| Vertical mini-slice without multipart first | Fastest demo-ready state | Rejected by the operator ("multipart immediately") |
 
-### Abschnitt-Reihenfolge und Begründung
+### Section order and rationale
 
-A → B → C → D. A (Chunk-Plane) ist das Fundament; B setzt Gateway + Multipart darauf; C schliesst
-die Schulden aus Plan 2, die B zwingend braucht (CreateBucket-Serialisierung, Buckets mit Faktor r);
-D baut Rebuilder + UI auf A+B+C auf. Innerhalb eines Abschnitts bleiben Task-Details dem Plan
-(vgl. Plan-2-Format) vorbehalten.
+A → B → C → D. A (chunk plane) is the foundation; B builds gateway + multipart on it; C closes
+the debts from Plan 2 that B definitely needs (CreateBucket serialization, buckets with factor r);
+D builds rebuilder + UI on top of A+B+C. Within a section, task details stay reserved to the plan
+(see Plan-2 format).
 
-## Design: A — Chunk-Plane (Objekt-/Manifest-Schicht)
+## Design: A — Chunk plane (object/manifest layer)
 
-### Adressierung und Ablage
+### Addressing and storage
 
-- Objekt-Register liegt in der Meta-Ebene (bestehende Shard-SM): Schlüssel = `bucket ++ [0] ++ objectKey`, Wert = `{size, etag, manifest_hash, mtime, content_type?}` (`mtime` = Erstellungs-/Überschreibzeit in ms seit Epoch, `content_type` optional; Builder-Check-Fund: ohne Last-Modified degradiert s3fs beim Attribut-Caching; die Felder bleiben klein und damit mit E11 vereinbar).
-- Manifest selbst ist ein unveränderlicher Content-Chunk (BLAKE3-des-Manifest-Inhalts): geordnete Liste `{offset, len, blake3, owners[NodeId; r]}`. Besitzer werden bei Platzierung festgehalten (E13), nicht zur Laufzeit aus dem Ring berechnet.
-- Chunks liegen pro Objekt gebildet (nicht global dedupliziert, E12): Löschen eines Objekts löscht genau seine Chunks inkl. Manifest.
-- Chunk-Daten landen nur auf Nodes mit Daten-Gewicht, Replikate disjunkt (E18).
+- Object register lives in the meta plane (existing shard SM): key = `bucket ++ [0] ++ objectKey`, value = `{size, etag, manifest_hash, mtime, content_type?}` (`mtime` = creation/overwrite time in ms since epoch, `content_type` optional; builder-check finding: without Last-Modified s3fs degrades on attribute caching; the fields stay small and thus compatible with E11).
+- The manifest itself is an immutable content chunk (BLAKE3 of the manifest content): ordered list `{offset, len, blake3, owners[NodeId; r]}`. Owners are recorded at placement time (E13), not computed from the ring at runtime.
+- Chunks are formed per object (not globally deduplicated, E12): deleting an object deletes exactly its chunks incl. manifest.
+- Chunk data lands only on nodes with data weight, replicas disjoint (E18).
 
-### Schreibpfad (`PutObject`/UploadPart intern)
+### Write path (`PutObject`/UploadPart internally)
 
-1. Gateway entpackt den Body als Stream in 16-MiB-Fragmente, BLAKE3 während des Transfers.
-2. Pro Fragment: HTTP-POST an die r Ziel-Nodes (Platzierung via Token-Ring-Hinweis, disjunkt); jede Seite schreibt in eigenen Chunk-Vorrat, fsync, antwortet mit Hash. **ACK nur wenn alle r bestätigt** — wie Plan-2-Regel, hier explizit aus `design.md:177`.
-3. Part-Metadaten (Offset, Länge, Hash, Owner) kommen in die Upload-Session (bei Multipart) bzw. direkt ins Manifest (einteilig).
-4. Complete: Manifest-Chunk bauen, selbst r-fach replizieren, dann **ein einziger** `client_write` auf der Meta-Gruppe aktualisiert das Objekt-Register (linearisierbar wie Plan 2; Register ist die einzige Wahrheit).
+1. Gateway unpacks the body as a stream into 16-MiB fragments, BLAKE3 during transfer.
+2. Per fragment: HTTP POST to the r target nodes (placement via token-ring hint, disjoint); each side writes into its own chunk stock, fsync, answers with hash. **ACK only when all r confirmed** — like the Plan-2 rule, here explicitly from `design.md:177`.
+3. Part metadata (offset, length, hash, owner) goes into the upload session (for multipart) or directly into the manifest (single-part).
+4. Complete: build the manifest chunk, replicate it r-fold itself, then **one single** `client_write` on the meta group updates the object register (linearizable like Plan 2; the register is the single source of truth).
 
-### Lesepfad
+### Read path
 
-- `GetObject`: Owner-Set aus Manifest; Lesen von einem gesunden Replikat; weichen Replikat-Ausfall → Fehler an den Client, Reparatur übernimmt D. Bei Meinungsverschiedenheit zwischen Replikaten entscheidet die Mehrheit von r (`design.md` Entscheid #18).
-- Chunks werden nie umbenannt; Rebalancing verschiebt nur future writes (Ring „dient als Hinweis für Reparatur und Neuplatzierung", `design.md:160`).
+- `GetObject`: owner set from manifest; read from one healthy replica; soft replica failure → error to the client, repair takes over via D. On disagreement between replicas the majority of r decides (`design.md` decision #18).
+- Chunks are never renamed; rebalancing only moves future writes (the ring "serves as a hint for repair and replacement", `design.md:160`).
 
-### Orphan-GC (Anti-Ziel-Deckung)
+### Orphan GC (anti-goal coverage)
 
-Chunks ohne überlebenden Zeiger entstehen in vier Fenstern: verlorene Session-Zeile nach fsync,
-nicht committetes Register-Commit nach Manifest-Replikation, unterbrochenes `DeleteObject` nach
-Register-Löschung, und Überschreiben (altes Manifest + alte Chunks). Mechanismus (Builder-Check-Triage,
-selbst entschieden): **lokaler Chunk-Inventar-Scan pro Daten-Node + periodischer Abgleich gegen
-Register-/Session-Zeilen** — pro Chunk prüft der Node, ob irgendein Register-Wert (Manifest) oder eine
-lebende Upload-Session ihn referenziert; nicht referenziert über ein Gnadenfenster (Vorschlag: 1 h)
-→ frei geben. Kein Write-Ahead-Intent auf dem Schreibpfad (Write-Amplification unverhältnismässig für
-dieselbe Garantie); Chunk-Schlüssel sind per Objekt gebildet (E12), was den Abgleich erlaubt.
+Chunks without a surviving pointer arise in four windows: lost session row after fsync,
+uncommitted register commit after manifest replication, interrupted `DeleteObject` after
+register deletion, and overwrite (old manifest + old chunks). Mechanism (builder-check triage,
+decided myself): **local chunk inventory scan per data node + periodic comparison against
+register/session rows** — per chunk the node checks whether any register value (manifest) or
+a living upload session references it; not referenced beyond a grace window (proposal: 1 h)
+→ release. No write-ahead intent on the write path (write amplification disproportionate for
+the same guarantee); chunk keys are formed per object (E12), which allows the comparison.
 
-### Neue interne Routen (G1-artig abgesichert)
+### New internal routes (secured G1-style)
 
-- `/v1/data/{chunk-hash}` POST (Fragment einsagen + fsync + Bestätigung), GET (Download für Leser UND für Rebuilder-Quellen), DELETE (GC/Replace). Absicherung: eigenes Secret im `[raft]`-Stil (Daten-Geheimnis) oder Wiederverwendung — Builder-Entscheidung, dokumentiert.
-- Alle Routen folgen dem `verify_secret`-Prologue-Muster; keine Route erreichbar ohne Secret vor Handle-Kontakt (G1-Erweiterung um Daten-Routen).
+- `/v1/data/{chunk-hash}` POST (announce fragment + fsync + confirmation), GET (download for readers AND for rebuilder sources), DELETE (GC/replace). Securing: own secret in `[raft]` style (data secret) or reuse — builder decision, documented.
+- All routes follow the `verify_secret` prologue pattern; no route reachable without a secret before handler contact (G1 extension to data routes).
 
-### Offene Punkte für den Builder (dokumentiert, nicht betrieben-entscheidend)
+### Open points for the builder (documented, not operations-deciding)
 
-- Chunk-Vorratslayout auf Disk (ein File pro Chunk vs. Segmentsdateien mit Index): Builder-Wahl, Ausrichtungs- und Crash-Verhalten massgebend.
-- Backpressure/Limits pro Verbindung und Request-Body-Grössengrenzen.
-- exaktes Payload-Format der Bestätigung (Hash + Pfad + fsync-Dauer für Telemetrie).
+- Chunk stock layout on disk (one file per chunk vs. segment files with index): builder choice, alignment and crash behaviour decisive.
+- Backpressure/limits per connection and request-body size limits.
+- Exact payload format of the confirmation (hash + path + fsync duration for telemetry).
 
-## Design: B — S3-Oberfläche (Gateway)
+## Design: B — S3 surface (gateway)
 
-### Operationen (verbindlich aus `design.md:213-223`)
+### Operations (binding from `design.md:213-223`)
 
-`PutObject`, `GetObject` (inkl. Range), `HeadObject`, `DeleteObject`, `CreateBucket`, `DeleteBucket`, `HeadBucket`, `ListBuckets`, `ListObjectsV2` (prefix, delimiter, continuation-token), Multipart (`CreateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload`, `AbortMultipartUpload`, `ListParts`), `CopyObject`. Path-Style-Addressing genügt für die Ziel-Clients.
+`PutObject`, `GetObject` (incl. range), `HeadObject`, `DeleteObject`, `CreateBucket`, `DeleteBucket`, `HeadBucket`, `ListBuckets`, `ListObjectsV2` (prefix, delimiter, continuation-token), multipart (`CreateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload`, `AbortMultipartUpload`, `ListParts`), `CopyObject`. Path-style addressing suffices for the target clients.
 
-### Multipart-Session-Registry
+### Multipart session registry
 
-Upload-State liegt in der **Meta-SM** unter reserviertem Präfix `!uploads/` (linearisiert, snapshottbar, repliziert — gratis aus Plan 2): pro `(bucket, key, uploadId)` eine Zeile mit Phase, Parts `{partNumber → offset, len, hash, owners}`. Grund: Gateway-Requests treffen beliebige Nodes; Session muss clusterweit sichtbar und atomar komplettierbar sein. Complete liest die Session, verifiziert alle Parts (Hash gegen Chunk-Store), baut Manifest, committet Register — alles idempotent wiederholbar (gleicher Complete-Call = gleiches Resultat).
+Upload state lives in the **meta SM** under reserved prefix `!uploads/` (linearized, snapshotable, replicated — free from Plan 2): per `(bucket, key, uploadId)` one row with phase, parts `{partNumber → offset, len, hash, owners}`. Reason: gateway requests hit arbitrary nodes; the session must be cluster-wide visible and atomically completable. Complete reads the session, verifies all parts (hash against chunk store), builds the manifest, commits the register — all idempotently repeatable (same complete call = same result).
 
-- **Abbruch/Säuberung**: `AbortMultipartUpload` markiert Session verworfen und gibt Part-Chunks frei; ein Sweeper erledigt vergessene Sessions (> Konfigurationsschwelle, Vorschlag 24 h) — Pflicht-GC je Anti-Ziel.
-- `ListParts` liest die Session-Zeile.
+- **Abort/cleanup**: `AbortMultipartUpload` marks the session discarded and frees part chunks; a sweeper handles forgotten sessions (> config threshold, proposal 24 h) — mandatory GC per anti-goal.
+- `ListParts` reads the session row.
 
-### ETag-Regeln
+### ETag rules
 
-Einteilig: MD5 des Inhalts. Multipart: `md5-N` (N = Anzahl Parts), wie S3-Standard — Required von aws cli/rclone-Kompatibilität.
+Single-part: MD5 of the content. Multipart: `md5-N` (N = number of parts), like the S3 standard — required for aws cli/rclone compatibility.
 
-### SigV4-Authentifizierung (Builder-Design, Betrieb folgt Standard)
+### SigV4 authentication (builder design, operation follows standard)
 
-Transport: **plain HTTP** (Betreiber-Entscheid 2026-12-05) — konsistent zu Plan 2, LAN-/DC-Vertrauen
-wie beim raft-secret; TLS bleibt explizit verschoben (dann Zertifikatsprovisionierung + Endpoint-Schema
-+ Runbook-Änderung als eigener Schritt). Zugriff bleibt auf LAN-Interfaces beschränkt.
+Transport: **plain HTTP** (operator decision 2026-12-05) — consistent with Plan 2, LAN/DC trust
+like the raft secret; TLS stays explicitly deferred (then certificate provisioning + endpoint schema
++ runbook change as their own step). Access stays restricted to LAN interfaces.
 
-Access Key + Secret, erzeugt via `nodaric s3-user create [--access-key …]`; Persistenz als Raft-Config-Commits (Linearisierung + Replikation gratis). SigV4-Validierung nach AWS-Spec (Canonical Request, Signing Key aus Secret + Datum + Region constant-time-Vergleich). Secret muss im Klartext vorliegen (Signaturberechnung); Vertrauen = LAN-Cluster wie raft-secret. Kein vollständiges IAM (Non-Goal).
+Access key + secret, created via `nodaric s3-user create [--access-key …]`; persistence as raft config commits (linearization + replication for free). SigV4 validation per AWS spec (canonical request, signing key from secret + date + region, constant-time comparison). The secret must be present in plaintext (signature computation); trust = LAN cluster like the raft secret. No full IAM (non-goal).
 
-Zusatz-Operation: `GetBucketLocation` (von aws cli und s3fs aufgerufen; fehlte in der Ops-Liste von
-`design.md` — Builder-Check-Fund, trivial: immer `us-east-1`-Antwort oder Cluster-Default).
+Extra operation: `GetBucketLocation` (called by aws cli and s3fs; missing from the ops list of
+`design.md` — builder-check finding, trivial: always answer `us-east-1` or cluster default).
 
-### Mapping-Tabelle (Plan-2-Schulden, Abschnitt C greift sie auf)
+### Mapping table (Plan-2 debts, section C picks them up)
 
-`AddBucket`/`RemoveBucket` bekommen HTTP (`/v1/config/buckets`), CLI und Status-Feld; Leeres-Bucket-Löschen → 409. Existing ok=false-Mappings: DropShard → 404, dupliziertes Bucket → 409, Split-Kollision → Alarm (Ledger-notiert seit T6).
+`AddBucket`/`RemoveBucket` get HTTP (`/v1/config/buckets`), CLI, and status field; delete empty bucket → 409. Existing ok=false mappings: DropShard → 404, duplicate bucket → 409, split collision → alarm (ledger-noted since T6).
 
-## Design: C — Buckets und Plan-2-Schulden
+## Design: C — Buckets and Plan-2 debts
 
-- Bucket-Register-HANDLINGSflächen: `PUT/DELETE /v1/buckets/{name}` (S3-Semantik, serialisiert via Config-Client-Write — CreateBucket-Serialisierung war Garage-Kritikpunkt), Owner/Faktor r pro Bucket (Default 3, Validierung ≥ 3 und ≤ Daten-Gewichts-Nodes).
-- `ListBuckets`/`HeadBucket` lesen das Register.
-- Reason-String-Kopplung (T9/T6-Ledger) wird abgelöst: stabiles `code`-Feld auf `ConfigResponse`, Mappings daraus (DropShard 404 etc.).
-- Status/UI: Buckets mit Faktor und Objektzahl (aus Shard-Zählern, näherungsweise während Rebuild — `design.md:232`).
-- Klasse-4-Residuen (Zeilen entfernter Knoten lebender Gruppen): Rebuilder/Replace bekommt Daten-Äquivalent (Chunks auf retired nodes wandern weg), sonst Ledger-Update.
+- Bucket register handling surfaces: `PUT/DELETE /v1/buckets/{name}` (S3 semantics, serialized via config client write — CreateBucket serialization was a Garage criticism point), owner/factor r per bucket (default 3, validation ≥ 3 and ≤ data-weight nodes).
+- `ListBuckets`/`HeadBucket` read the register.
+- Reason-string coupling (T9/T6 ledger) is replaced: stable `code` field on `ConfigResponse`, mappings derived from it (DropShard 404 etc.).
+- Status/UI: buckets with factor and object count (from shard counters, approximate during rebuild — `design.md:232`).
+- Class-4 residuals (rows of removed nodes in living groups): rebuilder/replace gets the data equivalent (chunks on retired nodes move away), otherwise ledger update.
 
-## Design: D — Rebuilder + Admin-UI
+## Design: D — Rebuilder + admin UI
 
-### Daemon (Variante 2, Betreiber-Entscheid)
+### Daemon (variant 2, operator decision)
 
-- **Koordinator** auf dem Config-Leader (Muster planner): periodisch Scan „welche Manifest-Owners fehlen / sind tot?" anhand der Mitgliedschaft + Dead-Node-Cache (Plan 1). Output: Rebuild-Jobs `{chunk, missing_owner, quelle(alles gesunde Replikat), ziel(Ring-Hinweis, disjunkt)}`.
-- ~~**Worker** auf jedem Daten-Node: zieht fehlende Replikate von der Quelle (existiert die Chunk-Route schon aus A), liefert Fortschritt + Bandbreite zurück.~~ **Amendement (Umsetzung):** der Worker-Pass laeuft auf dem Config-Leader wie die Erkennung — der Koordinator holt vom Source und schiebt zum Ziel-Node (Push), Fortschritt + Bandbreite zurueck (runbook-dev-cluster.md «Node-Tod»).
-- **Scheduler**: ein Job pro Ziel-Node gleichzeitig, Bandbreiten-Deckel konfigurierbar (`[data]`-Konfigurationsabschnitt, Default Vorschlag: 200 MiB/s Aggregate), Priorität Writes > Reads > Rebuild, Jobs überleben Node-Restarts als persistierte Queue.
-- Fertig = Ziel-fsync + Bestätigung + (falls nötig) Manifest/Owner-Update — Manifeste sind unveränderlich: neue Besitzerliste nur via neuem Manifest-Chunk + Register-Commit (**achtung**: Rebuild ändert Owner-Set ⇒ Manifest-Version 2; Alt-Manifest wird referenziert bis kein Replikat es mehr braucht — Builder Detailsolution nötig, Vorschlag: Append-new-manifest mit `prev`-Verweis).
+- **Coordinator** on the config leader (planner pattern): periodic scan "which manifest owners are missing/dead?" based on membership + dead-node cache (Plan 1). Output: rebuild jobs `{chunk, missing_owner, source(any healthy replica), target(ring hint, disjoint)}`.
+- ~~**Worker** on every data node: pulls missing replicas from the source (the chunk route already exists from A), returns progress + bandwidth.~~ **Amendment (implementation):** the worker pass runs on the config leader like detection — the coordinator pulls from the source and pushes to the target node (push), progress + bandwidth back (runbook-dev-cluster.md «Node death»).
+- **Scheduler**: one job per target node at a time, bandwidth cap configurable (`[data]` config section, default proposal: 200 MiB/s aggregate), priority writes > reads > rebuild, jobs survive node restarts as a persisted queue.
+- Done = target fsync + confirmation + (if needed) manifest/owner update — manifests are immutable: new owner list only via new manifest chunk + register commit (**note**: rebuild changes the owner set ⇒ manifest version 2; old manifest stays referenced until no replica needs it anymore — builder detail solution needed, proposal: append-new-manifest with `prev` reference).
 
-### Telemetrie + UI (read-only)
+### Telemetry + UI (read-only)
 
-- JSON unter `/api/v1/rebuild` auf dem Koordinator (andere Nodes liefern Pointer): aktive Jobs mit `von → nach`, Bytes, MB/s, Prozent, ETA, Status; Historie der letzten abgeschlossenen Runs.
-- Admin-SPA (React/CoreUI, bestehend): neue Seite „Rebuild": **Knoten als Ring** (Position = Keyspace-Token-Reihenfolge, `design.md:122`), Flussoverblendung von→nach mit Animationsrichtung, Farbcodierung (aktiv/wartend/fertig), Flow-Tabelle mit Bandbreite + Gesamtfortschritt + ETA. Polling ~2 s wie Rest des SPA. Admin-Token-Schutz bleibt wie bestanden.
-- Bestehende Statusfelder (shards, config_leader, meta_stats) bleiben additiv.
+- JSON under `/api/v1/rebuild` on the coordinator (other nodes deliver a pointer): active jobs with `from → to`, bytes, MB/s, percent, ETA, status; history of the last completed runs.
+- Admin SPA (React/CoreUI, existing): new page "Rebuild": **nodes as a ring** (position = keyspace token order, `design.md:122`), flow overlay from→to with animation direction, color coding (active/waiting/done), flow table with bandwidth + total progress + ETA. Polling ~2 s like the rest of the SPA. Admin-token protection stays as built.
+- Existing status fields (shards, config_leader, meta_stats) stay additive.
 
-### Akzeptanz Kette (gesamter Plan)
+### Acceptance chain (whole plan)
 
-1. `scripts/tests/` erhält einen bash-E2E: dev-cluster hoch, `aws s3 cp` kleines + **grosses** (> 16 MiB, multipart) File rein und raus, Checksummen-Check via `md5`/BLAKE3.
-2. s3fs-Mount-Test (wo möglich headless/ci-tauglich via fuse-overlay; sonst manueller Runbook-Schritt mit dokumentierter Erwartung).
-3. rclone-Smoke-Test (Betreiber-Entscheid): dev-cluster als rclone-Remote (`s3`-Provider, path-style), Copy + List + Bulk-Delete; im bash-E2E oder als eigener Test, Budget-entscheid im Plan.
-4. Rebuilder-Übung: Node töten, Panel zeigt Job mit Fluss + ETA, Replacement fertig, Objekt lesbar, kein Datenverlust (Crash-matrix-Stil aus Plan 2).
-5. **Nicht Teil von Plan 3**: restic-Kompatibilität (explizit verschoben, siehe Ziele).
+1. `scripts/tests/` gets a bash E2E: dev cluster up, `aws s3 cp` small + **large** (> 16 MiB, multipart) file in and out, checksum check via `md5`/BLAKE3.
+2. s3fs mount test (where possible headless/CI-capable via fuse-overlay; otherwise manual runbook step with documented expectation).
+3. rclone smoke test (operator decision): dev cluster as rclone remote (`s3` provider, path-style), copy + list + bulk delete; in the bash E2E or as its own test, budget decision in the plan.
+4. Rebuilder exercise: kill a node, panel shows job with flow + ETA, replacement finished, object readable, no data loss (crash-matrix style from Plan 2).
+5. **Not part of Plan 3**: restic compatibility (explicitly deferred, see goals).
 
-## Was bleibt dem\Builder überlassen
+## What stays up to the builder
 
-- Disk-Layout der Chunks, Segmentgroesse, CRC/Checksummen-Strategie intern.
-- Exakte Signatur der Daten-Routen und Secret-Management-Details innerhalb der G1-Doktrin.
-- Manifest-Versionierung beim Owner-Wechsel (Vorschlag oben, muss crash-sicher sein).
-- Granularität der UI-Animation (sinnvoll: CSS/Pfad-Interpolation, keine Libraries neu einführen wenn CoreUI reicht).
+- Disk layout of the chunks, segment size, internal CRC/checksum strategy.
+- Exact signature of the data routes and secret-management details within the G1 doctrine.
+- Manifest versioning on owner change (proposal above, must be crash-safe).
+- Granularity of the UI animation (sensible: CSS/path interpolation, no new libraries if CoreUI suffices).
 
-## Betriebliches
+## Operational
 
-- Runbook-Erweiterung (`docs/runbook-dev-cluster.md`): s3fs-Konfiguration, S3-Key-Verwaltung, Rebuild-Panel-Beschreibung, was passiert bei Node-Tod (Fenster bis Rebuilder eingreift).
-- Konfiguration: neuer `[data]`-Abschnitt (Bandbreiten-Deckel, GC-Schwellen), `[raft]` bleibt strukturell wie in Plan 2.
+- Runbook extension (`docs/runbook-dev-cluster.md`): s3fs configuration, S3 key management, rebuild panel description, what happens on node death (window until the rebuilder acts).
+- Configuration: new `[data]` section (bandwidth cap, GC thresholds), `[raft]` stays structurally as in Plan 2.

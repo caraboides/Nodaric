@@ -1,66 +1,69 @@
-# Nodaric — Spezifikation
+# Nodaric — Specification
 
-> Nodaric ist ein Peer-to-Peer-Speichercluster: Unabhängige Nodes schliessen sich zu einem
-> Cluster zusammen und stellen dessen Kapazität Nutzern über eine S3-kompatible
-> Object-Storage-API zur Verfügung.
+> Nodaric is a peer-to-peer storage cluster: independent nodes join together into one
+> cluster and make its capacity available to users through an S3-compatible
+> object-storage API.
 
-**Status:** Entwurf
-**Sprache:** Deutsch
+**Status:** Draft
+**Language:** English
 
-## Zweck
+## Purpose
 
-Dieses Verzeichnis enthält die normative Spezifikation des Projekts. Sie beschreibt, *was*
-Nodaric ist und *wie* es sich verhält — Protokoll, Datenmodell, APIs, Fehlerbehandlung,
-Sicherheit und Betrieb. Implementierungsdetails ohne Auswirkung auf die Interoperabilität
-gehören in den Code oder nach `docs/`.
+This directory holds the normative specification of the project. It describes *what*
+Nodaric is and *how* it behaves — protocol, data model, APIs, error handling,
+security, and operation. Implementation details that do not affect interoperability
+belong in the code or in `docs/`.
 
-## Dokumente
+## Documents
 
-| ID  | Dokument                              | Status  | Beschreibung                                                |
-| --- | ------------------------------------- | ------- | ----------------------------------------------------------- |
-| 000 | [Vision & Umfang](000-vision.md)      | Entwurf | Problem, Ziele, Nicht-Ziele, Zielgruppe                     |
-| 001 | Glossar                               | Entwurf | Einheitliche Begriffe für die gesamte Spezifikation         |
-| 002 | Architektur                           | Entwurf | Node-Rollen, Cluster-Topologie, Komponentenübersicht        |
-| 003 | Cluster-Mitgliedschaft                | Entwurf | Beitritt/Austritt, Discovery, Fehlererkennung, Gossip       |
-| 004 | Objektmodell & Metadaten              | Entwurf | Buckets, Objekte, Versionen, Schlüssel, Konsistenzgarantien |
-| 005 | Datenplatzierung & Haltbarkeit        | Entwurf | Chunking, Erasure Coding, Replikation, Reparatur            |
-| 006 | Node-Protokoll                        | Entwurf | Wire-Protokoll zwischen Nodes (Transport, Nachrichten, Auth) |
-| 007 | S3-API-Oberfläche                     | Entwurf | Unterstützte S3-Operationen und ihre Semantik               |
-| 008 | Identität & Sicherheit                | Entwurf | Node-Identität, Nutzer-Auth, Verschlüsselung, Zugriffskontrolle |
-| 009 | Betrieb & Observability               | Entwurf | CLI, Konfiguration, Metriken, Upgrades                      |
-| 010 | Roadmap                               | Entwurf | Meilensteine und Umfang je Release                          |
+Planned documents. None of them exists yet; the table is the planned index. IDs are
+fixed and never reused.
 
-Dokumente werden nach und nach ergänzt; diese Tabelle ist das einzige Inhaltsverzeichnis.
+| ID  | Document                          | Status | Description                                              |
+| --- | --------------------------------- | ------ | -------------------------------------------------------- |
+| 000 | Vision & Scope                    | Draft  | Problem, goals, non-goals, target audience               |
+| 001 | Glossary                          | Draft  | One set of terms for the whole specification             |
+| 002 | Architecture                      | Draft  | Node roles, cluster topology, component overview         |
+| 003 | Cluster Membership                | Draft  | Join/leave, discovery, failure detection, gossip         |
+| 004 | Object Model & Metadata           | Draft  | Buckets, objects, versions, keys, consistency guarantees |
+| 005 | Data Placement & Durability       | Draft  | Chunking, erasure coding, replication, repair            |
+| 006 | Node Protocol                     | Draft  | Wire protocol between nodes (transport, messages, auth)  |
+| 007 | S3 API Surface                    | Draft  | Supported S3 operations and their semantics              |
+| 008 | Identity & Security               | Draft  | Node identity, user auth, encryption, access control     |
+| 009 | Operations & Observability        | Draft  | CLI, configuration, metrics, upgrades                    |
+| 010 | Roadmap                           | Draft  | Milestones and scope per release                         |
 
-## Konventionen
+Documents are added over time; this table is the only table of contents.
 
-- Ein Thema pro Dokument, nummeriert mit stabiler ID. IDs werden nie wiederverwendet.
-- Anforderungen verwenden die Schlüsselwörter nach RFC 2119: **MUSS**, **DARF NICHT**,
-  **SOLLTE**, **KANN**.
-- Status ist einer von: `Entwurf`, `Review`, `Akzeptiert`, `Ersetzt`.
-- Normative Aussagen sind testbar. Offene Fragen werden explizit aufgeführt.
+## Conventions
 
-## Vorlage für Dokumente
+- One topic per document, numbered with a stable ID. IDs are never reused.
+- Requirements use the RFC 2119 keywords: **MUST**, **MUST NOT**, **SHOULD**,
+  **MAY**.
+- Status is one of: `Draft`, `Review`, `Accepted`, `Superseded`.
+- Normative statements are testable. Open questions are listed explicitly.
+
+## Document template
 
 ```markdown
-# NNN — Titel
+# NNN — Title
 
-- **Status:** Entwurf
-- **Zuletzt aktualisiert:** JJJJ-MM-TT
+- **Status:** Draft
+- **Last updated:** YYYY-MM-DD
 
-## Zusammenfassung
+## Summary
 
-Ein Absatz, der die Entscheidung oder das Verhalten beschreibt.
+One paragraph describing the decision or behaviour.
 
 ## Motivation
 
-Warum es das gibt; welches Problem es löst.
+Why this exists; which problem it solves.
 
-## Spezifikation
+## Specification
 
-Normativer Inhalt.
+Normative content.
 
-## Offene Fragen
+## Open Questions
 
 - ...
 ```

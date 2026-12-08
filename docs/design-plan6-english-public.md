@@ -122,7 +122,7 @@ with the code that produces them).
 
 ### 2. Backlog (6 items, in this order)
 
-1. **Leader-timing flake class** — 4 named tests (`ui_deletes_e2e::vollkette`,
+1. **Leader-timing flake class** — 4 named tests (`ui_deletes_e2e::full_chain_login_to_bucket_gone`,
    `bandwidth_cap_respected` premise, `learner_gc`, `two_nodes...`). Root-cause each
    (wait-window too short vs real race); fix = deterministic leader pin or convergence
    window where safe; never mask with retries that hide failures. Evidence: 3 consecutive
@@ -212,8 +212,8 @@ how to create the new repo, push the rewritten `main`, what to verify (no email 
 **Operator:** everything to simple English · approach A (translation first) · gmail email
 for new commits and as rewrite target · PR-ref leak ignored (operator pushes to a new
 repo themselves) · papers replaced by BibTeX references · **German commit messages:
-translate ALL of them in the rewrite ("Alles")** · **work email gone from the repo in
-ANY form — metadata AND file contents ("nicht mehr im repo")**.
+translate ALL of them in the rewrite ("Alles" — German for "everything")** · **work email gone from the repo in
+ANY form — metadata AND file contents ("nicht mehr im repo" — German for "no longer in the repo")**.
 
 **My calls (correctable):** email scrub covers blob contents, not just metadata (read
 from "nicht mehr im repo") · mailmap/replace expressions live outside the repo, never

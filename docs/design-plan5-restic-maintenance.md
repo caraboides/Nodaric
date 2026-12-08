@@ -1,182 +1,182 @@
-# Nodaric Plan 5: restic-Backup/Restore + Wartungs-Backlog
+# Nodaric Plan 5: restic Backup/Restore + Maintenance Backlog
 
-- **Status:** Entwurf (Brainstorming mit Betreiber, 2026-12-07)
-- **Umfang:** Ein Plan mit zwei Blöcken: (A) restic-Kompatibilität akzeptanz-getrieben, (B) die 8 Wartepunkte aus dem Plan-3-Backlog
-- **Grundlage:** `docs/plan4-backlog.md` (Sammelstelle), `docs/design.md`, gemergter Stand main (Plan 3 = `2cdf654`), Plan-3-Ledger-Fundstellen
-- **Reihenfolge:** Plan 5 startet nach dem Merge von Plan 4 (Code-Konflikte vermeiden; Branch `feat/restic-maintenance` von main nach Plan-4-Merge)
+- **Status:** Draft (brainstorming with operator, 2026-12-07)
+- **Scope:** one plan with two blocks: (A) restic compatibility driven by acceptance, (B) the 8 maintenance points from the Plan-3 backlog
+- **Basis:** `docs/plan4-backlog.md` (collection point), `docs/design.md`, merged state main (Plan 3 = `2cdf654`), Plan-3 ledger findings
+- **Order:** Plan 5 starts after the merge of Plan 4 (avoid code conflicts; branch `feat/restic-maintenance` from main after the Plan-4 merge)
 
-## Zweck
+## Purpose
 
-Zwei Dinge, die der Betreiber gefordert hat:
+Two things the operator demanded:
 
-1. **restic funktioniert als Backup-Client** gegen den dev-cluster: `backup` UND `restore` für
-   zwei Data-Klassen (Betreiber-Entscheid): **persönliche Daten/Home-Dirs** (viele kleine Dateien)
-   und **Images/Dumps** (grosse Dateien, Multipart-kritisch).
-2. **Der Plan-3-Wartungs-Backlog wird abgearbeitet** (8 Punkte, geledgert in Plan-3-Reviews):
-   Keyspace-Trennung, Ownership-aware GC, GC-Freezer-Eskalation, Session-Lock-Eviction,
-   Manifest-Probe-Optimierung, `_replication`-Param-Migration, reserve_port-Harness-Härtung,
-   LAN-Revalidierung.
+1. **restic works as a backup client** against the dev cluster: `backup` AND `restore` for
+   two data classes (operator decision): **personal data/home dirs** (many small files)
+   and **images/dumps** (large files, multipart-critical).
+2. **The Plan-3 maintenance backlog is worked off** (8 points, ledgered in Plan-3 reviews):
+   keyspace separation, ownership-aware GC, GC freezer escalation, session-lock eviction,
+   manifest probe optimization, `_replication` param migration, reserve_port harness hardening,
+   LAN revalidation.
 
-## Ziele
+## Goals
 
-1. **Akzeptanz-getrieben (Betreiber-Entscheid A):** `scripts/tests/restic_e2e.sh` mit echtem restic
-   (apt 0.18.1) ist der erste Task-Schritt; der erste Lauf erzeugt die Fehlerliste (Gold-Liste wie
-   Plan 3 Task 13), danach Fix-Schleife bis grün. Kein spekulatives Vorab-Fixen.
-2. Fixtures (meine Defaults, korrigierbar): Home-Dir-Baum mit ~50 000 kleinen Dateien (~4 KiB,
-   gesamt ~200 MiB) + eine 300-MiB-Datei als „Dump". Laufzeit-Budget < ~10 min.
-3. Verifikation: `restic restore` in ein Temp-Verzeichnis + Byte-Vergleich (checksums/Diff) +
-   `restic check` als Integritäts-Nachweis (mein Call: check ist Verifikations-Werkzeug, kein
-   Produkt-Feature — prune/forget bleiben Non-Ziele).
-4. Die 8 Wartepunkte je als eigener Task mit eigenem Test + Review; kein Punkt darf Plan-3-
-   Invarianten brechen (H1: GC ist einziger Chunk-Deleter; G1; all-r-ACK).
-5. Runbook-Abschnitt restic + Aktualisierung der Backlog-Datei (abgehakt).
+1. **Acceptance-driven (operator decision A):** `scripts/tests/restic_e2e.sh` with real restic
+   (apt 0.18.1) is the first task step; the first run produces the error list (gold list like
+   Plan 3 Task 13), then a fix loop until green. No speculative pre-fixing.
+2. Fixtures (my defaults, correctable): home-dir tree with ~50,000 small files (~4 KiB,
+   total ~200 MiB) + one 300-MiB file as a "dump". Runtime budget < ~10 min.
+3. Verification: `restic restore` into a temp directory + byte comparison (checksums/diff) +
+   `restic check` as integrity proof (my call: check is a verification tool, no
+   product feature — prune/forget stay non-goals).
+4. The 8 maintenance points each as their own task with own test + review; no point may break
+   Plan-3 invariants (H1: GC is the single chunk deleter; G1; all-r ACK).
+5. Runbook section restic + update of the backlog file (checked off).
 
-## Nicht-Ziele
+## Non-goals
 
-- restic `prune`/`forget`/`unlock`/Lifecycle als Produkt-Feature (check nur als Verifikation).
-- Performance-Tuning über die Fixture-Budgets hinaus (restic --limit-upload etc. sind Client-Sache).
-- Neue Clients (aws/rclone/s3fs sind abgenommen); keine S3-Features über restic-Bedarf hinaus.
-- Versioning, Object-Lock, Bucket-Policies (Non-Ziele aus design.md).
+- restic `prune`/`forget`/`unlock`/lifecycle as product feature (check only as verification).
+- Performance tuning beyond the fixture budgets (restic --limit-upload etc. are client matters).
+- New clients (aws/rclone/s3fs are accepted); no S3 features beyond restic needs.
+- Versioning, object lock, bucket policies (non-goals from design.md).
 
-## Anti-Ziele
+## Anti-goals
 
-- Die Akzeptanz-Suite darf nicht durch Client-Flags/Fixtures beschönigt werden; Workarounds nur
-  wenn technisch unvermeidbar UND im Runbook dokumentiert (Plan-3-Task-13-Disziplin).
-- Wartungs-Punkte dürfen keine bestehenden Tests schwächen (reserve_port-Härtung macht Tests
-  stabiler, nie lockerer).
-- GC/Ownership-Änderungen dürfen keine Datenverlust-Pfade öffnen (Referenz-Scan bleibt Pflicht).
+- The acceptance suite must not be whitewashed by client flags/fixtures; workarounds only
+  if technically unavoidable AND documented in the runbook (Plan-3-Task-13 discipline).
+- Maintenance points must not weaken existing tests (reserve_port hardening makes tests
+  more stable, never looser).
+- GC/ownership changes must not open data-loss paths (reference scan stays mandatory).
 
 ## Constraints
 
-- `cargo test --workspace` bleibt grün; beide bash-Suiten aus Plan 3 (`cli_meta_roundtrip.sh`,
-  `s3_clients.sh`) bleiben grün (Regressionsanker).
-- Deutsch + Schweiz (kein ß); englische Identifikatoren.
-- restic-Prerequisite: apt-Paket 0.18.1 (auf der Dev-Maschine installiert); das Skript checkt
-  `command -v restic` mit klarer Fehlermeldung statt stummem Skip.
-- G1/Muster aus Plan 3/4 gelten weiter; neue Routen (falls nötig) auth-vor-Handler.
-- **Rebase-Hinweis (Builder-Check):** Plan 4 (Branch feat/admin-ui) ist beim Plan-5-Start gemergt,
-  ABER: falls Items 1 (Keyspace-Trennung) und 3 (Ownership-GC/Status) durch Plan-4-Änderungen im
-  Status-Endpoint oder in der meta-API berührt werden, bei Rebase erneut gegen den Code prüfen —
-  Plan-5-Änderungen bleiben additiv (keine Umbauten an Plan-4-Verträgen).
+- `cargo test --workspace` stays green; both bash suites from Plan 3 (`cli_meta_roundtrip.sh`,
+  `s3_clients.sh`) stay green (regression anchors).
+- German + Swiss (no ß); English identifiers. *(House language rule at the time of this spec; since Plan 6 all project text is simple English.)*
+- restic prerequisite: apt package 0.18.1 (installed on the dev machine); the script checks
+  `command -v restic` with a clear error message instead of a silent skip.
+- G1/patterns from Plan 3/4 still apply; new routes (if needed) auth-before-handler.
+- **Rebase note (builder check):** Plan 4 (branch feat/admin-ui) is merged at Plan-5 start,
+  BUT: if items 1 (keyspace separation) and 3 (ownership GC/status) are touched by Plan-4 changes in
+  the status endpoint or in the meta API, re-check against the code on rebase —
+  Plan-5 changes stay additive (no rebuilds of Plan-4 contracts).
 
-## Ansätze
+## Approaches
 
-### A) Akzeptanz-getrieben — gewählt (Betreiber-Entscheid)
+### A) Acceptance-driven — chosen (operator decision)
 
-Echtes restic zuerst, Fehlerliste drives Fixes. Begründung: alle bekannten „Gaps" sind erst im
-echten Lauf bestätigt oder verworfen — z.B. wählt restic/AWS-SDK Part-Grössen nach eigenem
-Heuristik; ob `PART_MAX_SIZE = 16 MiB` (`nodaric-data/src/multipart.rs:10`) überhaupt fällt, ist
-nur empirischwissen. Das Muster hat in Plan 3 Task 13 funktioniert (11 echte Client-Fehler).
+Real restic first, the error list drives fixes. Rationale: all known "gaps" are only confirmed or
+refuted in a real run — e.g. restic/AWS SDK picks part sizes by its own
+heuristic; whether `PART_MAX_SIZE = 16 MiB` (`nodaric-data/src/multipart.rs:10`) is hit at all is
+only empirical knowledge. The pattern worked in Plan 3 Task 13 (11 real client errors).
 
-### B) Audit-getrieben — verworfen
+### B) Audit-driven — rejected
 
-Statischer Abgleich S3-Oberfläche ↔ restic-Erwartungen, spekulatives Fixen, Akzeptanz am Ende.
-Risiko: Fehlziele (Part-Size-Umbau ohne Beweis) + später grosser Fix-Loop.
+Static comparison S3 surface ↔ restic expectations, speculative fixing, acceptance at the end.
+Risk: wrong targets (part-size rebuild without proof) + later large fix loop.
 
-## Design: Block A — restic-Akzeptanz
+## Design: Block A — restic acceptance
 
-### Skript `scripts/tests/restic_e2e.sh`
+### Script `scripts/tests/restic_e2e.sh`
 
-1. dev-cluster fresh starten (`scripts/dev-cluster.sh`), Bucket via `nodaric bucket create` anlegen.
-2. Fixture-Erzeugung: `mktemp`-Baum; 50 000 × 4-KiB-Dateien (Pseudo-Zufallsdaten, deterministisch
-   per Seed für Reproduzierbarkeit) + 300-MiB-Datei (von /dev/urandom oder seeded).
-3. restic-Repo: `restic init` gegen `s3:s3.amazonaws.com`-Style-Endpoint… konkret:
+1. Start dev cluster fresh (`scripts/dev-cluster.sh`), create bucket via `nodaric bucket create`.
+2. Fixture generation: `mktemp` tree; 50,000 × 4-KiB files (pseudo-random data, deterministic
+   per seed for reproducibility) + 300-MiB file (from /dev/urandom or seeded).
+3. restic repo: `restic init` against an `s3:s3.amazonaws.com`-style endpoint… concretely:
    `RESTIC_REPOSITORY=s3:http://127.0.0.1:9001/` + `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`
-   (aus `nodaric s3-user create`) + `AWS_SANITY=0`/`--no-cache`-Feinheiten — Details im Task.
-4. `restic backup` zweimal (Home-Dir-Fixture, Dump-Datei) → `restic snapshots` → `restic restore`
-   in Temp-Verzeichnis → Byte-Vergleich (sha256-Liste) → `restic check`.
-5. Cleanup-Trap wie House-Style; bounded polls; Log-Dump bei Timeout.
+   (from `nodaric s3-user create`) + `AWS_SANITY=0`/`--no-cache` details — details in the task.
+4. `restic backup` twice (home-dir fixture, dump file) → `restic snapshots` → `restic restore`
+   into temp directory → byte comparison (sha256 list) → `restic check`.
+5. Cleanup trap like house style; bounded polls; log dump on timeout.
 
-### Erwartete Gap-Klassen (aus Recon — werden im Erstlauf bestätigt/refutiert)
+### Expected gap classes (from recon — confirmed/refuted in the first run)
 
-1. **Part-Grösse:** `PART_MAX_SIZE = 16 MiB` vs. restic/SDK-Part-Wahl für 300-MiB-Datei.
-   Fix-Richtung (falls bestätigt): Part = logische Einheit, Fragment = 16-MiB-Storage-Einheit;
-   UploadPart fragmentiert intern (Session-Zeile: Part → Fragment-Hashes), Manifest/Complete
-   bleiben fragment-basiert. Alternative (verwerfen wenn möglich): Fragment-Grösse erhöhen —
-   brecht Plan-3-Storage-Invarianten.
-2. **Checksummen/Trailer:** aws-chunked-Dekoder verwirft `x-amz-checksum-*`-Trailer (Trust-Modell);
-   restic/SDK könnte Header-Kombis senden, die wir hart ablehnen statt tolerieren.
-3. **List-Konsistenz unter Parallelität:** restic listet viel (Repo-Scan, Snapshots);
-   `list_objects_v2` über `merged_prefix_scan` — Follower-Pfad/Forwarding für Listen war in
-   Plan 3 nur für GET/HEAD/session-Reads gebaut; Listen-Konsistenz + Forwarding verifizieren.
-4. **Lock-Dateien:** restic lockt via Objekt-Operationen (write-unlock-check-read); unser
-   linearisierbarer Register-Pfad sollte tragen — aber LIST ist über Shards nicht
-   snapshot-konsistent (Plan-2-Doku); Lock-Flow empirisch prüfen.
-5. **ETag-Handhabung:** `md5-N` ohne/mit Quotes in Complete-Responses vs. SDK-Erwartung.
-6. **GetBucketLocation/HeadBucket** existieren bereits (Plan 3) — nur Verifikation.
+1. **Part size:** `PART_MAX_SIZE = 16 MiB` vs. restic/SDK part choice for the 300-MiB file.
+   Fix direction (if confirmed): part = logical unit, fragment = 16-MiB storage unit;
+   UploadPart fragments internally (session row: part → fragment hashes), manifest/complete
+   stay fragment-based. Alternative (reject if possible): increase fragment size —
+   breaks Plan-3 storage invariants.
+2. **Checksums/trailers:** aws-chunked decoder discards `x-amz-checksum-*` trailers (trust model);
+   restic/SDK might send header combinations we reject hard instead of tolerating.
+3. **List consistency under parallelism:** restic lists a lot (repo scan, snapshots);
+   `list_objects_v2` over `merged_prefix_scan` — follower path/forwarding for lists was built in
+   Plan 3 only for GET/HEAD/session reads; verify list consistency + forwarding.
+4. **Lock files:** restic locks via object operations (write-unlock-check-read); our
+   linearizable register path should hold — but LIST is not snapshot-consistent across shards
+   (Plan-2 docs); check the lock flow empirically.
+5. **ETag handling:** `md5-N` with/without quotes in complete responses vs. SDK expectation.
+6. **GetBucketLocation/HeadBucket** already exist (Plan 3) — verification only.
 
-### Fix-Disziplin
+### Fix discipline
 
-Jeder gefundene Gap → Product-Fix in `nodaric-s3`/`nodaric-data`/`nodaric-node` MIT Test
-(Unit wo möglich, e2e wo der Gap nur über HTTP erscheint). Keine Assertion-Schwächung, keine
-Client-Flags als Workaround (ausser dokumentiert unvermeidbar). Suite muss 2× grün laufen.
+Every gap found → product fix in `nodaric-s3`/`nodaric-data`/`nodaric-node` WITH test
+(unit where possible, e2e where the gap only appears over HTTP). No assertion weakening, no
+client flags as workaround (unless documented unavoidable). Suite must run green 2×.
 
-## Design: Block B — die 8 Wartepunkte (je ein Task, Reihung nach Risiko)
+## Design: Block B — the 8 maintenance points (each one task, ordered by risk)
 
-1. **Keyspace-Trennung `/v1/meta` ↔ Objekt-Register** (Plan-3-S2-Fund: Meta-Tampering kann
-   Register-Zeilen klonen → GC-relevante Zustände). Richtung: Objekt-Register-Key-Space
-   (`bucket\0…`) für die public `/v1/meta`-API sperren (Analogon zur `!uploads`-Sperre) ODER
-   getrennte Tabellen; Spec-Entscheidung im Task-Brief nach Recon.
-2. **Ownership-aware GC** (Klasse 4: Chunks/Zeilen entfernter Knoten in lebenden Gruppen bleiben
-   als harmlose Redundanz erhalten, bis unreferring). Richtung: GC kennt Manifest-Owner-Sets und
-   reclaimt Nicht-Owner-Kopien nach Grace; Referenz-Scan bleibt Vorrang (H1).
-3. **GC-Freezer-Eskalation** (Manifest dauerhaft an allen Knoten verloren → Warn-Loop alle 10 s,
-   kein Alert). Richtung: Zähler im GC-Status + Status-Endpoint-Feld + Runbook-Watch-Eintrag
-   (kein Alerting-System in Plan 5).
-4. **Session-Lock-Eviction** (S3-Multipart-Session-Mutex-Map ohne Eviction, `shortcut:`-Kommentar
-   in http.rs; durch Sweeper begrenzt, aber TTL/Refcount sauberer). Richtung: Eviction bei
-   Session-Ende (complete/abort/sweep) + Idle-TTL.
-5. **Manifest-Probe-Optimierung** (Lese-Pfad probe't sequenziell alle Members; Owner-Hint-Fast-Path
-   zuerst, dann All-Knoten — Fix-Welle-Concern 2). Richtung (Builder-Check-Befund, mein Call):
-   `ObjectRegister` trägt KEINE Manifest-Owner — ein „recorded owner" existiert im Lese-Pfad nicht.
-   Also: **Ring-recomputed `place(manifest_chunk_key)` als nicht-authoritativer Hint** (Erstversuch),
-   der existierende All-Knoten-Probe bleibt drift-toleranter Fallback. Variante (a) „Owner in der
-   Register-Zeile persistieren" ist verworfen: Register-Format-Änderung bricht die Plan-3-Invariante
-   (kleine Registerwerte, E11) und kollidiert mit der Rebuild-V2/prev-Kette.
-6. **`_replication`-Param-Migration** (unbenutzter Parameter in get_object nach Fix-Welle;
-   API-Stabilität vs. Sauberkeit). Richtung: Param entfernen oder nutzen (Bucket-Faktor durchreichen
-   wo die Signatur ihn erwartet) — Recon im Task.
-7. **reserve_port-Harness-Härtung** (AddrInUse-Flake-Klasse in `tests/support/mod.rs`: bind-read-drop
-   TOCTOU). Richtung: Port halten bis Spawn ODER Boot-Retry mit Backoff; alle bestehenden e2e
-   bleiben inhaltlich unverändert (nur stabiler).
-8. **LAN-Revalidierung** (SigV4 ohne Replay-Fenster; access_key `/`-Footgun macht Key nie
-   authentifizierbar). Richtung: ±15-Minuten-Skew-Fenster für x-amz-date + Key-Zeichenvalidierung
-   (alphanumerisch) bei create/apply; dokumentierte LAN-Trust-Grenze bleibt.
+1. **Keyspace separation `/v1/meta` ↔ object register** (Plan-3-S2 finding: meta tampering can
+   clone register rows → GC-relevant states). Direction: lock the object-register key space
+   (`bucket\0…`) for the public `/v1/meta` API (analogue to the `!uploads` lock) OR
+   separate tables; spec decision in the task brief after recon.
+2. **Ownership-aware GC** (class 4: chunks/rows of removed nodes stay in living groups
+   as harmless redundancy until unreferenced). Direction: GC knows manifest owner sets and
+   reclaims non-owner copies after grace; reference scan stays first priority (H1).
+3. **GC freezer escalation** (manifest permanently lost on all nodes → warn loop every 10 s,
+   no alert). Direction: counter in GC status + status-endpoint field + runbook watch entry
+   (no alerting system in Plan 5).
+4. **Session-lock eviction** (S3 multipart session mutex map without eviction, `shortcut:` comment
+   in http.rs; bounded by the sweeper, but TTL/refcount cleaner). Direction: eviction at
+   session end (complete/abort/sweep) + idle TTL.
+5. **Manifest probe optimization** (read path probes all members sequentially; owner-hint fast path
+   first, then all nodes — fix-wave concern 2). Direction (builder-check finding, my call):
+   `ObjectRegister` carries NO manifest owners — a "recorded owner" does not exist in the read path.
+   So: **ring-recomputed `place(manifest_chunk_key)` as a non-authoritative hint** (first attempt),
+   the existing all-node probe stays the drift-tolerant fallback. Variant (a) "persist owners in
+   the register row" is rejected: register-format change breaks the Plan-3 invariant
+   (small register values, E11) and collides with the rebuild-V2/prev chain.
+6. **`_replication` param migration** (unused parameter in get_object after the fix wave;
+   API stability vs. cleanliness). Direction: remove the param or use it (pass the bucket factor
+   through where the signature expects it) — recon in the task.
+7. **reserve_port harness hardening** (AddrInUse flake class in `tests/support/mod.rs`: bind-read-drop
+   TOCTOU). Direction: hold the port until spawn OR boot retry with backoff; all existing e2e
+   stay content-wise unchanged (only more stable).
+8. **LAN revalidation** (SigV4 without replay window; access_key `/` footgun makes the key never
+   authenticatable). Direction: ±15-minute skew window for x-amz-date + key character validation
+   (alphanumeric) at create/apply; documented LAN-trust boundary stays.
 
-Jeder Task: RED-Test zuerst, wo ein Test die Änderung pinsst (States/Flakes/Zahlen), sonst
-Unit-Evidenz + Workspace-Grün. Kein Punkt vermischt sich mit Block A ausser via Rebase.
+Each task: RED test first where a test pins the change (states/flakes/numbers), otherwise
+unit evidence + workspace green. No point mixes with block A except via rebase.
 
-## Akzeptanz-Kette (gesamter Plan)
+## Acceptance chain (whole plan)
 
-1. `scripts/tests/restic_e2e.sh` grün ×2 (backup klein+gross, restore byte-identisch, `restic check` ok).
-2. Alle 8 Wartepunkte: benannte Tests grün.
-3. `cargo test --workspace --no-fail-fast` grün; `cli_meta_roundtrip.sh` + `s3_clients.sh` grün.
-4. Runbook: restic-Abschnitt (Repo-Setup, Fixture-Hinweise, Gap-Erklärungen falls Workarounds) +
-   Backlog-Datei abgehakt.
-5. Vitest unverändert grün (UI aus Plan 4 untouched).
+1. `scripts/tests/restic_e2e.sh` green ×2 (backup small+large, restore byte-identical, `restic check` ok).
+2. All 8 maintenance points: named tests green.
+3. `cargo test --workspace --no-fail-fast` green; `cli_meta_roundtrip.sh` + `s3_clients.sh` green.
+4. Runbook: restic section (repo setup, fixture hints, gap explanations if workarounds) +
+   backlog file checked off.
+5. Vitest unchanged green (UI from Plan 4 untouched).
 
-## Was dem Builder überlassen bleibt
+## What stays up to the builder
 
-- Fixture-Generierungsdetails (Seed-Strategie, Dateinamen-Schema).
-- Ob `restic check` Teil der Suite oder manueller Runbook-Schritt ist (Vorschlag: Suite).
-- Reihung der Wartepunkte untereinander (Richtung oben = Risiko, Details im Plan).
-- Konkrete Lock-Verifikation (restic `--no-lock`? nein — Lock ist Kern des Backups; Verifikation
-  via Parallel-Backup-Versuch im Task).
+- Fixture generation details (seed strategy, file-name schema).
+- Whether `restic check` is part of the suite or a manual runbook step (proposal: suite).
+- Ordering of the maintenance points among themselves (direction above = risk, details in the plan).
+- Concrete lock verification (restic `--no-lock`? no — the lock is core to backup; verification
+   via parallel-backup attempt in the task).
 
-## Entscheidungen (Stand 2026-12-07)
+## Decisions (as of 2026-12-07)
 
-**Betreiber-entschieden:** Plan 5 = restic (backup+restore; Images/Dumps + Home-Dirs) + alle 8
-Wartepunkte in einem Plan · Ansatz A (akzeptanz-getrieben) · Plan 4 zuerst, Plan 5 danach.
+**Operator-decided:** Plan 5 = restic (backup+restore; images/dumps + home dirs) + all 8
+maintenance points in one plan · approach A (acceptance-driven) · Plan 4 first, Plan 5 after.
 
-**Meine Calls (korrigierbar):** `restic check` als Verifikation (kein Produkt-Feature) ·
-Fixture-Defaults (50k×4KiB + 300 MiB, Budget ~10 min) · Part-Fix-Richtung „Part = logisch,
-Fragment = Storage" falls Gap bestätigt · Wartungs-Reihung nach Risiko ·
-**Item 5 = Variante (b)** (Builder-Check-Fund: `ObjectRegister` trägt keine Manifest-Owner;
-Ring-recomputed Hint als Erstversuch statt Register-Format-Änderung — (a) würde die Plan-3-
-Register-Invariante brechen) · Rebase-Hinweis für Items 1/3 (Plan 4 bleibt additiv-respektiert).
+**My calls (correctable):** `restic check` as verification (no product feature) ·
+fixture defaults (50k×4KiB + 300 MiB, budget ~10 min) · part-fix direction "part = logical,
+fragment = storage" if the gap is confirmed · maintenance ordering by risk ·
+**item 5 = variant (b)** (builder-check finding: `ObjectRegister` carries no manifest owners;
+ring-recomputed hint as first attempt instead of register-format change — (a) would break the
+Plan-3 register invariant) · rebase note for items 1/3 (Plan 4 stays additively respected).
 
-**Ergebnis (2026-12-07, Task 10):** alle Calls wie umgesetzt — `restic check` in der Suite ·
-Fixture-Defaults seeded (50 000 × 4 KiB + 300-MiB-Dump) · Wartungs-Reihung wie gereiht ·
-Item 5 = Variante (b) gelandet. Die Part-Fix-Richtung wurde NICHT gebraucht: Gap 2
-(`PART_MAX_SIZE` 16 MiB vs. restic-Part-Wahl) ist im Erstlauf refuted (task-1-report §Gap 2) —
-`PART_MAX_SIZE`/`FRAGMENT_SIZE` unangetastet.
+**Result (2026-12-07, Task 10):** all calls as implemented — `restic check` in the suite ·
+fixture defaults seeded (50,000 × 4 KiB + 300-MiB dump) · maintenance ordering as ordered ·
+item 5 = variant (b) landed. The part-fix direction was NOT needed: Gap 2
+(`PART_MAX_SIZE` 16 MiB vs. restic part choice) is refuted in the first run (task-1-report §Gap 2) —
+`PART_MAX_SIZE`/`FRAGMENT_SIZE` untouched.

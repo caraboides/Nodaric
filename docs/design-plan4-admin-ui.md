@@ -1,204 +1,204 @@
-# Nodaric Plan 4: Admin-UI als Schreib-Fläche
+# Nodaric Plan 4: Admin UI as a Write Surface
 
-- **Status:** Entwurf (Brainstorming mit Betreiber, 2026-12-06)
-- **Umfang:** Ein Plan; Folge-Plan „Plan 5" trägt den alten Plan-3-Backlog (restic + 8 Wartepunkte, `docs/plan4-backlog.md` → wird bei Plan-5-Start umbenannt/übernommen)
-- **Grundlage:** `docs/design.md` (Betriebs-Oberfläche, Amendement siehe unten), `docs/design-plan3-object-s3-rebuild.md`, gemergter Stand `main` = `2cdf654`
+- **Status:** Draft (brainstorming with operator, 2026-12-06)
+- **Scope:** one plan; follow-up plan "Plan 5" carries the old Plan-3 backlog (restic + 8 maintenance points, `docs/plan4-backlog.md` → renamed/taken over at Plan-5 start)
+- **Basis:** `docs/design.md` (operations surface, amendment see below), `docs/design-plan3-object-s3-rebuild.md`, merged state `main` = `2cdf654`
 
-## Zweck
+## Purpose
 
-Der Betreiber verwaltet das Cluster bisher nur über CLI und S3-Clients. Plan 4 macht die bestehende
-Admin-SPA (React/CoreUI auf dem UI-Listener) zur **Schreib-Fläche**:
+So far the operator manages the cluster only via CLI and S3 clients. Plan 4 turns the existing
+admin SPA (React/CoreUI on the UI listener) into a **write surface**:
 
-1. Admin-Login per **Admin-Token** (Betreiber-Entscheid — kein SigV4 im Browser, kein eigenes Passwort-System).
-2. **Bucket-Liste**, Buckets **anlegen**, **Faktor ändern**, **Owner ändern**, **löschen**.
-3. **Ordner und Dateien eines Buckets öffnen** (Browser-Listing; Ordner = S3-Directory-Marker + Präfix-Sicht).
-4. **Upload, Download, Delete** von Dateien — **kein Inhalts-Editing** (Betreiber-Entscheid).
-5. **Ordner anlegen und löschen inkl. der darunterliegenden Keys** (rekursiv über das Präfix,
-   Bestätigungsdialog mit Key-Anzahl — Betreiber-Entscheid).
+1. Admin login via **admin token** (operator decision — no SigV4 in the browser, no separate password system).
+2. **Bucket list**, buckets **created**, **factor changed**, **owner changed**, **deleted**.
+3. **Open folders and files of a bucket** (browser listing; folder = S3 directory marker + prefix view).
+4. **Upload, download, delete** of files — **no content editing** (operator decision).
+5. **Create and delete folders including the keys underneath** (recursive over the prefix,
+   confirmation dialog with key count — operator decision).
 
-Der `design.md`-Satz „Schreibende Aktionen bietet das Interface nicht" wird damit **explizit aufgehoben**
-(Betreiber-Bestätigung 2026-12-06); Amendement im Plan-4-Committ.
+The `design.md` sentence "The interface offers no write actions" is thereby **explicitly lifted**
+(operator confirmation 2026-12-06); amendment in the Plan-4 commit.
 
-## Ziele
+## Goals
 
-1. Eine Auth-Fläche (Admin-Token) für alle UI-Schreibaktionen; Login-Session mit Timeout.
-2. Komplette Wiederverwendung der Plan-3-Pipelines (Objekt-Schreibpfad mit all-r-fsync-ACK,
-   DeleteObjects-Batches, Config-Kommandos via `client_write`, Follower-Forwarding) — kein neuer
-   Datenpfad, keine zweite Implementierung der Semantik.
-3. Cluster-weite Token-Verwaltung über die Config-SM ( repliziert, d. h. ein Token gilt auf jedem
-   Knoten; Rotation/Revocation via CLI).
-4. UI-Tests (vitest) für die neuen Panels + HTTP-e2e für die UI-Routen (echte Login→Aktion-Ketten).
-5. Runbook-Abschnitt „Admin-UI" (Login, Token-Rotation, was die Seiten können, Grenzen).
+1. One auth surface (admin token) for all UI write actions; login session with timeout.
+2. Complete reuse of the Plan-3 pipelines (object write path with all-r-fsync ACK,
+   DeleteObjects batches, config commands via `client_write`, follower forwarding) — no new
+   data path, no second implementation of the semantics.
+3. Cluster-wide token management via the config SM (replicated, i.e. one token is valid on every
+   node; rotation/revocation via CLI).
+4. UI tests (vitest) for the new panels + HTTP e2e for the UI routes (real login→action chains).
+5. Runbook section «Admin UI» (login, token rotation, what the pages can do, limits).
 
-## Nicht-Ziele
+## Non-goals
 
-- Kein Inhalts-Editing im Browser (bestätigt).
-- Kein Rename von Dateien/Ordnern in der UI (copy+delete bleibt API-Sache; nicht gefordert).
-- Kein Mehrfach-User-/Rollen-Modell: ein Admin-Token, kein „wer darf welchen Bucket".
-- Kein TLS für den UI-Port ( LAN-Trust wie überall; Amendement-Muster aus Plan 3).
-- Kein Multipart im Browser: ein Upload ist eine einzige PUT-Anfrage; der Node fragmentiert intern
-  (put_object teilt ab 16 MiB ohnehin) — die UI sieht ein Objekt, nicht Teile.
-- Keine Backlog-Ingenieurspunkte (restic, Keyspace-Trennung, Ownership-GC, …) — eigener Folge-Plan.
+- No content editing in the browser (confirmed).
+- No renaming of files/folders in the UI (copy+delete stays an API matter; not required).
+- No multi-user/role model: one admin token, no "who may use which bucket".
+- No TLS for the UI port (LAN trust like everywhere; amendment pattern from Plan 3).
+- No multipart in the browser: one upload is a single PUT request; the node fragments internally
+  (put_object splits from 16 MiB anyway) — the UI sees one object, not parts.
+- No backlog engineering points (restic, keyspace separation, ownership GC, …) — own follow-up plan.
 
-## Anti-Ziele
+## Anti-goals
 
-- Ein versehentliches Wegklicken löscht keine Ordner/Buckets ohne sichtbare Bestätigung mit Key-/Objektzahl.
-- Das Admin-Token (oder sein Hash) erscheint nie in Logs, Status-Outputs oder Fehlernachrichten.
-- Die UI-Proxy-Routen öffnen keine neuen Datenpfade: jede Aktion läuft durch die bestehende,
-  reviewte Pipeline (dieselben ACK- und GC-Invarianten wie Plan 3).
-- Kein Cookie mit breiterem Gültigkeitsbereich als nötig (nur UI-Listener, Pfad-/SameSite-Bindung).
+- An accidental click deletes no folders/buckets without visible confirmation with key/object count.
+- The admin token (or its hash) never appears in logs, status outputs, or error messages.
+- The UI proxy routes open no new data paths: every action runs through the existing,
+  reviewed pipeline (same ACK and GC invariants as Plan 3).
+- No cookie with a broader validity scope than needed (UI listener only, path/SameSite binding).
 
 ## Constraints
 
-- `cargo test --workspace` bleibt grün; keine bestehende Test-Assertion abgeschwächt.
-- Deutsch + Schweiz (kein ß) in Doku/Kommentaren/UI-Texten; englische Identifikatoren.
-- Neue interne Routen folgen dem Haus-Muster: Auth **vor** Handler-Arbeit; `verify_secret`-artige
-  Prologues; Forwarding-Muster (ein Versuch, retryable 503) für Leader-Kommandos von Followern.
-- Wiederverwendung vor Neubau: `object_ctx_for` + Objekt-Pipelines (S3-Handler), Config-Kommandos,
-  DeleteObjects-Batch, Directory-Marker-Unterstützung, `strict_query_string`, Forward-Helper.
-- Neue Config-Kommandos als **neue Enum-Varianten** (Replay-Verträglichkeit, serde_json-Log).
-- Keine neuen npm-Dependencies (Bestand: React + CoreUI + Vite + vitest).
+- `cargo test --workspace` stays green; no existing test assertion weakened.
+- German + Swiss (no ß) in docs/comments/UI texts; English identifiers. *(House language rule at the time of this spec; since Plan 6 all project text is simple English.)*
+- New internal routes follow the house pattern: auth **before** handler work; `verify_secret`-like
+  prologues; forwarding pattern (one attempt, retryable 503) for leader commands from followers.
+- Reuse before rebuild: `object_ctx_for` + object pipelines (S3 handlers), config commands,
+  DeleteObjects batch, directory-marker support, `strict_query_string`, forward helper.
+- New config commands as **new enum variants** (replay compatibility, serde_json log).
+- No new npm dependencies (existing: React + CoreUI + Vite + vitest).
 
-## Ansätze
+## Approaches
 
-### A) UI-Proxy auf dem Node mit Admin-Token — gewählt (Betreiber-Entscheid)
+### A) UI proxy on the node with admin token — chosen (operator decision)
 
-Neue Routen `/v1/ui/*` auf dem UI-Listener, Auth per Admin-Token-Login (Session-Cookie). Der Browser
-spricht nur mit dem UI-Port; der Node ruft intern dieselben Service-Layer wie die S3-Handler.
-**Trade-off:** grosse Uploads streamen durch den Node (LAN ok, Streaming besteht schon). Dafür eine
-Auth-Fläche, kein CORS, keine Keys im Browser, volle Wiederverwendung.
+New routes `/v1/ui/*` on the UI listener, auth via admin-token login (session cookie). The browser
+talks only to the UI port; the node calls internally the same service layers as the S3 handlers.
+**Trade-off:** large uploads stream through the node (LAN ok, streaming already exists). In return
+one auth surface, no CORS, no keys in the browser, full reuse.
 
-### B) Browser signiert direkt gegen die S3-API (SigV4 in WebCrypto) — verworfen
+### B) Browser signs directly against the S3 API (SigV4 in WebCrypto) — rejected
 
-Signatur-Logik im Browser (kritischer neuer Code-Pfad), CORS auf dem S3-Port, zwei Auth-Systeme,
-SigV4-Keys im Browser-Kontext. Widerspricht der Token-Entscheidung.
+Signature logic in the browser (critical new code path), CORS on the S3 port, two auth systems,
+SigV4 keys in the browser context. Contradicts the token decision.
 
-### C) Presigned URLs vom Node — verworfen
+### C) Presigned URLs from the node — rejected
 
-Presigning wäre eine neue Server-Feature; CORS bleibt; zwei Request-Wege pro Operation
-(Metadaten über Proxy, Bytes über S3). Mehraufwand ohne LAN-Nutzen.
+Presigning would be a new server feature; CORS stays; two request paths per operation
+(metadata via proxy, bytes via S3). Extra effort without LAN benefit.
 
 ## Design
 
-### Admin-Token (Lebenszyklus)
+### Admin token (lifecycle)
 
-- **Erzeugung/Rotation/Revocation via CLI**: `nodaric admin-token create|list|revoke` (Muster
-  `s3-user`/`bucket`: `--addr --secret`, deutsche Fehler, Exit-Codes). `create` gibt das Token **einmalig**
-  auf stdout; `list` zeigt nur Kurz-Fingerprints (erster Bytes des Hashes) + Erstellungszeit — nie Klartext.
-- **Persistenz**: neues Config-Kommando `ConfigCmd::AdminToken { id, token_hash, created_at_ms, revoked }`
-  (neue Variante; Hash = BLAKE3 des Tokens, salted mit `id`); repliziert in der Config-SM, snapshotfähig.
-  Der Klartext existiert nur im CLI-Output und im Browser (bis Login).
-- **Login**: `POST /v1/ui/login {token}` → constant-time-Vergleich gegen alle nicht-revoced hashes →
-  Session-Cookie (`HttpOnly`, `SameSite=Strict`, `Path=/`, Inhalt = random Session-ID + Ablauf;
-  Server hält Sessions im RAM pro Knoten, TTL 12 h, Sliding-Refresh bei Aktivität). Fehlversuche:
-  generischer Fehler, kein User-Enumerations-Leak; simple Rate-Limit-Schwelle pro IP (Warn-Log).
-- **Revocation tötet Sessions sofort** (Betreiber-Entscheid 2026-12-06): die Middleware prüft bei
-  JEDEM Request den Revocierungs-Status des zugehörigen Tokens gegen die lokale Config-SM
-  (≤2 s alt, BTreeMap-Lookup, kein Raft-Read — Muster `local_s3_users`); ein revoked Token macht die
-  Session sofort unbrauchbar (401), nicht erst nach TTL-Ablauf. Revocation ist der Incident-Hebel —
-  ein Stunden-Fenster wäre keiner.
-- **Middleware**: jede `/v1/ui/*`-Route (ausser `/v1/ui/login`) verlangt gültige Session **und**
-  nicht-revoced Token-Status **vor** Handler-Arbeit (401 JSON otherwise); Schreib-Routen zusätzlich
-  `X-Nodar-UI: 1`-Header-Pflicht (Double-Simple-Schutz gegen CSRF bei Cookie-Auth).
-- **Grenze**: Token gilt clusterweit (Config-SM); ein Knoten ohne `[raft]` hat keine Config-SM →
-  UI-Schreib-Routen dort 503 (Analogon zu S3 ohne raft).
+- **Creation/rotation/revocation via CLI**: `nodaric admin-token create|list|revoke` (pattern
+  `s3-user`/`bucket`: `--addr --secret`, German errors, exit codes). `create` prints the token **once**
+  on stdout; `list` shows only short fingerprints (first bytes of the hash) + creation time — never plaintext.
+- **Persistence**: new config command `ConfigCmd::AdminToken { id, token_hash, created_at_ms, revoked }`
+  (new variant; hash = BLAKE3 of the token, salted with `id`); replicated in the config SM, snapshot-capable.
+  The plaintext exists only in the CLI output and in the browser (until login).
+- **Login**: `POST /v1/ui/login {token}` → constant-time comparison against all non-revoked hashes →
+  session cookie (`HttpOnly`, `SameSite=Strict`, `Path=/`, content = random session ID + expiry;
+  server keeps sessions in RAM per node, TTL 12 h, sliding refresh on activity). Failed attempts:
+  generic error, no user-enumeration leak; simple rate-limit threshold per IP (warn log).
+- **Revocation kills sessions at once** (operator decision 2026-12-06): the middleware checks
+  on EVERY request the revocation status of the associated token against the local config SM
+  (≤2 s old, BTreeMap lookup, no raft read — pattern `local_s3_users`); a revoked token makes the
+  session immediately useless (401), not only after TTL expiry. Revocation is the incident lever —
+  an hours-long window would be none.
+- **Middleware**: every `/v1/ui/*` route (except `/v1/ui/login`) requires a valid session **and**
+  non-revoked token status **before** handler work (401 JSON otherwise); write routes additionally
+  require the `X-Nodar-UI: 1` header (double-simple protection against CSRF with cookie auth).
+- **Boundary**: the token is valid cluster-wide (config SM); a node without `[raft]` has no config SM →
+  UI write routes there answer 503 (analogue to S3 without raft).
 
-### UI-Proxy-Routen (`/v1/ui/*`, UI-Listener)
+### UI proxy routes (`/v1/ui/*`, UI listener)
 
-Alle lesen/schreiben über die bestehenden Layer (`object_ctx_for`, Objekt-Pipelines, Config-`client_write`
-mit Follower-Forwarding wie die S3-Handler):
+All read/write via the existing layers (`object_ctx_for`, object pipelines, config `client_write`
+with follower forwarding like the S3 handlers):
 
-| Route | Aktion | Wiederverwendung |
+| Route | Action | Reuse |
 |---|---|---|
-| `GET /v1/ui/buckets` | Liste (Name, Faktor, Owner, erstellt) | Status-`buckets`-Quelle / Config-SM |
-| `POST /v1/ui/buckets {name, factor?}` | anlegen | `ConfigCmd::AddBucketWithFactor` (Owner = login-berechtigter Admin-Kontext „admin"; S3-User-Context entfällt — UI-Admin ist eigener Kontext) |
-| `PATCH /v1/ui/buckets/{name} {factor?, owner?}` | Faktor/Owner ändern | `SetBucketFactor` existierend; **neu:** `ConfigCmd::SetBucketOwner { name, owner }` |
-| `DELETE /v1/ui/buckets/{name}?recursive=true` | Bucket löschen | **Hintergrund-Job** (siehe unten); `?dry_run=true` liefert die Objektzahl für den Confirm-Dialog (meine Call: Bucket bekommt dieselbe Count-Vorstufe wie Ordner); ohne Parameter: nur leer (S3-Regel, synchron, `RemoveBucket`) |
-| `GET /v1/ui/buckets/{name}/objects?prefix=&delimiter=&start_after=&max_keys=` | Browser-Listing | ListObjectsV2-Logik (Merge, CommonPrefixes) — Handler-Reuse, Keys ohne `bucket\0` zurückgegeben |
-| `PUT /v1/ui/buckets/{name}/objects/{key..}` (Body-Stream, Query `?folder=` für Marker) | Upload / Ordner anlegen | put-_pipeline (Fragmentierung intern, all-r-ACK); `?folder=` setzt Trailing-Slash-Marker |
-| `GET /v1/ui/buckets/{name}/objects/{key..}` | Download | get-Objekt-Pipeline (Stream, Range nicht nötig für Download — volle Datei) |
-| `DELETE /v1/ui/buckets/{name}/objects/{key..}` | Datei löschen | delete-Pipeline (register-only; GC einsammeln) |
-| `POST /v1/ui/buckets/{name}/folders/{folder..}/delete` | Ordner löschen inkl. Keys | **Hintergrund-Job** (siehe unten); `POST .../delete?dry_run=true` liefert Key-Anzahl für den Confirm-Dialog |
-| `GET /v1/ui/deletes/{job_id}` | Job-Status (Polling) | `{state: queued\|running\|done\|failed\|cancelled, deleted_keys, total_keys, error?}` — Rebuild-Panel-Muster (2-s-Polling) |
-| `POST /v1/ui/deletes/{job_id}/cancel` | Job abbrechen | Flag am Job; Batch-Loop hält zwischen Batches |
+| `GET /v1/ui/buckets` | List (name, factor, owner, created) | status `buckets` source / config SM |
+| `POST /v1/ui/buckets {name, factor?}` | create | `ConfigCmd::AddBucketWithFactor` (owner = login-authorized admin context "admin"; S3-user context dropped — UI admin is its own context) |
+| `PATCH /v1/ui/buckets/{name} {factor?, owner?}` | change factor/owner | `SetBucketFactor` existing; **new:** `ConfigCmd::SetBucketOwner { name, owner }` |
+| `DELETE /v1/ui/buckets/{name}?recursive=true` | delete bucket | **background job** (see below); `?dry_run=true` delivers the object count for the confirm dialog (my call: bucket gets the same count pre-stage as folders); without parameter: empty only (S3 rule, synchronous, `RemoveBucket`) |
+| `GET /v1/ui/buckets/{name}/objects?prefix=&delimiter=&start_after=&max_keys=` | browser listing | ListObjectsV2 logic (merge, common prefixes) — handler reuse, keys returned without `bucket\0` |
+| `PUT /v1/ui/buckets/{name}/objects/{key..}` (body stream, query `?folder=` for marker) | upload / create folder | put pipeline (fragmentation internal, all-r ACK); `?folder=` sets trailing-slash marker |
+| `GET /v1/ui/buckets/{name}/objects/{key..}` | download | get object pipeline (stream, range not needed for download — whole file) |
+| `DELETE /v1/ui/buckets/{name}/objects/{key..}` | delete file | delete pipeline (register-only; GC collects) |
+| `POST /v1/ui/buckets/{name}/folders/{folder..}/delete` | delete folder incl. keys | **background job** (see below); `POST .../delete?dry_run=true` delivers key count for the confirm dialog |
+| `GET /v1/ui/deletes/{job_id}` | job status (polling) | `{state: queued\|running\|done\|failed\|cancelled, deleted_keys, total_keys, error?}` — rebuild-panel pattern (2-s polling) |
+| `POST /v1/ui/deletes/{job_id}/cancel` | cancel job | flag on the job; batch loop holds between batches |
 
-- **Forwarding**: Config-Schreib-Kommandos laufen wie bei den S3-Bucket-Routen (ein Forward-Versuch an
-  den Config-Leader, retryable 503); Objekt-Reads/Write-Register folgen dem Follower-Forwarding-Muster
-  aus Plan 3 (`ReadError::Meta` → einmal forward).
-- **Fehlerformat**: JSON `{error, code}` (UI-eigen, nicht S3-XML — die UI spricht keine S3-Clients).
+- **Forwarding**: config write commands run like on the S3 bucket routes (one forward attempt to
+  the config leader, retryable 503); object reads/write-register follow the follower-forwarding pattern
+  from Plan 3 (`ReadError::Meta` → forward once).
+- **Error format**: JSON `{error, code}` (UI-specific, not S3 XML — the UI talks to no S3 clients).
 
-### Rekursive Lösch-Jobs (Betreiber-Entscheid: Hintergrund-Job, nicht synchron)
+### Recursive delete jobs (operator decision: background job, not synchronous)
 
-- **Modell**: `DELETE /v1/ui/buckets/{name}?recursive=true` und `POST .../folders/{folder..}/delete`
-  starten einen Job und antworten sofort mit `{job_id}`; Status via `GET /v1/ui/deletes/{job_id}`
-  (Polling wie das Rebuild-Panel), Abbruch via `POST /v1/ui/deletes/{job_id}/cancel`.
-- **Ablauf**: Job determiniert `total_keys` per Präfix-Listing (dieselbe Zählung, die der
-  Confirm-Dialog per `dry_run` zeigt) → DeleteObjects-Batch-Loop (≤ 1000 Keys/Batch, jeder Batch über
-  die bestehende Delete-Pipeline: register-only, GC sammelt ein) → Bucket-Fall zusätzlich
-  `RemoveBucket` nach letztem Batch.
-- **Teilfehler**: ein fehlschlagender Batch bricht den Job ab (`state: failed` + `error` + bereits
-  `deleted_keys`); KEIN automatischer Retry (Operator entscheidet neu — Idempotenz: erneuter Lauf
-  setzt fort, was übrig ist). Ein halb gelöschter Bucket bleibt mit Rest-Keys stehen — Report sagt, wie viel weg ist.
-- **Cancel**: Flag wird zwischen Batches geprüft; ein laufender Batch beendet sich selbst (keine halben
-  Register-Commits — jeder Batch ist einzeln linearisierbar).
-- **Leben**: Job-Registry im RAM des annehmenden Knotens (flüchtig wie Sessions; ein Node-Neustart
-  macht den Job verloren — Status dann `failed`/404, Operator startet neu; für LAN-Verwaltung ok,
-  persistenz wie die Rebuild-Queue wäre Overkill für diese Aktion).
-- **Grenze**: ein einzelner Datei-Delete bleibt synchron (eine Pipeline, keine Job-Maschine nötig).
+- **Model**: `DELETE /v1/ui/buckets/{name}?recursive=true` and `POST .../folders/{folder..}/delete`
+  start a job and answer immediately with `{job_id}`; status via `GET /v1/ui/deletes/{job_id}`
+  (polling like the rebuild panel), cancel via `POST /v1/ui/deletes/{job_id}/cancel`.
+- **Flow**: job determines `total_keys` via prefix listing (the same count the
+  confirm dialog shows via `dry_run`) → DeleteObjects batch loop (≤ 1000 keys/batch, each batch via
+  the existing delete pipeline: register-only, GC collects) → bucket case additionally
+  `RemoveBucket` after the last batch.
+- **Partial failure**: a failing batch aborts the job (`state: failed` + `error` + already
+  `deleted_keys`); NO automatic retry (operator decides again — idempotency: a new run
+  continues what is left). A half-deleted bucket stays with remaining keys — the report says how much is gone.
+- **Cancel**: flag checked between batches; a running batch finishes itself (no half
+  register commits — every batch is individually linearizable).
+- **Lifetime**: job registry in the RAM of the accepting node (ephemeral like sessions; a node restart
+  loses the job — status then `failed`/404, operator starts anew; for LAN management ok,
+  persistence like the rebuild queue would be overkill for this action).
+- **Boundary**: a single file delete stays synchronous (one pipeline, no job machine needed).
 
-### UI-Seiten (bestehende SPA, additive)
+### UI pages (existing SPA, additive)
 
-- **Login-Seite**: Token-Feld → Session; Fehler/abgelaufen → zurück zum Login.
-- **Buckets-Seite**: Liste + Aktionen (anlegen-Dialog mit Faktor; Faktor/Owner-Ändern; Löschen mit
-  Bestätigungsdialog + Objektzahl aus `dry_run`; „rekursiv löschen" startet den Job und pollt
-  `GET /v1/ui/deletes/{id}` (2 s) bis `done`/`failed`/`cancelled` — Fortschritt `deleted_keys/total_keys`).
-- **Datei-Browser** (pro Bucket): Ordner-/Objekt-Listing mit Delimiter-Navigation (Breadcrumbs),
-  Upload (Datei-Wähler, Stream-PUT, Fortschritt via XHR), Download (Blob), Löschen (Confirm),
-  „Ordner anlegen" (Name → Marker-PUT), „Ordner löschen" (Confirm mit Key-Anzahl aus dry_run,
-  dann Job-Polling wie oben).
-- Bestehende Seiten (Status, Rebuild-Ring) unverändert; Navigation additiv.
-- Keine neuen npm-Deps; Charts/Icons via CoreUI/Bestand.
+- **Login page**: token field → session; error/expired → back to login.
+- **Buckets page**: list + actions (create dialog with factor; change factor/owner; delete with
+  confirmation dialog + object count from `dry_run`; "delete recursively" starts the job and polls
+  `GET /v1/ui/deletes/{id}` (2 s) until `done`/`failed`/`cancelled` — progress `deleted_keys/total_keys`).
+- **File browser** (per bucket): folder/object listing with delimiter navigation (breadcrumbs),
+  upload (file picker, stream PUT, progress via XHR), download (blob), delete (confirm),
+  "create folder" (name → marker PUT), "delete folder" (confirm with key count from dry_run,
+  then job polling as above).
+- Existing pages (status, rebuild ring) unchanged; navigation additive.
+- No new npm deps; charts/icons via CoreUI/existing.
 
-### design.md-Amendement
+### design.md amendment
 
-Ein Satz im Abschnitt „Betriebs-Oberfläche": die UI bietet seit Plan 4 schreibende Aktionen hinter
-Admin-Login (Token-Verwaltung via CLI); read-only gilt nur für den öffentlichen Status-Port.
+One sentence in the section «Operations surface»: since Plan 4 the UI offers write actions behind
+admin login (token management via CLI); read-only applies only to the public status port.
 
-### Akzeptanz-Kette
+### Acceptance chain
 
-1. **HTTP-e2e** (in-process, echte Routen): login (gültig/ungültig/revoked) → **Login → revoke →
-   Session-Request → 401 (Betreiber-Entscheid: sofortiger Tod)** → Bucket anlegen →
-   Faktor/Owner ändern → Upload (klein + 20-MiB-File, Fragmentierung intern) → Listing mit
-   Delimiter/Ordner → Download (Bytes identisch, md5) → Datei löschen → Ordner anlegen +
-   rekursiv löschen inkl. Keys (Job: Start → Polling bis `done`, dry_run-Count stimmt, Keys weg) →
-   **Cancel-Fall** (Job startet, cancel zwischen Batches, Rest bleibt stehen, Status `cancelled`) →
-   Bucket (rekursiv) löschen → Config-Kommandos in der SM nachweisbar; Follower-Knoten: Aktion via
-   Forward funktioniert.
-2. **vitest**: Login-Guard, Bucket-Dialoge, Browser-Listing mit Mock-JSON (Contract wie types.ts),
-   Confirm-Flows mit Key-Anzahl, Delete-Job-Polling + Fortschrittsanzeige; Bestand 9/9 bleibt grün.
-3. **CLI-e2e**: `admin-token create/list/revoke` gegen echten Knoten (Token danach 401 — Login UND
-   bestehende Session).
-4. **Runbook**: Admin-UI-Abschnitt (Login, Rotation, was die Seiten können, Grenzen: kein Editing,
-   kein Rename, LAN-Trust, Lösch-Jobs flüchtig bei Node-Neustart).
-5. Manueller Smoke (Runbook-Schritt): Browser gegen dev-cluster — anlegen/hochladen/herunterladen/löschen.
+1. **HTTP e2e** (in-process, real routes): login (valid/invalid/revoked) → **login → revoke →
+   session request → 401 (operator decision: immediate death)** → create bucket →
+   change factor/owner → upload (small + 20-MiB file, fragmentation internal) → listing with
+   delimiter/folder → download (bytes identical, md5) → delete file → create folder +
+   recursive delete incl. keys (job: start → poll until `done`, dry_run count matches, keys gone) →
+   **cancel case** (job starts, cancel between batches, rest stays, status `cancelled`) →
+   delete bucket (recursive) → config commands verifiable in the SM; follower nodes: action via
+   forward works.
+2. **vitest**: login guard, bucket dialogs, browser listing with mock JSON (contract like types.ts),
+   confirm flows with key count, delete-job polling + progress display; existing 9/9 stays green.
+3. **CLI e2e**: `admin-token create/list/revoke` against a real node (token afterwards 401 — login AND
+   existing session).
+4. **Runbook**: admin-UI section (login, rotation, what the pages can do, limits: no editing,
+   no rename, LAN trust, delete jobs ephemeral on node restart).
+5. Manual smoke (runbook step): browser against dev cluster — create/upload/download/delete.
 
-## Was dem Builder überlassen bleibt
+## What stays up to the builder
 
-- Cookie-/Session-Details (RAM-Store-Struktur, Refresh-Logik, Cleanup).
-- Batch-Loop-Grenzen und Detailfehler im Delete-Job (Abbruch-Semantik ist fest: Batch-Fehler →
-  Job `failed` + Report, kein Retry; was Builder bleibt: Timeout pro Batch-Request).
-- Rate-Limit-Schwelle/Format des Login-Fehlertextes.
-- UI-Layout-Feinheiten (CoreUI-Komponenten-Wahl), Breadcrumb-Detailgrade.
-- Ob `SetBucketOwner` Owner als freien String oder nur auf existierende S3-User-Zulässt (Vorschlag:
-  freier String, gleiche Validierung wie beim Anlegen).
+- Cookie/session details (RAM store structure, refresh logic, cleanup).
+- Batch-loop limits and detail errors in the delete job (abort semantics are fixed: batch error →
+  job `failed` + report, no retry; what stays for the builder: timeout per batch request).
+- Rate-limit threshold/format of the login error text.
+- UI layout finesse (CoreUI component choice), breadcrumb detail level.
+- Whether `SetBucketOwner` allows owner as a free string or only existing S3 users (proposal:
+  free string, same validation as on create).
 
-## Entscheidungen (Stand 2026-12-06)
+## Decisions (as of 2026-12-06)
 
-**Betreiber-entschieden:** Ansatz A (UI-Proxy, Admin-Token) · Admin-Token-Login · kein Inhalts-Editing ·
-Bucket-Aktionen anlegen/Faktor/Owner/löschen · Ordner löschen inkl. Keys · **Revocation tötet Sessions
-sofort** · **rekursives Löschen als Hintergrund-Job**.
+**Operator-decided:** approach A (UI proxy, admin token) · admin-token login · no content editing ·
+bucket actions create/factor/owner/delete · folder delete incl. keys · **revocation kills sessions
+at once** · **recursive delete as background job**.
 
-**Meine Calls (korrigierbar beim Abnehmen):** `dry_run`-Count auch auf der Bucket-Route ·
-Teilfehler im Job = abbrechen + Report, kein Auto-Retry · Job-Registry flüchtig (RAM) ·
-UI-Admin als eigener Owner-Kontext · Upload = eine PUT-Anfrage (interne Fragmentierung) ·
-`design.md`-Amendement-Satz.
+**My calls (correctable when picked up):** `dry_run` count also on the bucket route ·
+partial failure in the job = abort + report, no auto-retry · job registry ephemeral (RAM) ·
+UI admin as its own owner context · upload = one PUT request (internal fragmentation) ·
+`design.md` amendment sentence.

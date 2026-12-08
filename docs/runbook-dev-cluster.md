@@ -1,88 +1,88 @@
-# Runbook: Nodaric-Dev-Cluster
+# Runbook: Nodaric Dev Cluster
 
-Betriebsanleitung für den lokalen 3-Node-Cluster aus `scripts/dev-cluster.sh`
-(Metadaten-Ebene aus Plan 2, Objekt-/S3-/Rebuild-Schicht aus Plan 3).
-Verfahren vor Prosa; alle Wege sind mit den Crash-Matrix-Tests
-(`crates/nodaric-node/tests/meta_crash.rs`) grün gemessen.
+Operations guide for the local 3-node cluster from `scripts/dev-cluster.sh`
+(metadata plane from Plan 2, object/S3/rebuild layer from Plan 3).
+Procedure before prose; all paths are measured green with the crash-matrix tests
+(`crates/nodaric-node/tests/meta_crash.rs`).
 
-## Schnellstart
+## Quickstart
 
 ```bash
-./scripts/dev-cluster.sh          # starten; State liegt in .dev-cluster/ und bleibt erhalten
-./scripts/dev-cluster.sh --reset  # State loeschen und neu starten
+./scripts/dev-cluster.sh          # start; state lives in .dev-cluster/ and is kept
+./scripts/dev-cluster.sh --reset  # delete state and start fresh
 ```
 
-Das Skript uebernimmt den Ablauf selbst. Hinweis zu den Befehlen in diesem
-Runbook: `nodaric ...` steht fuer das Build-Artefakt
-`target/debug/nodaric-node ...` (gebaut mit `cargo build -p nodaric-node`).
+The script drives the sequence itself. Note on the commands in this
+runbook: `nodaric ...` stands for the build artifact
+`target/debug/nodaric-node ...` (built with `cargo build -p nodaric-node`).
 
-1. **Cluster-Key:** `nodaric cluster keygen --out .dev-cluster/cluster.key`
-   (idempotent — ein vorhandener Seed wird nicht ueberschrieben).
-2. **Raft-Secret (G1):** liegt in `.dev-cluster/raft.secret`, wird beim ersten
-   Start aus `/dev/urandom` erzeugt und bei allen Folgestarts wiederverwendet.
-   Es MUSS auf allen Nodes identisch sein (Header-Vergleich der
-   `/raft/*`-Routes); ohne Secret im Config-Verzeichnis haelt das Skript es
-   fest, damit Neustarts dieselbe Spur nutzen.
-3. **Identitaeten und Tokens:** je Node `identity.key` (persistent im
-   Node-Ordner, daher stabile Node-Ids) plus `nodaric token create
-   --ttl 2592000`. Die Node-Ids sammelt das Skript mit `nodaric cluster
-   node-id` VOR dem Start, weil die `[raft]`-members-Liste alle drei braucht
-   (der Runtime fail-fast sonst).
-4. **Start:** Nodes auf RPC `127.0.0.1:9101..9103`, UI
-   `http://127.0.0.1:8091..8093`. Readiness: Config-Leader gewaehlt und
-   Init-Shard committet (`writable == true`, `shards >= 1` auf node-1,
-   Frist 90 s; bei Timeout dumpen die letzten Log-Zeilen aller Nodes).
-5. **Ausgabe:** Meta-API-Zeile `http://127.0.0.1:9101/v1/meta/list?prefix=`,
-   S3-API-Zeile `http://127.0.0.1:9001/` (SigV4; Ports 9001..9003) und
-   Web-UI-Zeile.
+1. **Cluster key:** `nodaric cluster keygen --out .dev-cluster/cluster.key`
+   (idempotent — an existing seed is not overwritten).
+2. **Raft secret (G1):** lives in `.dev-cluster/raft.secret`, generated from
+   `/dev/urandom` at first start and reused at all later starts.
+   It MUST be identical on all nodes (header comparison of the
+   `/raft/*` routes); without a secret in the config directory the script holds
+   one, so restarts use the same trail.
+3. **Identities and tokens:** per node `identity.key` (persistent in the
+   node folder, hence stable node IDs) plus `nodaric token create
+   --ttl 2592000`. The script collects the node IDs with `nodaric cluster
+   node-id` BEFORE the start, because the `[raft]` members list needs all three
+   (the runtime would otherwise fail fast).
+4. **Start:** nodes on RPC `127.0.0.1:9101..9103`, UI
+   `http://127.0.0.1:8091..8093`. Readiness: config leader elected and
+   init shard committed (`writable == true`, `shards >= 1` on node-1,
+   deadline 90 s; on timeout the last log lines of all nodes are dumped).
+5. **Output:** meta-API line `http://127.0.0.1:9101/v1/meta/list?prefix=`,
+   S3-API line `http://127.0.0.1:9001/` (SigV4; ports 9001..9003), and
+   web-UI line.
 
-### Die `[raft]`-Sektion in `node.toml`
+### The `[raft]` section in `node.toml`
 
 ```toml
 [raft]
-secret = "<64 Hex-Zeichen>"            # Pflicht, identisch auf allen Nodes
-members = ["<id1>:127.0.0.1:9101", ...] # alle drei Mitglieder (Node-ID:RPC)
-meta_split_size_bytes = 67108864        # Auto-Split-Groessenschwelle (Default 64 MiB)
-meta_split_writes_per_s = 500           # Auto-Split-Schreibrate (Default)
+secret = "<64 hex chars>"             # required, identical on all nodes
+members = ["<id1>:127.0.0.1:9101", ...] # all three members (node-ID:RPC)
+meta_split_size_bytes = 67108864        # auto-split size threshold (default 64 MiB)
+meta_split_writes_per_s = 500           # auto-split write rate (default)
 ```
 
-Die beiden `meta_split_*`-Felder (Task 16) liest nur der Knoten, der gerade
-Config-Leader ist — sie müssen auf allen drei Nodes IDENTISCH stehen, sonst
-wechselt die Planner-Konfiguration mit der Fuehrung.
+Only the node that currently is config leader reads the two `meta_split_*`
+fields (Task 16) — they must be IDENTICAL on all three nodes, otherwise the
+planner configuration changes with leadership.
 
-### Die `[data]`-Sektion in `node.toml` (Plan 3, Task 18)
+### The `[data]` section in `node.toml` (Plan 3, Task 18)
 
-Feinjustierung der Datenbene. Alle Felder sind optional — fehlt die Sektion
-oder ein Feld, gilt die Runtime-Konstante. Reihenfolge: **Config-Wert >
-Konstante > Test-Seam** (Tests fuellen die Deps-Strukturen direkt und umgehen
-beides). Werte auf allen drei Nodes IDENTISCH setzen: Chunk-GC und Rebuild-
-Koordinator lesen ihre lokale Konfiguration.
+Fine-tuning of the data plane. All fields are optional — if the section
+or a field is missing, the runtime constant applies. Order: **config value >
+constant > test seam** (tests fill the deps structures directly and bypass
+both). Set values IDENTICAL on all three nodes: chunk GC and the rebuild
+coordinator read their local configuration.
 
 ```toml
 [data]
-orphan_grace_s = 3600        # Karenz fuer verwaiste Chunks (Sekunden)
-upload_sweep_age_s = 86400   # Frist bis zur Session-Expiry (Sekunden)
-rebuild_max_mib_per_s = 200  # Bandbreiten-Deckel des Rebuilds (MiB/s je Job)
-rebuild_max_parallel = 2     # parallele Rebuild-Jobs
-rebuild_interval_s = 10      # Rebuild-Erkennungs-/Worker-Takt (Sekunden)
+orphan_grace_s = 3600        # grace for orphaned chunks (seconds)
+upload_sweep_age_s = 86400   # deadline until session expiry (seconds)
+rebuild_max_mib_per_s = 200  # rebuild bandwidth cap (MiB/s per job)
+rebuild_max_parallel = 2     # parallel rebuild jobs
+rebuild_interval_s = 10      # rebuild detection/worker tick (seconds)
 ```
 
-| Feld | Default | Wirkung |
+| Field | Default | Effect |
 | --- | --- | --- |
-| `orphan_grace_s` | 3600 | Chunks juenger als die Karenz werden nie eingesammelt (Schutz vor In-Flight-Writes). Der Chunk-GC laeuft alle 10 s auf dem Config-Leader. |
-| `upload_sweep_age_s` | 86400 | Verlassene Multipart-Sessions laufen nach dieser Frist in die Expiry; ihre Part-Chunks sammelt der Chunk-GC ein. |
-| `rebuild_max_mib_per_s` | 200 | Pacing-Deckel des Rebuild-Lesestroms (je Job). Die Vordergrund-Pipelines (put/get) werden nie gebremst — Prioritaet Writes > Reads > Rebuild. |
-| `rebuild_max_parallel` | 2 | Der Scheduler issued nie mehr Jobs als diese Zahl. |
-| `rebuild_interval_s` | 10 | Takt von Erkennung + Worker-Pass auf dem Config-Leader (Default = Planner-Takt). |
+| `orphan_grace_s` | 3600 | Chunks younger than the grace are never collected (protection against in-flight writes). The chunk GC runs every 10 s on the config leader. |
+| `upload_sweep_age_s` | 86400 | Abandoned multipart sessions expire after this deadline; their part chunks are collected by the chunk GC. |
+| `rebuild_max_mib_per_s` | 200 | Pacing cap of the rebuild read stream (per job). The foreground pipelines (put/get) are never throttled — priority writes > reads > rebuild. |
+| `rebuild_max_parallel` | 2 | The scheduler never issues more jobs than this number. |
+| `rebuild_interval_s` | 10 | Tick of detection + worker pass on the config leader (default = planner tick). |
 
-Alle Schwellen muessen strikt > 0 sein — ein `0`-Wert lehnt der Node beim
-Start ab (Parse-Fehler, wie bei den `[raft]`-Split-Schwellen). NICHT
-konfigurierbar (Konstanten in `nodaric-data::rebuild`): Retry-Backoff
-(`Basis × 2^(Versuch−1)`, saettigt bei `2^20`: erster Retry 10 s nach dem
-ersten Fehlschlag, pro weiterem Fehlschlag verdoppelt) und maximale Versuche
+All thresholds must be strictly > 0 — a `0` value is rejected by the node at
+start (parse error, like the `[raft]` split thresholds). NOT
+configurable (constants in `nodaric-data::rebuild`): retry backoff
+(`base × 2^(attempt−1)`, saturates at `2^20`: first retry 10 s after the
+first failure, doubling per further failure) and maximum attempts
 (3).
 
-### Meta-API direkt bedienen (AC6)
+### Serve the meta API directly (AC6)
 
 ```bash
 nodaric meta put   --addr 127.0.0.1:9101 --bucket demo --path a/b --data-file ./x.bin
@@ -91,237 +91,237 @@ nodaric meta list  --addr 127.0.0.1:9101 --bucket demo [--prefix p/] [--delimite
 nodaric meta delete --addr 127.0.0.1:9101 --bucket demo --path a/b
 ```
 
-Caveat (LAN-Trust): diese RPC-Port-API teilt den Keyspace des Objekt-Registers
-— Manipulation von Meta-Zeilen (z. B. Register-Clobber) kann GC-relevante
-Zustaende erzeugen (Chunks werden zu Waisen-Kandidaten). Code-Level-Separation
-von Meta-API und Objekt-Register ist ein Plan-4-Kandidat.
+Caveat (LAN trust): this RPC-port API shares the keyspace of the object register —
+manipulation of meta rows (e.g. register clobber) can create GC-relevant
+states (chunks become orphan candidates). Code-level separation
+of meta API and object register is a Plan-4 candidate.
 
-## Node starten/stoppen (Workaround, weil kein `stop-node`-Subcommand existiert)
+## Start/stop a node (workaround, because no `stop-node` subcommand exists)
 
-Der Watch-Loop von `dev-cluster.sh` haengt an der PID von node-1: ein Kill von
-node-1 reist das ganze Cluster (das Trap raeumt alle Kinder ein). Einzelknoten
-praezise beenden:
+The watch loop of `dev-cluster.sh` hangs on the PID of node-1: killing
+node-1 brings down the whole cluster (the trap cleans up all children). To end
+a single node precisely:
 
 ```bash
-pkill -f "nodaric-node node --config .dev-cluster/node-2/node.toml"   # nur node-2
-pkill -f "nodaric-node node --config .dev-cluster/"                   # alle drei (Cluster-Stop)
+pkill -f "nodaric-node node --config .dev-cluster/node-2/node.toml"   # node-2 only
+pkill -f "nodaric-node node --config .dev-cluster/"                   # all three (cluster stop)
 ```
 
-Knoten-Neustart nach Kill: dasselbe `node.toml` erneut starten —
-`nodaric-node node --config .dev-cluster/node-2/node.toml &`. Identitaet,
-Raft-Log und `meta.redb` liegen im Ordner des Knotens; der Rejoin laeuft
-ueber Gossip und die statische members-Liste. Fuer Crashtests einzelner
-Knoten ist das Muster der e2e-Prozess-Suiten
-(`crates/nodaric-node/tests/support/process_cluster.rs`) der sichere Weg —
-der Dev-Cluster-Loop ist dafuer nicht gebaut (Ledger T17-Hinweis 1).
+Node restart after kill: start the same `node.toml` again —
+`nodaric-node node --config .dev-cluster/node-2/node.toml &`. Identity,
+raft log, and `meta.redb` live in the node's folder; the rejoin runs
+over gossip and the static members list. For crash tests of single
+nodes the pattern of the e2e process suites
+(`crates/nodaric-node/tests/support/process_cluster.rs`) is the safe way —
+the dev-cluster loop is not built for that (ledger T17 note 1).
 
 ## Logs
 
-- Dev-Cluster: `.dev-cluster/logs/node-<i>.log` (bei `--reset` geloescht).
-- Crash-Matrix-Tests: `/tmp/opencode/nodaric-crash/<tag>-<pid>/node-<i>.log`
-  — diese Logs liegen bewusst AUSSERHALB des Temp-Verzeichnisses des Tests,
-  damit ein spaeterer assert-Fall die Boot-Spur nicht mit dem TempDir
-  entsorgt.
+- Dev cluster: `.dev-cluster/logs/node-<i>.log` (deleted on `--reset`).
+- Crash-matrix tests: `/tmp/opencode/nodaric-crash/<tag>-<pid>/node-<i>.log`
+  — these logs deliberately live OUTSIDE the test's temp directory,
+  so a later assert case does not dispose of the boot trail together with the
+  TempDir.
 
 ## Reset
 
 ```bash
-./scripts/dev-cluster-reset.sh   # loescht .dev-cluster/ komplett (vorher Cluster beenden!)
+./scripts/dev-cluster-reset.sh   # deletes .dev-cluster/ completely (stop the cluster first!)
 ```
 
-Achtung: danach sind Cluster-Key, Raft-Secret, Identitaeten und alle
-Raft-Logs weg — der naechste Start ist ein Jungfrau-Cluster. Ein laufender
-Cluster mit denselben Dateien restartet dagegen verlustfrei (AC5).
+Attention: afterwards the cluster key, raft secret, identities, and all
+raft logs are gone — the next start is a virgin cluster. A running
+cluster with the same files restarts loss-free instead (AC5).
 
-## Replace-Crash-Fenster (i): alle Writes 503 nach change_membership
+## Replace crash window (i): all writes 503 after change_membership
 
-Symptom: ein Replace war angestossen, der Treiber starb (oder crashte) NACH
-`change_membership`, ABER BEVOR `UpdateShardReplicas` committet wurde. Die
-Gruppe hat dann die neue Mitgliedschaft, die committete Map nennt aber noch
-das alte Set — der all-applied-Ack pollt den entfernten Knoten und kann nie
-bestaetigt werden. Folge: **jede Schreibung auf dem Shard antwortet 503**,
-Reads laufen weiter. Es gibt keinen automatischen Reconcile-Loop in Plan 2
-(bewusst — eine Map-Schreib-Route ohne Leader-Konsens waere ein Riss in der
-Config-Autoritaet; Quelle: `crates/nodaric-meta/src/replace.rs`, Modul-Doku
-„Crash-Fenster (i)“).
+Symptom: a replace was started, the driver died (or crashed) AFTER
+`change_membership` but BEFORE `UpdateShardReplicas` was committed. The
+group then has the new membership, but the committed map still names
+the old set — the all-applied ack polls the removed node and can never be
+confirmed. Consequence: **every write on the shard answers 503**,
+reads keep running. There is no automatic reconcile loop in Plan 2
+(deliberate — a map-write route without leader consensus would be a crack in
+the config authority; source: `crates/nodaric-meta/src/replace.rs`, module doc
+«Crash window (i)»).
 
-**Recovery = Replace erneut ausführen. Der Treiber ist idempotent:**
+**Recovery = run the replace again. The driver is idempotent:**
 
 ```bash
 nodaric replace --addr <config-leader>:9101 --group <gid> \
-  --old <alt-node> --new <neu-node> --secret "$(cat .dev-cluster/raft.secret)"
+  --old <old-node> --new <new-node> --secret "$(cat .dev-cluster/raft.secret)"
 ```
 
-Begruendung (replace.rs): das erneute `add_learner` auf einen vorhandenen
-Voter ist ein wohlgeformter Re-Add ohne Rollenwechsel; das erneute
-`change_membership` auf dasselbe Ziel-Set committet einen unveraenderten
-Membership-Eintrag; erst danach wirkt `UpdateShardReplicas` und der Ack-Loop
-hoert auf, den Toten zu befragen. Pruefen: `GET /v1/status` (shards-Feld),
-`GET /raft/{group}/owns?key_b64=…` (authoritative_owner = Map-Wahrheit) und
-ein Test-Put, der 200 werden muss.
+Rationale (replace.rs): the repeated `add_learner` on an existing
+voter is a well-formed re-add without role change; the repeated
+`change_membership` on the same target set commits an unchanged
+membership entry; only afterwards does `UpdateShardReplicas` take effect and the
+ack loop stops asking the dead one. Check: `GET /v1/status` (shards field),
+`GET /raft/{group}/owns?key_b64=…` (authoritative_owner = map truth), and
+a test put that must turn 200.
 
-## Bootstrapper-Knoten down: Gruppe bleibt uninitialized, Writes 503
+## Bootstrap node down: group stays uninitialized, writes 503
 
-Symptom: ein Shard schreibt nicht an — jede Schreibung auf diesem Shard
-antwortet 503, Reads laufen weiter, und die Gruppe wird nie gewaehlt.
-Ursache (T11-M1, Ops-Falle): die Bootstrap-Regel aus Spec §4 gilt auf
-Shards uebertragen — nur der Knoten mit der niedrigsten Replica-ID stiftet
-die Gruppe. Ist genau dieser tiefste Replica-Knoten down, bevor die Gruppe
-initialisiert war, bleibt sie uninitialized; die uebrigen Replikaten warten
-bewusst (ein Doppel-Bootstrap zerraette die Gruppe).
+Symptom: a shard does not accept writes — every write on this shard
+answers 503, reads keep running, and the group never gets elected.
+Cause (T11-M1, ops trap): the bootstrap rule from spec §4 carries over to
+shards — only the node with the lowest replica ID founds the
+group. If exactly this deepest replica node is down before the group
+was initialized, it stays uninitialized; the remaining replicas wait
+deliberately (a double bootstrap would disrupt the group).
 
-**Recovery: Knoten wieder hoch** -> Bootstrap erfolgt mit dem naechsten
-Watcher-Takt. **Ist der Stiftende dauerhaft weg, Ersatz einspielen** (derselbe
-idempotente Treiber wie beim Replace-Fenster oben):
+**Recovery: bring the node back up** -> bootstrap happens with the next
+watcher tick. **If the founder is gone for good, feed in a replacement** (the same
+idempotent driver as in the replace window above):
 
 ```bash
 nodaric replace --addr <config-leader>:9101 --group <gid> \
-  --old <tiefster-replica> --new <ersatz> --secret "$(cat .dev-cluster/raft.secret)"
+  --old <deepest-replica> --new <replacement> --secret "$(cat .dev-cluster/raft.secret)"
 ```
 
-Betrifft nur noch-nicht-initialisierte Gruppen: eine einmal initialisierte
-Gruppe uebersteht Leaders-Verlust per Wahl und Mitglieder-Verlust per
-Replace — ohne diesen Fall.
+Affects only groups that are not yet initialized: an once-initialized
+group survives leader loss via election and member loss via
+replace — except for this case.
 
-## Gate / stuck Quiesce
+## Gate / stuck quiesce
 
-Ein Split quiesciert die Mutter-Gruppe. Das Gate ist RAM-Zustand
-(NICHT persistiert) und hat einen **TTL von 10 s** (`GATE_TTL` in
-`crates/nodaric-meta/src/sm.rs`, Task-14-Ruling): Ein Prozess-Crash im
-Split-Fenster oeffnet die Mutter beim Restart automatisch wieder (Gate weg),
-ein vergessenes Gate auf lebenden Knoten entlaesst sich nach der Frist selbst.
-Datenkontinuitaet beweist die Crash-Matrix (Test (b) unten).
+A split quiescies the mother group. The gate is RAM state
+(NOT persisted) and has a **TTL of 10 s** (`GATE_TTL` in
+`crates/nodaric-meta/src/sm.rs`, Task-14 ruling): a process crash in
+the split window reopens the mother automatically at restart (gate gone),
+a forgotten gate on living nodes releases itself after the deadline.
+Data continuity is proven by the crash matrix (test (b) below).
 
-Manuelle Hebel (G1-Header `x-nodar-raft: <secret>`):
+Manual levers (G1 header `x-nodar-raft: <secret>`):
 
 ```bash
-# Zustand/Watermark je Replikat und Gate setzen/oeffnen:
+# Set/open state/watermark per replica and gate:
 curl -s -X POST -H "x-nodar-raft: $(cat .dev-cluster/raft.secret)" \
   -d '{"gated": false}' http://127.0.0.1:9101/raft/meta-<gid>/quiesce
-# Applied-Zeiger:
+# Applied pointer:
 curl -s -H "x-nodar-raft: $(cat .dev-cluster/raft.secret)" \
   http://127.0.0.1:9101/raft/meta-<gid>/applied
 ```
 
-Ein festgefressenes Gate (Treiber tot, TTL noch nicht abgelaufen) loescht man
-mit `{"gated": false}` auf JEDEM Replikat der Gruppe — die Route wirkt pro
-Knoten. Der Normalfall ist der TTL; die Route ist der
-Sicherheitsanker fuer Operator.
+A stuck gate (driver dead, TTL not yet expired) is cleared
+with `{"gated": false}` on EVERY replica of the group — the route acts per
+node. The normal case is the TTL; the route is the
+safety anchor for operators.
 
-## Orphan-GC: was eingesammelt wird — und was nicht
+## Orphan GC: what is collected — and what is not
 
-Der Gruppen-GC (Task 15, `crates/nodaric-meta/src/group_gc.rs`) laeuft im
-Planner-Takt und zusaetzlich auf Zuruf:
+The group GC (Task 15, `crates/nodaric-meta/src/group_gc.rs`) runs on the
+planner tick and additionally on demand:
 
 ```bash
 curl -s -X POST -H "x-nodar-raft: $(cat .dev-cluster/raft.secret)" \
   http://127.0.0.1:9101/v1/config/gc
 ```
 
-Er sammelt (Karenz 60 s gegen Treiber-in-Flight, `ORPHAN_GRACE`):
+It collects (grace 60 s against drivers in flight, `ORPHAN_GRACE`):
 
-1. **Mutter-Restzeilen** nach einem Split (Rechts-Key-Zeilen der Mutter) —
-   nur Meta-Zeilen, niemals Objekt-Level-Daten (Ledger-Regel A: Objekt-GC
-   haengt an der LIVE-MAP-Owner-Shard).
-2. **Verwaiste rechte Gruppen** (Instanzen + Zeilen), die die committete Map
-   nicht nennt.
-3. **Feststeckende Split-Learner** nach Karenz (Voter-Guard beachten: ein
-   Learner muss ueber >= 2 Paelaenge hinweg unbefoerdert geblieben sein).
+1. **Mother residue rows** after a split (right-key rows of the mother) —
+   only meta rows, never object-level data (ledger rule A: object GC
+   hangs on the LIVE-MAP owner shard).
+2. **Orphaned right groups** (instances + rows) that the committed map
+   does not name.
+3. **Stuck split learners** after grace (note the voter guard: a
+   learner must have stayed un-promoted across >= 2 epochs).
 
-NICHT gesammelt (bewusst geparkt, Plan 3): **Residual-Klasse 4** — Zeilen
-ENTFERNTER Knoten an LEBENDEN Gruppen (z. B. nach Member-Replace: der tote
-Knoten hostet weiter seine Log-/SM-Spueren, waehrend die Gruppe ohne ihn
-lauft). Die Map nennt die Gruppe, also ist der Scan blind — unschaedlich,
-aber physisch vorhanden. Erwartung im Betrieb: ein zurueckkehrender Knoten
-raeumt eigene Spuren erst, wenn die Map die Gruppe GAR nicht mehr nennt.
-Die Zeilen dieser Klasse bleiben geparkt; die CHUNK-Kopien derselben Klasse
-(Reststand auf retired Knoten) werden seit Plan 5 Task 4 vom Chunk-GC
-eingesammelt — siehe «Stale-Chunks» im Rebuild-Abschnitt unten.
+NOT collected (deliberately parked, Plan 3): **residual class 4** — rows
+of REMOVED nodes on LIVING groups (e.g. after member replace: the dead
+node keeps hosting its log/SM traces while the group runs without it).
+The map names the group, so the scan is blind — harmless,
+but physically present. Expectation in operation: a returning node
+cleans its own traces only when the map does not name the group AT ALL
+anymore. The rows of this class stay parked; the CHUNK copies of the same class
+(leftovers on retired nodes) are collected since Plan 5 Task 4 by the chunk GC
+— see «Stale chunks» in the rebuild section below.
 
-## Crash-Matrix: Was ist auf echten Prozessen bewiesen
+## Crash matrix: what is proven on real processes
 
-`crates/nodaric-node/tests/meta_crash.rs` (drei echte
-`nodaric-node`-Prozesse je Szenario, SIGKILL, Restart auf denselben Dateien;
-Portbloecke 19801+/19811+/19821+, sequenziert ueber ein Test-Mutex;
-Gesamtlauf ~3 min debug):
+`crates/nodaric-node/tests/meta_crash.rs` (three real
+`nodaric-node` processes per scenario, SIGKILL, restart on the same files;
+port blocks 19801+/19811+/19821+, sequenced via a test mutex;
+total run ~3 min debug):
 
-| Test | Szenario | Beweis |
+| Test | Scenario | Proof |
 | --- | --- | --- |
-| `kill_9_during_writes_recovers_no_loss` | 500 Put-flug, SIGKILL eines zufaellig Nodes mitten im Flug + zweiter Kill mitten im Restart-Zyklus | Alle quittierten Werte auf allen Nodes mit exakt gleicher Version/etag lesbar; keine Phantomwerte (Keyspace-Rundgang gegen das Manifest); Version uniqueness; 503-Fenster WAHREND des Ausfalls erwartet und assertiert (design.md 126–128: reads weiter, writes 503, kein unterreplizierter Ack); Rejoin stellt volle Schreibbarkeit wieder her |
-| `kill_during_split` | Split-prepare, SIGKILL des Mutter-Leaders zwischen prepare und commit, Restart, commit; zusaetzlich Kill eines Nicht-Leaders mitten im Ship + GC-Paesse | Binärer Map-Zustand: unveraendert ODER voellig gespalten (beide Kinder serviert) — „kein Mittelding“ ueber `owns`/authoritative-Map und Servier-Proben; Mutter-Gate gueltig (offen oder TTL-entlassen), Writes fliessen; alle Vor-Kill-Werte lesbar |
-| `leader_transfer_stability` | 100 Put-ueber ~60 s bei Fuehrungswechsel alle ~6 s (`/raft/{group}/transfer-leader`, 10 wirksame Flips gemessen) | Keine Doppelversion (Response-Indexmenge = 100 eindeutige), kein Rollback (Phasenproben auf allen drei Knoten, einmal gesehene Version nie kleiner), Response↔SM deckungsgleich; Retry-Idempotenz nach 503 dokumentiert (neuer Index legal, etag bleibt) |
+| `kill_9_during_writes_recovers_no_loss` | 500-put flight, SIGKILL of a random node mid-flight + second kill mid restart cycle | All acknowledged values readable on all nodes with exactly the same version/etag; no phantom values (keyspace tour against the manifest); version uniqueness; the 503 window DURING the failure expected and asserted (design.md 126–128: reads continue, writes 503, no under-replicated ack); rejoin restores full writability |
+| `kill_during_split` | split prepare, SIGKILL of the mother leader between prepare and commit, restart, commit; additionally kill of a non-leader mid-ship + GC passes | Binary map state: unchanged OR fully split (both children served) — «no middle ground» via `owns`/authoritative map and serving probes; mother gate valid (open or TTL-released), writes flow; all pre-kill values readable |
+| `leader_transfer_stability` | 100 puts over ~60 s with leadership change every ~6 s (`/raft/{group}/transfer-leader`, 10 effective flips measured) | No double version (response index set = 100 unique), no rollback (phase probes on all three nodes, a once-seen version never smaller), response↔SM congruent; retry idempotency after 503 documented (new index legal, etag stays) |
 
-Nicht direkt e2e’d (Ledger): der Buchstabenfall „TTL-Ablauf EXAKT mitten im
-Commit-RPC“ (die Matrix ueberschreitet das TTL-Fenster real im Kill-Zyklus,
-der Witness-Re-Prepare-Pfad ist in Task 14 unit-/in-process bewiesen);
-Snapshot-Install-Mid-Crash auf der rechten Gruppe ist ueber die Ship-Variante
-abgedeckt, ein Kill zwischen `split-start` und letztem Verify-Schritt ist
-statistisch, nicht deterministisch getroffen.
+Not directly e2e'd (ledger): the letter case «TTL expiry EXACTLY mid
+commit-RPC» (the matrix crosses the TTL window realistically in the kill cycle,
+the witness re-prepare path is proven unit/in-process in Task 14);
+snapshot-install-mid-crash on the right group is covered via the ship variant,
+a kill between `split-start` and the last verify step hits statistically,
+not deterministically.
 
-## S3-Benutzer verwalten (`s3-user`)
+## Manage S3 users (`s3-user`)
 
-Die S3-Authentifizierung ist SigV4 mit lokalen Benutzern (kein IAM —
-dokumentiertes Non-Goal). Benutzer liegen in der Config-SM (repliziert).
-Alle drei Subcommands laufen gegen die G1-Config-Route, die Follower mit 503
-ablehnt («not config leader») — alle drei RPC-Adressen probieren, bis eine
-davon funktioniert (exakt so macht es `scripts/tests/s3_clients.sh`):
+S3 authentication is SigV4 with local users (no IAM —
+documented non-goal). Users live in the config SM (replicated).
+All three subcommands run against the G1 config route, which rejects followers with
+503 («not config leader») — try all three RPC addresses until one
+works (exactly how `scripts/tests/s3_clients.sh` does it):
 
 ```bash
 SECRET="$(cat .dev-cluster/raft.secret)"
 
-# Anlegen (ohne --access-key erzeugt der Server den Access Key):
+# Create (without --access-key the server generates the access key):
 for addr in 9101 9102 9103; do
   nodaric s3-user create --addr "127.0.0.1:$addr" --secret "$SECRET" && break
 done
-# Ausgabe: access_key: ... / secret: ... — das Secret erscheint NUR hier.
+# Output: access_key: ... / secret: ... — the secret appears ONLY here.
 
-# Listen (Secrets maskiert):
+# List (secrets masked):
 for addr in 9101 9102 9103; do
   nodaric s3-user list --addr "127.0.0.1:$addr" --secret "$SECRET" && break
 done
 
-# Loeschen:
+# Delete:
 for addr in 9101 9102 9103; do
   nodaric s3-user delete --addr "127.0.0.1:$addr" --secret "$SECRET" \
     --access-key <ak> && break
 done
 ```
 
-Secret-Handling:
+Secret handling:
 
-- Das Secret wird bei der Erzeugung **einmalig** gedruckt und laesst sich
-  spaeter nicht mehr beschaffen (`list` zeigt nur die Maske). Verlorenes
-  Secret: Benutzer loeschen und neu anlegen.
-- Benutzer und Secrets liegen im Klartext in der Config-SM — dieselbe
-  Vertrauensdomaene wie das raft-secret (LAN-Trust, kein TLS:
-  Betreiber-Entscheid).
-- Secrets nie ins Repo oder in Status-Outputs schreiben; im Dev-Cluster
-  leben sie nur in der Shell-Ausgabe des Erzeugungs-Schritts.
+- The secret is printed **once** at creation and can no longer be retrieved
+  later (`list` shows only the mask). Lost
+  secret: delete the user and create a new one.
+- Users and secrets live in plaintext in the config SM — the same
+  trust domain as the raft secret (LAN trust, no TLS:
+  operator decision).
+- Never write secrets into the repo or status outputs; in the dev cluster
+  they live only in the shell output of the creation step.
 
-## S3-Clients: aws-cli / rclone / s3fs (Plan 3, Task 13)
+## S3 clients: aws-cli / rclone / s3fs (Plan 3, Task 13)
 
-Die Akzeptanz-Suite `scripts/tests/s3_clients.sh` bootet einen frischen
-Dev-Cluster, legt einen S3-Benutzer ueber die CLI an und laesst echte
-Clients gegen die S3-Ports 9001-9003 laufen (aws: klein + 50-MiB-Multipart +
-ls/rm, rclone: copy/lsl/Bulk-Delete, s3fs: Mount + Roundtrip — ueber alle
-drei Nodes, Read-/Write-Forwarding inbegriffen). Laufzeit < ~3 min; das
-Skript ist der Betriebsbeweis — bei Wire-Aenderungen zuerst hier lang laufen.
+The acceptance suite `scripts/tests/s3_clients.sh` boots a fresh
+dev cluster, creates an S3 user via the CLI, and runs real
+clients against the S3 ports 9001-9003 (aws: small + 50-MiB multipart +
+ls/rm, rclone: copy/lsl/bulk-delete, s3fs: mount + roundtrip — over all
+three nodes, read/write forwarding included). Runtime < ~3 min; the
+script is the operations proof — on wire changes run it long here first.
 
 ### aws-cli (v1)
 
 ```bash
 export AWS_ACCESS_KEY_ID=<ak> AWS_SECRET_ACCESS_KEY=<secret>
 export AWS_DEFAULT_REGION=us-east-1 AWS_EC2_METADATA_DISABLED=true
-# SigV4 explicit (die Oberflaeche verifiziert nur SigV4):
+# SigV4 explicit (the surface verifies SigV4 only):
 printf '[default]\nregion = us-east-1\nsignature_version = s3v4\n' > aws.config
 export AWS_CONFIG_FILE=aws.config
 aws --endpoint-url http://127.0.0.1:9001 s3 mb s3://bucket
 aws --endpoint-url http://127.0.0.1:9001 s3 cp file.txt s3://bucket/file.txt
 ```
 
-Path-Style ist bei IP-Endpoints automatisch (botocore). `s3 ls` nutzt
-ListObjectsV2 mit Delimiter; `--prefix` gibt es bei `s3 ls` nicht — das
-Praefix gehoert in die URI (`s3://bucket/sub/`).
+Path style is automatic for IP endpoints (botocore). `s3 ls` uses
+ListObjectsV2 with delimiter; `--prefix` does not exist on `s3 ls` — the
+prefix belongs in the URI (`s3://bucket/sub/`).
 
 ### rclone
 
@@ -340,16 +340,16 @@ region = us-east-1
 ```bash
 rclone --config rclone.conf copy ./dir acc:bucket/prefix
 rclone --config rclone.conf lsl acc:bucket/prefix
-rclone --config rclone.conf delete acc:bucket/prefix   # Bulk DeleteObjects
+rclone --config rclone.conf delete acc:bucket/prefix   # bulk DeleteObjects
 ```
 
-rclone listet standardmaessig mit ListObjects **V1** (`marker`/`prefix`/
-`delimiter`) — die Surface serviert beide List-Formen (V1 seit Task 13).
+rclone lists with ListObjects **V1** by default (`marker`/`prefix`/
+`delimiter`) — the surface serves both list forms (V1 since Task 13).
 
-### s3fs (nur mit FUSE — headless/CI: SKIP ist ok)
+### s3fs (FUSE only — headless/CI: SKIP is ok)
 
-Manuelle Anleitung (das Skript mountet, ls't, schreibt 3 MiB und liest zurueck,
-sobald `/dev/fuse` + `s3fs` + `fusermount` existieren):
+Manual guide (the script mounts, ls's, writes 3 MiB, and reads it back
+as soon as `/dev/fuse` + `s3fs` + `fusermount` exist):
 
 ```bash
 printf '%s:%s\n' <ak> <secret> > passwd-s3fs && chmod 600 passwd-s3fs
@@ -361,481 +361,481 @@ s3fs <bucket> /mnt/nodaric \
   -o passwd_file=passwd-s3fs \
   -o endpoint=us-east-1 \
   -o listobjectsv2
-ls /mnt/nodaric                      # Bucket-Inhalt (V2-Liste)
+ls /mnt/nodaric                      # bucket content (V2 list)
 dd if=/dev/urandom of=/tmp/x bs=1M count=3
-cp /tmp/x /mnt/nodaric/x.bin         # PUT beim Close
+cp /tmp/x /mnt/nodaric/x.bin         # PUT on close
 cat /mnt/nodaric/x.bin | md5sum      # == md5sum /tmp/x
-mkdir /mnt/nodaric/sub               # Directory-Marker ("sub/", 0 Bytes)
+mkdir /mnt/nodaric/sub               # directory marker ("sub/", 0 bytes)
 fusermount -u /mnt/nodaric
 ```
 
-Erwartetes Verhalten: Mount dauert 1-2 s (CheckBucket-List); `ls` zeigt
-Objekte + Verzeichnisse; `cp` laedt beim Close hoch (Roundtrip erst nach
-Close pruefen). Ohne `-o listobjectsv2` listet s3fs mit V1 — beide funktionieren.
+Expected behaviour: mount takes 1-2 s (CheckBucket list); `ls` shows
+objects + directories; `cp` uploads on close (check the roundtrip only after
+close). Without `-o listobjectsv2` s3fs lists with V1 — both work.
 
-### Wire-Vertrag, den die Clients sehen (Task-13-Fixes)
+### Wire contract the clients see (Task-13 fixes)
 
-- **Root-Mount**: `GET /` = ListBuckets, `/{bucket}`, `/{bucket}/`
-  (Trailingslash — s3fs-CheckBucket), `/{bucket}/{*key}`; der alte
-  `/v1/s3`-Praefix bleibt parallel. SigV4 wird gegen den REALLEN Wire-Pfad
-  verifiziert.
-- **Query-Kanonisierung** (SigV4): Decode + Re-Encode pro Komponente —
-  bedient botocore (kodierte Wire-Query) UND s3fs (rohe Wire-Query, kodierte
-  Signatur, z. B. `delimiter=/` vs `delimiter=%2F`).
-- **aws-chunked**: Dekodiert am Body-Strom (Chunk-Framing + Trailer);
-  `chunk-signature`-Werte und Trailer-Checksummen werden NICHT verifiziert
-  (Integritaet kommt aus BLAKE3/Manifest — Task-8-Regel). Der fruehere
-  501-Guard ist entfallen.
-- **Read-/Write-Forwarding**: jeder Nodebedienung — GET/HEAD auf einem
-  Meta-Follower forwardet die Register-Zeile an den Meta-Shard-Leader (G1);
-  Multipart-Part-Adds laufen atomar am Leader (parallele Parts, wie
-  aws-cli/s3transfer sie schickt, verlieren keine Updates).
-- **ListMultipartUploads**: bleibt 501 — kein Ziel-Client brauchte es
-  (aws/rclone completen aus ihrer eigenen Part-Liste; dokumentierte Wahl).
-- **CompleteMultipartUpload**: verlangt die exakte Part-Menge der Session
-  (strenger als S3 — fuer aws/rclone korrektes Verhalten, dokumentiert).
-- **Directory-Marker** (`dir/`, 0 Bytes): vollwertige Objekte (PUT/HEAD/
-  GET); mit Delimiter foldet die Merge-Engine sie in die Common-Prefix-
-  Gruppe (Clients sehen das Verzeichnis).
-- **CopyObject**: `?versionId=` wird am ROHEN Header verworfen (vor der
-  Prozent-Dekodierung); Versioning ist kein Plan-3-Thema.
-- **Multi-Range**: wird als ganzer Inhalt (200) serviert (dokumentierter
-  Shortcut seit Task 11; keine der Zielsendern braucht Multi-Range).
+- **Root mount**: `GET /` = ListBuckets, `/{bucket}`, `/{bucket}/`
+  (trailing slash — s3fs CheckBucket), `/{bucket}/{*key}`; the old
+  `/v1/s3` prefix stays in parallel. SigV4 is verified against the REAL wire
+  path.
+- **Query canonicalization** (SigV4): decode + re-encode per component —
+  serves botocore (encoded wire query) AND s3fs (raw wire query, encoded
+  signature, e.g. `delimiter=/` vs `delimiter=%2F`).
+- **aws-chunked**: decoded at the body stream (chunk framing + trailers);
+  `chunk-signature` values and trailer checksums are NOT verified
+  (integrity comes from BLAKE3/manifest — Task-8 rule). The former
+  501 guard is gone.
+- **Read/write forwarding**: every node service — GET/HEAD on a
+  meta follower forwards the register row to the meta-shard leader (G1);
+  multipart part adds run atomically on the leader (parallel parts, as
+  aws-cli/s3transfer send them, lose no updates).
+- **ListMultipartUploads**: stays 501 — no target client needed it
+  (aws/rclone complete from their own part list; documented choice).
+- **CompleteMultipartUpload**: demands the exact part set of the session
+  (stricter than S3 — correct behaviour for aws/rclone, documented).
+- **Directory marker** (`dir/`, 0 bytes): full objects (PUT/HEAD/
+  GET); with delimiter the merge engine folds them into the common-prefix
+  group (clients see the directory).
+- **CopyObject**: `?versionId=` is dropped on the RAW header (before
+  percent-decoding); versioning is not a Plan-3 topic.
+- **Multi-range**: served as the whole content (200) (documented
+  shortcut since Task 11; none of the target senders needs multi-range).
 
-## restic als Backup-Client (Plan 5, Task 1)
+## restic as backup client (Plan 5, Task 1)
 
-Die Akzeptanz-Suite `scripts/tests/restic_e2e.sh` faehrt echtes restic (apt
-0.18.1) gegen einen frisch booteten Dev-Cluster: Home-Baum (50.000 Dateien)
-+ 300-MiB-Dump, backup/restore mit Byte-Vergleich (sha256-Listen),
-`restic check` und der Parallel-Lock-Versuch (Review Focus 1). Das Skript
-ist der Betriebsbeweis — bei S3-Flaechen-Aenderungen zusaetzlich zu
-`s3_clients.sh` hier lang laufen.
+The acceptance suite `scripts/tests/restic_e2e.sh` drives real restic (apt
+0.18.1) against a freshly booted dev cluster: home tree (50,000 files)
++ 300-MiB dump, backup/restore with byte comparison (sha256 lists),
+`restic check`, and the parallel-lock attempt (review focus 1). The script
+is the operations proof — on S3-surface changes run it long here in addition
+to `s3_clients.sh`.
 
-### Repo-Setup (manuell)
+### Repo setup (manual)
 
 ```bash
-# Cluster booten (Schnellstart), dann Bucket + Benutzer:
+# Boot cluster (quickstart), then bucket + user:
 nodaric bucket create --addr 127.0.0.1:9101 \
   --secret "$(cat .dev-cluster/raft.secret)" --name restic
 nodaric s3-user create --addr 127.0.0.1:9101 \
   --secret "$(cat .dev-cluster/raft.secret)" --access-key restic
 
 export RESTIC_REPOSITORY="s3:http://127.0.0.1:9001/restic/"
-export RESTIC_PASSWORD=<test-passwort>
+export RESTIC_PASSWORD=<test-password>
 export AWS_ACCESS_KEY_ID=<ak> AWS_SECRET_ACCESS_KEY=<secret>
 export AWS_REGION=us-east-1 AWS_DEFAULT_REGION=us-east-1
 export AWS_EC2_METADATA_DISABLED=true
 
 restic init
-restic backup /pfad/zu/daten
+restic backup /path/to/data
 restic snapshots
 restic restore <snapshot-id> --target /tmp/restore
 restic check
 ```
 
-Plain HTTP läuft ohne jedes TLS-Flag (das Projekt ist ueberall Kern-HTTP;
-restic/minio-go akzeptieren das `s3:http://`-Schema unveraendert). Path-Style
-ist fuer IP-Endpoints automatisch (minio-go `BucketLookupAuto`). Es ist
-keine Client-Flag noetig — dokumentierte Workarounds: keine
-(Plan-3-Task-13-Disziplin).
+Plain HTTP runs without any TLS flag (the project is core-HTTP everywhere;
+restic/minio-go accept the `s3:http://` scheme unchanged). Path style
+is automatic for IP endpoints (minio-go `BucketLookupAuto`). No client flag
+is needed — documented workarounds: none
+(Plan-3-Task-13 discipline).
 
-### Fixtures fuer sinnvolle Läufe
+### Fixtures for meaningful runs
 
-restic packt + komprimiert (auto/zstd): komprimierbare Testdaten (Nullen,
-Text, wiederholte Digeste) kollabieren auf Mini-Packs — der Datenpfad
-läuft dann nie wirklich. Hochentrophe Fixtures verwenden (`/dev/urandom`, gesester
-PRNG) — die Suite erzeugt seeded Fixtures (50.000 × 4-KiB-Home-Baum +
-300-MiB-Dump + 512-MiB-Lock-Quelle), Erzeugung in Sekunden.
+restic packs + compresses (auto/zstd): compressible test data (zeros,
+text, repeated digests) collapses into mini packs — the data path
+then never really runs. Use high-entropy fixtures (`/dev/urandom`, seeded
+PRNG) — the suite generates seeded fixtures (50,000 × 4-KiB home tree +
+300-MiB dump + 512-MiB lock source), generation in seconds.
 
-### Wire-Vertrag, den restic sieht (Plan 5, Task 1)
+### Wire contract restic sees (Plan 5, Task 1)
 
-- **aws-chunked, beide Formen**: die Header-Form (`Content-Encoding:
-  aws-chunked`, botocore) und die headerlose Streaming-Form (minio-go/
+- **aws-chunked, both forms**: the header form (`Content-Encoding:
+  aws-chunked`, botocore) and the header-less streaming form (minio-go/
   restic: `x-amz-content-sha256: STREAMING-AWS4-HMAC-SHA256-PAYLOAD[-
-  TRAILER]`, kein Content-Encoding auf der Wire — Go serialisiert sein
-  `TransferEncoding`-Feld nicht). Beide werden am Body-Strom dekodiert;
-  `chunk-signature`-Werte und Trailer werden NICHT verifiziert (Task-8-
-  Regel — Integritaet aus BLAKE3/Manifest).
-- **Kein Multipart von restic aus**: restic packt in 16-MiB-Packs
-  (`DefaultPackSize`), minio-go multipartet erst ueber seinem 200-MiB-
-  `PartSize` → alle restic-Objekte sind einfache PutObjects. Der
-  Multipart-Vertrag (md5-N-ETag, 5-MiB-Minimum, Session-Codec) bleibt via
-  `s3_clients.sh` (aws-cli 50-MiB-Multipart) + `s3_multipart_e2e` verankert.
-- **Lock-Semantik**: `restic backup` nimmt ein non-exclusives (append)
-  Lock — parallele Backups sind restic-Intention (`openWithAppendLock`,
-  exclusive=false). Exklusive Kommandos (`check`, `forget`, `prune`,
-  `repair`, …) werden abgewiesen, solange ein Lock existiert („repository
-  is already locked"); `restic unlock` entfernt veraltete Locks. Lock-
-  Objekte liegen unter `locks/<id>` und durchlaufen vollen PUT/GET/LIST/
-  DELETE-Zyklus.
+  TRAILER]`, no content encoding on the wire — Go does not serialize its
+  `TransferEncoding` field). Both are decoded at the body stream;
+  `chunk-signature` values and trailers are NOT verified (Task-8
+  rule — integrity from BLAKE3/manifest).
+- **No multipart from restic**: restic packs into 16-MiB packs
+  (`DefaultPackSize`), minio-go multiparts only above its 200-MiB
+  `PartSize` → all restic objects are simple PutObjects. The
+  multipart contract (md5-N ETag, 5-MiB minimum, session codec) stays anchored via
+  `s3_clients.sh` (aws-cli 50-MiB multipart) + `s3_multipart_e2e`.
+- **Lock semantics**: `restic backup` takes a non-exclusive (append)
+  lock — parallel backups are restic intent (`openWithAppendLock`,
+  exclusive=false). Exclusive commands (`check`, `forget`, `prune`,
+  `repair`, …) are rejected while a lock exists («repository
+  is already locked"); `restic unlock` removes stale locks. Lock
+  objects live under `locks/<id>` and run the full PUT/GET/LIST/
+  DELETE cycle.
 
-### Bekannte Beobachtungen (keine Gaps)
+### Known observations (no gaps)
 
-- Der restic-Lock-Check wiederholt sich bei Load-Fehlschlägen
-  (Backend-Settle-Retry, `checkForOtherLocks`): ein gelisteter,
-  momentan nicht ladbarer Lock kann als `Load(<locks/…>) failed: …` im Log
-  tauchen — restics Retry-Logik faengt das ab; nach dem Retry gilt der
-  Stand der Liste.
+- The restic lock check repeats on load failures
+  (backend settle retry, `checkForOtherLocks`): a listed,
+  momentarily unloadable lock can appear as `Load(<locks/…>) failed: …` in the
+  log — restic's retry logic catches it; after the retry the list
+  state counts.
 
-## SigV4: Skew-Fenster, Replay-Grenze und Legacy-Keys (Plan 5, Task 9)
+## SigV4: skew window, replay boundary, and legacy keys (Plan 5, Task 9)
 
-Seit Plan 5 Task 9 hat die SigV4-Flaeche die Betriebs-Grenzen unten (LAN-
-Trust bleibt: kein TLS, kein IAM — sie sind dokumentierte Wahlen, keine
-Bugs):
+Since Plan 5 Task 9 the SigV4 surface has the operational boundaries below
+(LAN trust stays: no TLS, no IAM — they are documented choices, no
+bugs):
 
-- **Skew-Fenster ±15 min:** `x-amz-date` ausserhalb des Fensters zur
-  Server-Uhr wird mit 403 `RequestTimeTooSkewed` abgelehnt (die Grenze ist
-  INKLUSIV: genau ±15 min wird noch akzeptiert). Missgebildete Stempel
-  scheitern frueher mit 400 `Malformed`. Die Signatur-Logik selbst ist
-  unveraendert — aws/rclone/s3fs signieren mit aktueller Zeit und laufen
-  unveraendert (Anker: `s3_clients.sh`).
-- **NTP ist jetzt operationell relevant:** ein Knoten mit Uhr-Drift > 15 min
-  lehnt ALLE S3-Requests mit 403 `RequestTimeTooSkewed` ab — nicht einzelne.
-  Zeit-Sync auf den Cluster-Hosts sicherstellen (chrony/ntp); nach einer
-  Korrektur laufen S3-Clients ohne Gegenmassnahme weiter.
-- **Legacy-Keys mit `/` (nicht migriert):** ein bestehender Access-Key mit
-  `/` bleibt im Register, kann aber NIE authentifizieren —
-  `parse_authorization` zerlegt den Credential-Scope an `/` und verlangt
-  genau 5 Teile; ein solcher Key konnte schon vorher nicht authentifizieren
-  (fail-closed, wie immer). Der Loesch-Pfad hat keine Charset-Pruefung:
-  Alt-`/`-Keys bleiben loeschbar. Rotations-Pfad:
-  `nodaric s3-user delete` + `nodaric s3-user create` — neu angelegte Keys
-  muessen alphanumerisch sein (`a-z A-Z 0-9`, erzwungen an der Route und
-  beim Config-Apply).
-- **Replay-Schutz (ehrliche Grenze):** innerhalb ±15 min ist ein
-  abgefangener Request wiederverwendbar — es gibt keinen Nonce-/Replay-Cache.
-  Das Skew-Fenster begrenzt das Replay-Fenster auf 15 min; es ist KEIN
-  Replay-Schutz. Das ist die LAN-Trust-Grenze (dokumentierter Betreiber-
-  Entscheid; vor Exposure ausserhalb LAN revalidieren).
+- **Skew window ±15 min:** `x-amz-date` outside the window relative to the
+  server clock is rejected with 403 `RequestTimeTooSkewed` (the bound is
+  INCLUSIVE: exactly ±15 min is still accepted). Malformed stamps fail
+  earlier with 400 `Malformed`. The signature logic itself is
+  unchanged — aws/rclone/s3fs sign with current time and run
+  unchanged (anchor: `s3_clients.sh`).
+- **NTP is now operationally relevant:** a node with clock drift > 15 min
+  rejects ALL S3 requests with 403 `RequestTimeTooSkewed` — not individual
+  ones. Ensure time sync on the cluster hosts (chrony/ntp); after a
+  correction S3 clients keep running without countermeasures.
+- **Legacy keys with `/` (not migrated):** an existing access key with
+  `/` stays in the register but can NEVER authenticate —
+  `parse_authorization` splits the credential scope at `/` and demands
+  exactly 5 parts; such a key could not authenticate before either
+  (fail-closed, as always). The delete path has no charset check:
+  old `/` keys stay deletable. Rotation path:
+  `nodaric s3-user delete` + `nodaric s3-user create` — newly created keys
+  must be alphanumeric (`a-z A-Z 0-9`, enforced at the route and
+  at config apply).
+- **Replay protection (honest boundary):** within ±15 min an
+  intercepted request is reusable — there is no nonce/replay cache.
+  The skew window bounds the replay window to 15 min; it is NOT
+  replay protection. That is the LAN-trust boundary (documented operator
+  decision; revalidate before exposure outside the LAN).
 
-## Node-Tod: das Fenster bis zum Rebuild
+## Node death: the window until the rebuild
 
-Ablauf (Konstanten in `crates/nodaric-node/src/runtime.rs`, Failure-Modell in
+Sequence (constants in `crates/nodaric-node/src/runtime.rs`, failure model in
 `nodaric-membership::failure`):
 
-1. **Ping** laeuft alle 1 s gegen alle Peers (`GET /v1/status`).
-2. Erster Fehlschlag -> **Suspect**; bleiben die Fehlschlaege 3 s an, wird der
-   Peer **Dead** (Failure-Timeout 3 s). Tote Nodes wandern in den
-   Dead-Node-Cache und werden alle 10 s erneut geprueft — ein wieder
-   erreichbarer Knoten lebt automatisch wieder auf.
-3. **Rebuild-Erkennung** laeuft alle 10 s auf dem Config-Leader und zaehlt
-   nur **Dead**-Peers (Suspect ist ein einzelner Ping-Fehlschlag — zu
-   aggressiv fuer einen Rebuild).
-4. Einreihung und Worker-Pass laufen im selben Takt.
+1. **Ping** runs every 1 s against all peers (`GET /v1/status`).
+2. First failure -> **Suspect**; if the failures persist 3 s, the
+   peer becomes **Dead** (failure timeout 3 s). Dead nodes move into the
+   dead-node cache and are rechecked every 10 s — a reachable
+   node comes back to life automatically.
+3. **Rebuild detection** runs every 10 s on the config leader and counts
+   only **Dead** peers (Suspect is a single ping failure — too
+   aggressive for a rebuild).
+4. Enqueueing and the worker pass run on the same tick.
 
-Resultat: vom Node-Tod bis zum Job-Start typischerweise **~5–20 s** (Dead-
-Erkennung ~3–4 s + Erkennungs-Takt bis 10 s). Die UI pollt mit ~2 s und zeigt
-den Job direkt danach.
+Result: from node death to job start typically **~5–20 s** (dead
+detection ~3–4 s + detection tick up to 10 s). The UI polls at ~2 s and shows
+the job directly afterwards.
 
-**Grenze: Manifest ohne Carrier (Datenverlust-Klasse).** Verschwindet das
-Manifest auf ALLEN ueberlebenden Daten-Knoten (alle r Owner tot), ist das
-Objekt unlesbar (503) und kein Rebuild-Job bildebbar (kein Replikat als
-Quelle — task-14-report §2): Recovery nur ueber Backup/Restore. Der
-Read-Pfad ist seit Fixwave B1 drift-tolerant (Manifest-Fetch content-
-addressed von allen Daten-Knoten); offen bleibt allein dieser
-„Manifest ueberall weg"-Fall.
+**Boundary: manifest without carrier (data-loss class).** If the
+manifest disappears on ALL surviving data nodes (all r owners dead), the
+object is unreadable (503) and no rebuild job can be formed (no replica as
+source — task-14-report §2): recovery only via backup/restore. The
+read path has been drift-tolerant since fix wave B1 (manifest fetch content-
+addressed from all data nodes); open remains solely this
+«manifest gone everywhere» case.
 
-**Grenze: 3 Knoten + Default-Faktor 3 (r=3).** Ein Chunk hat drei Owner;
-faellt einer aus, sind die uebrigen zwei die Quellen — es gibt keinen
-vierten, disjunkten Ziel-Knoten. Die Erkennung loggt dann
-`Eintraege ohne disjunktes Ziel` (no_target) und reiht NICHTS ein: die
-Replikation ist erst mit weiteren Knoten wiederherstellbar. Im 3-Knoten-
-Cluster erscheint der Rebuild-Job ueber den **Replace-Weg** (Abschnitt
-«Replace-Crash-Fenster»): der Ersatz-Knoten ist Kandidat, aber kein Owner —
-er wird zum Ziel, und der Worker fuellt ihn.
+**Boundary: 3 nodes + default factor 3 (r=3).** A chunk has three owners;
+if one falls out, the remaining two are the sources — there is no
+fourth, disjoint target node. Detection then logs
+`entries without a disjoint target` (no_target) and enqueues NOTHING:
+replication is only recoverable with more nodes. In the 3-node
+cluster the rebuild job appears via the **replace path** (section
+«Replace crash window»): the replacement node is a candidate, but not an owner —
+it becomes the target, and the worker fills it.
 
-Was Admins NICHT tun:
+What admins must NOT do:
 
-- **Chunk-Dateien (`<data_dir>/chunks/`) nie manuell loeschen:** der Chunk-GC
-  besitzt die Loeschung. Chunks sind content-addressed; nur sein
-  Referenz-Scan weiss, welche Chunks noch referenziert sind (Manifeste ueber
-  alle Gruppen, samt In-Flight-Writes hinter der Grace). Manuelles Loeschen
-  zerstoert lebende Daten.
-- `rebuild-queue.json` bei laufendem Koordinator nicht per Hand editieren:
-  der Koordinator ist der einzige Writer und ueberschreibt beim naechsten
-  Save.
-- Stale-Chunks rueckkehrender/ersetzter Knoten nicht manuell aufraumen:
-  die Ownership-Verwertung des Chunk-GC (Plan 5 Task 4, Klasse 4) sammelt
-  sie automatisch ein — siehe unten.
+- **Never delete chunk files (`<data_dir>/chunks/`) manually:** the chunk GC
+  owns deletion. Chunks are content-addressed; only its
+  reference scan knows which chunks are still referenced (manifests over
+  all groups, including in-flight writes behind the grace). Manual deletion
+  destroys living data.
+- Do not edit `rebuild-queue.json` by hand while the coordinator runs:
+  the coordinator is the only writer and overwrites on the next
+  save.
+- Do not clean up stale chunks of returning/replaced nodes manually:
+  the ownership evaluation of the chunk GC (Plan 5 Task 4, class 4) collects
+  them automatically — see below.
 
-### Ownership-Verwertung (Klasse 4, Plan 5 Task 4): was der Chunk-GC einsammelt
+### Ownership evaluation (class 4, Plan 5 Task 4): what the chunk GC collects
 
-Der Chunk-GC (`gc_chunks.rs`, Config-Leader, Planner-Takt) haelt nicht mehr
-blind alle Kopien referenzierter Chunks. Eine Kopie auf einem Daten-Knoten
-faellt (nach Grace + `?max_age_ms=` am Ort der Loeschung), wenn die
-Sicherheitsregel erfuellt ist:
+The chunk GC (`gc_chunks.rs`, config leader, planner tick) no longer
+blindly keeps all copies of referenced chunks. A copy on a data node
+drops (after grace + `?max_age_ms=` at the delete site) when the
+safety rule is fulfilled:
 
-1. der Chunk ist von einem lebenden Register/Manifest referenziert
-   (Referenz-Scan bleibt Vorrang — Ledger H1; unreferenzierte Chunks laufen
-   weiter ueber den Waisen-Pfad),
-2. der Knoten ist kein Owner des Eintrags (seine Adresse steht nicht in der
-   Owner-Adressmenge der referenzierenden Manifest-Eintraege bzw.
-   Part-Owner lebender Upload-Sessions),
-3. mindestens ein Owner ist ein committetes Mitglied UND traegt den Chunk
-   im selben Sweep-Pass (verifizierter Traeger: sein Inventory hat den Hash
-   gemeldet — damit ist die Kopie bewiesen nicht die letzte erreichbare).
+1. the chunk is referenced by a living register/manifest
+   (reference scan stays first priority — ledger H1; unreferenced chunks run
+   on via the orphan path),
+2. the node is not an owner of the entry (its address is not in the
+   owner address set of the referencing manifest entries or
+   part owners of living upload sessions),
+3. at least one owner is a committed member AND carries the chunk
+   in the same sweep pass (verified carrier: its inventory reported the hash
+   — that proves the copy is not the last reachable one).
 
-Damit werden Residuen ersetzt/entfernter Knoten eingesammelt, sobald die
-Rebuild-Migration abgeschlossen ist: nach dem V2-Commit listet kein
-lebendes Manifest den Alt-Owner mehr, committete Owner tragen weiter — die
-Alt-Owner-Kopie faellt in einem spaeteren Takt. Laufende Rebuilds sind
-uber die Grace gedeckt (die Ziel-Kopie des Workers ist frisch) und ueber
-die Regel «Owner bis zum Commit» geschuetzt.
+That way residues of replaced/removed nodes are collected once the
+rebuild migration is complete: after the V2 commit no
+living manifest names the old owner anymore, committed owners carry on — the
+old-owner copy drops in a later tick. Running rebuilds are
+covered by the grace (the worker's target copy is fresh) and by
+the rule «owner until commit».
 
-**Bewusst NICHT eingesammelt (geparkt):**
+**Deliberately NOT collected (parked):**
 
-- **Owner-lose Manifest-Kopien** (geparkt, aus zwei unterschiedlichen
-  Gruenden): `manifest_hash` eines Registers — der LesePFAD laedt es
-  content-addressed ueber ALLE Daten-Knoten, jede Kopie ist ein lebender
-  Traeger, nie die letzte. `prev` einer V2-Kette — der LesePFAD laedt es
-  NIE (er laedt nur das aktuelle Manifest); der `prev`-Park ist eine
-  bewusste konservative Entscheidung (V2-Ketten-Invariante: ein V2-Commit
-  darf das Vorgaenger-Manifest nicht zerstoeren — es bleibt als Traeger
-  bestehen), kein LesePFAD-Fakt. Prev-Ketten akkumulieren dadurch.
-- **Kopien auf Knoten, die die committete Map nicht mehr nennt:** der Sweep
-  faehrt nur Mitglieder an — ein vollstaendig entfernter Knoten ist keine
-  Sweep-Route. Seine Chunk-Dateien sind Dekommisionierungs-Reststand
-  (Betriebs-Route: Knoten aus dem Cluster nehmen und dessen Daten-Verzeichnis
-  entfernen/loeschen ist Operatorsache — der GC erreicht den Knoten nicht).
-- **Zeilen-Residuen der Klasse 4** (Log/SM-Spueren auf retired Knoten an
-  lebenden Gruppen): group-GC-Parkstand, siehe oben.
+- **Owner-less manifest copies** (parked, for two different
+  reasons): a register's `manifest_hash` — the READ path loads it
+  content-addressed over ALL data nodes, every copy is a living
+  carrier, never the last one. A V2 chain's `prev` — the READ path never
+  loads it (it loads only the current manifest); the `prev` park is a
+  deliberate conservative decision (V2-chain invariant: a V2 commit
+  must not destroy the predecessor manifest — it persists as a carrier),
+  no READ-path fact. Prev chains accumulate thereby.
+- **Copies on nodes the committed map no longer names:** the sweep
+  contacts members only — a completely removed node is no
+  sweep route. Its chunk files are decommissioning leftovers
+  (ops route: taking a node out of the cluster and removing/deleting its data
+  directory is the operator's business — the GC does not reach the node).
+- **Class-4 row residues** (log/SM traces on retired nodes on
+  living groups): group-GC parking lot, see above.
 
-### Chunk-GC frozen: das `gc_health`-Watchfeld (Plan 5, Task 5)
+### Chunk GC frozen: the `gc_health` watch field (Plan 5, Task 5)
 
-Der Chunk-GC bricht jeden Pass fail-closed ab, wenn er den Referenzsatz
-nicht vollstaendig aufbauen kann: entweder scheitert der Register-Scan
-einer Shard-Gruppe (kein erreichbarer Leader — Ursache `register_scan`)
-oder das Manifest eines Registers liegt bei KEINEM Daten-Knoten
-(Ursache `manifest_missing` — der FREEZER: alle Carrier tot). Abgebrochener
-Pass = Null-Loeschungen (fail-closed), die Objekte bleiben. Vor Plan 5
-Task 5 war das nur eine Warnung alle 10 s im Leader-Log sichtbar
-(Plan-3-T7-M1); seitdem zaehlt der Sweep-Loop auf dem Config-Leader die
-Abbrueche je Ursachen-Klasse und zeigt den Stand im Status — Feld
-`gc_health` (nur auf dem Config-Leader gefuellt, sonst null — gleiches
-Muster wie `meta_stats`; RAM-only: Node-Neustart oder Fuehrungswechsel
-setzt die Zaehler zurueck):
+The chunk GC aborts every pass fail-closed when it cannot build the
+reference set completely: either the register scan
+of a shard group fails (no reachable leader — cause `register_scan`)
+or a register's manifest lies on NO data node
+(cause `manifest_missing` — the FREEZER: all carriers dead). An aborted
+pass = zero deletions (fail-closed), the objects stay. Before Plan 5
+Task 5 this was only a warning visible every 10 s in the leader log
+(Plan-3-T7-M1); since then the sweep loop on the config leader counts the
+aborts per cause class and shows the state in the status — field
+`gc_health` (populated only on the config leader, otherwise null — same
+pattern as `meta_stats`; RAM-only: node restart or leadership change
+resets the counters):
 
-| Feld | Bedeutung |
+| Field | Meaning |
 | --- | --- |
-| `state` | `healthy` oder `frozen` — frozen = eine Ursachen-Klasse steht seit >= 3 aufeinanderfolgenden Abbruechen (beim 10-s-Takt: ~30 s Dauerfehlzustand). Ein einzelner transienter Ausreisser (Fuehrungswechsel) eskaliert nicht. |
-| `consecutive_failures` | Aufeinanderfolgende Abbruch-Passe je Ursache seit dem letzten erfolgreichen Pass: `register_scan` oder `manifest_missing`. Ein erfolgreicher Pass resetiert alle Zaehler. |
-| `last_error` | Fehlerstring des letzten Abbruchs (deutsch, wie im Log). Bleibt auch nach Erholung stehen — der Massstab ist `state` + Zaehler. |
-| `last_success_ms` | Epoch-ms des letzten erfolgreichen Passes (null = seit Start keiner). |
+| `state` | `healthy` or `frozen` — frozen = one cause class has stood for >= 3 consecutive aborts (at the 10-s tick: ~30 s persistent fault state). A single transient outlier (leadership change) does not escalate. |
+| `consecutive_failures` | Consecutive aborted passes per cause since the last successful pass: `register_scan` or `manifest_missing`. A successful pass resets all counters. |
+| `last_error` | Error string of the last abort (same text as in the log). Persists after recovery — the measure is `state` + counters. |
+| `last_success_ms` | Epoch-ms of the last successful pass (null = none since start). |
 
-**Watch-Pflicht statt Auto-Alerting** (Non-Goal des Plans): `gc_health`
-bei langsamem GC nachpruefen oder `state` pollen — es gibt keinen
-automatischen Alarm.
+**Watch duty instead of auto-alerting** (non-goal of the plan): check
+`gc_health` on slow GC or poll `state` — there is no
+automatic alarm.
 
-**Hinweis nach Fuehrungswechsel:** die Zaehler sind RAM-only — ein neuer
-Config-Leader startet bei null, `state` liest also direkt nach dem
-Fuehrungswechsel kurzfristig `healthy`. Ein PERSISTENTER Freezer (z. B.
-dauerhaft verlore Carrier) friert auf dem neuen Leader in ~30 s erneut ein
-(3 × 10-s-Takt). Ein `healthy`-Bild unmittelbar nach dem Fuehrungswechsel
-ist deshalb keine Entwarnung: der Stand muss ~30 s lang `healthy` bleiben,
-bevor die Ursache als behoben gilt.
+**Note after leadership change:** the counters are RAM-only — a new
+config leader starts at zero, so `state` reads briefly `healthy` directly
+after the leadership change. A PERSISTENT freezer (e.g.
+permanently lost carriers) freezes again on the new leader in ~30 s
+(3 × 10-s tick). A `healthy` picture immediately after the leadership
+change is therefore no all-clear: the state must stay `healthy` for ~30 s
+before the cause counts as fixed.
 
-**Operator-Aktion bei `state: frozen`:**
+**Operator action on `state: frozen`:**
 
-1. `last_error` lesen: `manifest_missing` nennt den Hash des fehlenden
-   Manifests — dasselbe Datenverlust-Symptom wie «Grenze: Manifest ohne
-   Carrier» oben (das Objekt ist ohnehin unlesbar; der GC kann es nicht
-   ersetzen, er friert nur ein).
-2. `register_scan`: die genannte Gruppe pruefen — ein downgegangener /
-   unerreichbarer Replikat-Knoten ohne Leader ist die Ursache; Knoten
-   wieder hochbringen, bei Dauerverlust der Replace-Weg oben.
-3. `manifest_missing`, Carrier voruebergehend weg: den Knoten wieder
-   hochbringen — traegt seine Platte das Manifest noch, holt ihn der
-   naechste Sweep-Pass wieder ein und `state` faellt zurueck auf
+1. Read `last_error`: `manifest_missing` names the hash of the missing
+   manifest — the same data-loss symptom as «Boundary: manifest without
+   carrier» above (the object is unreadable anyway; the GC cannot
+   replace it, it only freezes).
+2. `register_scan`: check the named group — a down/unreachable
+   replica node without leader is the cause; bring the node
+   back up, on permanent loss the replace path above.
+3. `manifest_missing`, carrier temporarily away: bring the node
+   back — if its disk still carries the manifest, the
+   next sweep pass picks it up again and `state` falls back to
    `healthy`.
-4. `manifest_missing`, Carrier endgueltig verloren: betroffenen Member
-   ersetzen (`nodaric replace`, Abschnitt oben), wenn die Mitgliedschaft
-   repariert werden muss, und das Objekt aus dem Backup wiederherstellen —
-   ein verlorenes Manifest kann der GC nicht neu erzeugen.
-5. Nach Behebung: `state` muss auf `healthy` zurueckfallen und
-   `consecutive_failures` leer werden (ein erfolgreicher Pass resetiert).
-   Bleibt frozen: Leader-Log pruefen (`chunk-gc: ... Pass abgebrochen`).
+4. `manifest_missing`, carrier permanently lost: replace the affected
+   member (`nodaric replace`, section above) if the membership
+   must be repaired, and restore the object from backup —
+   a lost manifest cannot be recreated by the GC.
+5. After the fix: `state` must fall back to `healthy` and
+   `consecutive_failures` clear (a successful pass resets).
+   If it stays frozen: check the leader log (`chunk-gc: ...`).
 
-## Admin-UI: Bedeutung des Rebuild-Rings
+## Admin UI: meaning of the rebuild ring
 
-UI oeffnen: `http://127.0.0.1:8091` (node-1). Das Panel gibt es auf dem UI-
-Port aller drei Nodes — auf Followern steht statt der Jobs ein Pointer auf
-den Config-Leader. Tab **Rebuild**.
+Open the UI: `http://127.0.0.1:8091` (node-1). The panel exists on the UI
+port of all three nodes — on followers a pointer to the config leader stands
+instead of the jobs. Tab **Rebuild**.
 
-- **Ring:** die Cluster-Knoten auf einem Kreis (sortiert nach Node-ID, im
-  Uhrzeigersinn ab oben; Label = erste 8 Hex-Zeichen der Node-ID).
-  Animierte Kanten = aktive Flüsse Quelle -> Ziel. Kanten gibt es nur fuer
-  Jobs in `queued`/`running`; Endpunkte ausserhalb der Mitgliedschaft (z. B.
-  ein bereits ersetzter Knoten) bekommen keine Kante — die Tabelle zeigt die
-  Zeile trotzdem.
-- **Job-States:** `queued` (wartend, grau), `running` (laeuft, gruen
-  pulsierend), `done` (abgeschlossen, blau, blendet aus), `failed`
-  (fehlgeschlagen, rot).
-- **Fluss-Tabelle** unter dem Ring: von -> nach | Objekt | MB/s |
-  Fortschritt | ETA | Status. Polling ~2 s, sequenziell (die naechste Abfrage
-  startet erst nach der vorherigen).
-- **Historie:** die letzten 20 `done`/`failed`-Jobs (neueste zuerst) mit
-  Dauer. Dieselbe Job-ID kann nach einem `failed`-Historieeintrag wieder in
-  der Aktiv-Liste auftauchen (Retry) — die Historie wird nicht geloescht.
-- **Bandbreiten-Deckel:** `rebuild_max_mib_per_s` paced den Kopiestrom je
-  Job; die MB/s-Spalte ist die gemessene Kopier-Rate.
-- **ETA:** `eta_s` = Rest-Bytes / aktuelle Rate. Caveat: wechselt der Worker
-  auf einen anderen Source zurueck (Fallback), kann die Rate kurz einbrechen
-  (bytes_done konvergiert — Ledger T15-M4), und die ETA springt mit. Die ETA
-  ist Schaetzung, nicht Zusage.
-- **Retry-Verhalten:** ein failed-Job wird vom Worker retryt (erster Retry
-  10 s nach dem ersten Fehlschlag, pro weiterem Fehlschlag verdoppelt,
-  saettigt bei 10 s × 2^20; max. 3 Versuche). Die Erkennung reiht ihn waehrend
-  seines Daseins in der Queue NICHT erneut ein (Dedupe ueber alle States) —
-  Retries sind Worker-Politik. Nach Erschoepfung bleibt der Job `failed` +
-  warn im Leader-Log; der Fehler (`last_error`) steht dort, die UI zeigt nur
-  State und Versuche.
-- **Operator-Aktion bei erschoepftem Job:** Ursache beheben (Ziel-Knoten
-  erreichbar, Platz im data_dir), dann Queue-Reset: den koordinierenden Knoten
-  stoppen, `data_dir/rebuild-queue.json` loeschen, neu starten. Die Erkennung
-  leitet alle offenen Migrationen neu ab (die Queue ist re-ableitbar; Dedupe
-  blockiert nur vorhandene Eintraege). Nebeneffekt: die Telemetrie-Historie
-  startet leer.
+- **Ring:** the cluster nodes on a circle (sorted by node ID, clockwise
+  from the top; label = first 8 hex characters of the node ID).
+  Animated edges = active flows source -> target. Edges exist only for
+  jobs in `queued`/`running`; endpoints outside the membership (e.g.
+  an already replaced node) get no edge — the table shows the
+  row anyway.
+- **Job states:** `queued` (waiting, grey), `running` (running, green
+  pulsing), `done` (finished, blue, fading out), `failed`
+  (failed, red).
+- **Flow table** below the ring: from -> to | object | MB/s |
+  progress | ETA | status. Polling ~2 s, sequential (the next query
+  starts only after the previous one).
+- **History:** the last 20 `done`/`failed` jobs (newest first) with
+  duration. The same job ID can reappear in the active list after a
+  `failed` history entry (retry) — the history is not deleted.
+- **Bandwidth cap:** `rebuild_max_mib_per_s` paces the copy stream per
+  job; the MB/s column is the measured copy rate.
+- **ETA:** `eta_s` = remaining bytes / current rate. Caveat: if the worker
+  falls back to another source, the rate can dip briefly
+  (bytes_done converges — ledger T15-M4), and the ETA jumps along. The ETA
+  is an estimate, not a promise.
+- **Retry behaviour:** a failed job is retried by the worker (first retry
+  10 s after the first failure, doubling per further failure,
+  saturating at 10 s × 2^20; max. 3 attempts). Detection does NOT enqueue it again while
+  it exists in the queue (dedupe over all states) —
+  retries are worker policy. After exhaustion the job stays `failed` +
+  warn in the leader log; the error (`last_error`) sits there, the UI shows only
+  state and attempts.
+- **Operator action on an exhausted job:** fix the cause (target node
+  reachable, space in the data_dir), then queue reset: stop the coordinating
+  node, delete `data_dir/rebuild-queue.json`, restart. Detection
+  re-derives all open migrations (the queue is re-derivable; dedupe
+  blocks only existing entries). Side effect: the telemetry history
+  starts empty.
 
-## Admin-UI: Login, Tokens und Schreib-Fläche (Plan 4)
+## Admin UI: login, tokens, and write surface (Plan 4)
 
-Die Web-UI ist seit Plan 4 eine Schreib-Fläche hinter einem Admin-Login
-(Spec: `docs/design-plan4-admin-ui.md`, Amendement in `docs/design.md`). Der
-öffentliche Statusbereich (Status-/Rebuild-Endpunkte) bleibt ohne Anmeldung
-lesbar — schreibend sind nur die `/v1/ui/*`-Routen hinter dem Login.
+Since Plan 4 the web UI is a write surface behind an admin login
+(spec: `docs/design-plan4-admin-ui.md`, amendment in `docs/design.md`). The
+public status area (status/rebuild endpoints) stays readable
+without login — only the `/v1/ui/*` routes are write-side behind the login.
 
-### Login und Admin-Tokens
+### Login and admin tokens
 
-Admin-Tokens liegen clusterweit in der Config-SM (repliziert, nur der Hash —
-der Klartext existiert serverseitig nirgends). Verwaltet werden sie per CLI
-über die G1-Route; wie bei `s3-user` alle drei RPC-Adressen probieren, bis
-eine funktioniert (Follower antworten mit 503 «not config leader»):
+Admin tokens live cluster-wide in the config SM (replicated, only the hash —
+the plaintext exists nowhere server-side). They are managed via CLI
+over the G1 route; like `s3-user` try all three RPC addresses until
+one works (followers answer 503 «not config leader»):
 
 ```bash
 SECRET="$(cat .dev-cluster/raft.secret)"
 for addr in 9101 9102 9103; do
   nodaric admin-token create --addr "127.0.0.1:$addr" --secret "$SECRET" && break
 done
-# Ausgabe: id: <16-hex>  token: <64-hex> — das Token erscheint NUR hier, einmalig.
+# Output: id: <16-hex>  token: <64-hex> — the token appears ONLY here, once.
 ```
 
-- `nodaric admin-token list` zeigt nur Fingerprints (erste 8 Hex des Hashes),
-  nie Klartext. `nodaric admin-token revoke --addr ... --secret ... --id <id>`
-  widerruft ein Token (404, wenn die id fehlt oder schon revoked ist).
-- Verlorenes Token: revoke + neu anlegen — das Klartext-Token lässt sich
-  nicht wieder beschaffen (wie beim `s3-user`-Secret).
-- UI öffnen: `http://127.0.0.1:8091` (node-1; die Schreib-Routen gibt es auf
-  dem UI-Port aller drei Nodes). Tab **Buckets**, Token in das Login-Feld
-  eingeben. Der Login (`POST /v1/ui/login`) setzt das Session-Cookie
+- `nodaric admin-token list` shows only fingerprints (first 8 hex of the hash),
+  never plaintext. `nodaric admin-token revoke --addr ... --secret ... --id <id>`
+  revokes a token (404 if the id is missing or already revoked).
+- Lost token: revoke + create anew — the plaintext token cannot be
+  retrieved (like the `s3-user` secret).
+- Open the UI: `http://127.0.0.1:8091` (node-1; the write routes exist on
+  the UI port of all three nodes). Tab **Buckets**, enter the token in the
+  login field. The login (`POST /v1/ui/login`) sets the session cookie
   `nodaric_ui_session` (HttpOnly, SameSite=Strict, Path=/).
 
-### Session-Semantik
+### Session semantics
 
-- **TTL 12 h** mit gleitendem Refresh — jeder authentifizierte Request lädt
-  die Session ab; Browser-Session-Cookie ohne Max-Age.
-- **Revocation tötet laufende Sessions sofort** (Betreiber-Entscheid): die
-  Middleware prüft den Token-Status bei JEDEM Request gegen die aktuelle
-  Config-SM. Nach `admin-token revoke` liefert die alte Session ab dem
-  nächsten Request 401 — nicht erst nach TTL-Ablauf.
-- **Rate-Limit:** 10 Fehlversuche je IP in 60 s → 429 `rate_limited` für 60 s
-  (RAM-Zähler; nach 60 s wieder frischer Versuch).
-- **CSRF:** alle Nicht-GET/HEAD-Routen unter `/v1/ui/*` verlangen den Header
-  `X-Nodar-UI: 1` (sonst 400 `csrf_guard`). Die UI setzt den Header zentral im
-  Fetch-Helper — nie von Hand nachbauen; externe Skripte, die `/v1/ui/*`
-  schreiben, müssen ihn selbst mitschicken.
+- **TTL 12 h** with sliding refresh — every authenticated request reloads
+  the session; browser session cookie without Max-Age.
+- **Revocation kills running sessions at once** (operator decision): the
+  middleware checks the token status on EVERY request against the current
+  config SM. After `admin-token revoke` the old session delivers 401 from
+  the next request on — not only after TTL expiry.
+- **Rate limit:** 10 failed attempts per IP in 60 s → 429 `rate_limited` for 60 s
+  (RAM counters; after 60 s a fresh attempt again).
+- **CSRF:** all non-GET/HEAD routes under `/v1/ui/*` demand the header
+  `X-Nodar-UI: 1` (otherwise 400 `csrf_guard`). The UI sets the header centrally in
+  the fetch helper — never rebuild it by hand; external scripts that write
+  to `/v1/ui/*` must send it themselves.
 
-### Seitenüberblick
+### Page overview
 
-- **Login-Gate:** bei 401 flippt die App aufs Login-Panel. Status- und
-  Rebuild-Tab bleiben ohne Session sichtbar (ihre Endpunkte braucht keine
-  Auth); das Gate kommt reaktiv, wenn eine UI-Route 401et.
-- **Buckets:** Liste mit Name, Faktor und Owner. Aktionen: anlegen (Name +
-  Faktor), Faktor/Owner patchen, löschen — leer sofort (Confirm), nicht leer
-  rekursiv: Bestätigungsdialog zeigt zuerst die Dry-Run-Anzahl der Keys,
-  dann läuft ein Lösch-Job mit Polling (`deleted_keys`/`total_keys`, Balken
-  geklemmt, Rohezahlen ehrlich); Abbrechen zwischen den Batches möglich
-  (State `cancelled`, Rest bleibt).
-- **FileBrowser** (pro Bucket, über den «Browser»-Button in der Bucket-Zeile):
-  Ordner-/Objekt-Listing mit Breadcrumbs und «Mehr laden» (Cursor-Pagination),
-  Upload mit Fortschrittsbalken (XHR-Stream), Download (Blob), Datei löschen
-  (Confirm, idempotent), Ordner anlegen (Directory-Marker via `?folder=1`),
-  Ordner rekursiv löschen (Dry-Run-Count → Confirm → Job-Polling wie beim
-  Bucket; inklusive der Keys unter dem Präfix und des Markers selbst).
+- **Login gate:** on 401 the app flips to the login panel. Status and
+  rebuild tabs stay visible without a session (their endpoints need no
+  auth); the gate comes reactively when a UI route returns 401.
+- **Buckets:** list with name, factor, and owner. Actions: create (name +
+  factor), patch factor/owner, delete — empty immediately (confirm), not empty
+  recursively: the confirmation dialog first shows the dry-run key count,
+  then a delete job runs with polling (`deleted_keys`/`total_keys`, bar
+  clamped, raw numbers honest); cancel between the batches is possible
+  (state `cancelled`, rest stays).
+- **FileBrowser** (per bucket, via the «Browser» button in the bucket row):
+  folder/object listing with breadcrumbs and «Load more» (cursor pagination),
+  upload with progress bar (XHR stream), download (blob), delete file
+  (confirm, idempotent), create folder (directory marker via `?folder=1`),
+  delete folder recursively (dry-run count → confirm → job polling like the
+  bucket; including the keys under the prefix and the marker itself).
 
-### Grenzen (dokumentierte Wahl, keine Bugs)
+### Limits (documented choice, no bugs)
 
-- **Kein Inhalts-Editing** im Browser (bestätigte Betreiber-Grenze) und kein
-  Rename von Dateien/Ordnern (copy+delete bleibt API-Sache).
-- **Lösch-Jobs sind flüchtig:** RAM-Registry ohne Persistenz — nach einem
-  Node-Neustart liefert `GET /v1/ui/deletes/{id}` 404. Ein Node-Neustart
-  während eines Jobs bricht ihn ab; der Ist-Stand geht verloren.
-- **LAN-Trust:** kein TLS; das Token steht im Klartext nur in der einmaligen
-  CLI-Ausgabe (dieselbe Vertrauensdomäne wie `s3-user`-Secrets und das
-  raft-secret — Betreiber-Entscheid). Vor Nicht-LAN-Exposure gilt die
-  Backlog-Wartepunkt-LAN-Trust-Revalidierung.
-- **Zähl-Abweichung:** Dry-Run-Count und Job-`total_keys` können unter Apply-Lag
-  um eine Zeile divergieren — die UI zeigt beide Zahlen ehrlich.
+- **No content editing** in the browser (confirmed operator limit) and no
+  renaming of files/folders (copy+delete stays an API matter).
+- **Delete jobs are ephemeral:** RAM registry without persistence — after a
+  node restart `GET /v1/ui/deletes/{id}` delivers 404. A node restart
+  during a job aborts it; the actual state is lost.
+- **LAN trust:** no TLS; the token stands in plaintext only in the one-time
+  CLI output (same trust domain as `s3-user` secrets and the
+  raft secret — operator decision). Before non-LAN exposure the
+  backlog maintenance point LAN-trust revalidation applies.
+- **Count deviation:** dry-run count and job `total_keys` can diverge by one
+  row under apply lag — the UI shows both numbers honestly.
 
-### Umgebungshinweis Dev-Cluster
+### Environment note dev cluster
 
-Port 8091 wurde früher vom ntfy-Container blockiert; der Container wurde
-deaktiviert (Betreiber-Entscheid). Falls je gebraucht:
-`docker start odysseus-ntfy-1` startet ihn wieder — dann blockiert er 8091
-und der Dev-Cluster-UI-Port muss weichen (Container stoppen oder UI-Port
-wählen).
+Port 8091 was once blocked by the ntfy container; the container was
+deactivated (operator decision). If ever needed:
+`docker start odysseus-ntfy-1` restarts it — then it blocks 8091
+and the dev-cluster UI port must give way (stop the container or pick a
+different UI port).
 
-### Manueller Admin-UI-Smoke (Browser gegen den Dev-Cluster)
+### Manual admin-UI smoke (browser against the dev cluster)
 
-Voraussetzung: Dev-Cluster läuft (`./scripts/dev-cluster.sh`, bis «Cluster
-läuft»), `ui/dist` gebaut (`cd ui && npm install && npm run build`), Port
-8091 frei (Umgebungshinweis oben). Erwartung pro Schritt steht dahinter.
+Prerequisite: dev cluster running (`./scripts/dev-cluster.sh`, until «Cluster
+is running»), `ui/dist` built (`cd ui && npm install && npm run build`), port
+8091 free (environment note above). The expectation per step follows it.
 
-1. **Token anlegen:** die `admin-token create`-Schleife oben ausführen —
-   Erwartung: Ausgabe mit `id:` und `token:` (einmalig; Token sicher notieren).
-2. **Login:** `http://127.0.0.1:8091` öffnen, Tab Buckets, Token eingeben —
-   Erwartung: Login erfolgreich, Bucket-Liste sichtbar (anfangs leer).
-   Gegenprobe: falscher Token → Fehlermeldung; 10x falsch → gesperrt; der 11.
-   Versuch → 429 (60 s Sperre).
-3. **Bucket anlegen:** Name `ui-smoke`, Faktor 3 — Erwartung: Zeile erscheint
-   mit Owner `admin`; derselbe Name erneut → Fehler `already_exists` im Dialog.
-4. **Datei hochladen:** «Browser» öffnen, eine kleine Datei (z. B.
-   `/tmp/smoke.txt`) auswählen — Erwartung: Fortschrittsbalken läuft bis
-   100 %, danach zeigt das Listing die Datei mit Grösse/Zeitstempel.
-5. **Browser-Listing prüfen:** die Datei ist sichtbar (Eintrag, nicht
-   Ordner); bei grossen Ordner-Inhalten erscheint «Mehr laden» und hängt
-   die nächste Seite an.
-6. **Herunterladen:** Download der Datei klicken — Erwartung: Browser
-   speichert sie; `md5sum` der geladenen Datei == `md5sum` des Originals.
-7. **Datei löschen:** «Löschen» klicken, Confirm — Erwartung: Datei
-   verschwindet aus dem Listing (204, idempotent — ein zweiter Löschauftrag
-   wäre ebenfalls ok).
-8. **Ordner anlegen:** «Ordner anlegen» mit Name `smoke` — Erwartung:
-   Ordner-Zeile `smoke/` im Listing (Directory-Marker, 0 Bytes).
-9. **In den Ordner eine Datei legen:** per Breadcrumb in `smoke/`
-   navigieren, dort eine Datei hochladen — Erwartung: Datei im Ordner-Listing.
-10. **Ordner rekursiv löschen:** auf `smoke/` «Ordner löschen» — Erwartung:
-    Confirm zeigt die Dry-Run-Anzahl (mind. 1 Key + Marker); nach Bestätigung
-    pollt der Job bis `done`; Ordner, Marker und enthaltene Keys sind weg.
-    Gegenprobe (optional): grossen Prefix wählen, während `running` abbrechen —
-    Erwartung: State `cancelled`, ehrlicher Ist-Stand, Rest bleibt.
-11. **Bucket löschen:** zurück zur Bucket-Liste, `ui-smoke` löschen —
-    Erwartung: der Bucket ist leer (alles gelöscht) und verschwindet sofort;
-    ist er doch nicht leer, zeigt der rekursive Weg den Dry-Run-Count und
-    löscht per Job.
-12. **Revocation-Check (optional):** Token per CLI revoke — Erwartung: der
-    nächste authentifizierte UI-Request liefert 401 und die App flippt aufs
-    Login-Panel (sofortiger Tod, keine TTL-Wartezeit); ein neu angelegtes
-    Token funktioniert wieder.
+1. **Create token:** run the `admin-token create` loop above —
+   expectation: output with `id:` and `token:` (once; note the token down safely).
+2. **Login:** open `http://127.0.0.1:8091`, tab Buckets, enter token —
+   expectation: login succeeds, bucket list visible (empty initially).
+   Counter-check: wrong token → error message; 10× wrong → locked out; the 11th
+   attempt → 429 (60 s lock).
+3. **Create bucket:** name `ui-smoke`, factor 3 — expectation: row appears
+   with owner `admin`; the same name again → error `already_exists` in the dialog.
+4. **Upload file:** open «Browser», pick a small file (e.g.
+   `/tmp/smoke.txt`) — expectation: progress bar runs to
+   100 %, then the listing shows the file with size/timestamp.
+5. **Check browser listing:** the file is visible (entry, not
+   folder); for large folder contents «Load more» appears and appends
+   the next page.
+6. **Download:** click download of the file — expectation: browser
+   saves it; `md5sum` of the downloaded file == `md5sum` of the original.
+7. **Delete file:** click «Delete», confirm — expectation: file
+   disappears from the listing (204, idempotent — a second delete request
+   would also be ok).
+8. **Create folder:** «Create folder» with name `smoke` — expectation:
+   folder row `smoke/` in the listing (directory marker, 0 bytes).
+9. **Put a file into the folder:** navigate via breadcrumb into `smoke/`,
+   upload a file there — expectation: file in the folder listing.
+10. **Delete folder recursively:** on `smoke/` click «Delete» (folder row) —
+    expectation: confirm shows the dry-run count (at least 1 key + marker); after confirmation
+    the job polls until `done`; folder, marker, and contained keys are gone.
+    Counter-check (optional): pick a large prefix, cancel while `running` —
+    expectation: state `cancelled`, honest actual state, rest stays.
+11. **Delete bucket:** back to the bucket list, delete `ui-smoke` —
+    expectation: the bucket is empty (everything deleted) and disappears immediately;
+    if it is not empty, the recursive path shows the dry-run count and
+    deletes via job.
+12. **Revocation check (optional):** revoke the token via CLI — expectation: the
+    next authenticated UI request delivers 401 and the app flips to the
+    login panel (immediate death, no TTL wait); a newly created
+    token works again.
 
-## Manueller UI-Smoke (Rebuild-Ring gegen den echten Cluster)
+## Manual UI smoke (rebuild ring against the real cluster)
 
-Voraussetzung: `ui/dist` existiert (sonst einmalig `cd ui && npm install &&
+Prerequisite: `ui/dist` exists (otherwise once `cd ui && npm install &&
 npm run build`).
 
 ```bash
-./scripts/dev-cluster.sh                        # Terminal 1, bis «Cluster laeuft»
+./scripts/dev-cluster.sh                        # terminal 1, until «Cluster is running»
 ```
 
-Terminal 2 — Benutzer + Testobjekt (damit ueberhaupt Chunks im Cluster sind):
+Terminal 2 — user + test object (so there are chunks in the cluster at all):
 
 ```bash
 SECRET="$(cat .dev-cluster/raft.secret)"
@@ -843,7 +843,7 @@ for addr in 9101 9102 9103; do
   nodaric s3-user create --addr "127.0.0.1:$addr" --secret "$SECRET" \
     --access-key smoke && break
 done
-# secret aus der Ausgabe uebernehmen:
+# take the secret from the output:
 export AWS_ACCESS_KEY_ID=smoke AWS_SECRET_ACCESS_KEY=<secret>
 export AWS_DEFAULT_REGION=us-east-1 AWS_EC2_METADATA_DISABLED=true
 printf '[default]\nregion = us-east-1\nsignature_version = s3v4\n' > aws.config
@@ -853,84 +853,84 @@ dd if=/dev/urandom of=/tmp/smoke.bin bs=1M count=20
 aws --endpoint-url http://127.0.0.1:9001 s3 cp /tmp/smoke.bin s3://smoke/x.bin
 ```
 
-1. **Endpoint am echten Node:**
+1. **Endpoint on the real node:**
    `curl -s http://127.0.0.1:8091/api/v1/rebuild | jq '{coordinator, jobs, history}'`
-   — `coordinator` = RPC-Adresse des Config-Leaders (hier: 9102); auf
-   Followern sind `jobs`/`history` leer (Pointer-Form).
-2. **Panel:** den UI-Port des Koordinaten öffnen (Koordinaten-Port 910X ->
-   UI-Port 809X, z. B. `http://127.0.0.1:8092`) -> Tab Rebuild ->
-   Leer-Zustand «Kein Rebuild aktiv»; auf den beiden anderen UI-Ports
-   (8091/8093) steht statt dem Ring die Info-Zeile «Koordinator: <rpc-addr>».
-3. **Kill-Szenario (3 Knoten, r=3):** einen Knoten killen, der NICHT der
-   Koordinat ist (Beispiel bei Koordinat 9102 — node-2):
+   — `coordinator` = RPC address of the config leader (here: 9102); on
+   followers `jobs`/`history` are empty (pointer form).
+2. **Panel:** open the UI port of the coordinator (coordinator port 910X ->
+   UI port 809X, e.g. `http://127.0.0.1:8092`) -> tab Rebuild ->
+   empty state «No rebuild active»; on the two other UI ports
+   (8091/8093) an info line stands instead of the ring: «Coordinator: <rpc-addr>».
+3. **Kill scenario (3 nodes, r=3):** kill a node that is NOT the
+   coordinator (example with coordinator 9102 — node-2):
    `pkill -f "nodaric-node node --config .dev-cluster/node-3/node.toml"` ->
-   innerhalb ~20 s steht im Log des Koordinaten
-   (`.dev-cluster/logs/node-2.log`) pro Erkennungs-Takt (10 s)
-   `rebuild: N Eintraege ohne disjunktes Ziel` — kein Job (Grenze oben, kein
-   Fehler; N = Anzahl Fragmente + Manifest des Testobjekts). Das Cluster
-   bleibt schreibbar (Quorum 2/3).
-4. **Live-Job:** bewiesen durch den e2e-Test mit r=2-Testnaht:
+   within ~20 s the coordinator's log
+   (`.dev-cluster/logs/node-2.log`) shows per detection tick (10 s)
+   `rebuild: N entries without a disjoint target` — no job (boundary above, no
+   error; N = number of fragments + manifest of the test object). The cluster
+   stays writable (quorum 2/3).
+4. **Live job:** proven by the e2e test with the r=2 test seam:
    `cargo test -p nodaric-node --test rebuild_e2e telemetry_visible_during_rebuild`
-   (Kill -> queued -> running mit pct/MB/s -> done in der Historie). Am
-   Dev-Cluster erscheint ein echter Job ueber den Replace-Weg (Ersatz-Knoten
-   = Ziel).
-5. **Raeumen:** Terminal 1 mit Strg-C beenden; node-3 zurueckbringen:
+   (kill -> queued -> running with pct/MB/s -> done in the history). On the
+   dev cluster a real job appears via the replace path (replacement node
+   = target).
+5. **Cleanup:** stop terminal 1 with Ctrl-C; bring node-3 back:
    `target/debug/nodaric-node node --config .dev-cluster/node-3/node.toml &`
-   (Rejoin ueber Gossip + statische members-Liste).
+   (rejoin via gossip + static members list).
 
-## Bekannte Flake-Klassen und Watch-Items
+## Known flake classes and watch items
 
-- **Store-Lock beim In-Process-Re-Open (IM PRODUKT BEHOBEN, Task 18):** Ein
-  Neustart derselben Rolle auf derselben Datei konnte unter CPU-Last mit
-  `Database already open. Cannot acquire lock.` fehlschlagen — redb haelt die
-  Sperre kurz laenger als die letzte Store-Referenz zaehlbar ist (straggeln-
-  der Transaktions-Graph). Fix: `Store::open` (`crates/nodaric-store/src/lib.rs`)
-  waehlt genau diesen Fehler bounded (5 s) nach; echte Dauerkollision meldet
-  weiterhin denselben Fehler. Unit-Test: `open_wartet_bounded_auf_lockfreigabe`.
-  Fuer den Betrieb heisst das: Restart auf denselben Dateien ist konkurrenz-
-  sicher, der Node-Boot blockiert hoechstens kurz am Open.
-- **Port-Race (Ledger E, harnessseitig behoben — Plan 5 Task 2):** Das
-  fruehere bind-read-drop liess den reservierten Port zwischen Reservierung
-  und Node-Bind stehlen (paralleles Test-Binary oder Ephemeral-Allokator) →
-  AddrInUse. Die In-Process-Helfer halten den Listener jetzt bis kurz vor dem
-  Node-Start (`plan_node` haelt, `raft_node_config` gibt frei — der letzte
-  Helfer-Schritt vor `start()`); `ProcessCluster` folgt demselben Muster
-  (halten bis kurz vor dem Spawn), die UI-Ports werden nicht mehr reserviert
-  (`:0` im Kind). Neben dem gehaerteten In-Process-Pfad bleibt am
-  `ProcessCluster` ein minimales Restfenster der gleichen Klasse: zwischen
-  `drop(held)` und dem Bind im Kind liegen Spawn + Child-Boot (Zehntel-ms) —
-  dokumentierte Rest-Risiko-Klasse (Task-2-Report), kein offener Befund. In
-  der Crash-Matrix bleibt die Gegenmassnahme: feste Portbloecke
-  19801+/19811+/19821+ (unter dem Ephemeral-Range 32768+, verschoben gegen
-  die dev-cluster-Ports 9101–9103; bei Blockbelegung Sprung um 30 auf den
-  naechsten freien Block). Evidenz (Task 2): meta_e2e, data_e2e,
-  s3_bucket_e2e je 3× Volllauf, null AddrInUse; Workspace-Volllaufe seitdem
-  ohne AddrInUse-Treffer — die Suite waechst, massgeblich ist die Klasse,
-  nicht der Zaehlerstand (der einzige Ausreisser im Task-2-Lauf war der
-  Out-of-Scope-Leader-Timing-Flake `ui_deletes_e2e::vollkette`, solo gruen).
-  Ein AddrInUse-Fund ausserhalb der Crash-Matrix-Bloecke ist seitdem eine
-  NEUE Klasse, nicht mehr diese hier.
-- **Stats-Hunger:** `stats_flow_to_config_status` (meta_e2e) kann unter
-  Volllast das Stats-Fenster verfehlen; solo dreimal gruen gemessen (Ledger
-  T15). Die Crash-Matrix laeuft sequenziert und stoert diese Klasse nicht.
-- **openraft `debug_assert` log_state_reader:37 (Watch-Item, T16/T17):** ein
-  einmalig beobachteter Panic unter Volllast (committed-Prefix vs. Kandidat,
-  nur Debug-Build; Release baut den Assert raus). Bei den vier Matrix-Laeufen
-  (6–9 Boots + Restarts) nicht wieder aufgetreten. Meldung wuerde im
-  Node-Log mit `log_state_reader` erscheinen — bei Sichtbarkeit: Ledgerzeile
-  fuellen (pruefen, ob die akzeptierende Seite validiert).
-- **Boot-Flake ohne Attribut im Roundtrip (T17, 1/3 Laeufe):** Die Matrix hat
-  wiederholt echte dev-cluster-artige Boots durchgejagt (12 Prozesse + 6
-  Restarts, alle gruen); der Roundtrip bleibt zusaetzlich als bash-Beweis im
-  Loop (`scripts/tests/cli_meta_roundtrip.sh`).
+- **Store lock on in-process re-open (FIXED IN PRODUCT, Task 18):** A
+  restart of the same role on the same file could fail under CPU load with
+  `Database already open. Cannot acquire lock.` — redb holds the
+  lock slightly longer than the last store reference is countable (straggling
+  transaction graph). Fix: `Store::open` (`crates/nodaric-store/src/lib.rs`)
+  waits for exactly this error bounded (5 s); a real permanent collision still reports
+  the same error. Unit test: `open_waits_bounded_for_lock_release`.
+  For operation this means: restart on the same files is concurrency-
+  safe, the node boot blocks at most briefly on the open.
+- **Port race (ledger E, fixed harness-side — Plan 5 Task 2):** The
+  former bind-read-drop let the reserved port be stolen between reservation
+  and node bind (parallel test binary or ephemeral allocator) →
+  AddrInUse. The in-process helpers now hold the listener until just before the
+  node start (`plan_node` holds, `raft_node_config` releases — the last
+  helper step before `start()`); `ProcessCluster` follows the same pattern
+  (hold until just before spawn), the UI ports are no longer reserved
+  (`:0` in the child). Next to the hardened in-process path a minimal residual window of the
+  same class remains on `ProcessCluster`: between
+  `drop(held)` and the bind in the child lie spawn + child boot (tenths of ms) —
+  documented residual-risk class (task-2 report), no open finding. In
+  the crash matrix the countermeasure stays: fixed port blocks
+  19801+/19811+/19821+ (below the ephemeral range 32768+, shifted against
+  the dev-cluster ports 9101–9103; on block occupation jump by 30 to the
+  next free block). Evidence (Task 2): meta_e2e, data_e2e,
+  s3_bucket_e2e each 3× full run, zero AddrInUse; workspace full runs since then
+  without an AddrInUse hit — the suite grows, decisive is the class,
+  not the counter state (the only outlier in the task-2 run was the
+  out-of-scope leader-timing flake `ui_deletes_e2e::full_chain_login_to_bucket_gone`, solo green).
+  An AddrInUse finding outside the crash-matrix blocks is since then a
+  NEW class, no longer this one here.
+- **Stats hunger:** `stats_flow_to_config_status` (meta_e2e) can miss the stats
+  window under full load; measured solo three times green (ledger
+  T15). The crash matrix runs sequenced and does not disturb this class.
+- **openraft `debug_assert` log_state_reader:37 (watch item, T16/T17):** a
+  once-observed panic under full load (committed prefix vs. candidate,
+  debug build only; release builds the assert out). In the four matrix runs
+  (6–9 boots + restarts) it did not reappear. The message would appear in the
+  node log with `log_state_reader` — if seen: fill a ledger line
+  (check whether the accepting side validates).
+- **Boot flake without attribute in the roundtrip (T17, 1/3 runs):** The matrix has
+  repeatedly driven real dev-cluster-like boots through (12 processes + 6
+  restarts, all green); the roundtrip stays additionally as bash proof in the
+  loop (`scripts/tests/cli_meta_roundtrip.sh`).
 
-## Kurzreferenz: Statusfelder
+## Quick reference: status fields
 
-`GET /v1/status` (offen) liefert ueber die Plan-1-Felder hinaus: `shards`,
-`shard_map_version` (STATE-Zaehler members+shards+buckets — KEIN Log-Index,
-Ledger M2), `config_leader` (Hex-Node-ID des fuehrenden Config-Knotens,
-ansonsten null), `meta_stats` (nur auf dem Config-Leader gefuellt —
-Quelle des Planner-Auto-Splits, Groessen- und Schreibraten-Pins) und
-`gc_health` (Chunk-GC-Health, ebenfalls nur auf dem Config-Leader:
-`state` healthy/frozen + Abbruch-Zaehler je Ursache — Watch-Eintrag
-«Chunk-GC frozen» oben).
+`GET /v1/status` (open) delivers beyond the Plan-1 fields: `shards`,
+`shard_map_version` (STATE counter members+shards+buckets — NOT a log index,
+ledger M2), `config_leader` (hex node ID of the leading config node,
+otherwise null), `meta_stats` (populated only on the config leader —
+source of the planner auto-split, size and write-rate pins), and
+`gc_health` (chunk-GC health, likewise only on the config leader:
+`state` healthy/frozen + abort counters per cause — watch entry
+«Chunk-GC frozen» above).

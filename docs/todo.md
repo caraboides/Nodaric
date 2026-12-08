@@ -1,16 +1,16 @@
-# Ideen und zurückgestellte Entscheidungen
+# Ideas and deferred decisions
 
-## Lesepfad: dynamisches Striping über Replikate
+## Read path: dynamic striping across replicas
 
-- **Status:** zurückgestellt (2026-11-30), nicht in v1
-- **Idee:** Bei r ≥ 3 liegen Chunks auf mehreren Nodes. Statt alle Chunks lokal zu lesen,
-  verteilt der angefragte Node die Chunk-Anfragen auf die lokale Platte und die Replikate.
-  Latenz und Durchsatz werden laufend gemessen; die Entscheidung fällt pro Objekt oder pro
-  Zeitfenster.
-- **Nutzen:** Höhere Aggregatbandbreite, wenn das Netz schneller ist als die Platte
-  (10 GbE oder mehr). Bei 1 GbE schadet es.
-- **Voraussetzung:** Chunks sind unveränderlich, jedes Replikat ist gültig. Integrität per
-  BLAKE3 prüfen.
-- **Offen:** Messverfahren, Schwellwerte, Verhalten bei Node-Ausfall, Wechselwirkung mit
-  Repair-Traffic.
-- **Ziel:** Der Cluster optimiert den Lesepfad selbst, ohne Konfiguration.
+- **Status:** deferred (2026-11-30), not in v1
+- **Idea:** With r >= 3, chunks live on multiple nodes. Instead of reading all chunks
+  locally, the requested node spreads the chunk reads over its local disk and the
+  replicas. Latency and throughput are measured continuously; the decision is made per
+  object or per time window.
+- **Benefit:** higher aggregate bandwidth when the network is faster than the disk
+  (10 GbE or more). At 1 GbE it hurts.
+- **Prerequisite:** chunks are immutable, every replica is valid. Check integrity via
+  BLAKE3.
+- **Open:** measurement method, thresholds, behaviour on node failure, interaction with
+  repair traffic.
+- **Goal:** the cluster optimizes the read path by itself, without configuration.

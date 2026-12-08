@@ -1,363 +1,368 @@
 # Nodaric — Design
 
-- **Status:** Entwurf nach Review
-- **Datum:** 2026-12-01
-- **Umfang:** Projekt (nicht kleine Änderung)
+- **Status:** Draft after review
+- **Date:** 2026-12-01
+- **Scope:** project (not a small change)
 
-## Zweck und Warum
+## Purpose and why
 
-Nodaric ist ein Peer-to-Peer-Speichercluster. Unabhängige Nodes schliessen sich zu einem
-Verbund zusammen und stellen ihren Speicher Nutzern über eine S3-kompatible API bereit.
+Nodaric is a peer-to-peer storage cluster. Independent nodes join together into one
+union and make their storage available to users through an S3-compatible API.
 
-Der Anlass ist konkret: MinIO wird aus Sicht des Betreibers nicht mehr weiterentwickelt,
-Ceph ist für den Betrieb zu komplex und skaliert aus seiner Erfahrung schlecht. Es soll
-deshalb eine neue, kleinere Implementierung entstehen, die den P2P-Ansatz ernst nimmt:
-kein zentraler Controller, kein shared-nothing-Monolith, sondern ein Cluster aus
-gleichberechtigten Nodes mit klarer Mitgliedschaft.
+The trigger is concrete: from the operator's point of view MinIO is no longer
+developed, and Ceph is too complex to operate and scales badly in his experience.
+A new, smaller implementation should therefore emerge that takes the P2P approach
+seriously: no central controller, no shared-nothing monolith, but a cluster of
+equal nodes with clear membership.
 
-Die Umsetzung in Rust dient zwei Zielen: Performance und Speichersicherheit.
+The implementation in Rust serves two goals: performance and storage safety.
 
-### Abgrenzung zu bestehenden Systemen
+### Boundary against existing systems
 
-MinIO ist archiviert (GitHub-API: `archived: true`, letzter Push 24.04.2026). Ceph ist für
-den Betrieb zu komplex. Garage ist technisch am nächsten, aber auf Geo-Verteilung
-ausgelegt: Eventual Consistency und CRDTs statt Konsens. Seine dokumentierten Grenzen
-sind genau die Punkte, die Nodaric anders lösen soll:
+MinIO is archived (GitHub API: `archived: true`, last push 24.04.2026). Ceph is too
+complex to operate. Garage is technically the closest, but built for geo-distribution:
+eventual consistency and CRDTs instead of consensus. Its documented limits are exactly
+the points Nodaric should solve differently:
 
-- Metadaten-Leistung bricht ab etwa 10 Mio. Objekten ein.
-- Grosse Objekte erzeugen O(n²)-Metadatenpfade, weil die Blockliste pro Objekt steht.
-- Keine bedingten Schreibvorgänge, keine `CreateBucket`-Serialisierung.
-- Ein gemeinsamer Replikationsfaktor für Metadaten und Daten.
-- 256 Partitionen begrenzen die Verteilung auf grosse Cluster.
+- Metadata performance collapses at about 10 million objects.
+- Large objects create O(n²) metadata paths, because the block list lives per object.
+- No conditional writes, no `CreateBucket` serialization.
+- One shared replication factor for metadata and data.
+- 256 partitions limit distribution to large clusters.
 
-Nodaric setzt dagegen: geordnete Range-Shards, Manifest als eigener Chunk, replizierten
-Konsens pro Shard, getrennte Replikationsfaktoren und keine feste Partitionszahl.
+Nodaric does the opposite: ordered range shards, manifest as its own chunk, replicated
+consensus per shard, separate replication factors, and no fixed partition count.
 
-## Ziele
+## Goals
 
-1. S3-kompatible API, die mit `aws cli`, `rclone`, `restic` und `s3fs` funktioniert.
-2. Metadaten in einer geordneten DHT, damit Prefix-Abfragen (`begins with`) effizient sind.
-3. Starke Konsistenz pro Objekt (linearisierbar), hergestellt über Raft auf einer
-   Mehrheit der Replikate.
-4. Betrieb im selben LAN bzw. Rechenzentrum, Cluster von 3 bis 1000 Nodes.
-5. Jeder Node kann Metadaten und Daten halten; die Anteile sind konfigurierbar.
-6. Ausfall eines Nodes darf Lesen nicht stoppen; Schreiben pausiert bewusst, solange nicht
-   alle Replikate erreichbar sind.
+1. S3-compatible API that works with `aws cli`, `rclone`, `restic`, and `s3fs`.
+2. Metadata in an ordered DHT so prefix queries (`begins with`) are efficient.
+3. Strong consistency per object (linearizable), established via Raft on a
+   majority of the replicas.
+4. Operation in the same LAN or data centre, cluster from 3 to 1000 nodes.
+5. Every node can hold metadata and data; the shares are configurable.
+6. A node failure must not stop reads; writes pause deliberately while not all
+   replicas are reachable.
 
-## Nicht-Ziele
+## Non-goals
 
-- Kein offenes, permissionless Netz. Ohne Join-Token kein Beitritt.
-- Keine Byzantinische Fehlertoleranz. Ein kompromittierter Node ist ein Betriebsfehler,
-  kein vorgesehener Zustand.
-- Keine Multi-Region- oder Geo-Replikation in Version 1.
-- Kein vollständiges AWS-IAM: keine Bucket-Policies, keine Rollen, kein STS.
-- Keine Object-Lock- oder Compliance-Funktionen in Version 1.
+- No open, permissionless network. Without a join token there is no join.
+- No Byzantine fault tolerance. A compromised node is an operational failure,
+  not a designed-for state.
+- No multi-region or geo-replication in version 1.
+- No full AWS IAM: no bucket policies, no roles, no STS.
+- No object-lock or compliance features in version 1.
 
-## Anti-Ziele
+## Anti-goals
 
-Das Projekt gilt als gescheitert, wenn:
+The project counts as failed if:
 
-- ein Node-Ausfall zu Datenverlust führt, obwohl die Replikation korrekt konfiguriert war;
-- ein Prefix-Scan über einen Bucket einen Full-Scan über alle Nodes auslöst;
-- die Bedienung mehr Konfiguration verlangt als ein vergleichbarer MinIO-Start;
-- die S3-Kompatibilität nur für `aws cli` reicht und `rclone` oder `restic` brechen.
+- a node failure leads to data loss even though replication was configured correctly;
+- a prefix scan over a bucket triggers a full scan over all nodes;
+- operation demands more configuration than a comparable MinIO start;
+- S3 compatibility only works for `aws cli` and breaks `rclone` or `restic`.
 
-## Randbedingungen
+## Constraints
 
-- Netzwerk: ein LAN oder Rechenzentrum, Latenzen im einstelligen Millisekundenbereich.
-- Mindestgrösse: 3 Nodes. Darunter startet der Cluster nicht.
-- Vertrauen: alle Nodes im Cluster sind vertrauenswürdig. Zugang wird beim Beitritt
-  geprüft, nicht im laufenden Betrieb.
-- Objektgrössen: Mix. Kleine Objekte bis 16 MiB werden ganz gespeichert, grössere in
-  Chunks.
-- Sprache: Rust.
+- Network: one LAN or data centre, latencies in the single-digit millisecond range.
+- Minimum size: 3 nodes. Below that the cluster does not start.
+- Trust: all nodes in the cluster are trusted. Access is checked at join time,
+  not during operation.
+- Object sizes: mixed. Small objects up to 16 MiB are stored whole, larger ones in
+  chunks.
+- Language: Rust.
 
-## Architekturüberblick
+## Architecture overview
 
 ```
-Nutzer (aws cli, rclone, restic, s3fs)
+Users (aws cli, rclone, restic, s3fs)
               |
               v
-   S3-Gateway auf jedem Node (SigV4, XML, Streaming)
+   S3 gateway on every node (SigV4, XML, streaming)
               |
-      +-------+--------+
-      |                |
-      v                v
- Metadaten-DHT     Datenplatzierung
- Keyspace-Ranges   Chunk-Key -> Token-Ring
- Multi-Raft/Shard  r Replikate (Bucket)
-      |                |
-      +-------+--------+
-              |
-        Gossip-Membership
-        (T-Man + Cyclon)
+       +------+--------+
+       |                |
+       v                v
+  Metadata DHT      Data placement
+  Keyspace ranges   Chunk key -> token ring
+  Multi-Raft/shard  r replicas (bucket)
+       |                |
+       +-------+--------+
+               |
+         Gossip membership
+         (T-Man + Cyclon)
 ```
 
-Jeder Node läuft als ein Prozess mit vier Aufgaben: S3-Gateway, Metadata-Service,
-Chunk-Service und Membership. Welche Aufgaben wie viel Kapazität bekommen, steuert das
-Gewicht des Nodes.
+Every node runs as one process with four duties: S3 gateway, metadata service,
+chunk service, and membership. How much capacity each duty gets is controlled by the
+node's weight.
 
-### Metadaten
+### Metadata
 
-Der Keyspace ist sortiert und bleibt es. Ein Metadaten-Key sieht so aus:
+The keyspace is sorted and stays sorted. A metadata key looks like this:
 
 ```
-<bucket>/<pfad/im/bucket>
+<bucket>/<path/in/bucket>
 ```
 
-Die Sortierung ist byteweise. Ein Prefix-Scan ist damit eine Bereichsanfrage über einen
-zusammenhängenden Teil des Keyspace.
+The sort order is byte-wise. A prefix scan is then a range query over one
+connected part of the keyspace.
 
-Der Keyspace ist in Range-Shards geteilt. Jeder Shard ist eine eigene Raft-Gruppe mit drei
-Replikaten und einem Leader. Schreibvorgänge werden im Log angeordnet und committet,
-sobald eine Mehrheit bestätigt; der Antwort-Pfad wartet auf den Abschluss auf allen
-Replikaten. Gelesen wird über eine Leader-Lease mit Read-Index aus einer Mehrheit. Das
-Modell bleibt linearisierbar pro Objekt, ohne Mehr-Item-Transaktionen.
+The keyspace is divided into range shards. Each shard is its own Raft group with three
+replicas and one leader. Writes are ordered in the log and committed as soon as a
+majority confirms; the reply path waits for completion on all replicas. Reads go
+through a leader lease with read index from a majority. The model stays linearizable
+per object, without multi-item transactions.
 
-Die Replikationseinheit nutzt Multi-Raft-Gruppen mit gemeinsamen Verbindungen zwischen
-Nodes. Das hält die Verbindungszahl bei vielen Shards begrenzt.
+The replication unit uses multi-Raft groups with shared connections between
+nodes. That keeps the connection count bounded with many shards.
 
-**Keyspace und Node-Ring sind getrennte Ordnungen.** Ein Node besitzt ein Token im
-Keyspace: `keyspace_token = BLAKE3(cluster_id || public_key)`. Ein Shard ist ein
-halboffenes Intervall `[start, end)` über den Objekt-Keys. Der Ring aus Node-IDs dient nur
-dem Routing; er bestimmt keine Shard-Grenzen. Bei einer Platzierungsänderung wandern
-Grenzen, ohne dass die Node-Position davon abhängt.
+**Keyspace and node ring are separate orders.** A node owns one token in the
+keyspace: `keyspace_token = BLAKE3(cluster_id || public_key)`. A shard is a
+half-open interval `[start, end)` over the object keys. The ring of node IDs serves
+routing only; it determines no shard boundaries. When placement changes,
+boundaries move without the node position depending on them.
 
-Sind nur zwei Nodes erreichbar, bleiben Lesezugriffe möglich, Schreibzugriffe antworten mit
-`503 Service Unavailable`. Der Cluster geht bewusst nicht in einen unterreplizierten
-Schreibbetrieb.
+If only two nodes are reachable, read requests stay possible and write requests answer
+with `503 Service Unavailable`. The cluster deliberately does not enter an
+under-replicated write mode.
 
-Ein Prefix-Scan liest einen konsistenten Schnappschuss des Shard-Logs. Über mehrere
-Shards hinweg ist die Liste nicht snapshot-konsistent.
+A prefix scan reads a consistent snapshot of the shard log. Across several
+shards the list is not snapshot-consistent.
 
-Der Shard-Zuschnitt liegt nicht im Gossip, sondern in einer eigenen Raft-Gruppe auf drei
-Metadaten-Nodes. Gossip verteilt nur Gesundheitszustand und Mitgliederkandidaten. Ein Join
-wird erst gültig, wenn er in dieser Gruppe committet ist; damit kann kein Node auf einem
-veralteten Shard-Zuschnitt einen zweiten Leader bilden. Die Gruppe ist in Plan 1
-einzurichten, weil jede spätere Platzierung davon abhängt.
+The shard cut does not live in gossip but in its own Raft group on three
+metadata nodes. Gossip distributes only health state and member candidates. A join
+becomes valid only when it is committed in this group; that way no node can form a
+second leader on a stale shard cut. The group is set up in Plan 1,
+because every later placement depends on it.
 
-Buckets sind kein Sonderfall im Pfad-Keyspace: ein separates Bucket-Register im selben
-Konfigurationsbereich hält Name, Besitzer und Erstellungszeit.
+Buckets are no special case in the path keyspace: a separate bucket register in the
+same config area holds name, owner, and creation time.
 
-### Daten
+### Data
 
-Chunks werden über ihren Content-Hash adressiert (BLAKE3). Die Platzierung nutzt
-denselben Keyspace-Token-Ring und dieselbe Mitgliedschaft, aber eine eigene Policy:
-Chunks gehen nur an Nodes mit Daten-Gewicht, Metadaten nur an Nodes mit Metadaten-Gewicht.
+Chunks are addressed by their content hash (BLAKE3). Placement uses
+the same keyspace token ring and the same membership, but its own policy:
+chunks go only to nodes with data weight, metadata only to nodes with metadata
+weight.
 
-Ein Objekt unter 16 MiB ist ein einzelner Chunk. Darüber wird es in 16-MiB-Chunks
-geschnitten. Die geordnete Chunk-Liste steht nicht im Objekt-Register, sondern ist selbst
-ein unveränderlicher Manifest-Chunk; das Objekt-Register hält nur dessen Hash und Länge.
-Damit bleiben Registerwerte klein, auch bei 5 TiB.
+An object under 16 MiB is a single chunk. Above that it is cut into 16-MiB
+chunks. The ordered chunk list does not live in the object register; it is itself
+an immutable manifest chunk; the object register holds only its hash and length.
+That keeps register values small even at 5 TiB.
 
-Chunk-Keys sind pro Objekt gebildet, nicht global über den Content-Hash. Es gibt in
-Version 1 keine objektübergreifende Deduplizierung: damit entfällt die Refcount-Frage, und
-das Löschen eines Objekts löscht genau seine Chunks. `restic` dedupliziert ohnehin auf
-Client-Seite.
+Chunk keys are formed per object, not globally over the content hash. There is
+no cross-object deduplication in version 1: that removes the refcount question, and
+deleting an object deletes exactly its chunks. `restic` deduplicates on the
+client side anyway.
 
-Die drei Besitzer eines Chunks werden bei der Platzierung im Manifest festgehalten und
-nicht bei jedem Zugriff neu aus dem Ring berechnet. Der Ring dient als Hinweis für
-Reparatur und Neuplatzierung.
+The three owners of a chunk are recorded at placement time in the manifest and
+not recomputed from the ring on every access. The ring serves as a hint for
+repair and replacement.
 
-### Replikationsfaktor pro Bucket
+### Replication factor per bucket
 
-Der Replikationsfaktor für Daten ist Teil der Bucket-Metadaten, Default 3. Er gilt für
-Chunks; die Metadaten-Replikation bleibt clusterweit bei 3. Erlaubt ist jeder Wert von 3
-bis zur Anzahl der Nodes mit Daten-Gewicht. r=2 wird abgelehnt: Sein Quorum ist 2, damit
-überlebt kein einziger Node-Ausfall. Das Quorum ist die Mehrheit von r.
+The replication factor for data is part of the bucket metadata, default 3. It applies
+to chunks; metadata replication stays cluster-wide at 3. Any value from 3
+up to the number of nodes with data weight is allowed. r=2 is rejected: its quorum
+is 2, so no single node failure survives. The quorum is the majority of r.
 
-Die Replikate eines Objekts liegen auf disjunkten Nodes; kein Node hält zwei Replikate
-desselben Chunks. Sobald Rack- oder Zonen-Information vorliegt, wird daraus eine
-Failure-Domain-Regel: ein Replikat pro Domain, soweit möglich.
+The replicas of one object sit on disjoint nodes; no node holds two replicas
+of the same chunk. As soon as rack or zone information exists, a
+failure-domain rule follows from it: one replica per domain, where possible.
 
-Ein Bucket mit Faktor r lässt sich nur anlegen, wenn genug Nodes mit Daten-Gewicht
-vorhanden sind. Fällt die Zahl darunter, bleiben bestehende Objekte lesbar, neue
-Schreibvorgänge melden einen Fehler statt still unterzureplizieren.
+A bucket with factor r can only be created if enough nodes with data weight
+exist. If the number falls below it, existing objects stay readable and new
+writes report an error instead of silently under-replicating.
 
-`PutObject` antwortet mit 200, sobald alle r Chunks fsync-bestätigt sind. Ist ein Replikat
-nicht erreichbar, antwortet der Schreibpfad mit `503`; es wird nicht unterrepliziert
-geschrieben. Reparatur läuft im Hintergrund. Der Antwort-Pfad darf einen Commit warten,
-bricht aber nie mit einem Erfolg ab, bevor alle Replikate bestätigt haben.
+`PutObject` answers 200 as soon as all r chunks are fsync-confirmed. If one replica
+is unreachable, the write path answers `503`; it does not write under-replicated.
+Repair runs in the background. The reply path may wait for a commit,
+but never breaks off with success before all replicas have confirmed.
 
-Ein Shard-Split quiesciert den Bereich, holt das Log nach und schaltet dann um. Der
-Bereich ist dabei kurz nicht beschreibbar, im Millisekundenbereich.
+A shard split quiescies the area, catches up the log, then switches over. The
+area is briefly unwritable during that, in the millisecond range.
 
-### Mitgliedschaft und Beitritt
+### Membership and join
 
-Die Mitgliedschaft nutzt zwei Gossip-Protokolle, wie im XtreemOS-Bericht D3.2.7 für
-Scalaris beschrieben: **Cyclon** liefert Peer Sampling, **T-Man** baut daraus die
-Ring-Topologie. Jeder Node hält eine Nachfolger- und Vorgängerliste, je zur Hälfte
-Successors und Predecessors, und tauscht sie in Shuffle-Runden aus. Ein Failure Detector
-überwacht die Einträge; ausgefallene Nodes landen in einem Dead-Node-Cache und werden
-periodisch erneut geprüft. Startwerte aus dem Bericht: Cyclon 4,9 s, T-Man 10 s,
-Failure-Timeout 3 s.
+Membership uses two gossip protocols, as described in the XtreemOS report D3.2.7
+for Scalaris (see `references.bib`, key `hennig2009d327`): **Cyclon** provides peer
+sampling, **T-Man** builds the ring topology from it. Every node keeps a successor
+and a predecessor list, half successors and half predecessors, and exchanges them
+in shuffle rounds. A failure detector watches the entries; failed nodes land in a
+dead-node cache and are rechecked periodically. Start values from the report:
+Cyclon 4.9 s, T-Man 10 s, failure timeout 3 s.
 
-Das ist bewusst kein Minimalansatz: SWIM wäre für kleine Cluster einfacher, skaliert aber
-nicht mit einem geordneten Overlay. HyParView heilt Views schneller, bildet aber keinen
-Ring. T-Man + Cyclon bleibt deshalb die Wahl, auch weil der Cluster bis 1000 Nodes wachsen
-soll.
+This is deliberately not a minimal approach: SWIM would be simpler for small
+clusters, but does not scale with an ordered overlay. HyParView heals views
+faster, but forms no ring. T-Man + Cyclon therefore stays the choice, also because
+the cluster should grow to 1000 nodes.
 
-Der Ring bleibt damit auch nach Partitionen und korrelierten Ausfällen reparierbar,
-solange Cyclon nicht selbst zerteilt ist.
+The ring thus stays repairable after partitions and correlated failures,
+as long as Cyclon itself does not split.
 
-Gossip verteilt Gesundheitszustand, Gewichte und Mitgliederkandidaten. Der verbindliche
-Shard-Zuschnitt liegt weiterhin in der Raft-Konfigurationsgruppe.
+Gossip distributes health state, weights, and member candidates. The binding
+shard cut still lives in the Raft config group.
 
-Ein neuer Node startet mit einem Join-Token. Das Token ist ein signiertes, ablaufbares
-JWT (Ed25519) und enthält Node-ID, Public Key, Gewichte und Gültigkeit. Bestehende Nodes
-prüfen die Signatur mit dem Cluster-Schlüssel und bestätigen den Beitritt. Ohne gültiges
-Token gibt es keinen Kontakt mit dem Cluster.
+A new node starts with a join token. The token is a signed, expiring
+JWT (Ed25519) and contains node ID, public key, weights, and validity. Existing nodes
+check the signature with the cluster key and confirm the join. Without a valid
+token there is no contact with the cluster.
 
-### S3-Oberfläche
+### S3 surface
 
-Version 1 muss diese Operationen korrekt bedienen:
+Version 1 must serve these operations correctly:
 
-- `PutObject`, `GetObject` (inkl. Range), `HeadObject`, `DeleteObject`
+- `PutObject`, `GetObject` (incl. range), `HeadObject`, `DeleteObject`
 - `CreateBucket`, `DeleteBucket`, `HeadBucket`, `ListBuckets`
-- `ListObjectsV2` mit `prefix`, `delimiter`, `continuation-token`
+- `ListObjectsV2` with `prefix`, `delimiter`, `continuation-token`
 - Multipart: `CreateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload`,
   `AbortMultipartUpload`, `ListParts`
 - `CopyObject`
-- SigV4-Authentifizierung mit Access Key und Secret
+- SigV4 authentication with access key and secret
 
-ETag: MD5 für einteilige Objekte, `md5-N` für Multipart, wie im S3-Standard.
+ETag: MD5 for single-part objects, `md5-N` for multipart, as in the S3 standard.
 
-### Betriebsoberfläche
+### Operations surface
 
-Jeder Node bietet ein Webinterface auf einem eigenen Port, standardmässig 8090. Es ist
-read-only und zeigt den lokalen Blick auf den Cluster:
+Every node offers a web interface on its own port, default 8090. It is
+read-only and shows the local view of the cluster:
 
-- Mitglieder mit Health, Gewichten und Dead-Node-Cache
-- Shard-Map, Leader je Shard, Replikationsstände
-- Buckets mit Replikationsfaktor und Objektzahl (aus Shard-Zählern, während Reparatur
-  näherungsweise)
-- Kapazität je Node und im Cluster: belegt, frei, Chunk-Anzahl
-- Repair-Rückstand, Rebucket-Fortschritt, letzte Fehler
-- Version, Uptime, S3-Anfragen und Fehlerraten pro Operation
+- members with health, weights, and dead-node cache
+- shard map, leader per shard, replication lags
+- buckets with replication factor and object count (from shard counters,
+  approximate while repair runs)
+- capacity per node and cluster: used, free, chunk count
+- repair backlog, rebucket progress, recent errors
+- version, uptime, S3 requests and error rates per operation
 
-Die Seite ist eine React-SPA mit CoreUI, gebaut über Vite. Der Node liefert die gebauten
-Dateien als statische Assets unter `/` aus und die Daten als JSON unter `/api/v1/...`.
-Damit kann später Prometheus oder ein eigenes Dashboard andocken.
+The page is a React SPA with CoreUI, built with Vite. The node serves the built
+files as static assets under `/` and the data as JSON under `/api/v1/...`.
+That lets Prometheus or a custom dashboard dock on later.
 
-Zugriff: standardmässig aus dem LAN erreichbar, optional mit Admin-Token geschützt.
-Schreibende Aktionen bietet das Interface nicht.
+Access: by default reachable from the LAN, optionally protected with an admin
+token. The interface offers no write actions.
 
-**Amendement (Plan 4, 2026-12-06):** Diese Regel ist aufgehoben. Seit
-Plan 4 ist die Web-UI eine Schreib-Fläche hinter einem Admin-Login: Admin-Tokens
-verwaltet die CLI (`nodaric admin-token create|list|revoke`), der Login setzt ein
-Session-Cookie (`nodaric_ui_session`, TTL 12 h mit gleitendem Refresh; Revocation
-tötet laufende Sessions sofort). Die UI bietet Bucket-Verwaltung (anlegen, Faktor und
-Owner ändern, löschen — leer oder rekursiv als Job) und einen Datei-Browser mit
-Upload, Download, Löschen und Ordnern. Read-only bleibt nur der öffentliche
-Statusbereich (Status- und Rebuild-Endpunkte ohne Anmeldung). Details: Spec
-`docs/design-plan4-admin-ui.md`, Runbook-Abschnitt «Admin-UI».
+**Amendment (Plan 4, 2026-12-06):** This rule is lifted. Since
+Plan 4 the web UI is a write surface behind an admin login: admin tokens are
+managed by the CLI (`nodaric admin-token create|list|revoke`), the login sets a
+session cookie (`nodaric_ui_session`, TTL 12 h with sliding refresh; revocation
+kills running sessions at once). The UI offers bucket management (create, change
+factor and owner, delete — empty or recursive as a job) and a file browser with
+upload, download, delete, and folders. Read-only stays only the public
+status area (status and rebuild endpoints without login). Details: spec
+`docs/design-plan4-admin-ui.md`, runbook section «Admin UI».
 
-## Betrachtete Alternativen
+## Considered alternatives
 
-### A) Geordnete DHT mit Range-Shards — gewählt
+### A) Ordered DHT with range shards — chosen
 
-Metadaten sind partitioniert, Prefix-Scans treffen wenige Bereiche, Schreiblast verteilt
-sich. Preis: Bereichsgrenzen müssen bei Platzierungsänderungen wandern, und die
-Range-Map liegt in einer eigenen Raft-Gruppe.
+Metadata is partitioned, prefix scans hit few areas, write load spreads
+out. Cost: area boundaries must move on placement changes, and the
+range map lives in its own Raft group.
 
-### B) Voll replizierte Metadaten
+### B) Fully replicated metadata
 
-Jeder Node hält alle Metadaten. Prefix-Abfragen sind lokal und trivial, der Betrieb ist
-einfacher. Preis: Metadaten müssen auf jeden Node passen, jeder Schreibvorgang geht an
-alle, ein neuer Node synct alles. Sinnvoll bis etwa 10–20 Nodes, danach eine Sackgasse.
+Every node holds all metadata. Prefix queries are local and trivial, operation is
+simpler. Cost: metadata must fit on every node, every write goes to
+all, a new node syncs everything. Sensible up to about 10–20 nodes, afterwards a
+dead end.
 
-A wurde gewählt, weil es mit dem Ziel skaliert und die Prefix-Anforderung natürlich
-abbildet. B wäre schneller fertig, hätte aber einen späteren Umbau erzwungen.
+A was chosen because it scales with the goal and maps the prefix requirement
+naturally. B would have been faster to finish, but would have forced a later
+rebuild.
 
-## Entscheidungen
+## Decisions
 
-| # | Entscheidung | Begründung |
+| # | Decision | Rationale |
 |---|---|---|
-| 1 | Geschlossener Verbund, Join per signiertem Token | Alle Nodes vertrauen einander; Schutz beim Beitritt reicht |
-| 2 | Konsistenz pro Objekt, keine Mehr-Item-Transaktionen | Vom Betreiber so entschieden; spart Locks und Latenz |
-| 3 | Commit braucht Mehrheit; Antwort erst nach allen Replikaten; Lesen braucht Mehrheit | Konsistenz über Quorum, Antwort-Semantik separat |
-| 4 | Geordneter Keyspace, Range-Shards | Prefix-Scans ohne Full-Scan |
-| 5 | Ein Keyspace-Token-Ring, zwei Platzierungspolicies | Eine Mitgliedschaft, getrennte Gewichte |
-| 6 | 16-MiB-Chunks, darunter ganzes Objekt | Passt zu S3-Multipart (min. 5 MiB) |
-| 7 | T-Man + Cyclon für Membership | In Scalaris erprobt, repariert den Ring nach Partitionen |
-| 8 | Rust | Performance und Speichersicherheit |
-| 9 | Multi-Raft-Log pro Shard, Leader-Lease für Reads | Erprobte Gruppenlogik, Snapshots, Leader-Wechsel |
-| 10 | Shard-Map in eigener Raft-Gruppe, Gossip nur Health | Verhindert Split-Brain bei veralteter Sicht |
-| 11 | Manifest als eigener Chunk | Kleine Registerwerte, auch bei 5 TiB |
-| 12 | Kein Cross-Object-Dedup in v1 | Vermeidet verteiltes Refcounting ohne Mehr-Item-Txn |
-| 13 | Chunk-Platzierung im Manifest festgehalten | Rebalancing darf keine Chunks unerreichbar machen |
-| 14 | Antwort erst nach r von r fsync; Commit braucht Mehrheit | Kein Schreiben in unterreplizierten Zustand |
-| 15 | Upload- und Multipart-Zustand linearisierbar | `restic` und `rclone` brechen sonst bei Wiederaufnahme |
-| 16 | `CopyObject` über 5 MiB intern als Multipart | Kein grosser Wert in einem Schritt |
-| 17 | Replikationsfaktor pro Bucket, Default 3, Minimum 3 | Unterschiedliche Haltbarkeit je Datensatz; r=2 bietet keinen Ausfallschutz |
-| 18 | Replikate auf disjunkten Nodes, Lesen braucht Mehrheit von r | Ein Node-Ausfall darf kein Objekt verlieren |
-| 19 | Membership über T-Man + Cyclon und Dead-Node-Cache | Ring-Reparatur nach Partitionen ist belegt |
-| 20 | Mindestgrösse 3 Nodes, kein Dev-Modus mit 1–2 Nodes | Keine vorgetäuschte Haltbarkeit |
-| 21 | Webinterface pro Node auf Port 8090, read-only, plus JSON-API — seit Plan 4 schreibend hinter Admin-Login (Amendement in Betriebsoberfläche) | Betriebszustand ohne extra Werkzeug sichtbar |
-| 22 | Oberfläche als React-SPA mit CoreUI | Schnell baubar, vertraute Komponenten |
-| 23 | Dependency Injection über Shaku | Services austauschbar, Tests ohne Netzwerk |
-| 24 | Bei 2 erreichbaren Nodes: Lesen ja, Schreiben 503 | Verfügbarkeit ohne Unterreplikation |
-| 25 | E2E mit drei Node-Instanzen, ohne Docker | Schnelle Tests ohne Container-Abhängigkeit |
+| 1 | Closed union, join via signed token | All nodes trust each other; protection at join time suffices |
+| 2 | Consistency per object, no multi-item transactions | Decided this way by the operator; saves locks and latency |
+| 3 | Commit needs majority; reply only after all replicas; reads need majority | Consistency via quorum, reply semantics separate |
+| 4 | Ordered keyspace, range shards | Prefix scans without full scan |
+| 5 | One keyspace token ring, two placement policies | One membership, separate weights |
+| 6 | 16-MiB chunks, below that the whole object | Fits S3 multipart (min. 5 MiB) |
+| 7 | T-Man + Cyclon for membership | Proven in Scalaris, repairs the ring after partitions |
+| 8 | Rust | Performance and storage safety |
+| 9 | Multi-Raft log per shard, leader lease for reads | Proven group logic, snapshots, leader changes |
+| 10 | Shard map in its own Raft group, gossip only health | Prevents split-brain on a stale view |
+| 11 | Manifest as its own chunk | Small register values, even at 5 TiB |
+| 12 | No cross-object dedup in v1 | Avoids distributed refcounting without multi-item txns |
+| 13 | Chunk placement recorded in the manifest | Rebalancing must not make chunks unreachable |
+| 14 | Reply only after r of r fsync; commit needs majority | No writing into an under-replicated state |
+| 15 | Upload and multipart state linearizable | `restic` and `rclone` would otherwise break on resume |
+| 16 | `CopyObject` above 5 MiB internally as multipart | No large value in one step |
+| 17 | Replication factor per bucket, default 3, minimum 3 | Different durability per dataset; r=2 offers no failure protection |
+| 18 | Replicas on disjoint nodes, reads need majority of r | One node failure must not lose an object |
+| 19 | Membership via T-Man + Cyclon and dead-node cache | Ring repair after partitions is documented |
+| 20 | Minimum size 3 nodes, no dev mode with 1–2 nodes | No feigned durability |
+| 21 | Web interface per node on port 8090, read-only, plus JSON API — since Plan 4 writable behind admin login (amendment in operations surface) | Operational state visible without extra tooling |
+| 22 | Surface as React SPA with CoreUI | Quick to build, familiar components |
+| 23 | Dependency injection via Shaku | Services swappable, tests without network |
+| 24 | With 2 reachable nodes: reads yes, writes 503 | Availability without under-replication |
+| 25 | E2E with three node instances, without Docker | Fast tests without container dependency |
 
-## Meine Annahmen
+## My assumptions
 
-Diese Punkte habe ich entschieden, damit das Design planbar ist. Sie sind korrigierbar:
+I decided these points so the design is plannable. They are correctable:
 
-1. **Nutzer-Auth:** statische Access Keys pro Nutzer, per CLI angelegt, Secrets in den
-   Metadaten. Kein IAM.
-2. **Transport:** TLS zwischen Nodes und zum Client. Verschlüsselung at rest später.
-3. **Cluster-Grösse:** Ziel 3–1000 Nodes. Darüber wird das Design neu bewertet.
-4. **List-Konsistenz:** Ein `ListObjectsV2` liefert pro Range einen konsistenten Stand,
-   aber keinen globalen Snapshot über alle Ranges. Das ist die übliche S3-Schwäche und
-   für die genannten Clients akzeptabel.
-5. **Maximale Objektgrösse:** 5 TiB, wie bei S3.
-6. **Metadaten-Engine:** eingebettete KV-Datenbank pro Node, Auswahl bleibt dem Builder
-   überlassen.
+1. **User auth:** static access keys per user, created via CLI, secrets in the
+   metadata. No IAM.
+2. **Transport:** TLS between nodes and to the client. Encryption at rest later.
+3. **Cluster size:** target 3–1000 nodes. Beyond that the design is reevaluated.
+4. **List consistency:** one `ListObjectsV2` delivers a consistent state per range,
+   but no global snapshot over all ranges. That is the usual S3 weakness and
+   acceptable for the named clients.
+5. **Maximum object size:** 5 TiB, as with S3.
+6. **Metadata engine:** embedded KV database per node, the choice stays with the
+   builder.
 
-## Teststrategie
+## Test strategy
 
-- **Unit:** pro Crate, ohne Netzwerk. Shaku erlaubt es, Clock, RNG und Peer-Transport zu
-  ersetzen.
-- **Integration:** drei Node-Instanzen im selben Prozess mit Port 0, echte HTTP-Aufrufe.
-  Das ist der Standard-E2E-Pfad in `cargo test`; kein Docker nötig.
-- **Prozess-E2E:** drei getrennte Binaries über einen Test-Runner mit `std::process::Command`
-  für Abnahme und CLI-Verhalten. Docker-Compose und testcontainers sind bewusst nicht Teil
-  des Projekts.
-- **Frontend:** Vitest plus React Testing Library für die Statusansicht. Kein Browser-E2E
-  in Version 1.
+- **Unit:** per crate, without network. Shaku makes it possible to replace clock,
+  RNG, and peer transport.
+- **Integration:** three node instances in the same process with port 0, real HTTP
+  calls. That is the standard E2E path in `cargo test`; no Docker needed.
+- **Process E2E:** three separate binaries via a test runner with `std::process::Command`
+  for acceptance and CLI behaviour. Docker Compose and testcontainers are deliberately
+  not part of the project.
+- **Frontend:** Vitest plus React Testing Library for the status view. No browser E2E
+  in version 1.
 
-## Erster Meilenstein
+## First milestone
 
-Drei Nodes im LAN, Beitritt per Join-Token, danach:
+Three nodes in the LAN, join via join token, then:
 
-1. Bucket anlegen, Objekt per `aws cli` schreiben und lesen.
-2. `rclone` kopiert einen Verzeichnisbaum und listet ihn mit Prefix.
-3. `restic` sichert und stellt wieder her.
-4. `s3fs` mountet einen Bucket und liest eine Datei per Range.
-5. Ein Node wird hart beendet: Lesen läuft weiter, Schreiben antwortet `503`.
+1. Create a bucket, write and read an object via `aws cli`.
+2. `rclone` copies a directory tree and lists it with prefix.
+3. `restic` backs up and restores.
+4. `s3fs` mounts a bucket and reads one file via range.
+5. One node is killed hard: reads keep running, writes answer `503`.
 
-## Was dem Builder überlassen bleibt
+## What stays up to the builder
 
-- Wahl der KV-Engine und des Serialisierungsformats.
-- Interne Crate-Aufteilung und Modulgrenzen.
-- Konkreter Gossip-Algorithmus und Timing-Parameter.
-- Leader-Wahl pro Shard und Lease-Dauer.
-- Repair-Strategie im Detail (Priorisierung, Drosselung).
-- Metrik- und Log-Format.
+- Choice of KV engine and serialization format.
+- Internal crate split and module boundaries.
+- Concrete gossip algorithm and timing parameters.
+- Leader election per shard and lease duration.
+- Repair strategy in detail (prioritization, throttling).
+- Metric and log format.
 
-## Referenzen
+## References
+
+Citations use the keys in `references.bib`.
 
 - Schintke, Reinefeld, Haridi, Schütt: *Enhanced Paxos Commit for Transactions on DHTs*.
-  ZIB-Report 09-28, 2009. → `docs/papers/2009-zib-09-28-paxos-commit-dht.pdf`
+  ZIB-Report 09-28, 2009 (see `references.bib`, key `schintke2009paxoscommit`).
 - Hennig: *Resilience and Scalability of the publish/subscribe system*. XtreemOS
-  Deliverable D3.2.7, 2009 (Overlay-Maintenance mit T-Man und Cyclon).
-  → `docs/papers/2009-xtreemos-d3.2.7-scalaris-overlay-maintenance.pdf`
+  Deliverable D3.2.7, 2009 (overlay maintenance with T-Man and Cyclon)
+  (see `references.bib`, key `hennig2009d327`).
 - Jelasity, Babaoglu: *T-Man: Gossip-based Overlay Topology Management*.
 - Voulgaris, Gavidia, van Steen: *Cyclon: Inexpensive Membership Management for
   Unstructured P2P Overlays*.
-- OpenRaft: Multi-Raft, Joint Consensus, Snapshots, Linearizable Reads.
+- OpenRaft: multi-Raft, joint consensus, snapshots, linearizable reads.
   https://github.com/databendlabs/openraft
-- Garage: Design, Internals und dokumentierte Grenzen.
+- Garage: design, internals, and documented limits.
   https://garagehq.deuxfleurs.fr/documentation/reference-manual/known-issues/
-- MinIO-Repository: archiviert, letzter Push 24.04.2026.
+- MinIO repository: archived, last push 24.04.2026.
   https://api.github.com/repos/minio/minio

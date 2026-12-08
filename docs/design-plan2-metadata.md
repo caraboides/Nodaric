@@ -1,165 +1,165 @@
-# Nodaric — Design Plan 2: Metadaten-Ebene
+# Nodaric — Design Plan 2: Metadata Plane
 
-- **Status:** Entwurf zur Freigabe
-- **Datum:** 2026-12-02
-- **Vorlage:** `docs/design.md` (Systemdesign), gebaut auf Plan 1 (`main`)
+- **Status:** Draft for approval
+- **Date:** 2026-12-02
+- **Template:** `docs/design.md` (system design), built on Plan 1 (`main`)
 
-## Zweck
+## Purpose
 
-Die Metadaten-Ebene macht das Design-Versprechen einlösbar: Objekte
-(Bucket + Pfad + Metadaten) liegen konsens-repliziert in einem **geordneten
-Keyspace mit Range-Shards und Multi-Raft** — von Anfang an shards-fähig, damit
-Prefix-Listen, Schreiblast und Store-Grösse über die ganze Clustergrösse
-(3–1000 Nodes) verteilt sind statt an einer Gruppe zu hängen.
+The metadata plane makes the design promise true: objects
+(bucket + path + metadata) live consensus-replicated in an **ordered
+keyspace with range shards and multi-Raft** — shard-capable from the start, so
+prefix lists, write load, and store size are spread over the whole cluster size
+(3–1000 nodes) instead of hanging on one group.
 
-## Akzeptanzkriterien (Plan 2 fertig = alle erfüllt)
+## Acceptance criteria (Plan 2 done = all met)
 
-1. Drei echte Node-Prozesse bilden 2+ Range-Shards; ein Write auf Key X landet in der Gruppe, deren Range X enthält; die `ShardMap` in der Config-Gruppe ist die einzige Quelle für Range→Replikate.
-2. Prefix-`list(prefix, delimiter?, cursor?)` liefert sortierte Einträge über
-   alle betroffenen Shards, pro Shard snapshot-konsistent, global
-   nicht-snapshot-konsistent (wie S3).
-3. Linearisierbare Point-Reads. Schreib-Antwort folgt der Spec (`design.md`
-   Entscheidungen 3/14): Commit auf Mehrheit, **Antwort erst nach apply+fsync auf
-   allen drei Replikaten** (Timeout 2 s → 503). Abhängig von AC3: ein Kill eines
-   Nodes lässt Writes auf Shards **ohne** seinen Replica unbeeinträchtigt
-   weiterlaufen (Leaderwechsel automatisch); Shards **mit** betroffenem Replica
-   antworten 503 bis zum Rejoin — kein Datenverlust, kein Commit im
-   unterreplizierten Zustand. Rejoin nach Neustart stellt volle
-   Schreibbarkeit wieder her.
-4. Shard-Split: ein Range wird bei Grösse/Schreibdruck geteilt; während des
-   Splits sind Writes auf den Bereich kurz (ms) blockiert, Reads weiter möglich;
-   danach liegen beide Shards auf (überlappend erlaubten) Replikaten.
-5. Persistenter Raft-Log + State-Machine: Kill -9 eines Nodes, Neustart, keine
-   committeten Writes verloren, keine manuelle Wiederherstellung nötig.
-6. `scripts/dev-cluster.sh` zeigt die Metadaten-Dienste zusätzlich an; ein Debug-CLI (`nodaric meta put/get/list`) bedient die Ebene direkt.
+1. Three real node processes form 2+ range shards; a write on key X lands in the group whose range contains X; the `ShardMap` in the config group is the single source for range→replicas.
+2. Prefix `list(prefix, delimiter?, cursor?)` delivers sorted entries across
+   all affected shards, snapshot-consistent per shard, globally
+   not snapshot-consistent (like S3).
+3. Linearizable point reads. The write reply follows the spec (`design.md`
+   decisions 3/14): commit on majority, **reply only after apply+fsync on
+   all three replicas** (timeout 2 s → 503). Dependent on AC3: killing one
+   node leaves writes on shards **without** its replica running unaffected
+   (leader change automatic); shards **with** the affected replica answer 503
+   until rejoin — no data loss, no commit in the
+   under-replicated state. Rejoin after restart restores full
+   writability.
+4. Shard split: a range is split on size/write pressure; during the
+   split, writes to the area are blocked briefly (ms), reads stay possible;
+   afterwards both shards run on (overlap allowed) replicas.
+5. Persistent Raft log + state machine: kill -9 of a node, restart, no
+   committed writes lost, no manual recovery needed.
+6. `scripts/dev-cluster.sh` shows the metadata services as well; a debug CLI (`nodaric meta put/get/list`) serves the plane directly.
 
-## Nicht-Ziele in Plan 2
+## Non-goals in Plan 2
 
-- Kein S3-HTTP-Frontend, keine Chunks/Datenpfad (Plan 3).
-- Kein Learner-basiertes Rebalancing über Node-Grenzen (nur Split/Merge-Grundpfad).
-- Keine Verschlüsselung at rest, kein TLS (wie bisher).
+- No S3 HTTP frontend, no chunks/data path (Plan 3).
+- No learner-based rebalancing across node boundaries (only the split/merge basic path).
+- No encryption at rest, no TLS (as before).
 
-## Bausteine
+## Building blocks
 
-### 1. Keyspace und Keyform
+### 1. Keyspace and key form
 
-`MetaKey = bucket + \0 + pfad` (byteweise sortiert; `\0` trennt, da in Pfaden
-per S3-Regel OK aber bucket-Namen kein `\0` enthalten). Range-Grenzen sind
-`MetaKey`-Bytestrings. Shard-ID = u64 aus BLAKE3 der Range-Startgrenze (zur
-Initialzeit).
+`MetaKey = bucket + \0 + path` (byte-wise sorted; `\0` separates, since paths
+may contain it per the S3 rule but bucket names never contain `\0`). Range boundaries are
+`MetaKey` byte rings. Shard ID = u64 from BLAKE3 of the range start boundary (at
+initial time).
 
-### 2. Multi-Raft-Gruppen
+### 2. Multi-Raft groups
 
-- Crate-Aufteilung: `nodaric-meta` (neues Crate) mit ShardGroup-Logik;
-  `nodaric-config` hält die `ShardMap`.
-- Pro Shard eine `openraft::Raft`-Gruppe; gemeinsame HTTP-Verbindungen pro
-  Node-Paar über das Muster aus `openraft-multi` (Factory teilt Client-Pool).
-  Node-ID im Raft = unser `NodeId` (u128 → `C::NodeId = [u8;16]` mit Ord/Display;
-  or u64-Prefix-Kollision vermeiden: volle 16 Bytes).
-- Schreibpfad: Client → beliebiger Node → Node löst Shard via ShardMap auf →
-  Forward an Leader → Commit auf Mehrheit (3 Replikate, r=3 fix in Plan 2).
-- Lesepfad: Point-Read via Leader-Lease (`ReadPolicy::ReadIndex` auf dem
-  bekannten Leader, Fallback: majority read); Snapshot-List aus der lokalen
-  apply-pipeline des Leaders (iterierbarer KV-Scan).
-- `NodeInfo` enthält RPC-Adresse des Nodes (nur 1 Port für alles: Raft-Routes
-  hängen an der bestehenden axum-App, `/raft/<group>/...`).
+- Crate split: `nodaric-meta` (new crate) with shard-group logic;
+  `nodaric-config` holds the `ShardMap`.
+- One `openraft::Raft` group per shard; shared HTTP connections per
+  node pair via the pattern from `openraft-multi` (factory shares the client pool).
+  Raft node ID = our `NodeId` (u128 → `C::NodeId = [u8;16]` with Ord/Display;
+  or avoid u64-prefix collisions: full 16 bytes).
+- Write path: client → any node → node resolves the shard via ShardMap →
+  forward to leader → commit on majority (3 replicas, r=3 fixed in Plan 2).
+- Read path: point read via leader lease (`ReadPolicy::ReadIndex` on the
+  known leader, fallback: majority read); snapshot list from the local
+  apply pipeline of the leader (iterable KV scan).
+- `NodeInfo` contains the node's RPC address (only 1 port for everything: raft routes
+  hang on the existing axum app, `/raft/<group>/...`).
 
-### 3. Storage (Entscheidung)
+### 3. Storage (decision)
 
-- Engine: **redb** (pure Rust, sortierte `MultimapTable`, transaktional).
-  Begründung: RocksDB = C-Buildlast;sled eingestellt.
-- Ein `meta.redb` pro Node: Tabellen `raft_log(<group, index>, entry)`,
+- Engine: **redb** (pure Rust, sorted `MultimapTable`, transactional).
+  Rationale: RocksDB = C build burden; sled discontinued.
+- One `meta.redb` per node: tables `raft_log(<group, index>, entry)`,
   `raft_sm(<group>, key) → MetaValue`, `raft_meta(<group>, committed/vote/applied)`.
-- Snapshot: serialisierter Range-Klon des SM-Teils via `openraft::Snapshot`-
-  Streaming (Chunk-Upload wie im `raft-kv-rocksdb`-Beispiel).
+- Snapshot: serialized range clone of the SM part via `openraft::Snapshot`
+  streaming (chunk upload like in the `raft-kv-rocksdb` example).
 
-### 4. Config-Gruppe: Bring-up, Persistenz, Konfig-Membership
+### 4. Config group: bring-up, persistence, config membership
 
-Die Config-Gruppe verlässt den In-Memory-Zustand aus Plan 1:
+The config group leaves the in-memory state of Plan 1:
 
-- **Persistenz:** gleiches `meta.redb`-Schema wie die Shard-Gruppen (Tabellen-
-  Präfix `cfg`). Damit übersteht die Gruppe Node-Kills und -Restarts (AC5).
-- **Initiale Mitglieder:** die ersten drei Nodes, die dem Cluster beitreten.
-  Bootstrapper ist derjenige mit dem niedrigsten `NodeId` (deterministisch); er
-  ruft `initialize()` genau einmal auf, wenn `is_initialized()` false ist.
-  Doppelbootstrap ist dadurch ausgeschlossen, Partitionen verlieren die Gruppe
-  nur bei Verlust der Mehrheit.
-- **Reihenfolge Join:** erst Config-Commit (`AddMember`), dann Gossip-View-Merge.
-  Ein Node gilt als Mitglied erst nach dem Commit.
-- **Ausfall:** Tod eines Config-Mitglieds stoppt die Gruppe nicht (Mehrheit 2/3);
-  Replace ist in Plan 2 manuell per CLI, kein automatischer Ersatz-Planner.
+- **Persistence:** same `meta.redb` schema as the shard groups (table
+  prefix `cfg`). That way the group survives node kills and restarts (AC5).
+- **Initial members:** the first three nodes that join the cluster.
+  The bootstrapper is the one with the lowest `NodeId` (deterministic); it
+  calls `initialize()` exactly once when `is_initialized()` is false.
+  Double bootstrap is thereby excluded; partitions lose the group
+  only on loss of the majority.
+- **Join order:** config commit first (`AddMember`), then gossip view merge.
+  A node counts as a member only after the commit.
+- **Failure:** death of a config member does not stop the group (majority 2/3);
+  replace is manual via CLI in Plan 2, no automatic replacement planner.
 
-### 5. Split: linkes Kind = Muttergruppe
+### 5. Split: left child = mother group
 
-- Die **Muttergruppe behält ihre Shard-ID** und wird auf die linke Range
-  verengt; die rechte Range bekommt eine **neue** Gruppe/ID. Damit ist die
-  Säufung nur für eine Seite nötig und die ShardMap bleibt stabil referenziert.
-- **Rechte Gruppe:** Learner → Snapshot aus der Mutter → `add_learner` →
-  `change_membership`; Log startet leer (Standard-Raft-Lernerverhalten).
-- **Fencing nach Commit:** jede Gruppe trägt eine `epoch` (monoton, mit jedem
-  Map-Eintrag in der Config committet). Schreibzugriffe prüfen die eigene
-  Range gegen die lokale ShardMap-Kopie; liegt der Key ausserhalb (weil gesplittet
-  und die eigene Range verengt ist) oder stimmt die `epoch` nicht, antwortet die
-  Gruppe `570 NotShardOwner` mit Ziel-Shard — Clients refetchen die Map und
-  routen neu. Kein „Wackelkontakt": die Mutter lehnt die rechte Range nach
-  verengtem Commit dauerhaft ab.
-- **Crash-Punkte:**
-  - Snapshot fertig, Config-Commit nicht erreicht → Mutter schreibt weiter
-    (Commit nie committet); die verwaiste rechte Learner-Gruppe wird beim
-    nächsten Planner-Lauf als Orphan eingesammelt (GC nach TTL).
-  - Abort mitten im Quiesce (Timeout) → Mutter unquiesct, kein Config-Eintrag.
-  - Config-Commit erreicht, Node crasht vor Apply → Raft-Log + redb sichern
-    den committeten Eintrag; nach Rejoin greift Fencing automatisch.
+- The **mother group keeps its shard ID** and narrows to the left range; the right
+  range gets a **new** group/ID. That way stacking is needed for only one side
+  and the ShardMap stays stably referenced.
+- **Right group:** learner → snapshot from the mother → `add_learner` →
+  `change_membership`; log starts empty (standard raft learner behaviour).
+- **Fencing after commit:** every group carries an `epoch` (monotonic, committed
+  with every map entry in the config). Write requests check their own
+  range against the local ShardMap copy; if the key lies outside (because it was
+  split and own range narrowed) or the `epoch` does not match, the group answers
+  `570 NotShardOwner` with the target shard — clients refetch the map and
+  reroute. No "loose contact": the mother rejects the right range permanently
+  after the narrowing commit.
+- **Crash points:**
+  - Snapshot done, config commit not reached → mother keeps writing
+    (commit never committed); the orphaned right learner group is collected
+    as an orphan on the next planner run (GC after TTL).
+  - Abort mid-quiesce (timeout) → mother unquiesces, no config entry.
+  - Config commit reached, node crashes before apply → raft log + redb secure
+    the committed entry; after rejoin fencing kicks in automatically.
 
-### 6. Initiale Shards und Planner
+### 6. Initial shards and planner
 
-- **Initiales Mapping:** beim ersten Write auf ein Shard-loses Keyspace-Segment
-  legt die Config-Gruppe genau **eine** initiale Gruppe an (ganzer Keyspace,
-  Replikate = 3 beste Metadaten-Nodes). AC1 („2+ Shards") wird durch einen
-  erzwungenen Split erfüllt, nicht durch Vorab-Zerschneidung.
-- **Planner** (läuft auf dem Leader der Config-Gruppe): pollt Shard-Statistik
-  (`size_bytes`, `writes_total`, `epoch`) im bestehenden Ping-/Status-Pfad und
-  löst Split aus, wenn `size_bytes > 64 MB` oder Writes/s über Schwelle.
-  Die Split-Auslöser sind damit ein echtes, getestetes Bauteil: ein Task für
-  Statistik-Report, einer für die Planner-Loop, einer für Orphan-GC.
+- **Initial mapping:** on the first write to a shard-less keyspace segment
+  the config group creates exactly **one** initial group (whole keyspace,
+  replicas = 3 best metadata nodes). AC1 ("2+ shards") is fulfilled by a
+  forced split, not by pre-cutting.
+- **Planner** (runs on the leader of the config group): polls shard statistics
+  (`size_bytes`, `writes_total`, `epoch`) in the existing ping/status path and
+  triggers a split when `size_bytes > 64 MB` or writes/s over threshold.
+  The split triggers are thus a real, tested component: one task for
+  statistics reporting, one for the planner loop, one for orphan GC.
 
-### 7. Scope: Merge und Bucket-Register
+### 7. Scope: merge and bucket register
 
-- **Merge ist NICHT in Plan 2.** Kein `ConfigCmd::MergeShard`, kein Protokoll,
-  kein Abnahmekriterium. Merge wird auf Plan 3 oder später vertagt; die
-  Split-Umkehrbarkeit ist nicht Teil der Abnahme. (Entscheidung, damit der
-  zweite Quiesce-/Fencing-Pfad nicht versteckt in den Scope kriecht.)
-- **Bucket-Register IST in Plan 2** (nicht Plan 3), weil AC2 (`list`) und AC6
-  (`meta put/get/list`) Bucket-Grenzen brauchen und `design.md` das Register im
-  Config-Bereich verortet. `ConfigCmd::{AddBucket, RemoveBucket}` + Status-API;
-  Leere-Bucket-Regel für Delete wie S3 (409 bei Nicht-leer).
+- **Merge is NOT in Plan 2.** No `ConfigCmd::MergeShard`, no protocol,
+  no acceptance criterion. Merge is deferred to Plan 3 or later; the
+  split reversibility is not part of acceptance. (Decision, so the
+  second quiesce/fencing path does not creep into the scope hidden.)
+- **Bucket register IS in Plan 2** (not Plan 3), because AC2 (`list`) and AC6
+  (`meta put/get/list`) need bucket boundaries and `design.md` locates the register in
+  the config area. `ConfigCmd::{AddBucket, RemoveBucket}` + status API;
+  empty-bucket rule for delete like S3 (409 when not empty).
 
-### 8. Node-API (intern, JSON)
+### 8. Node API (internal, JSON)
 
 `POST /v1/meta/put {key, value}` · `GET /v1/meta/get?key=` ·
 `GET /v1/meta/list?prefix=&start_after=&limit=` (cursor = start_after) ·
-`DELETE /v1/meta/delete {key}`. Fehler: 503 `not_leader` mit Leader-Hinweis,
-404, 409. S3-Plan 3 mappt darauf.
+`DELETE /v1/meta/delete {key}`. Errors: 503 `not_leader` with leader hint,
+404, 409. S3 Plan 3 maps onto it.
 
-## Getestete Risiken / offene Punkte
+## Tested risks / open points
 
-- Multi-Raft-Verbindungszahl: 1000 Nodes × viele Gruppen → Connection-Pool pro
-  Node-Paar (openraft-multi-Muster), ein HTTP-Listener.
-- Split während Node-Kill: Quiesce-Fenster muss Timeout + Abbruch haben
-  (Abort → kein Commit, Mutter schreibt weiter).
-- redb concurrent writers vs. apply-Pipeline: ein Writer-Task pro Gruppe,
-  Queue davor.
-- Gossip vs. Config-Gruppe: Join-Reihenfolge — erst Config-committen, dann
-  View-Merge (Plan-1-Verhalten bleibt, Config-Gruppe wird verdrahtet).
+- Multi-Raft connection count: 1000 nodes × many groups → connection pool per
+  node pair (openraft-multi pattern), one HTTP listener.
+- Split during node kill: the quiesce window must have timeout + abort
+  (abort → no commit, mother keeps writing).
+- redb concurrent writers vs. apply pipeline: one writer task per group,
+  queue in front.
+- Gossip vs. config group: join order — commit config first, then
+  view merge (Plan-1 behaviour stays, the config group gets wired in).
 
-## Mein Stand zu den Entscheidungen
+## My stand on the decisions
 
-1. **redb** als Engine — meine Wahl, begründet oben.
-2. **Ein HTTP-Listener** für Raft+Gossip+Meta (Ports: rpc 9001) — hält Ops einfach.
-3. **r=3 fix für Metadaten** in Plan 2; Bucket-Faktor nur für Daten (Plan 3).
-4. **NodeId = 16 Bytes als openraft-NodeId** — keine Kollisions-Bastelpfade.
+1. **redb** as engine — my choice, justified above.
+2. **One HTTP listener** for raft+gossip+meta (port: rpc 9001) — keeps ops simple.
+3. **r=3 fixed for metadata** in Plan 2; bucket factor only for data (Plan 3).
+4. **NodeId = 16 bytes as openraft NodeId** — no collision hack paths.
 
-Zeitbild: grob 1,5–2 Wochen Agent-Zeit bei Plan-1-Tempo (14 → ~16–18 Tasks).
+Time picture: roughly 1.5–2 weeks of agent time at Plan-1 pace (14 → ~16–18 tasks).
 
-Betrieb: Der Dev-Cluster inkl. seiner Crash-Fenster (Replace, Bootstrap-Falle,
-Quiesce-Gate) ist dokumentiert in [Runbook: Nodaric-Dev-Cluster](runbook-dev-cluster.md).
+Operation: the dev cluster incl. its crash windows (replace, bootstrap trap,
+quiesce gate) is documented in [Runbook: Nodaric dev cluster](runbook-dev-cluster.md).

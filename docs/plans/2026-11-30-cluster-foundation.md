@@ -2,41 +2,41 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Ein startbarer Nodaric-Node mit Identität, Join-Token, Gossip-Mitgliedschaft (Cyclon + T-Man), Failure Detection, Schreibfreigabe-Status und React-Statusoberfläche.
+**Goal:** A startable Nodaric node with identity, join token, gossip membership (Cyclon + T-Man), failure detection, write-admission status, and a React status surface.
 
-**Architecture:** Rust-Workspace mit vier Crates (`nodaric-core`, `nodaric-membership`, `nodaric-config`, `nodaric-node`). Services werden über Shaku verdrahtet. Knoten sprechen HTTP/JSON auf Port 9001; die Oberfläche läuft auf 8090 und ist eine React-SPA mit CoreUI. Shard-Map und Bucket-Register liegen in einer OpenRaft-Gruppe.
+**Architecture:** Rust workspace with four crates (`nodaric-core`, `nodaric-membership`, `nodaric-config`, `nodaric-node`). Services are wired via Shaku. Nodes speak HTTP/JSON on port 9001; the surface runs on 8090 and is a React SPA with CoreUI. Shard map and bucket register live in one OpenRaft group.
 
-**Tech Stack:** Rust 2021 (min. 1.88), tokio 1, axum 0.8, tower-http 0.7, reqwest 0.12, serde 1, ed25519-dalek 3, jsonwebtoken 12 mit `rust_crypto`, rand 0.8, sha2 0.10, shaku 0.6, shaku_axum 0.6, clap 4, tracing 0.1, thiserror 1. Frontend: React 18, CoreUI React, Vite, Vitest. Kein Docker, keine testcontainers.
+**Tech Stack:** Rust 2021 (min. 1.88), tokio 1, axum 0.8, tower-http 0.7, reqwest 0.12, serde 1, ed25519-dalek 3, jsonwebtoken 12 with `rust_crypto`, rand 0.8, sha2 0.10, shaku 0.6, shaku_axum 0.6, clap 4, tracing 0.1, thiserror 1. Frontend: React 18, CoreUI React, Vite, Vitest. No Docker, no testcontainers.
 
 **Spec:** `docs/design.md`
 
 ## Global Constraints
 
-- Mindestgrösse des Clusters: 3 Nodes. Weniger wird abgelehnt, nicht unterstützt.
-- Alle Nodes vertrauen einander; Zugang nur über gültiges Join-Token.
-- Join-Token: JWT, Ed25519-signiert, mit Ablaufzeit.
-- Gewichte: `metadata + data == 10000` (Basispunkte), beide `0..=10000`.
-- Schreiben nur, wenn alle Replikate erreichbar sind; Lesen braucht eine Mehrheit.
-  Bei 2 erreichbaren Nodes antworten Schreibpfade mit `503`, Lesepfade funktionieren.
-- Node-RPC auf Port 9001, Webinterface auf 8090, S3 später auf 9000.
-- Abhängigkeiten werden über Shaku komponiert, nicht als globale Singletons.
-- E2E läuft ohne Docker: drei Node-Instanzen im selben Prozess, plus ein Prozess-Runner für die CLI.
-- Betrieb im LAN; keine NAT-Traversierung.
-- Shard-Grenzen liegen im Keyspace, nicht im Ring der Node-IDs.
-- Dokumentation und Kommentare auf Deutsch, Bezeichner im Code auf Englisch.
+- Minimum cluster size: 3 nodes. Fewer is rejected, not supported.
+- All nodes trust each other; access only via a valid join token.
+- Join token: JWT, Ed25519-signed, with expiry.
+- Weights: `metadata + data == 10000` (basis points), both `0..=10000`.
+- Write only when all replicas are reachable; reads need a majority.
+  With 2 reachable nodes write paths answer `503`, read paths keep working.
+- Node RPC on port 9001, web interface on 8090, S3 later on 9000.
+- Dependencies are composed via Shaku, not as global singletons.
+- E2E runs without Docker: three node instances in the same process, plus a process runner for the CLI.
+- Operation in the LAN; no NAT traversal.
+- Shard boundaries live in the keyspace, not in the ring of node IDs.
+- Documentation and comments in German, identifiers in code in English. *(House language rule at the time of this plan; since Plan 6 all project text is simple English.)*
 
 ## Review Focus
 
-- **Abgelaufenes Token** darf keinen Beitritt erlauben, auch nicht bei kleiner Uhrabweichung.
-- **Gefälschtes Token** (Signatur, Payload, Cluster-ID) muss mit 403 abgelehnt werden.
-- **Doppelte Node-ID mit anderem Schlüssel** darf den bestehenden Eintrag nicht überschreiben.
-- **Port belegt** muss beim Start eine klare Fehlermeldung erzeugen, keinen Panic.
-- **Zwei erreichbare Nodes** müssen `writable = false` melden, während `GET /v1/status` und
-  spätere Lesezugriffe weiterlaufen.
+- An **expired token** must not allow a join, even with small clock drift.
+- A **forged token** (signature, payload, cluster ID) must be rejected with 403.
+- A **duplicate node ID with a different key** must not overwrite the existing entry.
+- A **taken port** must produce a clear error message at start, no panic.
+- **Two reachable nodes** must report `writable = false` while `GET /v1/status` and
+  later read accesses keep running.
 
 ---
 
-### Task 1: Workspace und Konfiguration
+### Task 1: Workspace and configuration
 
 **Files:**
 - Create: `Cargo.toml`
@@ -49,9 +49,9 @@
 - Produces: `NodeConfig`, `NodeSection`, `ClusterSection`, `Weights`, `ConfigError`; `NodeConfig::from_toml_str(&str) -> Result<NodeConfig, ConfigError>`; `Weights::validate(&self) -> Result<(), ConfigError>`.
 - `ClusterSection { id: String, public_key: String, seed: Vec<SocketAddr>, join_token: Option<String> }`.
 - `NodeSection { name: String, listen: SocketAddr, ui_listen: SocketAddr, advertise_addr: SocketAddr, data_dir: PathBuf, ui_dir: PathBuf, identity_path: PathBuf }`.
-- `advertise_addr` ist die Adresse, unter der andere Nodes diesen Node erreichen; der Peer-Port wird nach dem Binden darauf gesetzt.
+- `advertise_addr` is the address under which other nodes reach this node; the peer port is set to it after binding.
 
-- [ ] **Step 1: Failing test schreiben**
+- [ ] **Step 1: Write the failing test**
 
 ```rust
 #[test]
@@ -79,19 +79,19 @@ data = 6000
 }
 ```
 
-- [ ] **Step 2: Test laufen lassen, Fehlschlag bestätigen**
+- [ ] **Step 2: Run the test, confirm the failure**
 
 Run: `cargo test -p nodaric-core config::tests::rejects_weights_that_do_not_sum_to_10000`
-Expected: FAIL, `NodeConfig` nicht definiert.
+Expected: FAIL, `NodeConfig` not defined.
 
-- [ ] **Step 3: Implementieren**
+- [ ] **Step 3: Implement**
 
-`Weights { metadata: u16, data: u16 }`, `validate` prüft Summe 10000 und Bereich. `NodeConfig` mit `serde::Deserialize`, `from_toml_str` nutzt `toml`. `ConfigError` als `thiserror`-Enum mit `InvalidWeights { metadata, data }` und `Parse(String)`. Defaults: `ui_dir = "ui/dist"`.
+`Weights { metadata: u16, data: u16 }`, `validate` checks sum 10000 and range. `NodeConfig` with `serde::Deserialize`, `from_toml_str` uses `toml`. `ConfigError` as a `thiserror` enum with `InvalidWeights { metadata, data }` and `Parse(String)`. Defaults: `ui_dir = "ui/dist"`.
 
-- [ ] **Step 4: Tests grün**
+- [ ] **Step 4: Tests green**
 
 Run: `cargo test -p nodaric-core`
-Expected: PASS, 2 Tests.
+Expected: PASS, 2 tests.
 
 - [ ] **Step 5: Commit**
 
@@ -102,7 +102,7 @@ git commit -m "feat(core): add node configuration"
 
 ---
 
-### Task 2: Node-Identität und Join-Token
+### Task 2: Node identity and join token
 
 **Files:**
 - Create: `crates/nodaric-core/src/identity.rs`
@@ -113,13 +113,13 @@ git commit -m "feat(core): add node configuration"
 **Interfaces:**
 - Produces: `NodeId`, `NodeIdentity`, `ClusterKey`, `JoinClaims`, `JoinToken`.
 - `NodeIdentity::generate() -> Self`; `NodeIdentity::public_key(&self) -> VerifyingKey`; `NodeIdentity::node_id(&self) -> NodeId`.
-- `NodeIdentity::load_or_create(path: &Path) -> Result<Self, IdentityError>` liest einen 32-Byte-Seed und legt ihn mit `0600` an, falls die Datei fehlt.
-- `NodeId::from_public_key(&VerifyingKey) -> NodeId`; `Display`/`FromStr` als 32 Hex-Zeichen.
+- `NodeIdentity::load_or_create(path: &Path) -> Result<Self, IdentityError>` reads a 32-byte seed and creates it with `0600` if the file is missing.
+- `NodeId::from_public_key(&VerifyingKey) -> NodeId`; `Display`/`FromStr` as 32 hex characters.
 - `JoinToken::issue(&ClusterKey, JoinClaims) -> Result<String, JoinError>`; `JoinToken::verify(token: &str, key: &VerifyingKey, cluster_id: &str) -> Result<JoinClaims, JoinError>`.
 - `JoinClaims { cluster_id: String, node_id: NodeId, public_key: String, weights: Weights, exp: u64 }`.
-- `verify` prüft zusätzlich `claims.node_id == NodeId::from_public_key(claims.public_key)`.
+- `verify` additionally checks `claims.node_id == NodeId::from_public_key(claims.public_key)`.
 
-- [ ] **Step 1: Failing tests schreiben**
+- [ ] **Step 1: Write the failing tests**
 
 ```rust
 #[test]
@@ -153,16 +153,16 @@ fn identity_survives_restart() {
 }
 ```
 
-- [ ] **Step 2: Fehlschlag bestätigen**
+- [ ] **Step 2: Confirm the failure**
 
 Run: `cargo test -p nodaric-core join::tests`
 Expected: FAIL.
 
-- [ ] **Step 3: Implementieren**
+- [ ] **Step 3: Implement**
 
-`NodeId` als `[u8; 16]` aus den ersten 16 Bytes von SHA-256 über den Public Key. `ClusterKey` umschliesst `SigningKey`. JWT mit `jsonwebtoken` 12 und `rust_crypto`-Feature, Algorithmus `EdDSA`, `exp` als Pflicht-Claim. Ablaufprüfung mit 5 s Toleranz gegen `SystemTime`, nicht `Instant`. `cluster_id` wird nach der Signaturprüfung verglichen. `load_or_create` schreibt den Seed mit `OpenOptions::mode(0o600)` atomar (temporäre Datei + rename).
+`NodeId` as `[u8; 16]` from the first 16 bytes of SHA-256 over the public key. `ClusterKey` wraps `SigningKey`. JWT with `jsonwebtoken` 12 and the `rust_crypto` feature, algorithm `EdDSA`, `exp` as a mandatory claim. Expiry check with 5 s tolerance against `SystemTime`, not `Instant`. `cluster_id` is compared after the signature check. `load_or_create` writes the seed atomically with `OpenOptions::mode(0o600)` (temporary file + rename).
 
-- [ ] **Step 4: Tests grün**
+- [ ] **Step 4: Tests green**
 
 Run: `cargo test -p nodaric-core`
 Expected: PASS.
@@ -176,7 +176,7 @@ git commit -m "feat(core): add node identity and join tokens"
 
 ---
 
-### Task 3: Peer-View mit Cyclon-Shuffle
+### Task 3: Peer view with Cyclon shuffle
 
 **Files:**
 - Create: `crates/nodaric-membership/Cargo.toml`
@@ -187,41 +187,41 @@ git commit -m "feat(core): add node identity and join tokens"
 **Interfaces:**
 - Produces: `PeerEntry { node_id: NodeId, public_key: String, addr: SocketAddr, weights: Weights, generation: u64 }`, `PeerView`, `ShuffleRequest`, `ShuffleResponse`.
 - `PeerView::new(k: usize) -> Self`; `merge(&mut self, incoming: Vec<PeerEntry>)`; `len()`; `entries()`; `random_peer(&mut self, rng: &mut impl Rng) -> Option<PeerEntry>`; `shuffle_out(&mut self, rng) -> (PeerEntry, Vec<PeerEntry>)`; `shuffle_in(&mut self, sender: PeerEntry, incoming: Vec<PeerEntry>)`.
-- `merge` verwirft Einträge mit ungültigem `node_id` oder leerem `public_key`; bei gleicher ID und anderem Schlüssel wird der eingehende Eintrag verworfen, nie ersetzt.
+- `merge` drops entries with an invalid `node_id` or empty `public_key`; on the same ID with a different key the incoming entry is dropped, never replaces.
 
-- [ ] **Step 1: Failing tests schreiben**
+- [ ] **Step 1: Write the failing tests**
 
 ```rust
 #[test]
 fn merge_keeps_view_size_and_deduplicates() {
-    // 12 Peers einfügen, k = 8
+    // insert 12 peers, k = 8
     assert_eq!(view.len(), 8);
     assert_eq!(unique_ids(&view), 8);
 }
 
 #[test]
 fn newer_generation_wins() {
-    // gleicher Node, generation 1 und 5
+    // same node, generation 1 and 5
     assert_eq!(view.entries()[0].generation, 5);
 }
 
 #[test]
 fn same_id_with_new_key_is_rejected() {
-    // eingehender Eintrag mit identischer NodeId, anderem PublicKey
+    // incoming entry with identical NodeId, different PublicKey
     assert_eq!(view.entries()[0].public_key, old_key);
 }
 ```
 
-- [ ] **Step 2: Fehlschlag bestätigen**
+- [ ] **Step 2: Confirm the failure**
 
 Run: `cargo test -p nodaric-membership`
 Expected: FAIL.
 
-- [ ] **Step 3: Implementieren**
+- [ ] **Step 3: Implement**
 
-`merge` sortiert nach `generation` absteigend und behält die ersten `k`. `shuffle_out` wählt einen zufälligen Peer, entfernt ihn, gibt ihn plus die Hälfte der restlichen Einträge zurück. `shuffle_in` fügt Sender und Einträge über `merge` ein.
+`merge` sorts by `generation` descending and keeps the first `k`. `shuffle_out` picks a random peer, removes it, and returns it plus half of the remaining entries. `shuffle_in` adds sender and entries via `merge`.
 
-- [ ] **Step 4: Tests grün**
+- [ ] **Step 4: Tests green**
 
 Run: `cargo test -p nodaric-membership`
 Expected: PASS.
@@ -235,7 +235,7 @@ git commit -m "feat(membership): add cyclon peer view"
 
 ---
 
-### Task 4: T-Man-Ringordnung
+### Task 4: T-Man ring ordering
 
 **Files:**
 - Create: `crates/nodaric-membership/src/topology.rs`
@@ -245,12 +245,12 @@ git commit -m "feat(membership): add cyclon peer view"
 **Interfaces:**
 - Produces: `ring_pos(id: &NodeId) -> u64`; `ring_distance(a: u64, b: u64) -> u64`; `tman_select(self_id: &NodeId, peers: &[PeerEntry], k: usize) -> Vec<PeerEntry>`.
 
-- [ ] **Step 1: Failing tests schreiben**
+- [ ] **Step 1: Write the failing tests**
 
 ```rust
 #[test]
 fn selects_half_predecessors_and_half_successors() {
-    // 9 Peers, k = 8: 4 preds, 4 succs, sortiert nach Distanz
+    // 9 peers, k = 8: 4 preds, 4 succs, sorted by distance
     let selected = tman_select(&me, &peers, 8);
     assert_eq!(selected.len(), 8);
     assert!(is_half_split(&me, &selected));
@@ -262,16 +262,16 @@ fn distance_wraps_around_the_ring() {
 }
 ```
 
-- [ ] **Step 2: Fehlschlag bestätigen**
+- [ ] **Step 2: Confirm the failure**
 
 Run: `cargo test -p nodaric-membership topology::tests`
 Expected: FAIL.
 
-- [ ] **Step 3: Implementieren**
+- [ ] **Step 3: Implement**
 
-`ring_pos` = erstes 8-Byte-Big-Endian-Prefix der Node-ID. `ring_distance = min(d, 2^64 - d)`. `tman_select` nimmt die `k/2` nächsten Vorgänger und `k/2` nächsten Nachfolger; bei ungeradem `k` bekommt der Successor den Rest.
+`ring_pos` = first 8-byte big-endian prefix of the node ID. `ring_distance = min(d, 2^64 - d)`. `tman_select` takes the `k/2` nearest predecessors and `k/2` nearest successors; with odd `k` the successor gets the remainder.
 
-- [ ] **Step 4: Tests grün**
+- [ ] **Step 4: Tests green**
 
 Run: `cargo test -p nodaric-membership`
 Expected: PASS.
@@ -285,7 +285,7 @@ git commit -m "feat(membership): add t-man ring selection"
 
 ---
 
-### Task 5: Failure Detector und Dead-Node-Cache
+### Task 5: Failure detector and dead-node cache
 
 **Files:**
 - Create: `crates/nodaric-membership/src/failure.rs`
@@ -294,10 +294,10 @@ git commit -m "feat(membership): add t-man ring selection"
 
 **Interfaces:**
 - Produces: `PeerState`, `FailureDetector`, `DeadNodeCache`.
-- `FailureDetector::new(timeout: Duration)`; `state(&self, id: &NodeId) -> PeerState`; `record_success(&mut self, id: &NodeId)`; `record_failure(&mut self, id: &NodeId, now: Instant) -> bool` (true = als tot markiert).
+- `FailureDetector::new(timeout: Duration)`; `state(&self, id: &NodeId) -> PeerState`; `record_success(&mut self, id: &NodeId)`; `record_failure(&mut self, id: &NodeId, now: Instant) -> bool` (true = marked as dead).
 - `DeadNodeCache::new(capacity: usize)`; `push(&mut self, id: NodeId, now: Instant)`; `due(&mut self, now: Instant, interval: Duration) -> Vec<NodeId>`; `remove(&mut self, id: &NodeId)`.
 
-- [ ] **Step 1: Failing tests schreiben**
+- [ ] **Step 1: Write the failing tests**
 
 ```rust
 #[test]
@@ -312,22 +312,22 @@ fn marks_peer_dead_after_timeout() {
 
 #[test]
 fn dead_node_cache_is_fifo_and_bounded() {
-    // 12 Einträge bei capacity 10
+    // 12 entries at capacity 10
     assert_eq!(cache.len(), 10);
     assert_eq!(cache.due(now, Duration::ZERO).len(), 10);
 }
 ```
 
-- [ ] **Step 2: Fehlschlag bestätigen**
+- [ ] **Step 2: Confirm the failure**
 
 Run: `cargo test -p nodaric-membership failure::tests`
 Expected: FAIL.
 
-- [ ] **Step 3: Implementieren**
+- [ ] **Step 3: Implement**
 
-Zustand pro Peer: `Alive`, `Suspect { since }`, `Dead`. `record_failure` setzt beim ersten Fehlschlag `Suspect`; liegt `now - since >= timeout`, wird `Dead` zurückgegeben. `DeadNodeCache` als `VecDeque` mit fester Kapazität, FIFO-Verdrängung.
+State per peer: `Alive`, `Suspect { since }`, `Dead`. `record_failure` sets `Suspect` on the first failure; if `now - since >= timeout`, `Dead` is returned. `DeadNodeCache` as a `VecDeque` with fixed capacity, FIFO eviction.
 
-- [ ] **Step 4: Tests grün**
+- [ ] **Step 4: Tests green**
 
 Run: `cargo test -p nodaric-membership`
 Expected: PASS.
@@ -341,7 +341,7 @@ git commit -m "feat(membership): add failure detection and dead node cache"
 
 ---
 
-### Task 6: Service-Komposition mit Shaku
+### Task 6: Service composition with Shaku
 
 **Files:**
 - Create: `crates/nodaric-node/Cargo.toml`
@@ -352,11 +352,11 @@ git commit -m "feat(membership): add failure detection and dead node cache"
 **Interfaces:**
 - Produces: `Clock`, `ViewStore`, `SystemClock`, `SharedView`, `AppModule`.
 - `Clock: Interface { fn now(&self) -> SystemTime }`; `ViewStore: Interface { fn snapshot(&self) -> Vec<PeerEntry>; fn merge(&self, incoming: Vec<PeerEntry>); fn writable(&self) -> bool }`.
-- `AppModule` per `shaku::module!` mit `SystemClock` und `SharedView`; `AppModule::builder().build()`.
+- `AppModule` via `shaku::module!` with `SystemClock` and `SharedView`; `AppModule::builder().build()`.
 - `SharedView::new(k: usize, self_entry: PeerEntry) -> Self`.
-- Axum hält `Arc<AppModule>` im State; Komponenten werden als `Arc<dyn Clock>` bzw. `Arc<dyn ViewStore>` injiziert. `FixedClock` wird per `with_component_override::<dyn Clock>(Box::new(FixedClock::provide))` registriert.
+- Axum holds `Arc<AppModule>` in the state; components are injected as `Arc<dyn Clock>` and `Arc<dyn ViewStore>`. `FixedClock` is registered via `with_component_override::<dyn Clock>(Box::new(FixedClock::provide))`.
 
-- [ ] **Step 1: Failing tests schreiben**
+- [ ] **Step 1: Write the failing tests**
 
 ```rust
 #[test]
@@ -374,16 +374,16 @@ fn component_override_replaces_clock() {
 }
 ```
 
-- [ ] **Step 2: Fehlschlag bestätigen**
+- [ ] **Step 2: Confirm the failure**
 
 Run: `cargo test -p nodaric-node composition::tests`
 Expected: FAIL.
 
-- [ ] **Step 3: Implementieren**
+- [ ] **Step 3: Implement**
 
-`#[derive(Component)] #[shaku(interface = Clock)]` für `SystemClock`; `SharedView` hält `Arc<RwLock<PeerView>>` mit `#[shaku(default)]`. `shaku::module!` deklariert beide Komponenten. `writable()` liefert `snapshot().len() >= 3` (in Plan 1; später ersetzt durch Replikat-Health). `Clock::now()` liefert `SystemTime::now()`, damit JWT-Ablauf und Logs dieselbe Zeitbasis nutzen.
+`#[derive(Component)] #[shaku(interface = Clock)]` for `SystemClock`; `SharedView` holds `Arc<RwLock<PeerView>>` with `#[shaku(default)]`. `shaku::module!` declares both components. `writable()` returns `snapshot().len() >= 3` (in Plan 1; later replaced by replica health). `Clock::now()` returns `SystemTime::now()`, so JWT expiry and logs use the same time base.
 
-- [ ] **Step 4: Tests grün**
+- [ ] **Step 4: Tests green**
 
 Run: `cargo test -p nodaric-node`
 Expected: PASS.
@@ -397,7 +397,7 @@ git commit -m "feat(node): compose services with shaku"
 
 ---
 
-### Task 7: Gossip-HTTP-API
+### Task 7: Gossip HTTP API
 
 **Files:**
 - Create: `crates/nodaric-node/src/http.rs`
@@ -406,11 +406,11 @@ git commit -m "feat(node): compose services with shaku"
 **Interfaces:**
 - Produces: `router(state: Arc<AppModule>) -> axum::Router`; `AppState { config: NodeConfig, identity: NodeIdentity, view: Arc<dyn ViewStore>, clock: Arc<dyn Clock> }`.
 - `StatusResponse { node_id: String, cluster_id: String, version: String, uptime_s: u64, writable: bool, buckets: Option<u64>, objects: Option<u64>, capacity: Option<Capacity>, members: Vec<MemberInfo> }`.
-- `Capacity { used_bytes: u64, free_bytes: u64 }`; `buckets`, `objects` und `capacity` sind in Plan 1 `null`, weil die Datenpfade noch fehlen.
+- `Capacity { used_bytes: u64, free_bytes: u64 }`; `buckets`, `objects`, and `capacity` are `null` in Plan 1 because the data paths do not exist yet.
 - `MemberInfo { node_id: String, addr: String, state: String, metadata_weight: u16, data_weight: u16 }`.
-- Endpunkte: `POST /v1/gossip/shuffle`, `GET /v1/status`, `GET /api/v1/status`, `POST /v1/join`.
+- Endpoints: `POST /v1/gossip/shuffle`, `GET /v1/status`, `GET /api/v1/status`, `POST /v1/join`.
 
-- [ ] **Step 1: Failing tests schreiben**
+- [ ] **Step 1: Write the failing tests**
 
 ```rust
 #[tokio::test]
@@ -428,16 +428,16 @@ async fn join_with_invalid_token_is_forbidden() {
 }
 ```
 
-- [ ] **Step 2: Fehlschlag bestätigen**
+- [ ] **Step 2: Confirm the failure**
 
 Run: `cargo test -p nodaric-node`
 Expected: FAIL.
 
-- [ ] **Step 3: Implementieren**
+- [ ] **Step 3: Implement**
 
-Vier Routen in `axum::Router`, `tower::ServiceExt` als Dev-Dependency. Join prüft Token gegen `cluster.public_key` und antwortet bei Fehler mit 403 und `{"error":"invalid_token"}`. Die Absender-Adresse kommt aus `axum::extract::ConnectInfo<SocketAddr>` bzw. `into_make_service_with_connect_info`, nicht aus dem Request-Body. Der Body liefert nur den Token. `writable` kommt aus `view.writable()`. `capacity` wird über `statvfs` auf `data_dir` gefüllt, falls verfügbar; `buckets` und `objects` bleiben `null`.
+Four routes in `axum::Router`, `tower::ServiceExt` as a dev dependency. Join checks the token against `cluster.public_key` and answers with 403 and `{"error":"invalid_token"}` on error. The sender address comes from `axum::extract::ConnectInfo<SocketAddr>` resp. `into_make_service_with_connect_info`, not from the request body. The body delivers only the token. `writable` comes from `view.writable()`. `capacity` is filled via `statvfs` on `data_dir` if available; `buckets` and `objects` stay `null`.
 
-- [ ] **Step 4: Tests grün**
+- [ ] **Step 4: Tests green**
 
 Run: `cargo test -p nodaric-node`
 Expected: PASS.
@@ -451,7 +451,7 @@ git commit -m "feat(node): add gossip http api"
 
 ---
 
-### Task 8: Node-Runtime mit Intervallen
+### Task 8: Node runtime with intervals
 
 **Files:**
 - Create: `crates/nodaric-node/src/runtime.rs`
@@ -460,11 +460,11 @@ git commit -m "feat(node): add gossip http api"
 
 **Interfaces:**
 - Produces: `NodeHandle { node_id: NodeId, rpc_addr: SocketAddr, ui_addr: SocketAddr }`, `NodeHandle::shutdown(self)`.
-- `pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError>` liest die Identität über `identity_path` selbst.
-- `pub async fn run(config: NodeConfig) -> Result<(), NodeError>` läuft bis SIGTERM/SIGINT; `start` nutzt denselben Aufbau und gibt einen Abbruch-Handle zurück.
-- Intervalle: Cyclon 4,9 s, T-Man 10 s, Failure-Timeout 3 s.
+- `pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError>` reads the identity via `identity_path` itself.
+- `pub async fn run(config: NodeConfig) -> Result<(), NodeError>` runs until SIGTERM/SIGINT; `start` uses the same setup and returns an abort handle.
+- Intervals: Cyclon 4.9 s, T-Man 10 s, failure timeout 3 s.
 
-- [ ] **Step 1: Failing test schreiben**
+- [ ] **Step 1: Write the failing test**
 
 ```rust
 #[tokio::test]
@@ -480,19 +480,19 @@ async fn two_nodes_exchange_views() {
 }
 ```
 
-- [ ] **Step 2: Fehlschlag bestätigen**
+- [ ] **Step 2: Confirm the failure**
 
 Run: `cargo test -p nodaric-node --test two_nodes`
 Expected: FAIL.
 
-- [ ] **Step 3: Implementieren**
+- [ ] **Step 3: Implement**
 
-`start` bindet beide Listener (Port 0 erlaubt), löst `AppModule` auf, startet drei `tokio::spawn`-Tasks mit `tokio::time::interval` und gibt echte Adressen zurück. Der Peer-Eintrag nutzt `advertise_addr` mit dem tatsächlich gebundenen Port, nicht die Remote-Adresse des Clients. Beim Start wird pro Seed ein Join mit dem konfigurierten `join_token` versucht. Fehlt das Token bei gesetzten Seeds, bricht der Start mit `NodeError::MissingJoinToken` ab. `shutdown` bricht alle Tasks ab.
+`start` binds both listeners (port 0 allowed), resolves `AppModule`, starts three `tokio::spawn` tasks with `tokio::time::interval`, and returns the real addresses. The peer entry uses `advertise_addr` with the actually bound port, not the remote address of the client. At start, a join with the configured `join_token` is attempted per seed. If the token is missing with seeds set, the start breaks off with `NodeError::MissingJoinToken`. `shutdown` cancels all tasks.
 
-- [ ] **Step 4: Tests grün**
+- [ ] **Step 4: Tests green**
 
 Run: `cargo test -p nodaric-node --test two_nodes`
-Expected: PASS in unter 20 s.
+Expected: PASS in under 20 s.
 
 - [ ] **Step 5: Commit**
 
@@ -503,32 +503,32 @@ git commit -m "feat(node): add runtime with gossip intervals"
 
 ---
 
-### Task 9: Dreier-Cluster und Token-Pflicht
+### Task 9: Three-node cluster and token mandate
 
 **Files:**
 - Test: `crates/nodaric-node/tests/three_nodes.rs`
 - Modify: `crates/nodaric-node/src/http.rs`
 
-- [ ] **Step 1: Failing test schreiben**
+- [ ] **Step 1: Write the failing test**
 
 ```rust
 #[tokio::test]
 async fn three_nodes_form_one_cluster() {
-    // a startet, b und c joinen mit gültigem Token
-    // warte bis alle drei 3 Mitglieder sehen und writable == true
+    // a starts, b and c join with a valid token
+    // wait until all three see 3 members and writable == true
 }
 ```
 
-- [ ] **Step 2: Fehlschlag bestätigen**
+- [ ] **Step 2: Confirm the failure**
 
 Run: `cargo test -p nodaric-node --test three_nodes`
 Expected: FAIL.
 
-- [ ] **Step 3: Implementieren**
+- [ ] **Step 3: Implement**
 
-Join-Handler fügt den Node erst nach Token-Prüfung zur View hinzu und gibt die aktuelle View zurück. Der neue Node übernimmt die View aus der Antwort. Beitritte mit fremder `cluster_id` werden abgelehnt.
+The join handler adds the node to the view only after the token check and returns the current view. The new node takes over the view from the response. Joins with a foreign `cluster_id` are rejected.
 
-- [ ] **Step 4: Tests grün**
+- [ ] **Step 4: Tests green**
 
 Run: `cargo test -p nodaric-node --test three_nodes`
 Expected: PASS.
@@ -542,35 +542,35 @@ git commit -m "feat(node): require join token for cluster membership"
 
 ---
 
-### Task 10: Ausfall, Wiedereintritt und Schreibsperre
+### Task 10: Failure, rejoin, and write lock
 
 **Files:**
 - Test: `crates/nodaric-node/tests/failure.rs`
 
-- [ ] **Step 1: Failing test schreiben**
+- [ ] **Step 1: Write the failing test**
 
 ```rust
 #[tokio::test]
 async fn two_nodes_are_read_only_and_rejoin_restores_writes() {
-    // 3 Nodes, c.shutdown()
-    // warte bis a und b nur 2 sehen (max 10 s)
+    // 3 nodes, c.shutdown()
+    // wait until a and b see only 2 (max 10 s)
     // assert status(a).writable == false
-    // assert GET /v1/status weiterhin 200 liefert
-    // c mit gleicher Identität und neuem Token neu starten
-    // warte bis wieder 3 sichtbar sind und writable == true
+    // assert GET /v1/status still delivers 200
+    // restart c with the same identity and a new token
+    // wait until 3 are visible again and writable == true
 }
 ```
 
-- [ ] **Step 2: Fehlschlag bestätigen**
+- [ ] **Step 2: Confirm the failure**
 
 Run: `cargo test -p nodaric-node --test failure`
 Expected: FAIL.
 
-- [ ] **Step 3: Implementieren**
+- [ ] **Step 3: Implement**
 
-Nach `record_failure` mit `Dead` den Peer aus der View entfernen und in den Dead-Node-Cache legen; der Cache prüft alle 10 s per `GET /v1/status`. Erfolgreicher Kontakt entfernt den Eintrag und fügt den Peer wieder ein. `writable` folgt der Mitgliederzahl.
+After `record_failure` yields `Dead`, remove the peer from the view and put it into the dead-node cache; the cache checks every 10 s via `GET /v1/status`. Successful contact removes the entry and re-adds the peer. `writable` follows the member count.
 
-- [ ] **Step 4: Tests grün**
+- [ ] **Step 4: Tests green**
 
 Run: `cargo test -p nodaric-node --test failure`
 Expected: PASS.
@@ -584,42 +584,44 @@ git commit -m "feat(node): read-only degradation and rejoin"
 
 ---
 
-### Task 11: React-Statusseite mit CoreUI
+### Task 11: React status page with CoreUI
 
 **Files:**
 - Create: `ui/package.json`, `ui/vite.config.ts`, `ui/index.html`
 - Create: `ui/src/main.tsx`, `ui/src/App.tsx`, `ui/src/StatusTable.tsx`
 - Create: `ui/src/StatusTable.test.tsx`
-- Modify: `crates/nodaric-node/src/http.rs` (statische Auslieferung)
+- Modify: `crates/nodaric-node/src/http.rs` (static delivery)
 
 **Interfaces:**
-- Produces: `StatusTable({ status }: { status: StatusResponse }) => JSX.Element`; `App` lädt `/api/v1/status` alle 5 s.
-- Node liefert `ui_dir` über `tower_http::services::ServeDir` mit `.fallback(ServeFile::new(ui_dir.join("index.html")))` aus; `ServeFile` kommt aus tower-http 0.7.
-- Fehlt `ui/dist/index.html`, antwortet `/` mit `503` und dem Hinweis `npm run build`, nicht mit einem Panic.
+- Produces: `StatusTable({ status }: { status: StatusResponse }) => JSX.Element`; `App` loads `/api/v1/status` every 5 s.
+- The node serves `ui_dir` via `tower_http::services::ServeDir` with `.fallback(ServeFile::new(ui_dir.join("index.html")))`; `ServeFile` comes from tower-http 0.7.
+- If `ui/dist/index.html` is missing, `/` answers `503` with the hint `npm run build`, not with a panic.
 
-- [ ] **Step 1: Failing test schreiben**
+- [ ] **Step 1: Write the failing test**
 
 ```tsx
 it("renders one row per member and the writable state", () => {
   render(<StatusTable status={sampleStatus} />);
-  expect(screen.getAllByRole("row")).toHaveLength(4); // Header + 3 Nodes
-  expect(screen.getByText("Schreiben gesperrt")).toBeInTheDocument();
+  expect(screen.getAllByRole("row")).toHaveLength(4); // header + 3 nodes
+  expect(screen.getByText("Writes locked")).toBeInTheDocument();
 });
 ```
 
-- [ ] **Step 2: Fehlschlag bestätigen**
+- [ ] **Step 2: Confirm the failure**
 
 Run: `cd ui && npm install && npm test -- --run`
-Expected: FAIL, Komponente fehlt.
+Expected: FAIL, component missing.
 
-- [ ] **Step 3: Implementieren**
+- [ ] **Step 3: Implement**
 
-Vite-Projekt mit React und `@coreui/react`. `StatusTable` nutzt `CTable`, `CTableHead`, `CTableRow`, `CTableHeaderCell`, `CTableBody`, `CTableDataCell`. `App` pollt alle 5 s und zeigt `CBadge` für `writable`. `npm run build` erzeugt `ui/dist`.
+Vite project with React and `@coreui/react`. `StatusTable` uses `CTable`, `CTableHead`, `CTableRow`, `CTableHeaderCell`, `CTableBody`, `CTableDataCell`. `App` polls every 5 s and shows a `CBadge` for `writable`. `npm run build` produces `ui/dist`.
 
-- [ ] **Step 4: Tests grün**
+*(The asserted label was translated with the UI batch; the current UI text is the anchor.)*
+
+- [ ] **Step 4: Tests green**
 
 Run: `cd ui && npm test -- --run && npm run build`
-Expected: PASS, `ui/dist/index.html` existiert.
+Expected: PASS, `ui/dist/index.html` exists.
 
 - [ ] **Step 5: Commit**
 
@@ -638,9 +640,9 @@ git commit -m "feat(ui): add react and coreui status page"
 - Test: `crates/nodaric-node/src/cli.rs`
 
 **Interfaces:**
-- Produces: `Cli::parse()` mit Subcommands `node --config <path>`, `token create --cluster-key <path> --public-key <base64> --metadata <bps> --data <bps> --ttl <secs>`, `status --addr <socket>`. `token create` leitet die Node-ID aus dem Public Key ab.
+- Produces: `Cli::parse()` with subcommands `node --config <path>`, `token create --cluster-key <path> --public-key <base64> --metadata <bps> --data <bps> --ttl <secs>`, `status --addr <socket>`. `token create` derives the node ID from the public key.
 
-- [ ] **Step 1: Failing test schreiben**
+- [ ] **Step 1: Write the failing test**
 
 ```rust
 #[test]
@@ -650,16 +652,16 @@ fn parses_node_subcommand() {
 }
 ```
 
-- [ ] **Step 2: Fehlschlag bestätigen**
+- [ ] **Step 2: Confirm the failure**
 
 Run: `cargo test -p nodaric-node cli::tests`
 Expected: FAIL.
 
-- [ ] **Step 3: Implementieren**
+- [ ] **Step 3: Implement**
 
-Clap-Derive. `token create` liest den Cluster-Schlüssel aus einer Datei, gibt das JWT auf stdout aus. `status` ruft `GET /v1/status` und druckt eine Tabelle. `node` ruft `run(config)` auf.
+Clap derive. `token create` reads the cluster key from a file and prints the JWT on stdout. `status` calls `GET /v1/status` and prints a table. `node` calls `run(config)`.
 
-- [ ] **Step 4: Tests grün**
+- [ ] **Step 4: Tests green**
 
 Run: `cargo test`
 Expected: PASS.
@@ -673,7 +675,7 @@ git commit -m "feat(node): add cli for node, token and status"
 
 ---
 
-### Task 13: Prozess-E2E ohne Docker
+### Task 13: Process E2E without Docker
 
 **Files:**
 - Create: `crates/nodaric-node/tests/e2e_process.rs`
@@ -682,7 +684,7 @@ git commit -m "feat(node): add cli for node, token and status"
 **Interfaces:**
 - Produces: `ProcessCluster::start(n: usize) -> Result<Self, Error>`; `stop_node(&mut self, index: usize)`; `status(index) -> StatusResponse`; `kill_all(&mut self)` via Drop.
 
-- [ ] **Step 1: Failing test schreiben**
+- [ ] **Step 1: Write the failing test**
 
 ```rust
 #[test]
@@ -696,19 +698,19 @@ fn three_processes_form_cluster_and_survive_restart() {
 }
 ```
 
-- [ ] **Step 2: Fehlschlag bestätigen**
+- [ ] **Step 2: Confirm the failure**
 
 Run: `cargo test -p nodaric-node --test e2e_process`
-Expected: FAIL, Test-Support fehlt.
+Expected: FAIL, test support missing.
 
-- [ ] **Step 3: Implementieren**
+- [ ] **Step 3: Implement**
 
-Der Runner nutzt `env!("CARGO_BIN_EXE_nodaric-node")`, erzeugt temporäre Datenverzeichnisse und TOML-Dateien mit freien Ports (per `TcpListener::bind("127.0.0.1:0")`), startet `std::process::Command` und pollt `GET /v1/status`. `stop_node` sendet `kill()`; `restart_node` nutzt dasselbe Datenverzeichnis und damit dieselbe Identität. Kein Docker, kein Compose.
+The runner uses `env!("CARGO_BIN_EXE_nodaric-node")`, creates temporary data directories and TOML files with free ports (via `TcpListener::bind("127.0.0.1:0")`), starts `std::process::Command`, and polls `GET /v1/status`. `stop_node` sends `kill()`; `restart_node` uses the same data directory and thus the same identity. No Docker, no Compose.
 
-- [ ] **Step 4: Tests grün**
+- [ ] **Step 4: Tests green**
 
 Run: `cargo test -p nodaric-node --test e2e_process`
-Expected: PASS in unter 60 s.
+Expected: PASS in under 60 s.
 
 - [ ] **Step 5: Commit**
 
@@ -719,7 +721,7 @@ git commit -m "test: add process e2e without docker"
 
 ---
 
-### Task 14: Konsens-Gruppe für Konfiguration
+### Task 14: Consensus group for configuration
 
 **Files:**
 - Create: `crates/nodaric-config/Cargo.toml`
@@ -728,10 +730,10 @@ git commit -m "test: add process e2e without docker"
 
 **Interfaces:**
 - Produces: `ConfigGroup::bootstrap(members: [NodeId; 3]) -> Result<Self, ConfigError>`; `ConfigGroup::shard_map(&self) -> ShardMap`; `ConfigGroup::join(&mut self, entry: PeerEntry) -> Result<(), ConfigError>`.
-- Verwendet `openraft 0.10`; `openraft-multi 0.10` kommt mit den Shard-Gruppen im Metadaten-Plan. Die Config-Gruppe ist die einzige Quelle für Shard-Map und Bucket-Register.
-- `ShardMap = BTreeMap<Vec<u8>, ShardAssignment>` mit `ShardAssignment { shard_id: u64, replicas: [NodeId; 3] }`. Eintragsschlüssel sind Range-Start-Keys im Objekt-Keyspace, nie Node-IDs.
+- Uses `openraft 0.10`; `openraft-multi 0.10` comes with the shard groups in the metadata plan. The config group is the single source for shard map and bucket register.
+- `ShardMap = BTreeMap<Vec<u8>, ShardAssignment>` with `ShardAssignment { shard_id: u64, replicas: [NodeId; 3] }`. Entry keys are range start keys in the object keyspace, never node IDs.
 
-- [ ] **Step 1: Failing test schreiben**
+- [ ] **Step 1: Write the failing test**
 
 ```rust
 #[tokio::test]
@@ -743,16 +745,16 @@ async fn join_is_only_visible_after_commit() {
 }
 ```
 
-- [ ] **Step 2: Fehlschlag bestätigen**
+- [ ] **Step 2: Confirm the failure**
 
 Run: `cargo test -p nodaric-config`
 Expected: FAIL.
 
-- [ ] **Step 3: Implementieren**
+- [ ] **Step 3: Implement**
 
-Eine Raft-Gruppe über drei Nodes, In-Memory-Log und -State-Machine zunächst; persistente Speicherung kommt im Metadaten-Plan. `ShardMap` ist eine sortierte Liste von Range-Grenzen über den Keyspace (nicht über Node-IDs). `join` schreibt einen Eintrag und kehrt erst nach Commit zurück.
+One Raft group over three nodes, in-memory log and state machine first; persistent storage comes in the metadata plan. `ShardMap` is a sorted list of range boundaries over the keyspace (not over node IDs). `join` writes an entry and returns only after commit.
 
-- [ ] **Step 4: Tests grün**
+- [ ] **Step 4: Tests green**
 
 Run: `cargo test -p nodaric-config`
 Expected: PASS.
@@ -766,24 +768,24 @@ git commit -m "feat(config): add raft-backed shard map"
 
 ---
 
-## Abschluss
+## Completion criteria
 
-Nach Task 14 gilt Plan 1 als erfüllt, wenn:
+After Task 14, Plan 1 counts as fulfilled when:
 
-1. `cargo test` im Workspace grün ist und `cd ui && npm install && npm test -- --run` grün ist.
-2. Drei Node-Instanzen auf einem Rechner bilden einen Cluster und die Statusseite zeigt drei Mitglieder.
-3. Ein hart beendeter Prozess nach spätestens 10 s aus der Sicht der anderen verschwindet;
-   die verbleibenden zwei melden `writable = false`, Lesen funktioniert weiter.
-4. Ein Neustart mit gültigem Token wieder drei Mitglieder und `writable = true` ergibt.
-5. Ein Join mit abgelaufenem oder gefälschtem Token mit 403 scheitert.
-6. `cargo test --test e2e_process` drei echte Prozesse startet, stoppt und neu startet.
-7. Die Shard-Map kommt aus der Raft-Gruppe, nicht aus dem Gossip.
+1. `cargo test` in the workspace is green and `cd ui && npm install && npm test -- --run` is green.
+2. Three node instances on one machine form a cluster and the status page shows three members.
+3. A hard-killed process disappears from the perspective of the others within at most 10 s;
+   the remaining two report `writable = false`, reads keep working.
+4. A restart with a valid token results in three members and `writable = true` again.
+5. A join with an expired or forged token fails with 403.
+6. `cargo test --test e2e_process` starts, stops, and restarts three real processes.
+7. The shard map comes from the Raft group, not from gossip.
 
-Nächste Pläne: Metadaten (geordneter Keyspace, Shard-Splits, Snapshots) und S3/Chunks.
+Next plans: metadata (ordered keyspace, shard splits, snapshots) and S3/chunks.
 
-## E2E ohne Docker
+## E2E without Docker
 
-Die Integrationstests in Task 8–10 starten drei Node-Instanzen im selben Prozess mit echten
-HTTP-Aufrufen. Der Prozess-E2E in Task 13 nutzt echte Binaries und echte Datenverzeichnisse.
-Beides läuft ohne Docker-Compose und ohne testcontainers. Die Entscheidung ist bewusst:
-kein Container-Setup, solange die Tests dieselben Zustände prüfen.
+The integration tests in Tasks 8–10 start three node instances in the same process with real
+HTTP calls. The process E2E in Task 13 uses real binaries and real data directories.
+Both run without Docker Compose and without testcontainers. The decision is deliberate:
+no container setup as long as the tests check the same states.
