@@ -34,6 +34,9 @@ pub const SESSION_TTL_MS_DEFAULT: u64 = 43_200_000;
 const LOGIN_FAIL_LIMIT: u32 = 10;
 const LOGIN_FAIL_WINDOW_MS: u64 = 60_000;
 const LOGIN_BLOCK_MS: u64 = 60_000;
+/// Cap of the rate map (Task 10 — bounded memory): the map stays inside
+/// this many IPs, even under a flood from many distinct IPs.
+const RATE_IP_CAP: usize = 4_096;
 
 /// One UI session: token id + absolute expiry time (epoch ms).
 #[derive(Debug, Clone)]
@@ -41,6 +44,11 @@ pub struct UiSession {
     pub token_id: String,
     pub expires_ms: u64,
 }
+
+/// Cap of the session store (Task 10 — bounded memory): with the sliding
+/// refresh, the session with the earliest expiry is the least recently
+/// used one — it drops first.
+const SESSION_CAP: usize = 10_000;
 
 /// RAM session store (Plan 4, Task 3): session id (32 random bytes as hex)
 /// -> session. `Arc<Mutex<HashMap>>` as in the brief; the critical sections
@@ -50,6 +58,7 @@ pub struct UiSession {
 pub struct UiSessionStore {
     sessions: Arc<Mutex<HashMap<String, UiSession>>>,
     ttl_ms: u64,
+    cap: usize,
 }
 
 impl Default for UiSessionStore {
@@ -61,9 +70,15 @@ impl Default for UiSessionStore {
 impl UiSessionStore {
     /// Store with a different TTL (test seam).
     pub fn with_ttl(ttl_ms: u64) -> Self {
+        Self::with_limits(ttl_ms, SESSION_CAP)
+    }
+
+    /// Test seam: TTL + store cap.
+    pub fn with_limits(ttl_ms: u64, cap: usize) -> Self {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             ttl_ms,
+            cap,
         }
     }
 
@@ -71,14 +86,43 @@ impl UiSessionStore {
         self.ttl_ms
     }
 
+    /// Number of stored sessions (bounded-growth assertion in tests).
+    pub fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// Remove expired sessions — abandoned logins that are never visited
+    /// again. [`insert`] (the only creation path) sweeps first; the public
+    /// form is the test seam (Task 10).
+    pub fn sweep(&self, now_ms: u64) {
+        self.lock().retain(|_, s| s.expires_ms > now_ms);
+    }
+
     /// New session for `token_id`; returns the session id (64 lowercase hex).
+    /// Bounded (Task 10): expired sessions sweep first, and a full store
+    /// drops the least recently used session to make room.
     pub fn insert(&self, token_id: &str, now_ms: u64) -> String {
+        self.sweep(now_ms);
+        let mut sessions = self.lock();
+        if sessions.len() >= self.cap {
+            // Full store: drop the session with the earliest expiry —
+            // with the sliding refresh, that is the least recently used
+            // session. A session in use refreshes on every request, so it
+            // carries a late expiry and is the last drop candidate.
+            let oldest = sessions
+                .iter()
+                .min_by_key(|(id, s)| (s.expires_ms, id.as_str()))
+                .map(|(id, _)| id.clone());
+            if let Some(oldest) = oldest {
+                sessions.remove(&oldest);
+            }
+        }
         let id = random_hex(32);
         let session = UiSession {
             token_id: token_id.to_string(),
             expires_ms: now_ms + self.ttl_ms,
         };
-        self.lock().insert(id.clone(), session);
+        sessions.insert(id.clone(), session);
         id
     }
 
@@ -110,9 +154,11 @@ impl UiSessionStore {
 
 /// Per-IP counter for failed UI logins (RAM): 10 failures in
 /// 60 s lock 60 s. Only the IP is stored — never token material.
-#[derive(Default)]
+/// Bounded (Task 10): entries that can no longer matter are swept, and
+/// the map stays inside [`RATE_IP_CAP`] IPs.
 pub struct UiLoginRates {
     entries: Mutex<HashMap<IpAddr, RateEntry>>,
+    cap: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -122,7 +168,34 @@ struct RateEntry {
     blocked_until_ms: u64,
 }
 
+impl Default for UiLoginRates {
+    fn default() -> Self {
+        Self::with_cap(RATE_IP_CAP)
+    }
+}
+
 impl UiLoginRates {
+    /// Test seam: a different map cap (default [`RATE_IP_CAP`]).
+    pub fn with_cap(cap: usize) -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+            cap,
+        }
+    }
+
+    /// Number of recorded IPs (bounded-growth assertion in tests).
+    pub fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// Remove entries that can no longer matter: the block is over AND
+    /// the failure window has run out. An entry that still blocks or
+    /// still sits in its window is never removed — the rate-limit
+    /// strength stays exactly the same (Task 10).
+    pub fn sweep(&self, now_ms: u64) {
+        sweep_expired(&mut self.lock(), now_ms);
+    }
+
     /// Lockout state of the IP (429): `Some(lockout end, epoch ms)` if the IP
     /// is currently locked out, else `None`. The lockout end goes into the warn log
     /// (spec design-plan4: the rate-limit lockout emits a warn log — IP +
@@ -135,8 +208,23 @@ impl UiLoginRates {
     }
 
     /// Failure records; the tenth within 60 s locks out for 60 s.
+    /// Bounded (Task 10): expired entries sweep first, and a full map
+    /// makes room for the new IP.
     pub fn failure(&self, ip: IpAddr, now_ms: u64) {
         let mut entries = self.lock();
+        sweep_expired(&mut entries, now_ms);
+        if !entries.contains_key(&ip) && entries.len() >= self.cap {
+            // Full map: drop the entry whose useful life ends first.
+            // Reachable only when more than `cap` distinct IPs are live
+            // at once — normal rate limiting is unchanged.
+            let oldest = entries
+                .iter()
+                .min_by_key(|(other, e)| (e.blocked_until_ms.max(e.window_start_ms), *other))
+                .map(|(other, _)| *other);
+            if let Some(oldest) = oldest {
+                entries.remove(&oldest);
+            }
+        }
         let entry = entries.entry(ip).or_insert(RateEntry {
             fails: 0,
             window_start_ms: now_ms,
@@ -163,6 +251,19 @@ impl UiLoginRates {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, RateEntry>> {
         self.entries.lock().expect("UiLoginRates")
     }
+}
+
+/// An entry expires once 60 s passed its last useful moment (block end or
+/// window start — whichever is later). From that point any new failure
+/// would reset the window anyway, so removing the entry changes no
+/// rate-limit behavior. The strict `>` matches the window reset in
+/// `failure`; `saturating_sub` keeps entries on a clock rewind (NTP,
+/// fail-closed).
+fn sweep_expired(entries: &mut HashMap<IpAddr, RateEntry>, now_ms: u64) {
+    entries.retain(|_, e| {
+        let last = e.blocked_until_ms.max(e.window_start_ms);
+        now_ms.saturating_sub(last) <= LOGIN_FAIL_WINDOW_MS
+    });
 }
 
 /// Authenticated UI context — inserted by [`ui_auth`] (pattern
@@ -438,5 +539,111 @@ mod tests {
         assert!(!text.contains("Max-Age"));
         let cleared = session_cookie("", Some(0));
         assert!(cleared.to_str().unwrap().contains("Max-Age=0"));
+    }
+
+    /// Bounded growth (Task 10): rate-map entries drop once they can no
+    /// longer matter (block over + window run out). An entry that still
+    /// blocks or still sits in its window is never dropped — the
+    /// rate-limit strength stays exactly the same.
+    #[test]
+    fn rate_map_evicted_after_ttl() {
+        let rates = UiLoginRates::default();
+        let ip_a: IpAddr = "10.0.0.1".parse().unwrap();
+        let ip_b: IpAddr = "10.0.0.2".parse().unwrap();
+        rates.failure(ip_a, 1_000);
+        rates.failure(ip_b, 1_000);
+        assert_eq!(rates.len(), 2);
+        // At the window edge the entry still counts (a failure at this
+        // moment would continue the window).
+        rates.sweep(1_000 + LOGIN_FAIL_WINDOW_MS);
+        assert_eq!(rates.len(), 2, "window not run out — entry kept");
+        // One ms past the window: both entries are gone.
+        rates.sweep(1_000 + LOGIN_FAIL_WINDOW_MS + 1);
+        assert_eq!(rates.len(), 0, "entries evicted after the TTL");
+    }
+
+    /// A blocked entry survives while the block is active — eviction
+    /// never lifts a lockout early.
+    #[test]
+    fn rate_map_keeps_active_block() {
+        let rates = UiLoginRates::default();
+        let ip: IpAddr = "10.0.0.9".parse().unwrap();
+        for i in 0..10u64 {
+            rates.failure(ip, 1_000 + i);
+        }
+        // Blocked until 61_009; a sweep during the block keeps the entry.
+        rates.sweep(61_008);
+        assert_eq!(rates.blocked(ip, 61_008), Some(1_009 + LOGIN_BLOCK_MS));
+        assert_eq!(rates.len(), 1);
+        // Past block end + window: the entry drops (the block is over
+        // anyway).
+        rates.sweep(61_009 + LOGIN_FAIL_WINDOW_MS + 1);
+        assert_eq!(rates.len(), 0);
+        assert!(rates
+            .blocked(ip, 61_009 + LOGIN_FAIL_WINDOW_MS + 1)
+            .is_none());
+    }
+
+    /// Bounded growth (Task 10): a flood of distinct IPs stays inside the
+    /// cap; a fresh IP keeps the full rate-limit strength (10 failures ->
+    /// lockout).
+    #[test]
+    fn rate_map_cap_bounds_growth() {
+        let rates = UiLoginRates::with_cap(8);
+        for i in 0..20u64 {
+            let ip: IpAddr = format!("10.1.0.{i}").parse().unwrap();
+            rates.failure(ip, 1_000);
+        }
+        assert_eq!(rates.len(), 8, "map stays inside the cap under a flood");
+        let ip: IpAddr = "10.2.0.1".parse().unwrap();
+        for i in 0..10u64 {
+            assert!(rates.blocked(ip, 1_000 + i).is_none());
+            rates.failure(ip, 1_000 + i);
+        }
+        assert_eq!(rates.blocked(ip, 1_000), Some(1_009 + LOGIN_BLOCK_MS));
+        assert_eq!(rates.len(), 8, "still inside the cap");
+    }
+
+    /// Bounded growth (Task 10): abandoned sessions (never visited again)
+    /// are swept; the sliding refresh keeps a session in use; `insert`
+    /// sweeps first.
+    #[test]
+    fn abandoned_sessions_swept() {
+        let store = UiSessionStore::with_ttl(100);
+        let a = store.insert("tok", 0); // expires at 100
+        let b = store.insert("tok", 50); // expires at 150
+        assert_eq!(store.len(), 2);
+        // B is used at 120 — the refresh moves its expiry forward.
+        assert!(store.valid_session(&b, 120).is_some()); // expires -> 220
+                                                         // Sweep at 160: A is expired (abandoned), B is alive.
+        store.sweep(160);
+        assert_eq!(store.len(), 1, "abandoned session swept");
+        assert!(store.valid_session(&a, 160).is_none());
+        assert!(store.valid_session(&b, 160).is_some());
+        // insert sweeps first: at 2_000 B is expired too — only the new
+        // session stays.
+        let c = store.insert("tok", 2_000);
+        assert_eq!(store.len(), 1, "insert sweeps expired sessions");
+        assert!(store.valid_session(&b, 2_000).is_none());
+        assert!(store.valid_session(&c, 2_000).is_some());
+    }
+
+    /// Bounded growth (Task 10): the store stays inside the cap; the
+    /// session with the earliest expiry (the least recently used one,
+    /// because of the sliding refresh) drops first.
+    #[test]
+    fn session_cap_bounds_growth() {
+        let store = UiSessionStore::with_limits(100, 3);
+        let a = store.insert("tok", 0); // expires at 100
+        let _b = store.insert("tok", 10); // expires at 110
+        let _c = store.insert("tok", 20); // expires at 120
+        assert_eq!(store.len(), 3);
+        let d = store.insert("tok", 30); // cap pressure: A (100) drops
+        assert_eq!(store.len(), 3, "store stays inside the cap");
+        assert!(
+            store.valid_session(&a, 30).is_none(),
+            "least recently used dropped"
+        );
+        assert!(store.valid_session(&d, 30).is_some());
     }
 }

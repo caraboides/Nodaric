@@ -49,6 +49,14 @@ const CODE_UNAVAILABLE: &str = "unavailable";
 /// cursor) — same page size as the dry_run counting of Task 4.
 pub(crate) const DELETE_BATCH: usize = 1000;
 
+/// Finished jobs stay this long after their end state, then evict
+/// (Task 10 — bounded registry). Jobs in active use (queued/running) are
+/// NEVER evicted — only finished jobs carry the TTL.
+pub(crate) const FINISHED_TTL_MS: u64 = 3_600_000; // 1 h
+/// Cap of registry entries (Task 10): only finished jobs drop to stay
+/// inside the cap — a job in active use is never dropped.
+pub(crate) const JOB_CAP: usize = 1_024;
+
 // ---------------------------------------------------------------------------
 // Job-Modell + Registry
 // ---------------------------------------------------------------------------
@@ -105,43 +113,109 @@ pub struct DeleteJob {
 /// RAM registry of delete jobs (plan contract: volatile on restart —
 /// after a node restart GET is 404). One entry per job; the locks
 /// are short and never over an await (house pattern [`super::auth`]).
-#[derive(Default)]
+/// Bounded (Task 10): finished jobs evict after [`FINISHED_TTL_MS`], and
+/// the cap [`JOB_CAP`] drops the oldest finished jobs — a job in active
+/// use is never evicted.
 pub struct DeleteRegistry {
     jobs: Mutex<HashMap<String, JobEntry>>,
+    finished_ttl_ms: u64,
+    cap: usize,
 }
 
 struct JobEntry {
     job: DeleteJob,
     /// Cancel flag of the runner (checked between the batches).
     cancel: Arc<AtomicBool>,
+    /// Epoch ms of the end state (Done/Failed/Cancelled) — the basis of
+    /// the finished-job TTL (Task 10); None while the job is active.
+    finished_ms: Option<u64>,
+}
+
+impl Default for DeleteRegistry {
+    fn default() -> Self {
+        Self::with_limits(FINISHED_TTL_MS, JOB_CAP)
+    }
 }
 
 impl DeleteRegistry {
+    /// Test seam: finished-job TTL + entry cap.
+    pub fn with_limits(finished_ttl_ms: u64, cap: usize) -> Self {
+        Self {
+            jobs: Mutex::new(HashMap::new()),
+            finished_ttl_ms,
+            cap,
+        }
+    }
+
+    /// Number of registry entries (bounded-growth assertion in tests).
+    pub fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// Remove finished jobs whose end state is older than the TTL. Jobs
+    /// in active use (queued/running) are never removed (Task 10).
+    pub fn sweep_finished(&self, now_ms: u64) {
+        let ttl = self.finished_ttl_ms;
+        self.lock().retain(|_, e| match e.finished_ms {
+            Some(finished) => now_ms.saturating_sub(finished) < ttl,
+            None => true,
+        });
+    }
+
     /// Creates the job (state `queued`) and returns its cancel flag.
+    /// Bounded (Task 10): finished jobs past the TTL sweep first, and a
+    /// full registry drops the oldest finished job.
     pub fn insert(&self, job: DeleteJob) -> Arc<AtomicBool> {
+        self.sweep_finished(now_epoch_ms());
         let cancel = Arc::new(AtomicBool::new(false));
-        self.lock().insert(
+        let mut jobs = self.lock();
+        if jobs.len() >= self.cap {
+            // Full registry: drop the oldest finished job. A job in
+            // active use is NEVER dropped — with all entries active the
+            // registry exceeds the cap (bounded by real concurrent work,
+            // not by a flood).
+            let oldest = jobs
+                .iter()
+                .filter(|(_, e)| e.finished_ms.is_some())
+                .min_by_key(|(_, e)| (e.finished_ms.unwrap_or(u64::MAX), e.job.id.as_str()))
+                .map(|(id, _)| id.clone());
+            if let Some(oldest) = oldest {
+                jobs.remove(&oldest);
+            }
+        }
+        jobs.insert(
             job.id.clone(),
             JobEntry {
                 job,
                 cancel: cancel.clone(),
+                finished_ms: None,
             },
         );
         cancel
     }
 
     /// Snapshot for GET; None = unknown (after restart: honest 404).
+    /// Bounded (Task 10): the polling path sweeps too — a finished job
+    /// past its TTL is gone (honest 404, like after a restart).
     pub fn get(&self, id: &str) -> Option<DeleteJob> {
+        self.sweep_finished(now_epoch_ms());
         self.lock().get(id).map(|e| e.job.clone())
     }
 
     /// Set state + actual state (queued -> running, interim state per batch,
-    /// final state); unknown id -> no-op.
+    /// final state); unknown id -> no-op. An end state records the finish
+    /// time — the basis of the finished-job TTL (Task 10).
     pub fn update(&self, id: &str, state: JobState, deleted_keys: u64, error: Option<String>) {
         if let Some(entry) = self.lock().get_mut(id) {
             entry.job.state = state;
             entry.job.deleted_keys = deleted_keys;
             entry.job.error = error;
+            if matches!(
+                state,
+                JobState::Done | JobState::Failed | JobState::Cancelled
+            ) {
+                entry.finished_ms = Some(now_epoch_ms());
+            }
         }
     }
 
@@ -1012,5 +1086,70 @@ mod tests {
         assert_eq!(folder_prefix("backup"), "backup/");
         assert_eq!(folder_prefix("backup/"), "backup/");
         assert_eq!(folder_prefix("a/b"), "a/b/");
+    }
+
+    /// One delete job for the registry tests (Task 10).
+    fn test_job(id: &str) -> DeleteJob {
+        DeleteJob {
+            id: id.into(),
+            kind: JobKind::Folder,
+            bucket: "media".into(),
+            prefix: "backup/".into(),
+            state: JobState::Queued,
+            deleted_keys: 0,
+            total_keys: 9,
+            error: None,
+            started_ms: 1,
+        }
+    }
+
+    /// Bounded growth (Task 10): finished jobs evict after the TTL (seam
+    /// clock); a job in active use (queued/running) is never evicted.
+    #[test]
+    fn finished_jobs_evicted_after_ttl() {
+        let registry = DeleteRegistry::with_limits(1_000, 100);
+        registry.insert(test_job("dead0000000001"));
+        registry.update("dead0000000001", JobState::Done, 9, None);
+        // Inside the TTL the finished job stays...
+        registry.sweep_finished(now_epoch_ms());
+        assert_eq!(registry.len(), 1);
+        // ...past the TTL it evicts.
+        registry.sweep_finished(u64::MAX);
+        assert_eq!(registry.len(), 0, "finished job evicted after the TTL");
+
+        // Active use is never evicted: queued/running jobs survive any
+        // time.
+        registry.insert(test_job("live0000000001"));
+        registry.update("live0000000001", JobState::Running, 3, None);
+        registry.sweep_finished(u64::MAX);
+        assert_eq!(registry.len(), 1, "a job in active use is never evicted");
+    }
+
+    /// Bounded growth (Task 10): the registry stays inside the cap — the
+    /// oldest finished job drops first. A job in active use is never
+    /// dropped to make room (the registry may then exceed the cap,
+    /// bounded by real concurrent work).
+    #[test]
+    fn job_registry_cap_drops_oldest_finished() {
+        let registry = DeleteRegistry::with_limits(3_600_000, 2);
+        registry.insert(test_job("aaa00000000001"));
+        registry.update("aaa00000000001", JobState::Done, 9, None);
+        registry.insert(test_job("bbb00000000002"));
+        registry.update("bbb00000000002", JobState::Done, 9, None);
+        // Third job arrives: cap pressure drops the oldest finished job.
+        registry.insert(test_job("ccc00000000003"));
+        assert_eq!(registry.len(), 2, "registry stays inside the cap");
+        assert!(
+            registry.get("aaa00000000001").is_none(),
+            "oldest finished dropped"
+        );
+        assert!(registry.get("bbb00000000002").is_some());
+        assert!(registry.get("ccc00000000003").is_some());
+
+        // All-active registry: the cap never drops an active job.
+        let busy = DeleteRegistry::with_limits(3_600_000, 1);
+        busy.insert(test_job("act00000000001"));
+        busy.insert(test_job("act00000000002"));
+        assert_eq!(busy.len(), 2, "active jobs are never dropped");
     }
 }
