@@ -316,7 +316,7 @@ async fn s3_bucket_lifecycle() {
     let node = &handles[l];
     let s3 = node.s3_addr.unwrap();
 
-    // CreateBucket (PUT /v1/s3/{bucket}) -> 200, leerer Body.
+    // CreateBucket (PUT /v1/s3/{bucket}) -> 200, empty body.
     let res = s3_req(
         &client,
         reqwest::Method::PUT,
@@ -515,7 +515,7 @@ async fn delete_nonempty_bucket_409() {
     assert_eq!(res.status(), 200);
     put_register(node, "full", "file.txt").await;
 
-    // S3 DELETE -> 409 BucketNotEmpty (Leere-Regel, Ledger H-a).
+    // S3 DELETE -> 409 BucketNotEmpty (empty rule, Ledger H-a).
     let res = s3_req(
         &client,
         reqwest::Method::DELETE,

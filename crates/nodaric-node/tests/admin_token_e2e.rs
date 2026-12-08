@@ -321,7 +321,7 @@ async fn login_hash_verifies() {
             .is_some_and(|r| r.token_hash == admin_token_hash(&id, &token))
     })
     .await;
-    let role = handles[l].config_role().expect("config-Rolle");
+    let role = handles[l].config_role().expect("config role");
     let records = role.local_admin_tokens().await;
     let record = records.get(&id).expect("token committed");
     assert_eq!(record.token_hash, admin_token_hash(&id, &token));

@@ -315,11 +315,11 @@ describe("FileBrowser", () => {
       fireEvent.change(input);
     });
     await act(async () => {
-      FakeXHR.last?.finish(401, JSON.stringify({ error: "Sitzung abgelaufen", code: "unauthorized" }));
+      FakeXHR.last?.finish(401, JSON.stringify({ error: "session expired", code: "unauthorized" }));
     });
 
     expect(handler).toHaveBeenCalledTimes(1);
-    expect(screen.getByText("Sitzung abgelaufen")).toBeInTheDocument();
+    expect(screen.getByText("session expired")).toBeInTheDocument();
   });
 
   it("download_triggers_blob", async () => {
@@ -465,7 +465,7 @@ describe("FileBrowser", () => {
     expect(within(dialog).getByText(/3 keys/)).toBeInTheDocument();
     expect(calls.some((c) => c.url === "/v1/ui/buckets/media/folders/backup/delete" && c.init?.method === "POST")).toBe(false);
 
-    // Confirm -> 202 -> Job-Polling startet.
+    // Confirm -> 202 -> job polling starts.
     fireEvent.click(within(dialog).getByRole("button", { name: "Yes, delete" }));
     await flush();
     expect(jobReads).toBe(1);

@@ -12,7 +12,7 @@ import {
 import type { MemberInfo, RebuildHistoryEntry, RebuildJob, RebuildJobState, RebuildReport } from "./types";
 import "./rebuild.css";
 
-/** Poll-Takt: ~2 s sequentiel (await-then-schedule — Pflichtregel Ledger T16-Review). */
+/** Poll tick: ~2 s sequential (await-then-schedule — mandatory rule ledger T16 review). */
 const POLL_MS = 2000;
 
 /** Ring-Geometrie: SVG-Canvas 340x340, Kreisradius 130, Nodes r=16. */
@@ -137,7 +137,7 @@ function FlowTable({ jobs }: { jobs: RebuildJob[] }) {
           <CTableHeaderCell>Progress</CTableHeaderCell>
           <CTableHeaderCell>ETA</CTableHeaderCell>
           <CTableHeaderCell>Status</CTableHeaderCell>
-          <CTableHeaderCell>Versuche</CTableHeaderCell>
+          <CTableHeaderCell>Attempts</CTableHeaderCell>
         </CTableRow>
       </CTableHead>
       <CTableBody>
@@ -174,7 +174,7 @@ function HistoryTable({ history }: { history: RebuildHistoryEntry[] }) {
           <CTableHeaderCell>Object</CTableHeaderCell>
           <CTableHeaderCell>Status</CTableHeaderCell>
           <CTableHeaderCell>Duration</CTableHeaderCell>
-          <CTableHeaderCell>Versuche</CTableHeaderCell>
+          <CTableHeaderCell>Attempts</CTableHeaderCell>
         </CTableRow>
       </CTableHead>
       <CTableBody>
@@ -253,7 +253,7 @@ export function RebuildView({ report, members }: { report: RebuildReport; member
 }
 
 /**
- * Polling-Container: holt /api/v1/rebuild sequentiel (~2 s, await-then-schedule
+ * Polling container: fetches /api/v1/rebuild sequentially (~2 s, await-then-schedule
  * like the status page). NEVER fire-and-forget-setInterval: the endpoint
  * blocks during a detection pass at the queue lock; parallel polls
  * would stack on the mutex (mandatory rule ledger T16 review).

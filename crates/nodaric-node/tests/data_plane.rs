@@ -51,7 +51,7 @@ async fn data_routes_require_secret() {
         if let Some(s) = secret {
             req = req.header("x-nodar-raft", s);
         }
-        let res = req.body("muell").send().await.unwrap();
+        let res = req.body("junk").send().await.unwrap();
         assert_eq!(res.status(), 401, "without/wrong secret: 401");
     }
     // Contact proof: no chunk stored, the directory stays empty.
@@ -85,7 +85,7 @@ async fn data_routes_require_secret() {
     let res = client
         .post(format!("{base}/v1/data/chunk/{junk_hash}"))
         .header("x-nodar-raft", SECRET)
-        .body("muell")
+        .body("junk")
         .send()
         .await
         .unwrap();
@@ -222,7 +222,7 @@ async fn object_register_routes_require_secret() {
             req = req.header("x-nodar-raft", s);
         }
         let res = req
-            .body(r#"{"key_hex":"muell","value_hex":"muell"}"#)
+            .body(r#"{"key_hex":"junk","value_hex":"junk"}"#)
             .send()
             .await
             .unwrap();
@@ -251,7 +251,7 @@ async fn object_register_routes_require_secret() {
         if let Some(s) = secret {
             req = req.header("x-nodar-raft", s);
         }
-        let res = req.body("muell").send().await.unwrap();
+        let res = req.body("junk").send().await.unwrap();
         assert_eq!(res.status(), 401, "session-part without/wrong secret");
     }
 
@@ -260,7 +260,7 @@ async fn object_register_routes_require_secret() {
     let res = client
         .post(format!("{base}/v1/object/register"))
         .header("x-nodar-raft", SECRET)
-        .body(r#"{"key_hex":"muell","value_hex":"muell"}"#)
+        .body(r#"{"key_hex":"junk","value_hex":"junk"}"#)
         .send()
         .await
         .unwrap();
@@ -282,7 +282,7 @@ async fn object_register_routes_require_secret() {
     let res = client
         .post(format!("{base}/v1/object/session-part"))
         .header("x-nodar-raft", SECRET)
-        .body("muell")
+        .body("junk")
         .send()
         .await
         .unwrap();

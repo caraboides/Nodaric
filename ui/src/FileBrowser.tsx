@@ -75,7 +75,7 @@ function MkdirDialog({
             Create
           </CButton>
           <CButton type="button" color="secondary" size="sm" className="ms-2" onClick={onClose}>
-            Abbrechen
+            Cancel
           </CButton>
         </form>
       </CCardBody>
@@ -332,10 +332,10 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
           <CTableHead>
             <CTableRow>
               <CTableHeaderCell>Name</CTableHeaderCell>
-              <CTableHeaderCell>Typ</CTableHeaderCell>
+              <CTableHeaderCell>Type</CTableHeaderCell>
               <CTableHeaderCell>Size</CTableHeaderCell>
               <CTableHeaderCell>Modified</CTableHeaderCell>
-              <CTableHeaderCell>Aktionen</CTableHeaderCell>
+              <CTableHeaderCell>Actions</CTableHeaderCell>
             </CTableRow>
           </CTableHead>
           <CTableBody>
@@ -414,7 +414,7 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
               Delete permanently
             </CButton>
             <CButton color="secondary" size="sm" className="ms-2" onClick={closeDialog}>
-              Abbrechen
+              Cancel
             </CButton>
           </CCardBody>
         </CCard>
@@ -436,13 +436,13 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
               Yes, delete
             </CButton>
             <CButton color="secondary" size="sm" className="ms-2" onClick={closeDialog}>
-              Nein
+              No
             </CButton>
           </CCardBody>
         </CCard>
       )}
 
-      {/* Geteilte Job-Sicht (Task 6/7): sequentielles Polling, M4-Klemmung,
+      {/* Shared job view (Task 6/7): sequential polling, M4 clamp,
           Cancel + end states — here with onDone = reload listing. */}
       {deleteJobId && (
         <DeleteJobView

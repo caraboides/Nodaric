@@ -44,7 +44,7 @@
     rebuild-pulse 1.6s ease-in-out infinite;
 }
 
-/* queued: grau, statisch */
+/* queued: gray, static */
 .rebuild-edge-queued {
   stroke: #6c757d;
   stroke-dasharray: 3 7;

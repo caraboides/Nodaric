@@ -1,4 +1,4 @@
-//! Plan 3, Task 14: Rebuild-Erkennung + persistierte Job-Queue.
+//! Plan 3, Task 14: rebuild detection + persisted job queue.
 //!
 //! - `rebuild_detects_killed_node`: 3-node cluster, object with owner
 //!   node1 (put via the pipeline, r=2 — r=3 on three nodes would leave no
@@ -11,7 +11,7 @@
 //!   idempotency — two direct detection passes against the persisted
 //!   queue deliver 0 new jobs and the same job set.
 //!
-//! Plan 3, Task 15: Worker + Owner-Wechsel (Manifest V2).
+//! Plan 3, Task 15: worker + owner change (Manifest V2).
 //!
 //! - `rebuild_restores_replication`: like above, but the background worker
 //!   runs the job: copy to the target, migration to manifest V2
@@ -58,7 +58,7 @@ use serde_json::{json, Value};
 use support::{config_version, members_of, plan_node, raft_node_config, wait_until};
 
 // ---------------------------------------------------------------------------
-// Cluster-Helfer (Muster data_e2e.rs).
+// Cluster helpers (pattern data_e2e.rs).
 // ---------------------------------------------------------------------------
 
 /// Three [raft] nodes with one shard over the whole keyspace on all
@@ -164,7 +164,7 @@ async fn cluster_with_shard() -> (tempfile::TempDir, Vec<NodeHandle>) {
 /// runtime source: `ConfigRole::local_shard_map()`. cluster_id = [cluster]-id
 /// ("test", like the support harness).
 async fn ring_of(handles: &[NodeHandle]) -> RingInfo {
-    let role = handles[0].config_role().expect("config-Rolle");
+    let role = handles[0].config_role().expect("config role");
     let map = role.local_shard_map().await;
     let members: Vec<RingMember> = map
         .members
@@ -362,7 +362,7 @@ async fn rebuild_detects_killed_node() {
 
     // (5) Bounded wait until the background coordinator (planner tick,
     // config leader) queues the job: dead marking via Plan-1-
-    // Dead-Node-Cache (~3-4 s) + naechster Takt (<= 10 s).
+    // Dead-node cache (~3-4 s) + next tick (<= 10 s).
     wait_until(Duration::from_secs(60), || async {
         let Some(path) = find_queue_file(dir.path()) else {
             return false;
@@ -417,7 +417,7 @@ async fn rebuild_detects_killed_node() {
         .owners
         .iter()
         .find(|o| **o != node1)
-        .expect("zweiter Owner");
+        .expect("second owner");
     let other_addr = ring.addr_of(*other_owner).expect("address in the ring");
     let sources: Vec<String> = job["sources"]
         .as_array()
@@ -430,7 +430,7 @@ async fn rebuild_detects_killed_node() {
         vec![other_addr.to_string()],
         "sources = remaining owner"
     );
-    let n1_addr = ring.addr_of(node1).expect("n1-Addrs").to_string();
+    let n1_addr = ring.addr_of(node1).expect("n1 addrs").to_string();
     assert!(
         sources.iter().all(|a| *a != n1_addr),
         "sources exclude the dead owner"
@@ -446,7 +446,7 @@ async fn rebuild_detects_killed_node() {
         .iter()
         .map(|m| m.node_id)
         .find(|id| *id != node1 && *id != *other_owner)
-        .expect("dritter Knoten");
+        .expect("third node");
     assert_eq!(
         target_id, third,
         "target = third committed node (disjoint to sources + missing owner)"
@@ -467,7 +467,7 @@ async fn rebuild_detects_killed_node() {
             .unwrap_or(false)
     })
     .await;
-    let leader_role = leader.config_role().expect("config-Rolle");
+    let leader_role = leader.config_role().expect("config role");
     let leader_meta = leader.meta_arc().expect("meta-service");
     let node1_hex = node1.to_string();
     let dead = |hex: &str| hex == node1_hex;
@@ -500,11 +500,11 @@ async fn rebuild_detects_killed_node() {
 }
 
 // ---------------------------------------------------------------------------
-// Task 15: Worker + Owner-Wechsel (Manifest V2).
+// Task 15: worker + owner change (Manifest V2).
 // ---------------------------------------------------------------------------
 
-/// Brief Step 1 (Task 15): `rebuild_restores_replication` — 3-Knoten-
-/// Cluster, object (r=2 like Task 14's e2e), node1 stopped -> the
+/// Brief Step 1 (Task 15): `rebuild_restores_replication` — 3-node
+/// cluster, object (r=2 like Task 14's e2e), node1 stopped -> the
 /// background coordinator detects the job, the worker copies to the target
 /// and migrates ALL referencing manifests to V2 (prev = V1 hash);
 /// the object is fully servable (the chunk is fetchable at EVERY owner,
@@ -566,7 +566,7 @@ async fn rebuild_restores_replication() {
     })
     .await;
 
-    // (5) Job-Form + Buchhaltung (Task-16-Grundlage).
+    // (5) job shape + bookkeeping (Task-16 basis).
     let job = find_job(dir.path(), &chunk_hex, &node1_hex).expect("Job");
     assert_eq!(job["state"], json!("done"));
     assert_eq!(
@@ -699,13 +699,13 @@ async fn rebuild_survives_coordinator_restart() {
         .owners
         .iter()
         .find(|o| **o != node1)
-        .expect("zweiter Owner");
+        .expect("second owner");
     let third = ring
         .members
         .iter()
         .map(|m| m.node_id)
         .find(|id| *id != node1 && *id != *other_owner)
-        .expect("dritter Knoten");
+        .expect("third node");
 
     // stop node1.
     let n1 = handles.remove(0);
@@ -757,7 +757,7 @@ async fn rebuild_survives_coordinator_restart() {
     let node1_hex = node1.to_string();
     let queue = Arc::new(tokio::sync::Mutex::new(reloaded));
     let report = run_rebuild_pass(&RebuildWorkerDeps {
-        role: leader.config_role().expect("config-Rolle"),
+        role: leader.config_role().expect("config role"),
         meta: &meta,
         cluster_id: "test",
         dead: &|hex: &str| hex == node1_hex,
@@ -768,10 +768,7 @@ async fn rebuild_survives_coordinator_restart() {
         retry_backoff: Duration::from_secs(10),
     })
     .await;
-    assert_eq!(
-        report.resumed, 1,
-        "running-Job wurde fortgesetzt (Re-Admission)"
-    );
+    assert_eq!(report.resumed, 1, "running job was resumed (re-admission)");
     assert_eq!(report.done, 1, "job done after restart");
 
     // End state like rebuild_restores_replication: V2 + servable.
@@ -862,7 +859,7 @@ async fn bandwidth_cap_respected() {
             .find(|id| *id != node1 && !owners.contains(id))
             .expect("third node free");
         targets.push(target);
-        let source = owners.iter().find(|o| **o != node1).expect("zweiter Owner");
+        let source = owners.iter().find(|o| **o != node1).expect("second owner");
         q.push(RebuildJob {
             id: 0,
             chunk: *hash,
@@ -890,7 +887,7 @@ async fn bandwidth_cap_respected() {
     let node1_hex = node1.to_string();
     let queue = Arc::new(tokio::sync::Mutex::new(q));
     let report1 = run_rebuild_pass(&RebuildWorkerDeps {
-        role: leader.config_role().expect("config-Rolle"),
+        role: leader.config_role().expect("config role"),
         meta: &meta,
         cluster_id: "test",
         dead: &|hex: &str| hex == node1_hex,
@@ -908,7 +905,7 @@ async fn bandwidth_cap_respected() {
     );
     assert_eq!(report1.done, 1);
     let report2 = run_rebuild_pass(&RebuildWorkerDeps {
-        role: leader.config_role().expect("config-Rolle"),
+        role: leader.config_role().expect("config role"),
         meta: &meta,
         cluster_id: "test",
         dead: &|hex: &str| hex == node1_hex,
@@ -957,8 +954,8 @@ async fn bandwidth_cap_respected() {
 // Task 16: Rebuild-Telemetrie (GET /api/v1/rebuild).
 // ---------------------------------------------------------------------------
 
-/// Brief Step 1 (Task 16): `telemetry_visible_during_rebuild` — 3-Knoten-
-/// Cluster, 16-MiB object (one fragment, r=2; node1 owner), node1 stopped
+/// Brief Step 1 (Task 16): `telemetry_visible_during_rebuild` — 3-node
+/// cluster, 16-MiB object (one fragment, r=2; node1 owner), node1 stopped
 /// (Task-14 e2e pattern). The UI endpoint of the coordinator shows the live-
 /// job (pct > 0 + mb_per_s > 0 — the pacing budget 200 MiB/s guarantees a
 /// copy window >= ~80 ms, the poll ticks along at ~30 ms), afterwards
@@ -971,7 +968,7 @@ async fn telemetry_visible_during_rebuild() {
     let ring = ring_of(&handles).await;
 
     // Key where node1 (handles[0]) is owner of the fragment (r=2) —
-    // Task-14/15-Muster.
+    // Task-14/15 pattern.
     let candidates = ring.candidates();
     let node1 = RaftNodeId::from(&handles[0].node_id);
     let mut key = None;
@@ -1082,7 +1079,7 @@ async fn telemetry_visible_during_rebuild() {
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
     assert!(saw_live, "job live visible at the coordinator");
-    assert!(saw_progress, "pct > 0 + mb_per_s > 0 observationiert");
+    assert!(saw_progress, "pct > 0 + mb_per_s > 0 observed");
     assert!(max_pct > 0, "pct has grown");
     assert!(history_done, "done appears in the history");
 

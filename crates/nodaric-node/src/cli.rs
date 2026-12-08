@@ -41,24 +41,24 @@ pub enum Command {
     /// (member replace, Task 15). Requires a config leader node that is
     /// reachable (`--addr`), plus its raft secret (`--secret`) for the
     /// G1 route. `--old` and `--new` are node ids (32 hex); the new node must
-    /// bereits Clustermitglied sein.
+    /// already be a cluster member.
     Replace {
         #[arg(long)]
         addr: std::net::SocketAddr,
-        /// Shard-Gruppen-ID (u64).
+        /// Shard group ID (u64).
         #[arg(long)]
         group: u64,
         /// Node to replace (hex node id).
         #[arg(long)]
         old: String,
-        /// Neuer Replikat-Knoten (Hex-NodeId).
+        /// New replica node (hex node id).
         #[arg(long)]
         new: String,
         /// Raft secret (hex, 64 chars) — G1 header of the admin route.
         #[arg(long)]
         secret: String,
     },
-    /// Meta-Shard-Verwaltung (Task 16).
+    /// Meta shard management (Task 16).
     Meta {
         #[command(subcommand)]
         action: MetaAction,
@@ -257,7 +257,7 @@ pub enum MetaAction {
     SplitKey {
         #[arg(long)]
         addr: std::net::SocketAddr,
-        /// Shard-Gruppen-ID (u64).
+        /// Shard group ID (u64).
         #[arg(long)]
         group: u64,
         /// Raft secret (hex, 64 chars) — G1 header of the internal route.
@@ -293,7 +293,7 @@ pub enum TokenAction {
         /// File with the 32-byte seed of the joining node (created if missing)
         #[arg(long)]
         identity: PathBuf,
-        /// Metadaten-Gewicht in Basispunkten
+        /// Metadata weight in basis points
         #[arg(long, default_value_t = 5000)]
         metadata: u16,
         /// Data weight in basis points
@@ -1157,11 +1157,11 @@ mod tests {
             action: BucketAction::Create { name, factor, .. },
         } = cli.command
         else {
-            panic!("falscher subcommand");
+            panic!("wrong subcommand");
         };
         assert_eq!(name, "media");
-        assert_eq!(factor, 3, "Default-Faktor 3 (design.md:164)");
-        // Expliziter Faktor.
+        assert_eq!(factor, 3, "Default factor 3 (design.md:164)");
+        // Explicit factor.
         let cli = Cli::try_parse_from([
             "nodaric",
             "bucket",

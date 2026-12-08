@@ -420,7 +420,7 @@ async fn chunk_post(h: &NodeHandle, hex: &str, content: &[u8]) {
 }
 
 // ---------------------------------------------------------------------------
-// Multipart-Helfer (Wire-Form)
+// Multipart helpers (wire form)
 // ---------------------------------------------------------------------------
 
 /// POST ?uploads — CreateMultipartUpload; returns the uploadId from the XML.
@@ -815,7 +815,7 @@ async fn multipart_abort_removes_part_chunks() {
     // pure phase-2 orphan path).
     let meta = handles[leader_idx].meta_arc().expect("meta-service");
     let rep = orphan_sweep(&SweepDeps {
-        role: handles[leader_idx].config_role().expect("config-Rolle"),
+        role: handles[leader_idx].config_role().expect("config role"),
         meta: &meta,
         grace: Duration::ZERO,
         upload_sweep_age: UPLOAD_SWEEP_AGE,
@@ -919,7 +919,7 @@ async fn complete_idempotent_same_result() {
         &parts,
     )
     .await;
-    assert_eq!(st1, 200, "erster Complete: {body1}");
+    assert_eq!(st1, 200, "first Complete: {body1}");
     assert!(
         body1.contains(&format!("<ETag>\"{expected_etag}\"</ETag>")),
         "{body1}"
@@ -1081,7 +1081,7 @@ async fn listparts_sorted() {
     drop(dir);
 }
 
-/// Deliverable 5 (S3-Regel): Nicht-letzter Part < 5 MiB -> 400
+/// Deliverable 5 (S3 rule): non-last part < 5 MiB -> 400
 /// EntityTooSmall (checked at complete); last part < 5 MiB -> allowed;
 /// partNumber ausserhalb 1..=10000 -> InvalidArgument.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1223,7 +1223,7 @@ async fn part_size_validation() {
 /// no longer blocks the delete part: a second sweep with default deadline
 /// deletes the orphan despite the live row (under the old blocker rule the
 /// delete part would have been frozen there) and protects the part chunk of the
-/// lebenden Session (In-Flight-Schutz).
+/// live session (in-flight protection).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sweeper_collects_stale_sessions() {
     let (dir, handles) = boot_3().await;
@@ -1273,7 +1273,7 @@ async fn sweeper_collects_stale_sessions() {
 
     // Sweep 1: upload_sweep_age = 0 (test seam) — every session is ripe.
     let rep = orphan_sweep(&SweepDeps {
-        role: handles[li].config_role().expect("config-Rolle"),
+        role: handles[li].config_role().expect("config role"),
         meta: &meta,
         grace: Duration::ZERO,
         upload_sweep_age: Duration::ZERO,
@@ -1353,7 +1353,7 @@ async fn sweeper_collects_stale_sessions() {
     // Sweep 2: upload_sweep_age = default (86400 s) — the fresh row is
     // NOT ripe; the delete part must still run.
     let rep2 = orphan_sweep(&SweepDeps {
-        role: handles[li].config_role().expect("config-Rolle"),
+        role: handles[li].config_role().expect("config role"),
         meta: &meta,
         grace: Duration::ZERO,
         upload_sweep_age: UPLOAD_SWEEP_AGE,
@@ -1544,7 +1544,7 @@ async fn multipart_full_flow_on_follower() {
     drop(dir);
 }
 
-/// Task 13: PARALLELE UploadParts in dieselbe Session — aws-cli/s3transfer
+/// Task 13: PARALLEL UploadParts into the same session — aws-cli/s3transfer
 /// uploads parts simultaneously; the atomic leader-side merge
 /// (`/v1/object/session-part` under per-session mutex) must not lose updates
 /// lose. 4 parallel parts -> complete -> object fully readable.
@@ -1561,7 +1561,7 @@ async fn concurrent_parts_do_not_lose_updates() {
     assert_eq!(status, 200, "Initiate");
 
     // 4 parts (5/6/7/8 MiB — all >= 5-MiB rule for non-last parts),
-    // gleichzeitig losschicken.
+    // send at the same time.
     let sizes_mib = [5usize, 6, 7, 8];
     let contents: Vec<Vec<u8>> = sizes_mib
         .iter()
@@ -1586,7 +1586,7 @@ async fn concurrent_parts_do_not_lose_updates() {
     let mut full = Vec::new();
     let mut declared: Vec<(u32, String)> = Vec::new();
     for (i, ((st, etag), content)) in results.into_iter().zip(contents.iter()).enumerate() {
-        assert_eq!(st, 200, "paralleler UploadPart {}", i + 1);
+        assert_eq!(st, 200, "parallel UploadPart {}", i + 1);
         declared.push((
             (i + 1) as u32,
             etag.expect("ETag-Header").trim_matches('"').to_string(),

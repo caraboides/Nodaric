@@ -1,7 +1,7 @@
 //! Plan 4, Task 5: UI object routes e2e on the REAL [raft] node (pattern
 //! ui_buckets_e2e `boot_3` + s3_object_e2e for the object path). Covered:
 //! Upload/download roundtrip (md5 identity, ETag/Size/Version contract),
-//! 20-MiB-Upload (Fragmentierung intern, all-r-ACK — Review-Focus 5),
+//! 20-MiB upload (fragmentation internal, all-r-ACK — Review-Focus 5),
 //! listing with delimiter (folders via common_prefixes) + pagination,
 //! folder marker (`?folder=1`, strict), foreign bucket -> 404, the
 //! CSRF header for upload/delete and the follower forward (write once
@@ -26,7 +26,7 @@ use support::{
 // ---------------------------------------------------------------------------
 
 /// Three [raft] nodes with committed config members + init shard
-/// (Muster admin_token_e2e `boot_3` / s3_bucket_e2e `boot_3`).
+/// (pattern admin_token_e2e `boot_3` / s3_bucket_e2e `boot_3`).
 async fn boot_3() -> (tempfile::TempDir, Vec<NodeHandle>) {
     let dir = tempfile::tempdir().unwrap();
     let cluster = ClusterKey::generate();
@@ -279,8 +279,8 @@ async fn put_resp(
             req = req.header("content-type", ct);
         }
         let res = req.send().await.expect("PUT-Request");
-        let wiederholbar = res.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE;
-        if !wiederholbar || attempt == 2 {
+        let retryable = res.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE;
+        if !retryable || attempt == 2 {
             return res;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -426,7 +426,7 @@ async fn upload_download_roundtrip_md5() {
 
     // NUL injection: key and bucket with %00 -> 400 `invalid` (edge
     // validation like the S3 surface — the NUL would
-    // Register-Kodierung `bucket\0key` verschmelzen lassen).
+    // merge into the register encoding `bucket\0key`).
     let res = ui_req(
         &client,
         node,
@@ -649,7 +649,7 @@ async fn listing_with_delimiter_shows_folder() {
         "delimiter=|",
         "max_keys=1001",
         "prefix=%00",
-        "max_keys=muell",
+        "max_keys=junk",
     ] {
         let res = ui_req(
             &client,
@@ -672,7 +672,7 @@ async fn listing_with_delimiter_shows_folder() {
     drop(dir);
 }
 
-/// Brief Step 1: `?folder=1` (strikt) -> Key bekommt Trailing-Slash +
+/// Brief Step 1: `?folder=1` (strict) -> key gets trailing slash +
 /// 0-byte marker content (s3fs-mkdir semantics, like directory_marker_roundtrip
 /// on the S3 surface); body is ignored; marker appears in the listing;
 /// `?folder=0`/`?folder=true` are NOT markers. Delete like an object.
@@ -825,7 +825,7 @@ async fn folder_marker_create_and_delete() {
 
 /// Brief Step 1: foreign/unknown bucket -> 404 `not_found` on all
 /// object routes (download is the core, put/delete/list pin the same
-//  NoSuchBucket-Abbildung).
+//  NoSuchBucket mapping).
 #[tokio::test]
 async fn download_foreign_bucket_404() {
     let (dir, handles) = boot_3().await;
@@ -1021,7 +1021,7 @@ async fn ui_write_on_follower_forwards() {
     // partly dead: the put cannot all-r-ACK -> 503
     // `replica_unavailable` (retryable, nothing commits).
     let mut slots: Vec<Option<NodeHandle>> = handles.into_iter().map(Some).collect();
-    let survivor = slots[follower_idx].take().expect("ueberlebender Knoten");
+    let survivor = slots[follower_idx].take().expect("surviving node");
     let dead_leader = slots[l].take().expect("leader to stop");
     let dead_other = slots[other_idx].take().expect("second node to stop");
     dead_leader.shutdown().await;
@@ -1041,7 +1041,7 @@ async fn ui_write_on_follower_forwards() {
     assert_eq!(
         res.status(),
         503,
-        "Leader-Wechsel-Fenster: 503 replica_unavailable"
+        "Leader-change window: 503 replica_unavailable"
     );
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["code"], json!("replica_unavailable"));

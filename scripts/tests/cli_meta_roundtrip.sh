@@ -88,7 +88,7 @@ grep -qF 'Meta-API: http://127.0.0.1:9101/v1/meta/list?prefix=' "$RUN_LOG" \
 
 # 5) put x2: one root key, one under "dir/" (fixed bytes for etag/size).
 printf 'root-content-0123' > "$TMP/root.bin"
-printf 'verschachtelt-42' > "$TMP/inner.bin"
+printf 'nested-42' > "$TMP/inner.bin"
 timeout 20 "$BIN" meta put --addr "$ADDR" --bucket "$BUCKET" --path hello.txt \
   --data-file "$TMP/root.bin" || fail "meta put hello.txt failed"
 timeout 20 "$BIN" meta put --addr "$ADDR" --bucket "$BUCKET" --path dir/inner.txt \

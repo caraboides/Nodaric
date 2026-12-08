@@ -23,7 +23,7 @@
 //! - a chunk placed directly via route (NO register) is collected with
 //!   Grace=0 collected;
 //! - the chunks of a real object survive the sweep (register +
-//!   Manifest referenzieren sie);
+//!   manifest reference them);
 //! - the chunks of a freed object (T6 delegation) are reclaimed;
 //! - a second sweep is idempotent.
 //!
@@ -32,7 +32,7 @@
 //! no deletion), and the leader status shows the counter as
 //! `gc_health`.
 //!
-//! Muster: T9/T10-e2e (boot + manueller Shard-Seed via Config-Leader).
+//! Pattern: T9/T10-e2e (boot + manual shard seed via config leader).
 
 mod support;
 
@@ -53,7 +53,7 @@ use serde_json::{json, Value};
 use support::{config_version, members_of, plan_node, raft_node_config, status, wait_until};
 
 // ---------------------------------------------------------------------------
-// Cluster-Helfer (Muster meta_e2e: boot_3 + manueller Shard-Seed).
+// Cluster helpers (pattern meta_e2e: boot_3 + manual shard seed).
 // ---------------------------------------------------------------------------
 
 /// Three [raft] nodes with one shard over the whole keyspace on all
@@ -159,7 +159,7 @@ async fn cluster_with_shard() -> (tempfile::TempDir, Vec<NodeHandle>) {
 /// runtime source: `ConfigRole::local_shard_map()` (same map the
 /// watcher syncs to the MetaService). cluster_id = [cluster]-id ("test").
 async fn ring_of(handles: &[NodeHandle]) -> RingInfo {
-    let role = handles[0].config_role().expect("config-Rolle");
+    let role = handles[0].config_role().expect("config role");
     let map = role.local_shard_map().await;
     let members: Vec<RingMember> = map
         .members
@@ -167,7 +167,7 @@ async fn ring_of(handles: &[NodeHandle]) -> RingInfo {
         .map(|w| RingMember {
             node_id: w.node_id.parse::<RaftNodeId>().expect("node id as hex"),
             // public_key LITERALLY from PeerWire: base64, not hex
-            // (Ledger M1, Task-3-Uebergabe) — keyspace_token bekommt ihn
+            // (Ledger M1, Task-3 handover) — keyspace_token gets it
             // unchanged.
             public_key: w.public_key.clone(),
             addr: w.addr.clone(),
@@ -296,13 +296,13 @@ async fn put_object_small_and_get_over_owners() {
     .expect("put succeeds on the leader");
     assert_eq!(put.size, content.len() as u64);
     assert_eq!(put.etag, md5_hex(&content), "ETag = MD5 of the content");
-    assert!(put.version >= 1, "version = Log-Index: {}", put.version);
+    assert!(put.version >= 1, "version = log index: {}", put.version);
 
     // Read back: manifest -> fragments via the owners.
     let obj = get_object(&deps, "media", "dir/hello.txt", None)
         .await
         .expect("read-back");
-    assert_eq!(obj.bytes, content, "identische Bytes");
+    assert_eq!(obj.bytes, content, "identical bytes");
     assert_eq!(obj.register.size, content.len() as u64);
     assert_eq!(obj.register.etag, put.etag);
     assert_eq!(
@@ -397,7 +397,7 @@ async fn put_object_multi_chunk_replicates_all_r() {
     let obj = get_object(&deps, "media", "large.bin", None)
         .await
         .expect("read-back");
-    assert_eq!(obj.bytes, content, "vollstaendiger Roundtrip");
+    assert_eq!(obj.bytes, content, "complete roundtrip");
     assert_eq!(obj.manifest.entries.len(), 3, "40 MiB -> 3 fragments");
 
     // Manifest sorted by offset; gapless over the total size;
@@ -410,7 +410,7 @@ async fn put_object_multi_chunk_replicates_all_r() {
         } else {
             (size - 2 * FRAGMENT_SIZE) as u64
         };
-        assert_eq!(e.len, want, "Fragment {i} laenge");
+        assert_eq!(e.len, want, "fragment {i} length");
         assert_eq!(e.owners.len(), DEFAULT_REPLICATION, "r Owner je Fragment");
         let mut seen = std::collections::HashSet::new();
         for o in &e.owners {
@@ -666,7 +666,7 @@ async fn delete_missing_returns_false() {
     // idempotent: second delete also false, no commit in between.
     assert!(!delete_object(&deps, "media", "does-not-exist.txt")
         .await
-        .expect("zweiter delete"));
+        .expect("second delete"));
     assert!(scan_rows(&handles[li], "media\u{0}").await.is_empty());
 
     // NUL at the API edge (T9 rule): rejected before anything runs.
@@ -767,7 +767,7 @@ async fn orphan_chunk_gc_collects_unreferenced() {
     // of the object group (the local scan path of the sweep).
     let sweep = || async {
         orphan_sweep(&SweepDeps {
-            role: handles[li].config_role().expect("config-Rolle"),
+            role: handles[li].config_role().expect("config role"),
             meta: &handles[li].meta_arc().expect("meta-service"),
             grace: Duration::ZERO,
             upload_sweep_age: UPLOAD_SWEEP_AGE,
@@ -781,7 +781,7 @@ async fn orphan_chunk_gc_collects_unreferenced() {
     // deleted; 2 referenced chunks per node stay; one register scanned.
     assert_eq!(rep.deleted, 9, "3 nodes x 3 orphan chunks");
     assert!(rep.bytes_freed > 0, "bytes_freed from the stats");
-    assert_eq!(rep.kept_referenced, 6, "2 referierte Chunks x 3 Knoten");
+    assert_eq!(rep.kept_referenced, 6, "2 referenced chunks x 3 nodes");
     assert_eq!(rep.kept_fresh, 0, "grace 0: nothing stays fresh");
     assert_eq!(
         rep.registers_scanned, 1,
@@ -873,7 +873,7 @@ async fn ownership_gc_reclaims_non_owner_copy() {
     let stale = handles
         .iter()
         .find(|h| RaftNodeId::from(&h.node_id) != frag_owner_id)
-        .expect("zweiter Cluster-Knoten");
+        .expect("second cluster node");
 
     // (2) Residues on `stale`: fragment AND manifest copy directly via
     //     route (the entry does not list `stale`).
@@ -884,7 +884,7 @@ async fn ownership_gc_reclaims_non_owner_copy() {
     // (3) Sweep with grace=0 (test seam like the Task-7 e2e).
     let sweep = || async {
         orphan_sweep(&SweepDeps {
-            role: handles[li].config_role().expect("config-Rolle"),
+            role: handles[li].config_role().expect("config role"),
             meta: &handles[li].meta_arc().expect("meta-service"),
             grace: Duration::ZERO,
             upload_sweep_age: UPLOAD_SWEEP_AGE,
@@ -969,7 +969,7 @@ async fn freezer_escalation_in_status_field() {
     let deps = deps_of(&handles[li], ring);
 
     // Config leader: the sweep loop (and thus gc_health) lives there
-    // (Muster meta_leader_idx: AsyncFn-Sink).
+    // (pattern meta_leader_idx: AsyncFn-Sink).
     let found = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
     let sink = found.clone();
     wait_until(Duration::from_secs(30), || async {
@@ -1019,7 +1019,7 @@ async fn freezer_escalation_in_status_field() {
     //     manifest_missing — NO deletion (fail-closed), the
     //     error names the hash.
     let rep = orphan_sweep(&SweepDeps {
-        role: handles[li].config_role().expect("config-Rolle"),
+        role: handles[li].config_role().expect("config role"),
         meta: &handles[li].meta_arc().expect("meta-service"),
         grace: Duration::ZERO,
         upload_sweep_age: UPLOAD_SWEEP_AGE,

@@ -109,7 +109,7 @@ export function uiUpload<T = void>(
         try {
           resolve(JSON.parse(xhr.responseText) as T);
         } catch {
-          resolve(undefined as unknown as T); // 204/leerer Body
+          resolve(undefined as unknown as T); // 204/empty body
         }
       } else {
         let parsed: UiErrorBody | null = null;

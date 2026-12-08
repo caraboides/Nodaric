@@ -326,7 +326,7 @@ async fn replace_member_swaps_defective_replica() {
         }),
     )
     .await;
-    assert_eq!(code, 200, "replace gelingt: {body}");
+    assert_eq!(code, 200, "replace succeeds: {body}");
     let got: Vec<String> = body["replicas"]
         .as_array()
         .unwrap()
@@ -359,7 +359,7 @@ async fn replace_member_swaps_defective_replica() {
     for h in handles.iter() {
         assert!(
             applied_at(h, &gkey).await >= version,
-            "neues replikat setzt fort: {}",
+            "new replica continues: {}",
             h.rpc_addr
         );
     }
@@ -371,7 +371,7 @@ async fn replace_member_swaps_defective_replica() {
 
     // GET reads the post-put correctly.
     let g = get_raw(&handles[li], "k", "after").await;
-    assert_eq!(g.status(), 200, "replace-lesung");
+    assert_eq!(g.status(), 200, "replace-read");
     let gv: Value = g.json().await.unwrap();
     assert_eq!(gv["etag"], json!("b"));
 
@@ -780,7 +780,7 @@ async fn list_order_and_cursor() {
     for mk in 1..=5usize {
         let got = list_all(&handles[0], bucket, "", "", mk).await;
         let paths: Vec<String> = got.iter().map(entry_path).collect();
-        assert_eq!(paths, expected_raw, "roh-listing max_keys={mk}");
+        assert_eq!(paths, expected_raw, "raw listing max_keys={mk}");
     }
 
     // 400 boundaries: forbidden delimiter, NUL in bucket/prefix; unknown
@@ -1013,7 +1013,7 @@ async fn stats_flow_to_config_status() {
             .expect("stats-Route answers");
         assert_eq!(res.status(), 200, "stats servable on every node");
         let body: Value = res.json().await.unwrap();
-        let arr = body["stats"].as_array().expect("stats-Feld (Array)");
+        let arr = body["stats"].as_array().expect("stats field (array)");
         assert_eq!(arr.len(), 1, "?group= filters to the one group");
         let e = &arr[0];
         assert_eq!(e["group"], json!(gid0));
@@ -1232,7 +1232,7 @@ async fn split_prepare_success_quiesced_writes_hang_then_read_works() {
     assert_eq!(
         code,
         200,
-        "prepare gelingt: {plan} — took {:?}",
+        "prepare succeeds: {plan} — took {:?}",
         t0.elapsed()
     );
     assert!(
@@ -1249,8 +1249,8 @@ async fn split_prepare_success_quiesced_writes_hang_then_read_works() {
     assert_eq!(plan["right"]["start"], json!([b'k', 0u8, b'm']));
     assert_eq!(plan["right"]["end"], json!([]));
     assert_eq!(plan["right"]["epoch"], json!(2));
-    let stable = plan["stable_applied"].as_u64().expect("stabil-zeugnis");
-    assert!(stable >= pre_applied, "impfpunkt >= letzter ack-write");
+    let stable = plan["stable_applied"].as_u64().expect("stable witness");
+    assert!(stable >= pre_applied, "stable point >= last ack write");
 
     // Reads keep going — also on the mother for right-key accesses
     // (as long as the map still names the mother as owner, she serves superset).
@@ -1512,7 +1512,7 @@ async fn mother_residue_gc_holds_owner_walk_green() {
 /// * external 570 visibility: if a client pins the
 ///   mother directly at the mother leader for a right key, the public surface answers
 ///   `570 { "shard": <right>, "epoch": 2 }`; the contract-faithful retry (without
-///   Pin) bekommt 200;
+///   Pin) gets 200;
 /// * gate-window 503 -> retry after commit lands right; the mother carries
 ///   the old RESIDUE (visible via G1 raw test with the old etag), the
 ///   public read delivers the new value — residues do not shadow;
@@ -1562,9 +1562,9 @@ async fn split_routes_writes_correctly() {
         }),
     )
     .await;
-    assert_eq!(code, 200, "prepare gelingt: {plan}");
+    assert_eq!(code, 200, "prepare succeeds: {plan}");
     let stable = plan["stable_applied"].as_u64().unwrap();
-    assert!(stable >= last_v, "impfpunkt >= letzter ackter write");
+    assert!(stable >= last_v, "stable point >= last acked write");
 
     // In the gate window: PUT hangs at the ack deadline -> 503 with idempotency-
     // note. The entry is still committed (the gate only parks the
@@ -1586,7 +1586,7 @@ async fn split_routes_writes_correctly() {
         &json!({ "plan": plan }),
     )
     .await;
-    assert_eq!(code, 200, "commit gelingt: {cplan} — {:?}", t0.elapsed());
+    assert_eq!(code, 200, "commit succeeds: {cplan} — {:?}", t0.elapsed());
     // Witness from PART A stays the lower bound; a (legitimate) re-prepare
     // under load moves the inoculation point up, never down.
     let cstable = cplan["stable_applied"].as_u64().unwrap();
@@ -2062,7 +2062,7 @@ async fn gate_ttl_releases_abandoned_gate() {
     .await;
     let code = res.status();
     let text = res.text().await.unwrap_or_default();
-    assert_eq!(code, 200, "gate TTL entlaesst, writes fliessen: {text}");
+    assert_eq!(code, 200, "gate TTL released, writes flow: {text}");
     let v = serde_json::from_str::<Value>(&text).unwrap();
     assert!(v["version"].as_u64().unwrap() > lv);
     for h in handles.iter() {
@@ -2179,7 +2179,7 @@ async fn split_reset_refuses_map_live_group() {
 
     // Proof of integrity: applied unchanged, leader lists the same
     // row, new right write keeps serving (group neither stopped nor
-    // gepurged), Oeffentliche Lesung korrekt.
+    // gepurged), public read correct.
     for (i, h) in handles.iter().enumerate() {
         assert_eq!(
             applied_at(h, &rkey).await,
@@ -2259,7 +2259,7 @@ async fn second_prepare_after_commit_aborts_not_purges() {
         base_applied.push(applied_at(h, &rkey).await);
     }
 
-    // Zweiter Prepare, gleiche (old, split_key): Ship-Vorlauf trifft 409 ->
+    // Second prepare, same (old, split_key): ship lead-in hits 409 ->
     // HARD abort (500), not warning + marching on.
     let (code, body) = g1_post(
         &handles[li],
@@ -2380,8 +2380,8 @@ async fn boot_3_split(size: u64) -> (tempfile::TempDir, Vec<NodeHandle>) {
 
 /// Minimal PUT without etag/size/meta_json: the row value is exactly
 /// `{"etag":null,"size":null,"meta_json":null}` = 42 bytes — so the
-/// group size (key.len + value.len over all rows) in the test is hard
-/// kontrollierbar. 36 Schluessel (7 B key) = 36 x 49 = 1764 B.
+/// group size (key.len + value.len over all rows) in the test is
+/// exactly controllable. 36 keys (7 B key) = 36 x 49 = 1764 B.
 async fn put_min(h: &NodeHandle, path: &str) -> Value {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
@@ -2562,8 +2562,8 @@ async fn auto_split_threshold() {
 // unparsed -> their chunks become orphan candidates. The fence runs
 // VALUE-level (strict parse_register check, api.rs `register_shaped`):
 // a row that parses as ObjectRegister belongs to the data path — PUT/
-// DELETE darauf -> 400 `register_keyspace`, GET -> 404, LIST laesst sie
-// gone. NO key migration: old rows are register-shaped and immediately
+// DELETE on it -> 400 `register_keyspace`, GET -> 404, LIST lets them
+// be gone. NO key migration: old rows are register-shaped and immediately
 // fenced. The data path itself (S3 put/get/delete -> commit_register/
 // client_write) bypasses the public handlers completely.
 // ---------------------------------------------------------------------------
@@ -2631,7 +2631,7 @@ async fn register_get(handles: &[NodeHandle], key: &[u8]) -> Value {
 
 /// Core promise of the keyspace fence: a register row created via the data path
 /// is invisible to the public meta API and
-/// unantastbar — PUT/DELETE darauf 400 `register_keyspace`, GET 404, LIST
+/// untouchable — PUT/DELETE on it 400 `register_keyspace`, GET 404, LIST
 /// a PUT on it is fenced away, the row itself survives. The fence is VALUE-
 /// based, not key-based: a MetaRecord under the SAME key form
 /// (`bucket\0path`, different bucket/path combination) serves unchanged.

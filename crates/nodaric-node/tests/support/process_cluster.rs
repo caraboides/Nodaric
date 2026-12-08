@@ -228,7 +228,7 @@ pub struct CrashCluster {
 fn crash_logs(tag: &str) -> PathBuf {
     let p =
         PathBuf::from("/tmp/opencode/nodaric-crash").join(format!("{tag}-{}", std::process::id()));
-    std::fs::create_dir_all(&p).expect("log-dir anlegbar");
+    std::fs::create_dir_all(&p).expect("log dir creatable");
     p
 }
 

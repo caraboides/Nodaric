@@ -93,8 +93,8 @@ data = 5000
 # orphan_grace_s = 3600          # grace for orphaned chunks (s)
 # upload_sweep_age_s = 86400     # deadline for abandoned upload sessions (s)
 # rebuild_max_mib_per_s = 200    # bandwidth cap of the rebuild (MiB/s)
-# rebuild_max_parallel = 2       # parallele Rebuild-Jobs
-# rebuild_interval_s = 10        # Rebuild-Erkennungs-Takt (s)
+# rebuild_max_parallel = 2       # parallel rebuild jobs
+# rebuild_interval_s = 10        # rebuild detection tick (s)
 
 [raft]
 secret = "$RAFT_SECRET"

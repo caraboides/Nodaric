@@ -27,7 +27,7 @@ use support::{
 };
 
 // ---------------------------------------------------------------------------
-// Cluster-Helfer
+// Cluster helpers
 // ---------------------------------------------------------------------------
 
 /// Cluster harness: boot_3 like ui_buckets_e2e, but additionally keeps the
@@ -371,8 +371,8 @@ async fn put_resp(
             req = req.header("content-type", ct);
         }
         let res = req.send().await.expect("PUT-Request");
-        let wiederholbar = res.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE;
-        if !wiederholbar || attempt == 2 {
+        let retryable = res.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE;
+        if !retryable || attempt == 2 {
             return res;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -476,8 +476,7 @@ async fn wait_dry_run_count(
 /// and each key is a linearizable register commit (ReadIndex +
 /// commit + all-applied ack) — in the test harness about 76 ms per key, so a
 /// full batch is a good minute. Manual loop (pattern
-/// wait_listing_result): the result must be readable out of the loop
-/// sein.
+/// wait_listing_result): the result must be readable outside the loop.
 async fn wait_job(
     client: &reqwest::Client,
     h: &NodeHandle,
@@ -647,7 +646,7 @@ async fn full_chain_login_to_bucket_gone() {
         node,
         &cookie,
         "/v1/ui/buckets/full-chain/objects/backup?folder=1",
-        b"ignoriert".to_vec(),
+        b"ignored".to_vec(),
     )
     .await;
     assert_eq!(marker["size"], json!(0));
@@ -837,7 +836,7 @@ async fn cancel_between_batches() {
         &cookie,
         &job_id,
         |v| v["deleted_keys"].as_u64().unwrap_or(0) >= 1000 || terminal(v),
-        "erster Batch",
+        "first batch",
     )
     .await;
     assert_eq!(
@@ -1060,7 +1059,7 @@ async fn job_gone_after_node_restart_404() {
     wait_register_count(&b.handles[0], "volatile", 1).await;
 
     // Bucket-recursive job on handles[0] — the registry LIVES on the
-    // bedienenden Knoten.
+    // serving node.
     let res = ui_req(
         &client,
         &b.handles[node_idx],

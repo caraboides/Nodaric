@@ -108,7 +108,7 @@ export function App() {
             <BucketsPanel onOpenBrowser={setBrowserBucket} />
           </>
         ))}
-      <p className="text-medium-emphasis mt-3">Kein Docker</p>
+      <p className="text-medium-emphasis mt-3">No Docker</p>
     </CContainer>
   );
 }

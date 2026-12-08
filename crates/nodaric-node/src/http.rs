@@ -606,7 +606,7 @@ fn split_guard(state: &AppState, headers: &HeaderMap) -> Result<SplitGuards, Res
 /// Parse the seam body (split-prepare and split one-shot): mother group,
 /// split_key (base64), optional right replicas (hex node ids; empty = like
 /// mother). Errors are 400 with a reason — the seam form is an admin interface
-/// (Task-16-CLI ruft sie).
+/// (called by the Task-16 CLI).
 /// (mother group, split_key, left replicas, right replicas) from the seam body.
 type SplitTarget = (GroupId, Vec<u8>, [RaftNodeId; 3], [RaftNodeId; 3]);
 
@@ -1344,7 +1344,7 @@ async fn bucket_list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
 }
 
 // ---------------------------------------------------------------------------
-// S3-Oberflaeche (Plan 3, Task 10): knotenseitiges Backend
+// S3 surface (Plan 3, Task 10): node-side backend
 // ---------------------------------------------------------------------------
 
 /// Backend of the S3 handlers: config role (client_write for the bucket
@@ -1396,7 +1396,7 @@ impl S3NodeBackend {
 
 /// Context of an object operation: bucket FACTOR (ledger H2 — from the
 /// committed config map) + data ring from the SAME map
-/// (Mitgliedschaft -> RingMember, data_e2e `ring_of`-Muster: public_key
+/// (membership -> RingMember, data_e2e `ring_of` pattern: public_key
 /// LITERALLY from PeerWire, Base64). `None` = bucket not in the
 /// register (NoSuchBucket semantics). Free function (not method):
 /// the trait methods box their futures over clones.
@@ -1844,7 +1844,7 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                 return Err(S3Error::NoSuchBucket);
             };
             let deps = write_deps(&meta, &chunks, &ctx);
-            // S3-Wire-Range -> Pipeline-Typ (Schicht-Regel: nodaric-s3
+            // S3 wire range -> pipeline type (layer rule: nodaric-s3
             // does not know nodaric-data — translation here).
             let pipeline_range = range.map(|r| match r {
                 ByteRange::FromTo(a, b) => nodaric_data::write::ByteRange::FromTo(a, b),
@@ -2356,7 +2356,7 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
 }
 
 /// Pipeline multipart error -> S3 code (table in the task-12 report):
-/// Kante -> 400er-Codes, Fenster/Replikate/Platzierung -> 503 (wiederholbar),
+/// Edge -> 400 codes, window/replicas/placement -> 503 (retryable),
 /// Corruption/stream -> 500. `Follower` is caught in the branches
 /// (forward) — defensively also 503.
 fn upload_error_to_s3(e: &UploadError) -> S3Error {
@@ -2375,13 +2375,13 @@ fn upload_error_to_s3(e: &UploadError) -> S3Error {
     }
 }
 
-/// Roh-Key -> S3-Key-Form (`bucket\0`-Praefix abschneiden; UTF-8).
+/// Raw key -> S3 key form (strip the `bucket\0` prefix; UTF-8).
 fn raw_to_s3_key(raw: &[u8], strip: usize) -> Option<String> {
     String::from_utf8(raw.get(strip..)?.to_vec()).ok()
 }
 
 /// Pipeline write error -> S3 code (table in the task-11 report):
-/// Wiederholbares (Fenster, Replikate, Platzierung) -> 503, Kante -> 400,
+/// Retryable (window, replicas, placement) -> 503, edge -> 400,
 /// Corruption/stream -> 500. `Follower` is caught in the put branch
 /// (forward) — defensively also 503.
 fn put_error_to_s3(e: &WriteError) -> S3Error {
@@ -2396,8 +2396,8 @@ fn put_error_to_s3(e: &WriteError) -> S3Error {
 }
 
 /// pipeline read error -> S3 code: missing object -> NoSuchKey (404),
-/// unerfuellbare Range -> InvalidRange (416), Fenster/Chunks -> 503
-/// (wiederholbar), Korruption -> 500, Kante -> 400.
+/// unfulfillable range -> InvalidRange (416), window/chunks -> 503
+/// (retryable), corruption -> 500, edge -> 400.
 fn read_error_to_s3(e: &ReadError) -> S3Error {
     match e {
         ReadError::InvalidKey => S3Error::InvalidRequest,
@@ -2534,7 +2534,7 @@ async fn forward_register_read(
 /// of the meta-shard leader (Task 13 — atomic merge of parallel parts under
 /// leader mutex). One attempt, no retry loop: 404 -> NoSuchUpload,
 /// 503/transport -> retryable 503 (the client retries the part —
-/// gleiche PartNumber ueberschreibt, idempotent).
+/// same PartNumber overwrites, idempotent).
 async fn add_session_part_via_leader(
     secret_hex: &str,
     meta: &Arc<nodaric_meta::MetaService>,
@@ -2726,7 +2726,7 @@ struct SessionPartRequest {
 
 /// Lock map of the per-session mutexes (Task 13): key = session-row
 /// key. Eviction (Plan 5, Task 6): entries are removed at session end
-/// entfernt (complete/abort -> [`evict_session_lock`], Sweep -> Hook
+/// (complete/abort -> [`evict_session_lock`], Sweep -> Hook
 /// (`SweepDeps::on_session_reaped`) and an idle TTL drops orphans
 /// ([`sweep_idle_session_locks`]). An entry WITH an active holder is
 /// never removed (holder counter under the map lock; `retire` flag: the
@@ -2768,7 +2768,7 @@ static SESSION_LOCK_TTL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 /// on every request — a single part transfer never takes
 /// nearly the TTL. Runtime seam: the chunk-GC loop sets the TTL to
 /// double of the configured `upload_sweep_age`
-/// ([`set_session_lock_ttl`]); Test-Seam: dieselbe Funktion.
+/// ([`set_session_lock_ttl`]); test seam: same function.
 fn session_lock_ttl() -> std::time::Duration {
     let ms = SESSION_LOCK_TTL_MS.load(std::sync::atomic::Ordering::Relaxed);
     if ms > 0 {
@@ -3180,7 +3180,7 @@ mod tests {
                 S3Error::InvalidRequest
             ));
         }
-        // Kein Code-Feld (Altdaten): InvalidRequest.
+        // No code field (old data): InvalidRequest.
         let without = nodaric_config::ConfigResponse {
             ok: false,
             reason: None,
@@ -3492,6 +3492,6 @@ mod tests {
             "holder stays despite TTL"
         );
         drop(lock);
-        set_session_lock_ttl(std::time::Duration::ZERO); // Seam zuruecksetzen
+        set_session_lock_ttl(std::time::Duration::ZERO); // reset the seam
     }
 }

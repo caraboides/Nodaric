@@ -1,5 +1,5 @@
 //! Plan 3, Task 11: the S3 object surface e2e on the REAL node router
-//! (Muster s3_bucket_e2e): Put/Get(+Range)/Head/Delete/Copy + ListObjectsV2
+//! (pattern s3_bucket_e2e): Put/Get(+Range)/Head/Delete/Copy + ListObjectsV2
 //! via the dedicated [s3] port, signed with SigV4 (no G1 secret on
 //! this surface). The test signer is deliberately SELF-CONTAINED (like in
 //! Task 10 — the anchoring stays on the implementation side);
@@ -615,7 +615,7 @@ async fn range_get_across_chunk_boundary() {
     drop(dir);
 }
 
-/// Brief Step 3: CopyObject — gleiches Bucket (neue Version ueberschreibt)
+/// Brief Step 3: CopyObject — same bucket (new version overwrites)
 /// and different bucket; source missing -> 404 NoSuchKey.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn copy_object_works() {
@@ -830,7 +830,7 @@ async fn list_objects_v2_prefix_delimiter_pagination() {
             assert!(next.is_none(), "without truncation no token: {body}");
             break;
         }
-        token = Some(next.expect("truncated liefert NextContinuationToken"));
+        token = Some(next.expect("truncated provides NextContinuationToken"));
     }
 
     // cp group exactly once over all pages; keys exactly once.
@@ -990,12 +990,12 @@ async fn object_write_on_follower_forwards() {
     .await;
 
     // PUT via the follower -> 200 (forward of the register row).
-    let content = b"follower-geschriebenes objekt".to_vec();
+    let content = b"follower-written object".to_vec();
     let res = s3_req(
         &client,
         reqwest::Method::PUT,
         follower_s3,
-        "/v1/s3/via-follower/notiz.txt",
+        "/v1/s3/via-follower/note.txt",
         "",
         &ak,
         &secret,
@@ -1016,7 +1016,7 @@ async fn object_write_on_follower_forwards() {
         &client,
         reqwest::Method::GET,
         leader_s3,
-        "/v1/s3/via-follower/notiz.txt",
+        "/v1/s3/via-follower/note.txt",
         "",
         &ak,
         &secret,
@@ -1042,7 +1042,7 @@ async fn object_write_on_follower_forwards() {
         &client,
         reqwest::Method::DELETE,
         follower_s3,
-        "/v1/s3/via-follower/notiz.txt",
+        "/v1/s3/via-follower/note.txt",
         "",
         &ak,
         &secret,
@@ -1062,7 +1062,7 @@ async fn object_write_on_follower_forwards() {
         &client,
         reqwest::Method::GET,
         leader_s3,
-        "/v1/s3/via-follower/notiz.txt",
+        "/v1/s3/via-follower/note.txt",
         "",
         &ak,
         &secret,
@@ -1243,7 +1243,7 @@ async fn root_mount_and_delete_objects() {
     // DeleteObjects-Batch (Root-Mount): drei Keys, zwei gehen.
     for k in ["a.txt", "dir/b.txt", "dir/c.txt"] {
         let (status, _) = put_object(&client, s3, &ak, &secret, "acc-bucket", k, b"x").await;
-        assert_eq!(status, 200, "Vorbereitung {k}");
+        assert_eq!(status, 200, "setup {k}");
     }
     let xml =
         b"<Delete><Object><Key>a.txt</Key></Object><Object><Key>dir/b.txt</Key></Object></Delete>";
@@ -1330,12 +1330,12 @@ async fn root_mount_and_delete_objects() {
     .unwrap();
     assert_eq!(res.status(), 404);
 
-    // Fehlendes Bucket -> 404 NoSuchBucket; Muell-XML -> 400 MalformedXML.
+    // Missing bucket -> 404 NoSuchBucket; junk XML -> 400 MalformedXML.
     let res = s3_req(
         &client,
         reqwest::Method::POST,
         s3,
-        "/fehlend",
+        "/missing",
         "delete",
         &ak,
         &secret,
@@ -1449,7 +1449,7 @@ async fn aws_chunked_put_decodes() {
         .split("<UploadId>")
         .nth(1)
         .and_then(|s| s.split("</UploadId>").next())
-        .expect("Initiate liefert UploadId")
+        .expect("Initiate provides UploadId")
         .to_string();
     let part_content: Vec<u8> = (0..100u32).map(|i| (i % 97) as u8).collect();
     let framed_part = aws_chunk_framing(&part_content);
@@ -1474,7 +1474,7 @@ async fn aws_chunked_put_decodes() {
         .headers()
         .get("etag")
         .and_then(|v| v.to_str().ok())
-        .expect("UploadPart liefert ETag")
+        .expect("UploadPart provides ETag")
         .trim_matches('"')
         .to_string();
     let complete = format!(
@@ -1622,7 +1622,7 @@ async fn read_on_follower_forwards() {
         &client,
         reqwest::Method::GET,
         follower_s3,
-        "/v1/s3/media/fehlend.txt",
+        "/v1/s3/media/missing.txt",
         "",
         &ak,
         &secret,
@@ -1800,7 +1800,7 @@ async fn list_objects_v1_marker_pagination() {
     create_bucket(&client, s3, &ak, &secret, "v1list").await;
     for k in ["a", "b", "c", "d", "e"] {
         let (status, _) = put_object(&client, s3, &ak, &secret, "v1list", k, b"x").await;
-        assert_eq!(status, 200, "Vorbereitung {k}");
+        assert_eq!(status, 200, "setup {k}");
     }
 
     /// Keys + truncation + NextMarker + body of a V1 page.

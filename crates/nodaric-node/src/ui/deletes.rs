@@ -22,7 +22,7 @@
 //! commit -> `done`. The cancel flag is checked BETWEEN the batches.
 //!
 //! UI's own error shape (not S3-XML): `{"error": …, "code": …}`. Codes:
-//! `invalid` (400), `not_found` (404), `unavailable` (503, wiederholbar).
+//! `invalid` (400), `not_found` (404), `unavailable` (503, retryable).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -473,13 +473,13 @@ fn spawn_delete_job(state: Arc<crate::http::AppState>, job: DeleteJob) {
 /// stays as it is.
 async fn watch_runner(registry: &DeleteRegistry, id: &str, runner: tokio::task::JoinHandle<()>) {
     if let Err(e) = runner.await {
-        tracing::warn!("UI-Loesch-Job {id} abgestuerzt: {e}");
+        tracing::warn!("UI delete job {id} crashed: {e}");
         let deleted = registry.get(id).map(|j| j.deleted_keys).unwrap_or(0);
         registry.update(
             id,
             JobState::Failed,
             deleted,
-            Some("Loesch-Job abgestuerzt (Panic)".into()),
+            Some("Delete job crashed (panic)".into()),
         );
     }
 }
@@ -685,7 +685,7 @@ fn ui_unavailable() -> Response {
 }
 
 // ---------------------------------------------------------------------------
-// Unit-Tests (Batch-Grenze + Fehlerpfad + Cancel + Registry — Brief Step 1)
+// Unit tests (batch limit + error path + cancel + registry — Brief Step 1)
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -918,7 +918,7 @@ mod tests {
             got.deleted_keys, 2,
             "honest actual state of the last progress report"
         );
-        assert!(got.error.as_deref().unwrap().contains("abgestuerzt"));
+        assert!(got.error.as_deref().unwrap().contains("crashed"));
 
         // Normal path: the runner ends normally — the watcher touches nothing.
         let registry = DeleteRegistry::default();

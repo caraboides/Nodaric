@@ -63,7 +63,7 @@ pub fn ui_routes() -> Router<Arc<crate::http::AppState>> {
 /// truncated, next_start_after}`. Keys WITHOUT `bucket\0` prefix;
 /// `start_after` = exclusive cursor in S3 form (raw key of the last page
 /// comes back as `next_start_after`). Foreign bucket -> 404
-/// `not_found`; muellige Parameter -> 400 `invalid`.
+/// `not_found`; junk parameters -> 400 `invalid`.
 async fn object_list(
     State(state): State<Arc<crate::http::AppState>>,
     Path(name): Path<String>,
@@ -251,7 +251,7 @@ async fn object_delete(
 /// wire form differs). The middleware already filtered 503 without `[raft]`
 /// ; this safeguard closes every panic path (pattern
 /// `plane` in ui/buckets.rs). pub(crate) since Plan 4 Task 6: the
-/// Loesch-Job-Runner nutzt dieselbe Delete-Pipeline.
+/// delete-job runner uses the same delete pipeline.
 pub(crate) fn object_backend(
     state: &Arc<crate::http::AppState>,
 ) -> Option<crate::http::S3NodeBackend> {
@@ -268,7 +268,7 @@ pub(crate) fn object_backend(
 /// S3 error (from the reused backend) -> UI form
 /// `{"error", "code"}`. PUT names the retryable replication code
 /// `replica_unavailable` (brief contract, with idempotency note);
-/// Listing/GET/DELETE teilen sich `unavailable`.
+/// Listing/GET/DELETE share `unavailable`.
 fn s3_error_response(e: S3Error, put_path: bool) -> Response {
     match e {
         S3Error::NoSuchBucket => ui_error(
@@ -333,7 +333,7 @@ fn header_value(s: &str) -> Option<HeaderValue> {
 
 /// Strict single query parameters — mirror of the S3 edge (nodaric-s3
 /// objects.rs `strict_param`, pub(crate) there): raw '+' = space,
-/// kodiertes %2B = Plus; defekte Prozent-Bytes/ungueltiges UTF-8 -> Err
+/// encoded %2B = plus; broken percent bytes/invalid UTF-8 -> Err
 /// (400). First parameter site counts; pair without '=' is skipped.
 fn strict_param(raw_query: Option<&str>, want: &str) -> Result<Option<String>, ()> {
     let Some(qs) = raw_query else {
@@ -422,7 +422,7 @@ mod tests {
         assert_eq!(p.max_keys, DEFAULT_MAX_KEYS);
         assert_eq!(p.start_after, None);
         assert_eq!(p.continuation_token, None);
-        // '+' = Leerzeichen, percent-kodiert, delimiter '/'.
+        // '+' = space, percent-encoded, delimiter '/'.
         let p = parse_ui_list_params(Some(
             "prefix=a+b%2Fc&delimiter=%2F&max_keys=2&start_after=x%20y",
         ))
@@ -454,7 +454,7 @@ mod tests {
             1000
         );
         assert!(parse_ui_list_params(Some("max_keys=1001")).is_err());
-        assert!(parse_ui_list_params(Some("max_keys=muell")).is_err());
+        assert!(parse_ui_list_params(Some("max_keys=junk")).is_err());
     }
 
     #[test]

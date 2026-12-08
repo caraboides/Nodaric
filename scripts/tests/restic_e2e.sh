@@ -17,7 +17,7 @@
 #   AWS_REGION + AWS_DEFAULT_REGION = us-east-1, AWS_EC2_METADATA_DISABLED=true
 #     (minio-go without IMDS probe; config file points to a temp profile —
 #      never touch the real ~/.aws).
-#   Path-Style: restic 0.18.1 nutzt minio-go v7.0.95; BucketLookupAuto waehlt
+#   Path style: restic 0.18.1 uses minio-go v7.0.95; BucketLookupAuto picks
 #   for an IP endpoint URL automatically path style — no client flag
 #   needed. NO client flags as workaround (Plan-3-Task-13 discipline):
 #   the script runs restic unmodified.

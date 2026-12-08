@@ -26,11 +26,11 @@ use support::{
 };
 
 // ---------------------------------------------------------------------------
-// Cluster-Helfer
+// Cluster helpers
 // ---------------------------------------------------------------------------
 
 /// Three [raft] nodes with committed config members + init shard
-/// (Muster admin_token_e2e `boot_3` / s3_bucket_e2e `boot_3`).
+/// (pattern admin_token_e2e `boot_3` / s3_bucket_e2e `boot_3`).
 async fn boot_3() -> (tempfile::TempDir, Vec<NodeHandle>) {
     let dir = tempfile::tempdir().unwrap();
     let cluster = ClusterKey::generate();
@@ -298,7 +298,7 @@ fn ui_req(
 }
 
 /// Write an object register row via the public meta API
-/// (Muster s3_bucket_e2e `put_register`).
+/// (pattern s3_bucket_e2e `put_register`).
 async fn put_register(h: &NodeHandle, bucket: &str, path: &str) {
     wait_until(Duration::from_secs(20), || async {
         let res = reqwest::Client::new()
@@ -502,7 +502,7 @@ async fn bucket_lifecycle() {
         "/v1/ui/buckets/life",
         &cookie,
     )
-    .json(&json!({"owner": "pfad"}))
+    .json(&json!({"owner": "path"}))
     .send()
     .await
     .unwrap();
@@ -515,7 +515,7 @@ async fn bucket_lifecycle() {
             .await
             .buckets
             .get("life")
-            .is_some_and(|b| b.owner == "pfad")
+            .is_some_and(|b| b.owner == "path")
     })
     .await;
     let res = ui_req(
@@ -535,9 +535,9 @@ async fn bucket_lifecycle() {
         .iter()
         .find(|b| b["name"] == json!("life"))
         .unwrap();
-    assert_eq!(entry["owner"], json!("pfad"));
+    assert_eq!(entry["owner"], json!("path"));
 
-    // Patch unbekanntes Bucket -> 404 not_found; leerer Body -> 400 invalid.
+    // Patch unknown bucket -> 404 not_found; empty body -> 400 invalid.
     let res = ui_req(
         &client,
         node,
@@ -847,7 +847,7 @@ async fn follower_forwards_bucket_write() {
         "/v1/ui/buckets/via-follower",
         &cookie,
     )
-    .json(&json!({"owner": "pfad-follower"}))
+    .json(&json!({"owner": "path-follower"}))
     .send()
     .await
     .unwrap();
@@ -860,7 +860,7 @@ async fn follower_forwards_bucket_write() {
             .await
             .buckets
             .get("via-follower")
-            .is_some_and(|b| b.owner == "pfad-follower")
+            .is_some_and(|b| b.owner == "path-follower")
     })
     .await;
 
@@ -881,7 +881,7 @@ async fn follower_forwards_bucket_write() {
     // Leader-change window: leader + other follower stop — the
     // remaining node (1/3) cannot elect a new leader; its
     // role.execute redirects to the dead/unknown leader -> forward
-    // ins Leere -> 503 forward_failed (wiederholbar).
+    // into the void -> 503 forward_failed (retryable).
     let mut slots: Vec<Option<NodeHandle>> = handles.into_iter().map(Some).collect();
     let survivor = slots[follower_idx].take().expect("surviving node");
     let dead_leader = slots[l].take().expect("leader to stop");
@@ -903,7 +903,7 @@ async fn follower_forwards_bucket_write() {
     assert_eq!(
         res.status(),
         503,
-        "Leader-Wechsel-Fenster: 503 forward_failed"
+        "Leader-change window: 503 forward_failed"
     );
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["code"], json!("forward_failed"));

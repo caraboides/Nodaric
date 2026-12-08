@@ -70,9 +70,9 @@ export interface RebuildReport {
 }
 
 // ---------------------------------------------------------------------------
-// Plan 4, Task 7: UI-Vertraege (Task-3-Auth, Task-4-Buckets, Task-6-Loesch-Jobs).
+// Plan 4, Task 7: UI contracts (Task-3 auth, Task-4 buckets, Task-6 delete jobs).
 // Field by field against the serde structures in crates/nodaric-node/src/ui/
-// (buckets.rs List-Response, deletes.rs DeleteJob) verifiziert.
+// (buckets.rs List-Response, deletes.rs DeleteJob) verified.
 // ---------------------------------------------------------------------------
 
 /** Bucket row of the UI list (GET /v1/ui/buckets — bare array, sorted). */

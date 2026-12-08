@@ -49,7 +49,7 @@ pub const PING_INTERVAL: Duration = Duration::from_secs(1);
 pub const SHARD_SYNC_INTERVAL: Duration = Duration::from_secs(2);
 /// Planner tick (Spec §6): init-shard check on the config leader. No
 /// test override needed — the e2e budgets (wait_until) are set for a 10 s tick
-/// plus 2 s Watcher ausgelegt.
+/// plus a 2 s watcher.
 pub const PLANNER_INTERVAL: Duration = Duration::from_secs(10);
 /// Group-GC tick (Task 15): orphan grace + mother residues + learner aftermath.
 /// The pass itself is cheap (map compare + bounded deletes); the tick
@@ -481,8 +481,8 @@ struct RaftPlane {
     /// natural backoff of one interval; the driver's abort paths
     /// already brought the cluster back to serving state, no
     /// planner-side cleanup. No second driver path: the flight
-    /// ruft ausschliesslich `SplitDriver::run` — dieselbe prepare+commit-
-    /// pipeline like POST /v1/config/split.
+    /// calls only `SplitDriver::run` — the same prepare+commit-
+    /// pipeline as POST /v1/config/split.
     split_task: tokio::sync::Mutex<Option<JoinHandle<Result<SplitPlan, String>>>>,
 }
 
@@ -723,7 +723,7 @@ fn spawn_planner(plane: Arc<RaftPlane>) -> JoinHandle<()> {
         let client = reqwest::Client::builder()
             .timeout(STAT_POLL_TIMEOUT)
             .build()
-            .expect("reqwest-Client baut");
+            .expect("reqwest client builds");
         let mut samples: BTreeMap<nodaric_raftbase::GroupId, PollSample> = BTreeMap::new();
         loop {
             tick.tick().await;
@@ -1163,7 +1163,7 @@ fn spawn_rebuild(
             if !plane.role.is_leader().await {
                 continue;
             }
-            // (1) Erkennung (Task 14).
+            // (1) Detection (Task 14).
             {
                 let mut q = queue.lock().await;
                 let n = detect_and_enqueue(&mut RebuildDeps {
@@ -1175,10 +1175,10 @@ fn spawn_rebuild(
                 })
                 .await;
                 if n > 0 {
-                    tracing::info!("rebuild: {n} Jobs eingereiht");
+                    tracing::info!("rebuild: {n} jobs enqueued");
                 }
             }
-            // (2) Worker-Pass (Task 15): Retry + Claim + Kopie + Migration.
+            // (2) Worker pass (Task 15): retry + claim + copy + migration.
             let report = run_rebuild_pass(&RebuildWorkerDeps {
                 role: &plane.role,
                 meta: &plane.meta,
@@ -1193,7 +1193,7 @@ fn spawn_rebuild(
             .await;
             if report.requeued + report.claimed + report.resumed + report.done + report.failed > 0 {
                 tracing::info!(
-                    "rebuild-worker: {} geclampt, {} fortgesetzt, {} done, {} failed, {} requeued",
+                    "rebuild-worker: {} claimed, {} resumed, {} done, {} failed, {} requeued",
                     report.claimed,
                     report.resumed,
                     report.done,

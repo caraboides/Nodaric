@@ -249,11 +249,7 @@ async fn login(
     });
     let Some((token_id, _)) = matched else {
         state.ui_login_rates.failure(ip, now_ms);
-        return ui_error(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "Zugriff verweigert",
-        );
+        return ui_error(StatusCode::UNAUTHORIZED, "unauthorized", "access denied");
     };
     state.ui_login_rates.success(ip);
     let session_id = state.ui_sessions.insert(token_id, now_ms);
@@ -319,11 +315,7 @@ pub async fn ui_auth(
         .is_some_and(|rec| !rec.revoked);
     if !alive {
         state.ui_sessions.remove(&session_id);
-        return ui_error(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "Zugriff verweigert",
-        );
+        return ui_error(StatusCode::UNAUTHORIZED, "unauthorized", "access denied");
     }
     // CSRF: write routes (everything except GET/HEAD) require the UI header —
     // the handler is never reached without it.

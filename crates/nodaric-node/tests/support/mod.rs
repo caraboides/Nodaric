@@ -103,7 +103,7 @@ pub async fn member_count(handle: &NodeHandle) -> usize {
     let url = format!("http://{}/v1/status", handle.rpc_addr);
     reqwest::get(&url)
         .await
-        .expect("status erreichbar")
+        .expect("status reachable")
         .json::<serde_json::Value>()
         .await
         .expect("status json")["members"]
@@ -124,7 +124,7 @@ pub async fn wait_until(max: Duration, f: impl AsyncFn() -> bool) {
 }
 
 // ---------------------------------------------------------------------------
-// [raft]-Cluster-Helfer (T8/T9-e2e): statische Member-Liste, feste RPC-Ports
+// [raft] cluster helpers (T8/T9-e2e): static member list, fixed RPC ports
 // ---------------------------------------------------------------------------
 
 use nodaric_core::config::RaftSection;

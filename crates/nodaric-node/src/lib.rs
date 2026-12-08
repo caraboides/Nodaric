@@ -1,4 +1,4 @@
-//! Node-Implementierung: Komposition, HTTP, Runtime, CLI.
+//! Node implementation: composition, HTTP, runtime, CLI.
 
 pub mod cli;
 pub mod composition;

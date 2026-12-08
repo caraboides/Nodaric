@@ -199,7 +199,7 @@ function CreateDialog({
             />
           </div>
           <div className="mb-2">
-            <CFormLabel htmlFor="create-factor">Faktor</CFormLabel>
+            <CFormLabel htmlFor="create-factor">Factor</CFormLabel>
             <CFormInput
               id="create-factor"
               type="number"
@@ -249,10 +249,10 @@ function PatchDialog({
   return (
     <CCard className="mt-3" data-testid="patch-dialog">
       <CCardBody>
-        <h2 className="h5">Bucket «{bucket.name}» bearbeiten</h2>
+        <h2 className="h5">Edit bucket «{bucket.name}»</h2>
         <form onSubmit={submit}>
           <div className="mb-2">
-            <CFormLabel htmlFor="patch-factor">Faktor</CFormLabel>
+            <CFormLabel htmlFor="patch-factor">Factor</CFormLabel>
             <CFormInput
               id="patch-factor"
               type="number"
@@ -411,10 +411,10 @@ export function BucketsPanel({
           <CTableHead>
             <CTableRow>
               <CTableHeaderCell>Name</CTableHeaderCell>
-              <CTableHeaderCell>Faktor</CTableHeaderCell>
+              <CTableHeaderCell>Factor</CTableHeaderCell>
               <CTableHeaderCell>Owner</CTableHeaderCell>
-              <CTableHeaderCell>Erstellt</CTableHeaderCell>
-              <CTableHeaderCell>Aktionen</CTableHeaderCell>
+              <CTableHeaderCell>Created</CTableHeaderCell>
+              <CTableHeaderCell>Actions</CTableHeaderCell>
             </CTableRow>
           </CTableHead>
           <CTableBody>
@@ -511,7 +511,7 @@ export function BucketsPanel({
               Yes, delete recursively
             </CButton>
             <CButton color="secondary" size="sm" className="ms-2" onClick={closeDialog}>
-              Nein
+              No
             </CButton>
           </CCardBody>
         </CCard>

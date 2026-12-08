@@ -21,7 +21,7 @@ export function StatusTable({ status }: { status: StatusResponse }) {
             <CTableHeaderCell>Node</CTableHeaderCell>
             <CTableHeaderCell>Address</CTableHeaderCell>
             <CTableHeaderCell>Status</CTableHeaderCell>
-            <CTableHeaderCell>Metadaten</CTableHeaderCell>
+            <CTableHeaderCell>Metadata</CTableHeaderCell>
             <CTableHeaderCell>Data</CTableHeaderCell>
           </CTableRow>
         </CTableHead>

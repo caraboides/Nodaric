@@ -91,7 +91,7 @@ describe("BucketsPanel", () => {
 
     const row = screen.getByTestId("bucket-row-media");
     expect(within(row).getByText("media")).toBeInTheDocument();
-    expect(within(row).getByText("3")).toBeInTheDocument(); // Faktor
+    expect(within(row).getByText("3")).toBeInTheDocument(); // Factor
     expect(within(row).getByText("admin")).toBeInTheDocument(); // Owner
     // actions per row + create button (task-4/6 surfaces).
     expect(within(row).getByRole("button", { name: "Edit" })).toBeInTheDocument();
@@ -114,7 +114,7 @@ describe("BucketsPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Create bucket" }));
     const dialog = screen.getByTestId("create-dialog");
     fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "new" } });
-    fireEvent.change(within(dialog).getByLabelText("Faktor"), { target: { value: "4" } });
+    fireEvent.change(within(dialog).getByLabelText("Factor"), { target: { value: "4" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
     await flush();
 
@@ -145,9 +145,9 @@ describe("BucketsPanel", () => {
     const dialog = screen.getByTestId("patch-dialog");
     // Prefill with the current value (factor first, owner second commit — Task 4).
     // number inputs deliver the value as a number (jest-dom toHaveValue).
-    expect(within(dialog).getByLabelText("Faktor")).toHaveValue(3);
+    expect(within(dialog).getByLabelText("Factor")).toHaveValue(3);
     expect(within(dialog).getByLabelText("Owner")).toHaveValue("admin");
-    fireEvent.change(within(dialog).getByLabelText("Faktor"), { target: { value: "4" } });
+    fireEvent.change(within(dialog).getByLabelText("Factor"), { target: { value: "4" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
     await flush();
 
@@ -183,7 +183,7 @@ describe("BucketsPanel", () => {
 
   it("job_polling_renders_progress", async () => {
     vi.useFakeTimers();
-    // Job-Zustand change sich pro Poll: 1/3 (laufend) -> 5/3 (Ledger M4:
+    // Job state changes per poll: 1/3 (running) -> 5/3 (Ledger M4:
     // deleted_keys OVER total_keys under concurrent writes) -> 3/3 done.
     let job = baseJob();
     let jobReads = 0;
@@ -211,7 +211,7 @@ describe("BucketsPanel", () => {
     render(<BucketsPanel />);
     await flush();
 
-    // Rekursiv-Loesch-Flow: dry_run-Count -> Confirm -> 202 -> Job-Polling.
+    // Recursive delete flow: dry_run count -> Confirm -> 202 -> job polling.
     fireEvent.click(screen.getByRole("button", { name: "Delete recursively" }));
     await flush();
     fireEvent.click(screen.getByRole("button", { name: "Yes, delete recursively" }));
@@ -227,10 +227,10 @@ describe("BucketsPanel", () => {
 
     // Answer arrives -> next poll is scheduled only now (+2 s).
     await act(async () => {
-      settlePoll1(baseJob()); // 1/3, laufend
+      settlePoll1(baseJob()); // 1/3, running
       await vi.advanceTimersByTimeAsync(0);
     });
-    job = { ...job, deleted_keys: 5 }; // Ledger M4: naechster Poll meldet 5/3
+    job = { ...job, deleted_keys: 5 }; // Ledger M4: next poll reports 5/3
     expect(screen.getByText("33 %")).toBeInTheDocument();
     expect(screen.getByText("1 / 3 keys deleted")).toBeInTheDocument();
 

@@ -150,7 +150,7 @@ async fn bucket_create(
 }
 
 /// PATCH /v1/ui/buckets/{name} — change factor and/or owner; 204;
-/// unbekanntes Bucket -> 404 `not_found`; leeres Body -> 400 `invalid`.
+/// unknown bucket -> 404 `not_found`; empty body -> 400 `invalid`.
 ///
 /// Both fields are committed one AFTER the other (factor first): if the
 /// second part fails (e.g. race for the bucket), the first stays applied —
@@ -216,7 +216,7 @@ async fn bucket_patch(
 }
 
 /// DELETE /v1/ui/buckets/{name} — 204, only if empty; not empty -> 409
-/// `bucket_not_empty` (Leere-Regel, Ledger H-a); unbekannt -> 404
+/// `bucket_not_empty` (empty rule, Ledger H-a); unknown -> 404
 /// `not_found`. `?dry_run=true` (strict) counts the objects without
 /// delete: 200 `{count}`; unknown bucket -> 404.
 /// `?recursive=true` (strict, Task 6) starts the recursive delete job:
