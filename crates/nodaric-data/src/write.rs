@@ -439,12 +439,21 @@ pub async fn commit_register(
     meta: &MetaService,
     cmd: MetaCmd,
 ) -> Result<RegisterCommit, WriteError> {
+    // Exhaustive match: the data plane builds plain Put/Delete only;
+    // conditional variants (Task 7) would pass through as built.
     let (key, value) = match &cmd {
-        MetaCmd::Put { key, value } => (key.clone(), value.clone()),
-        MetaCmd::Delete { key } => (key.clone(), Vec::new()),
+        MetaCmd::Put { key, value } | MetaCmd::PutConditional { key, value, .. } => {
+            (key.clone(), value.clone())
+        }
+        MetaCmd::Delete { key } | MetaCmd::DeleteConditional { key, .. } => {
+            (key.clone(), Vec::new())
+        }
     };
     // Retry note per command (write vs. delete semantics).
-    let retry_note = if matches!(cmd, MetaCmd::Delete { .. }) {
+    let retry_note = if matches!(
+        cmd,
+        MetaCmd::Delete { .. } | MetaCmd::DeleteConditional { .. }
+    ) {
         DELETE_RETRY_NOTE
     } else {
         RETRY_NOTE
@@ -525,11 +534,20 @@ pub async fn commit_register_quorum(
     meta: &MetaService,
     cmd: MetaCmd,
 ) -> Result<RegisterCommit, WriteError> {
+    // Exhaustive match: the data plane builds plain Put/Delete only;
+    // conditional variants (Task 7) would pass through as built.
     let (key, value) = match &cmd {
-        MetaCmd::Put { key, value } => (key.clone(), value.clone()),
-        MetaCmd::Delete { key } => (key.clone(), Vec::new()),
+        MetaCmd::Put { key, value } | MetaCmd::PutConditional { key, value, .. } => {
+            (key.clone(), value.clone())
+        }
+        MetaCmd::Delete { key } | MetaCmd::DeleteConditional { key, .. } => {
+            (key.clone(), Vec::new())
+        }
     };
-    let retry_note = if matches!(cmd, MetaCmd::Delete { .. }) {
+    let retry_note = if matches!(
+        cmd,
+        MetaCmd::Delete { .. } | MetaCmd::DeleteConditional { .. }
+    ) {
         DELETE_RETRY_NOTE
     } else {
         RETRY_NOTE

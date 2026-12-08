@@ -77,7 +77,12 @@
 //!    fail-closed); LIST leaves it out. NO key migration: old rows are
 //!    register-shaped already and thus fenced immediately. The data path
 //!    (S3 put/get/delete -> commit_register/client_write) bypasses these
-//!    handlers completely.
+//!    handlers completely. The TOCTOU window (fence read -> racing
+//!    data-plane write -> meta commit) is closed by the conditional
+//!    apply (Plan 6 Task 7): the meta write carries the row version of
+//!    its fence read; the SM apply rejects the write if the row changed
+//!    in between (-> 409 `row_conflict`). A fresh register row is never
+//!    clobbered.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -570,6 +575,19 @@ fn err_register_keyspace() -> Response {
     (
         StatusCode::BAD_REQUEST,
         axum::Json(json!({ "error": "register_keyspace" })),
+    )
+        .into_response()
+}
+
+/// 409 body of the conditional apply (Plan 6 Task 7): the target row
+/// changed since the fence read — a racing write (e.g. a data-plane
+/// register commit) landed in between, the meta write was rejected at
+/// apply and the row is untouched. Machine-readable code like
+/// `register_keyspace`; a retry is safe (the write is idempotent).
+fn err_row_conflict() -> Response {
+    (
+        StatusCode::CONFLICT,
+        axum::Json(json!({ "error": "row_conflict" })),
     )
         .into_response()
 }
@@ -1842,22 +1860,56 @@ impl MetaApi {
             // errors: the write failed the same way), the check is
             // skipped — no silent detour: a successful write presupposes
             // a healthy executing leader, and it checks after.
-            match fence_read(&handle, key).await {
+            //
+            // Conditional apply (Plan 6 Task 7, closes the fence TOCTOU
+            // window): when the fence read ran, the write carries the
+            // row version it saw (`expected_version`, `None` = row
+            // absent). The SM apply rejects the write if the row
+            // changed since the fence read (a racing data-plane
+            // register commit in between) — the fresh register row is
+            // never clobbered, and the racing write gets 409
+            // `row_conflict` instead of the old silent clobber.
+            let expected_version = match fence_read(&handle, key).await {
                 Ok(Some(v)) if register_shaped(&v.value) => return err_register_keyspace(),
-                _ => {}
-            }
+                Ok(v) => Some(v.map(|v| v.version)),
+                // The check did not run locally: plain write (the
+                // leader runs the fence again on the forward path).
+                Err(_) => None,
+            };
+            let write_cmd = match expected_version {
+                Some(expected) => match &cmd {
+                    MetaCmd::Put { key, value } => MetaCmd::PutConditional {
+                        key: key.clone(),
+                        value: value.clone(),
+                        expected_version: expected,
+                    },
+                    MetaCmd::Delete { key } => MetaCmd::DeleteConditional {
+                        key: key.clone(),
+                        expected_version: expected,
+                    },
+                    other => other.clone(),
+                },
+                None => cmd.clone(),
+            };
             // Ack deadline on the client_write itself (Task 13): a
             // parked quiesce gate never lets apply run through — without
             // this deadline the handler would hang indefinitely, instead
             // of answering 503 with idempotency note on time (the entry
             // may be committed; identical semantics to the error branch
             // below).
-            match tokio::time::timeout(ACK_TIMEOUT, handle.raft.client_write(cmd.clone())).await {
+            match tokio::time::timeout(ACK_TIMEOUT, handle.raft.client_write(write_cmd)).await {
                 Err(_elapsed) => return err503(format!("write ack timeout: {RETRY_NOTE}")),
                 Ok(Ok(resp)) => {
                     let target = resp.log_id.index();
                     if !self.wait_all_applied(gid, &handle.raft, target).await {
                         return err503(format!("all-applied ack timeout: {RETRY_NOTE}"));
+                    }
+                    // Conditional apply (Task 7): the target row
+                    // changed since the fence read — the write was
+                    // rejected at apply and the row is untouched (the
+                    // write that changed it wins).
+                    if resp.data.rejected {
+                        return err_row_conflict();
                     }
                     return if is_delete {
                         if resp.data.existed {
@@ -2830,6 +2882,21 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["shard"], json!(gid.0), "shard as u64 decimal");
         assert_eq!(body["epoch"], json!(9));
+    }
+
+    /// Task 7 (conditional apply): the rejection answer of a racing
+    /// meta write — 409 with the machine-readable code `row_conflict`
+    /// (pattern: the `register_keyspace` body). The row is untouched;
+    /// the write that changed it since the fence read wins.
+    #[tokio::test]
+    async fn err_row_conflict_body() {
+        let resp = err_row_conflict();
+        assert_eq!(resp.status(), StatusCode::CONFLICT, "409 conflict");
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], json!("row_conflict"));
     }
 
     #[test]

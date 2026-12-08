@@ -51,16 +51,40 @@ pub enum MetaCmd {
     Put { key: Vec<u8>, value: Vec<u8> },
     #[error("Delete({})", String::from_utf8_lossy(key))]
     Delete { key: Vec<u8> },
+    /// Conditional Put (Task 7, fence TOCTOU): applied ONLY if the
+    /// target row still carries the version the caller's fence read saw
+    /// (`expected_version`; `None` = the row was absent at the fence
+    /// read). A mismatch means the row changed since the fence read (a
+    /// racing data-plane register commit in between) — the row stays
+    /// untouched and the answer is marked `rejected`. The data plane
+    /// keeps using the plain `Put`/`Delete` (unconditional).
+    #[error("PutConditional({})", String::from_utf8_lossy(key))]
+    PutConditional {
+        key: Vec<u8>,
+        value: Vec<u8>,
+        expected_version: Option<u64>,
+    },
+    /// Conditional Delete (Task 7): the same version check as
+    /// `PutConditional`, applied to `Delete`.
+    #[error("DeleteConditional({})", String::from_utf8_lossy(key))]
+    DeleteConditional {
+        key: Vec<u8>,
+        expected_version: Option<u64>,
+    },
 }
 
 /// Answer to every client_write: `version` = index of the applied log
 /// entry (convention like in nodaric-config: log index as version
 /// number), `existed` = whether the key was present before (Put:
-/// replaced, Delete: really deleted).
+/// replaced, Delete: really deleted), `rejected` = the conditional
+/// apply (Task 7) refused the write because the target row changed
+/// since the fence read — no row was written or deleted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetaResp {
     pub version: u64,
     pub existed: bool,
+    #[serde(default)]
+    pub rejected: bool,
 }
 
 impl MetaResp {
@@ -68,13 +92,18 @@ impl MetaResp {
         Self {
             version: log_index,
             existed: false,
+            rejected: false,
         }
     }
 }
 
 impl fmt::Display for MetaResp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "version={} existed={}", self.version, self.existed)
+        write!(
+            f,
+            "version={} existed={} rejected={}",
+            self.version, self.existed, self.rejected
+        )
     }
 }
 
@@ -349,6 +378,85 @@ impl MetaStateMachine {
         Ok(out)
     }
 
+    /// Current version of a row (version prefix = log index of the
+    /// entry that last wrote it); `None` = row absent. The
+    /// conditional-apply check (Task 7) compares this at apply time
+    /// against the version the fence read saw.
+    fn row_version(
+        table: &redb::Table<'_, &'static [u8], &'static [u8]>,
+        group: GroupId,
+        key: &[u8],
+    ) -> Result<Option<u64>, io::Error> {
+        let row_key = group_key(group.0, key);
+        match table.get(&row_key[..]).map_err(io_err)? {
+            Some(g) => Ok(Some(decode_row_value(g.value())?.version)),
+            None => Ok(None),
+        }
+    }
+
+    /// The Put body (shared by the plain and the conditional Put):
+    /// writes the row, adjusts the size counters, answers `existed`.
+    fn put_row(
+        table: &mut redb::Table<'_, &'static [u8], &'static [u8]>,
+        group: GroupId,
+        log_index: u64,
+        key: &[u8],
+        value: &[u8],
+        counters: &mut SmCounters,
+    ) -> Result<MetaResp, io::Error> {
+        let row_key = group_key(group.0, key);
+        // Get old value length (without version prefix); the
+        // guard falls at the end of the expression, before
+        // `insert` needs mutability.
+        let old = table
+            .get(&row_key[..])
+            .map_err(io_err)?
+            .map(|g| g.value().len().saturating_sub(8) as u64);
+        let encoded = encode_row_value(log_index, value);
+        table
+            .insert(&row_key[..], encoded.as_slice())
+            .map_err(io_err)?;
+        match old {
+            None => counters.size_bytes += key.len() as u64 + value.len() as u64,
+            Some(o) => {
+                counters.size_bytes = counters
+                    .size_bytes
+                    .saturating_sub(o)
+                    .saturating_add(value.len() as u64)
+            }
+        }
+        Ok(MetaResp {
+            version: log_index,
+            existed: old.is_some(),
+            rejected: false,
+        })
+    }
+
+    /// The Delete body (shared by the plain and the conditional
+    /// Delete): removes the row, adjusts the size counters, answers
+    /// `existed`.
+    fn delete_row(
+        table: &mut redb::Table<'_, &'static [u8], &'static [u8]>,
+        group: GroupId,
+        log_index: u64,
+        key: &[u8],
+        counters: &mut SmCounters,
+    ) -> Result<MetaResp, io::Error> {
+        let row_key = group_key(group.0, key);
+        let removed = table
+            .remove(&row_key[..])
+            .map_err(io_err)?
+            .map(|g| g.value().len().saturating_sub(8) as u64);
+        if let Some(o) = removed {
+            counters.size_bytes = counters.size_bytes.saturating_sub(key.len() as u64 + o);
+        }
+        Ok(MetaResp {
+            version: log_index,
+            existed: removed.is_some(),
+            rejected: false,
+        })
+    }
+
     /// Applies one command to an open write transaction and returns
     /// the answer (version number = log index). A batch `apply` and the
     /// tests use exactly this step. The counters (Task 12) run HERE —
@@ -356,7 +464,9 @@ impl MetaStateMachine {
     /// Exactness: `size_bytes` always stays the sum
     /// `key.len()+value.len()` over the present rows — on overwrite the
     /// OLD value bytes are subtracted, a delete only reduces if the row
-    /// exists.
+    /// exists. A rejected conditional write (Task 7) counts as an
+    /// applied entry (it consumed log capacity like any entry) but
+    /// changes no row bytes.
     fn exec(
         tx: &mut redb::WriteTransaction,
         group: GroupId,
@@ -368,45 +478,42 @@ impl MetaStateMachine {
         counters.writes_total += 1;
         match cmd {
             MetaCmd::Put { key, value } => {
-                let row_key = group_key(group.0, key);
-                // Get old value length (without version prefix); the
-                // guard falls at the end of the expression, before
-                // `insert` needs mutability.
-                let old = table
-                    .get(&row_key[..])
-                    .map_err(io_err)?
-                    .map(|g| g.value().len().saturating_sub(8) as u64);
-                let encoded = encode_row_value(log_index, value);
-                table
-                    .insert(&row_key[..], encoded.as_slice())
-                    .map_err(io_err)?;
-                match old {
-                    None => counters.size_bytes += key.len() as u64 + value.len() as u64,
-                    Some(o) => {
-                        counters.size_bytes = counters
-                            .size_bytes
-                            .saturating_sub(o)
-                            .saturating_add(value.len() as u64)
-                    }
-                }
-                Ok(MetaResp {
-                    version: log_index,
-                    existed: old.is_some(),
-                })
+                Self::put_row(&mut table, group, log_index, key, value, counters)
             }
             MetaCmd::Delete { key } => {
-                let row_key = group_key(group.0, key);
-                let removed = table
-                    .remove(&row_key[..])
-                    .map_err(io_err)?
-                    .map(|g| g.value().len().saturating_sub(8) as u64);
-                if let Some(o) = removed {
-                    counters.size_bytes = counters.size_bytes.saturating_sub(key.len() as u64 + o);
+                Self::delete_row(&mut table, group, log_index, key, counters)
+            }
+            MetaCmd::PutConditional {
+                key,
+                value,
+                expected_version,
+            } => {
+                // Conditional apply (Task 7, fence TOCTOU): the row
+                // must still carry the version the fence read saw
+                // (`None` = row absent at the fence read). A mismatch
+                // = the row changed since (a racing data-plane write
+                // in between) — reject, the row stays untouched.
+                if Self::row_version(&table, group, key)? != *expected_version {
+                    return Ok(MetaResp {
+                        version: log_index,
+                        existed: false,
+                        rejected: true,
+                    });
                 }
-                Ok(MetaResp {
-                    version: log_index,
-                    existed: removed.is_some(),
-                })
+                Self::put_row(&mut table, group, log_index, key, value, counters)
+            }
+            MetaCmd::DeleteConditional {
+                key,
+                expected_version,
+            } => {
+                if Self::row_version(&table, group, key)? != *expected_version {
+                    return Ok(MetaResp {
+                        version: log_index,
+                        existed: false,
+                        rejected: true,
+                    });
+                }
+                Self::delete_row(&mut table, group, log_index, key, counters)
             }
         }
     }
@@ -1682,6 +1789,240 @@ mod tests {
             sm.median_key(b"", None).unwrap().as_deref(),
             Some(&b"k06001"[..]),
             "upper middle on even number, outlier counts as one key"
+        );
+    }
+
+    /// Task 7 (fence TOCTOU, conditional apply): the fence read of a
+    /// meta write captures the row version; a data-plane register
+    /// commit on the SAME key lands before the meta apply; the meta
+    /// commit attempt must NOT clobber the fresh register row. The
+    /// window is simulated deterministically (no timing): fence read
+    /// -> interleaved data write -> meta commit attempt. Non-racing
+    /// conditional writes (row unchanged since the fence read) apply
+    /// exactly like plain writes — LAN-trust semantics unchanged.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn conditional_put_rejects_row_changed_since_fence_read() {
+        let dir = TempDir::new().unwrap();
+        let store = test_store(&dir);
+        let mut sm = MetaStateMachine::open(store.clone(), GroupId(40)).unwrap();
+        let key = b"race\0obj.bin";
+        let meta_value = b"{\"etag\":\"m1\",\"size\":1}";
+        let reg = crate::object::ObjectRegister {
+            size: 7,
+            etag: "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+            manifest_hash: [0xAB; 32],
+            mtime_ms: 1_764_979_200_000,
+            content_type: None,
+        };
+        let reg_value = crate::object::register_bytes(&reg);
+
+        // (1) meta row exists; the fence read captures version 1.
+        apply_batch(&mut sm, 1, &[(1, put(key, meta_value))]).await;
+        let fence_version = sm.get(key).unwrap().map(|v| v.version);
+        assert_eq!(fence_version, Some(1), "fence read sees version 1");
+
+        // (2) interleaved data-plane write: register commit on the
+        // same key (the data-plane command — a plain Put, version 2).
+        apply_batch(&mut sm, 1, &[(2, put(key, &reg_value))]).await;
+
+        // (3) meta commit attempt: conditional Put carrying the
+        // fence-read version — rejected, the register row survives.
+        apply_batch(
+            &mut sm,
+            1,
+            &[(
+                3,
+                MetaCmd::PutConditional {
+                    key: key.to_vec(),
+                    value: meta_value.to_vec(),
+                    expected_version: fence_version,
+                },
+            )],
+        )
+        .await;
+        let row = sm.get(key).unwrap().expect("row still present");
+        assert_eq!(row.value, reg_value, "fresh register row NOT clobbered");
+        assert_eq!(row.version, 2, "row version stays at the data-plane commit");
+
+        // The response carries the rejection (same exec step the apply
+        // runs; own tx, aborted — the rejected write changed nothing).
+        let mut tx = store.writer().unwrap();
+        let mut c = SmCounters::default();
+        let r = MetaStateMachine::exec(
+            &mut tx,
+            GroupId(40),
+            4,
+            &MetaCmd::PutConditional {
+                key: key.to_vec(),
+                value: meta_value.to_vec(),
+                expected_version: Some(1),
+            },
+            &mut c,
+        )
+        .unwrap();
+        assert!(r.rejected, "stale conditional Put rejected");
+        assert_eq!((r.version, r.existed), (4, false));
+        // The rejection counts as an applied entry (it consumed log
+        // capacity like any entry) but writes no row bytes.
+        assert_eq!(c.writes_total, 1);
+        assert_eq!(c.size_bytes, 0);
+        tx.abort().unwrap();
+
+        // Non-racing case UNCHANGED: row untouched since the fence
+        // read -> the conditional Put applies like a plain Put.
+        apply_batch(&mut sm, 1, &[(5, put(b"free\0k", b"v1"))]).await;
+        let fence2 = sm.get(b"free\0k").unwrap().map(|v| v.version);
+        apply_batch(
+            &mut sm,
+            1,
+            &[(
+                6,
+                MetaCmd::PutConditional {
+                    key: b"free\0k".to_vec(),
+                    value: b"v2".to_vec(),
+                    expected_version: fence2,
+                },
+            )],
+        )
+        .await;
+        let v = sm.get(b"free\0k").unwrap().expect("applied");
+        assert_eq!((v.version, v.value.as_slice()), (6, &b"v2"[..]));
+
+        // Race on an ABSENT row: the fence read saw no row (expected
+        // None); a data-plane write creates it meanwhile -> rejected,
+        // the fresh row survives.
+        apply_batch(&mut sm, 1, &[(8, put(b"fresh\0k", &reg_value))]).await;
+        let mut tx = store.writer().unwrap();
+        let mut c = SmCounters::default();
+        let r = MetaStateMachine::exec(
+            &mut tx,
+            GroupId(40),
+            9,
+            &MetaCmd::PutConditional {
+                key: b"fresh\0k".to_vec(),
+                value: meta_value.to_vec(),
+                expected_version: None,
+            },
+            &mut c,
+        )
+        .unwrap();
+        assert!(
+            r.rejected,
+            "create-meant write rejected: the row appeared after the fence read"
+        );
+        tx.abort().unwrap();
+        let row = sm.get(b"fresh\0k").unwrap().expect("fresh row present");
+        assert_eq!(row.value, reg_value, "fresh row untouched by the rejection");
+    }
+
+    /// Task 7 (fence TOCTOU, conditional apply) — Delete arm: a
+    /// conditional Delete whose target row changed since the fence
+    /// read (a data-plane register commit in between) is rejected; the
+    /// fresh register row survives the delete attempt. Non-racing
+    /// conditional Delete (row unchanged) deletes like a plain Delete.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn conditional_delete_rejects_row_changed_since_fence_read() {
+        let dir = TempDir::new().unwrap();
+        let store = test_store(&dir);
+        let mut sm = MetaStateMachine::open(store.clone(), GroupId(41)).unwrap();
+        let key = b"race\0obj.bin";
+        let reg = crate::object::ObjectRegister {
+            size: 7,
+            etag: "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+            manifest_hash: [0xAB; 32],
+            mtime_ms: 1_764_979_200_000,
+            content_type: None,
+        };
+        let reg_value = crate::object::register_bytes(&reg);
+
+        // (1) meta row exists; the fence read captures version 1.
+        apply_batch(&mut sm, 1, &[(1, put(key, b"{\"etag\":\"m1\"}"))]).await;
+        let fence_version = sm.get(key).unwrap().map(|v| v.version);
+        assert_eq!(fence_version, Some(1), "fence read sees version 1");
+
+        // (2) interleaved data-plane write: register commit, same key.
+        apply_batch(&mut sm, 1, &[(2, put(key, &reg_value))]).await;
+
+        // (3) meta delete attempt: conditional Delete carrying the
+        // fence-read version — rejected, the register row survives.
+        apply_batch(
+            &mut sm,
+            1,
+            &[(
+                3,
+                MetaCmd::DeleteConditional {
+                    key: key.to_vec(),
+                    expected_version: fence_version,
+                },
+            )],
+        )
+        .await;
+        let row = sm.get(key).unwrap().expect("row still present");
+        assert_eq!(row.value, reg_value, "register row NOT deleted by the race");
+
+        // The response carries the rejection (own tx, aborted).
+        let mut tx = store.writer().unwrap();
+        let mut c = SmCounters::default();
+        let r = MetaStateMachine::exec(
+            &mut tx,
+            GroupId(41),
+            4,
+            &MetaCmd::DeleteConditional {
+                key: key.to_vec(),
+                expected_version: Some(1),
+            },
+            &mut c,
+        )
+        .unwrap();
+        assert!(r.rejected, "stale conditional Delete rejected");
+        assert_eq!((r.version, r.existed), (4, false));
+        tx.abort().unwrap();
+
+        // Non-racing case UNCHANGED: row untouched since the fence
+        // read -> the conditional Delete deletes like a plain Delete.
+        let mut tx = store.writer().unwrap();
+        let mut c = SmCounters::default();
+        let r = MetaStateMachine::exec(
+            &mut tx,
+            GroupId(41),
+            5,
+            &MetaCmd::DeleteConditional {
+                key: key.to_vec(),
+                expected_version: Some(2),
+            },
+            &mut c,
+        )
+        .unwrap();
+        assert!(!r.rejected, "fresh conditional Delete applies");
+        assert_eq!((r.version, r.existed), (5, true), "row really deleted");
+        tx.commit().unwrap();
+        assert_eq!(sm.get(key).unwrap(), None, "delete committed");
+
+        // Race on an ABSENT row: the fence read saw no row; a
+        // data-plane write creates it meanwhile -> the delete is
+        // rejected, the fresh row survives.
+        apply_batch(&mut sm, 1, &[(7, put(b"fresh\0k", &reg_value))]).await;
+        let mut tx = store.writer().unwrap();
+        let mut c = SmCounters::default();
+        let r = MetaStateMachine::exec(
+            &mut tx,
+            GroupId(41),
+            8,
+            &MetaCmd::DeleteConditional {
+                key: b"fresh\0k".to_vec(),
+                expected_version: None,
+            },
+            &mut c,
+        )
+        .unwrap();
+        assert!(
+            r.rejected,
+            "delete rejected: the row appeared after the fence read"
+        );
+        tx.abort().unwrap();
+        assert!(
+            sm.get(b"fresh\0k").unwrap().is_some(),
+            "fresh row survives the rejected delete"
         );
     }
 }
