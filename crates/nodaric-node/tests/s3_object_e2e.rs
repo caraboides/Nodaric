@@ -1086,7 +1086,7 @@ async fn object_write_on_follower_forwards() {
 // ---------------------------------------------------------------------------
 
 /// Signed request with DECLARED payload hash + additional headers
-/// (aws-chunked: x-amz-content-sha256 = STREAMING-Wert, Content-Encoding-
+/// (aws-chunked: x-amz-content-sha256 = STREAMING value, Content-Encoding-
 /// header) — the signature stands over the declared value, exactly like in
 /// botocore.
 #[allow(clippy::too_many_arguments)]

@@ -17,7 +17,7 @@
 //!   same result (register is the truth).
 //! - listparts_sorted: parts 3/1/2 -> list sorted; unknown/completed ->
 //!   404 NoSuchUpload.
-//! - part_size_validation: Teil-Part < 5 MiB -> EntityTooSmall; letzter Part
+//! - part_size_validation: non-last part < 5 MiB -> EntityTooSmall; last part
 //!   < 5 MiB -> allowed; partNumber boundaries -> InvalidArgument.
 //! - sweeper_collects_stale_sessions: test seam upload_sweep_age=0 — abandoned
 //!   session is collected (chunks + row gone), a LIVE session
@@ -701,7 +701,7 @@ async fn multipart_full_flow() {
         .map(|v| v.to_str().unwrap().to_string());
     let got = res.bytes().await.unwrap();
     assert_eq!(got.len(), 32 * 1024 * 1024, "32 MiB");
-    assert_eq!(got.as_ref(), full.as_slice(), "Bytes identisch");
+    assert_eq!(got.as_ref(), full.as_slice(), "bytes identical");
     assert_eq!(
         etag_header.as_deref(),
         Some(format!("\"{expected_etag}\"").as_str()),
@@ -1334,7 +1334,7 @@ async fn sweeper_collects_stale_sessions() {
                 .collect(),
         }],
     };
-    let live_key = session_key("multipart", "lebt.bin", "ff00112233445566");
+    let live_key = session_key("multipart", "alive.bin", "ff00112233445566");
     commit_register(
         &meta,
         MetaCmd::Put {

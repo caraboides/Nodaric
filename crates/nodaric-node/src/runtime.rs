@@ -69,7 +69,7 @@ pub const CHUNK_GC_INTERVAL: Duration = PLANNER_INTERVAL;
 /// queue). Runs ONLY on the config leader (leader guard in the tick, like the
 /// planner/chunk-GC): one scan per tick, not one per node.
 /// Test seam: the constant (pattern PLANNER_INTERVAL/CHUNK_GC_INTERVAL).
-/// `[data]`-Feld (Task 18): `rebuild_interval_s`.
+/// `[data]` field (Task 18): `rebuild_interval_s`.
 pub const REBUILD_INTERVAL: Duration = PLANNER_INTERVAL;
 /// Single-request deadline of the stats poll (Task 12): well under the 10 s-
 /// tick — a dead shard leader blocks at most its replica-sweep

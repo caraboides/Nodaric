@@ -578,8 +578,8 @@ async fn rebuild_restores_replication() {
         job["attempts"].as_u64().expect("attempts") >= 1,
         "attempt counted"
     );
-    assert!(job["started_ms"].as_u64().is_some(), "started_ms gesetzt");
-    assert!(job["finished_ms"].as_u64().is_some(), "finished_ms gesetzt");
+    assert!(job["started_ms"].as_u64().is_some(), "started_ms set");
+    assert!(job["finished_ms"].as_u64().is_some(), "finished_ms set");
     let target_hex = job["target"].as_str().expect("target").to_string();
     let target_id = target_hex.parse::<RaftNodeId>().expect("target hex");
     assert_ne!(target_id, node1, "target != dead owner");

@@ -132,7 +132,7 @@ async fn runtime_boots_raft_role_and_config_group() {
     );
     assert!(
         st["config_leader"].is_string(),
-        "Leader bekannt: {}",
+        "Leader known: {}",
         st["config_leader"]
     );
 

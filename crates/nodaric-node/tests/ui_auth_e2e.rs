@@ -221,7 +221,7 @@ async fn revoke_kills_existing_session_at_once() {
     let a = login_cookie(&client, leader, &token).await;
     let b = login_cookie(&client, leader, &token).await;
 
-    // Session A lebt: Logout -> 204.
+    // Session A lives: logout -> 204.
     let res = client
         .post(ui(leader, "/v1/ui/logout"))
         .header("cookie", format!("nodaric_ui_session={a}"))

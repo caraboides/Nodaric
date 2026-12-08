@@ -90,7 +90,7 @@ fn sign(
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
         .join("&");
-    // Signierte Header in kanonischer Reihenfolge: host;x-amz-content-sha256;x-amz-date.
+    // Signed headers in canonical order: host;x-amz-content-sha256;x-amz-date.
     let canonical = format!(
         "{method}\n{path}\n{canonical_query}\nhost:{host}\nx-amz-content-sha256:{EMPTY_SHA256}\nx-amz-date:{amz_date}\n\nhost;x-amz-content-sha256;x-amz-date\n{EMPTY_SHA256}"
     );

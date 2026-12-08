@@ -443,7 +443,7 @@ async fn put_ok(h: &NodeHandle, bucket: &str, path: &str, etag: &str) -> Value {
         "path": path,
         "etag": etag,
         "size": 42,
-        "meta_json": { "x-test": "wert" }
+        "meta_json": { "x-test": "value" }
     });
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
@@ -520,7 +520,7 @@ async fn put_then_get_on_all_three_nodes() {
         assert_eq!(body["version"], version);
         assert_eq!(body["etag"], "\"e1\"");
         assert_eq!(body["size"], 42);
-        assert_eq!(body["meta_json"]["x-test"], "wert");
+        assert_eq!(body["meta_json"]["x-test"], "value");
     }
 
     // IMPORTANT (Review Important 1): the GETs above run via the leader and

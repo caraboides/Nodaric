@@ -283,7 +283,7 @@ echo "home tree: $(wc -l <"$WORK/sha-src-home.txt") files byte-identical."
 SHA_SRC=$(sha256sum "$WORK/src/dump.img" | cut -d' ' -f1)
 SHA_REST=$(sha256sum "$RDUMP" | cut -d' ' -f1)
 [ "$SHA_SRC" = "$SHA_REST" ] || fail "dump.img not byte-identical after restore ($SHA_SRC vs $SHA_REST)"
-echo "dump.img: byte-identisch (sha256 $SHA_SRC)"
+echo "dump.img: byte-identical (sha256 $SHA_SRC)"
 
 # ---------------------------------------------------------------------------
 # 8. restic check (integrity proof, not a product feature)

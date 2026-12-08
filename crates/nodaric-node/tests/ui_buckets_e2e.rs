@@ -361,8 +361,7 @@ async fn wait_bucket_visible(h: &NodeHandle, name: &str, present: bool) {
 /// Brief Step 1: create -> list -> patch factor -> patch owner -> delete empty.
 /// On a 4-node cluster, so the factor 3 -> 4 can CHANGE (spec:
 /// factor <= number of data members). All UI actions run on
-/// handles[0] (init shard replica) — whether directly or via forward, is left to the
-/// Leader-Wurf ueberlassen.
+/// handles[0] (init shard replica) — whether directly or via forward.
 #[tokio::test]
 async fn bucket_lifecycle() {
     let (dir, handles) = boot_4().await;

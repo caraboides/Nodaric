@@ -1703,9 +1703,7 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                 };
                 // Local read of the replicated SM: pinned_handle has NO
                 // leader semantics; apply lag tolerated (the row arrives via
-                // replication, the next check sees it). Leader-
-                // read like list_h would be for this yes/no question
-                // ueberdimensioniert.
+                // replication, the next check sees it).
                 match handle.sm.list(&prefix, None, 1) {
                     Ok(rows) if !rows.is_empty() => return Err(S3Error::BucketNotEmpty),
                     Ok(_) => {}
@@ -2409,7 +2407,7 @@ fn read_error_to_s3(e: &ReadError) -> S3Error {
 }
 
 /// Pipeline delete error -> S3 code (Follower is caught in the delete branch
-/// gefangen — Forward; defensiv 503).
+/// — Forward; 503).
 fn delete_error_to_s3(e: &DeleteError) -> S3Error {
     match e {
         DeleteError::InvalidKey => S3Error::InvalidRequest,

@@ -183,7 +183,7 @@ echo "$LIST_GROUPED" | grep -q "PRE sub/" || fail "ls without --recursive shows 
 LIST_PREFIX=$(aws "$S3_1" s3 ls "s3://$BUCKET/sub/")
 echo "$LIST_PREFIX" | grep -q "note.txt" || fail "ls with prefix sub/ does not find note.txt: $LIST_PREFIX"
 LIST_RECURSIVE=$(aws "$S3_1" s3 ls "s3://$BUCKET/" --recursive)
-echo "$LIST_RECURSIVE" | grep -q "small.txt" || fail "ls --recursive findet small.txt: $LIST_RECURSIVE"
+echo "$LIST_RECURSIVE" | grep -q "small.txt" || fail "ls --recursive finds small.txt: $LIST_RECURSIVE"
 aws "$S3_1" s3 rm "s3://$BUCKET/small.txt" >/dev/null
 aws "$S3_1" s3 ls "s3://$BUCKET/small.txt" >/dev/null 2>&1 \
   && fail "deleted small.txt is still there" || true

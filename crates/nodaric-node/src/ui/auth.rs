@@ -346,7 +346,7 @@ fn cookie_session_id(headers: &HeaderMap) -> Option<String> {
     })
 }
 
-/// Set-Cookie-Wert: HttpOnly + SameSite=Strict + Path=/ (Plan-Pins);
+/// Set-Cookie value: HttpOnly + SameSite=Strict + Path=/ (Plan-Pins);
 /// `max_age_s` sets Max-Age (logout: 0 cuts the cookie).
 fn session_cookie(value: &str, max_age_s: Option<u64>) -> HeaderValue {
     let mut header = format!("{SESSION_COOKIE}={value}; HttpOnly; SameSite=Strict; Path=/");

@@ -200,7 +200,6 @@ pub fn raft_node_config(
         secret: SECRET.into(),
         store_dir: None,
         members: members.to_vec(),
-        // Task 16: Auto-Split-Defaults (64 MiB / 500/s); Tests ueberschreiben
         // the fields as needed directly on the returned config struct.
         meta_split_size_bytes: None,
         meta_split_writes_per_s: None,

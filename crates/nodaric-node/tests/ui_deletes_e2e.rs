@@ -616,7 +616,7 @@ async fn full_chain_login_to_bucket_gone() {
     assert_eq!(
         md5_hex(&res.bytes().await.unwrap()),
         md5_hex(&large),
-        "20-MiB-Download md5-identisch"
+        "20-MiB download md5-identical"
     );
 
     // 5. Delete file.
