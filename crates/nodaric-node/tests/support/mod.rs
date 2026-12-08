@@ -200,7 +200,8 @@ pub fn raft_node_config(
         secret: SECRET.into(),
         store_dir: None,
         members: members.to_vec(),
-        // the fields as needed directly on the returned config struct.
+        // Auto-split defaults (Task 16): left as None here — tests override
+        // these fields as needed directly on the returned config struct.
         meta_split_size_bytes: None,
         meta_split_writes_per_s: None,
     });
