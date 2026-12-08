@@ -93,8 +93,8 @@ cluster:
 
 - **aws cli** (`s3_clients.sh`): small file, 50-MiB multipart upload, list, delete.
 - **rclone** (`s3_clients.sh`): copy a directory tree, list, bulk delete.
-- **s3fs** (`s3_clients.sh`): mount a bucket and read a file via range (skipped
-  when FUSE is unavailable).
+- **s3fs** (`s3_clients.sh`): mount a bucket, list it, write and read back a
+  3-MiB file (md5-checked); skipped when FUSE is unavailable.
 - **restic** (`restic_e2e.sh`): backup of a home tree (~50,000 small files) and
   a 300-MiB file, restore byte-identical, `restic check`, parallel-lock attempt.
 
