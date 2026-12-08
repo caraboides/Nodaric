@@ -157,6 +157,26 @@ echo "Web-UI:     http://127.0.0.1:8091  (node-1)"
 echo "Node-RPC:   127.0.0.1:9101..9103"
 echo "Meta-API: http://127.0.0.1:9101/v1/meta/list?prefix="
 echo "S3-API:     http://127.0.0.1:9001/  (SigV4, root mount or /v1/s3/; user: nodaric s3-user create)"
+
+# Admin token for the UI login. The 64-hex plaintext is printed exactly once
+# (the config SM stores only the hash), so every start issues a fresh token;
+# older ones stay valid until revoked (admin-token list / admin-token revoke).
+echo
+echo "Admin-UI login token (paste into the Buckets-tab login at http://127.0.0.1:8091; shown once):"
+admin_ok=0
+for addr in 9101 9102 9103; do
+  # A follower answers 503 (not the config leader); try each until one creates.
+  if admin_out=$("$BIN" admin-token create --addr "127.0.0.1:$addr" --secret "$RAFT_SECRET" 2>/dev/null); then
+    echo "$admin_out"
+    admin_ok=1
+    break
+  fi
+done
+if [[ "$admin_ok" -ne 1 ]]; then
+  echo "  Warning: no config leader answered; create a token later with:"
+  echo "    $BIN admin-token create --addr 127.0.0.1:9101 --secret \"\$(cat $DIR/raft.secret)\""
+fi
+
 echo
 echo "Cluster is running. Ctrl-C to stop (state is kept)."
 while kill -0 "${PIDS[0]}" 2>/dev/null; do
