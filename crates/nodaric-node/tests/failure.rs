@@ -17,7 +17,7 @@ async fn status(handle: &NodeHandle) -> serde_json::Value {
         .unwrap()
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_nodes_are_read_only_and_rejoin_restores_writes() {
     let dir = tempfile::tempdir().unwrap();
     let cluster = ClusterKey::generate();
