@@ -603,7 +603,7 @@ git commit -m "feat(node): read-only degradation and rejoin"
 it("renders one row per member and the writable state", () => {
   render(<StatusTable status={sampleStatus} />);
   expect(screen.getAllByRole("row")).toHaveLength(4); // header + 3 nodes
-  expect(screen.getByText("Writes locked")).toBeInTheDocument();
+  expect(screen.getByText("Writing locked")).toBeInTheDocument();
 });
 ```
 
