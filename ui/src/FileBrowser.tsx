@@ -128,16 +128,25 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
   const fetchPage = useCallback(
     async (p: string, startAfter: string | null, append: boolean) => {
       const seq = listSeq.current;
-      const data = await uiJson<UiObjectList>(listUrl(p, startAfter));
-      // A newer request took over (navigation): drop the stale answer.
-      if (seq !== listSeq.current) return;
-      setEntries((prev) => (append && prev ? [...prev, ...data.entries] : data.entries));
-      // Multi-page pages can deliver the same prefix again — dedupe.
-      setFolders((prev) =>
-        append ? [...new Set([...prev, ...data.common_prefixes])] : data.common_prefixes,
-      );
-      setNextCursor(data.truncated ? data.next_start_after : null);
-      setError(null);
+      try {
+        const data = await uiJson<UiObjectList>(listUrl(p, startAfter));
+        // A newer request took over (navigation): drop the stale answer.
+        if (seq !== listSeq.current) return;
+        setEntries((prev) => (append && prev ? [...prev, ...data.entries] : data.entries));
+        // Multi-page pages can deliver the same prefix again — dedupe.
+        setFolders((prev) =>
+          append ? [...new Set([...prev, ...data.common_prefixes])] : data.common_prefixes,
+        );
+        setNextCursor(data.truncated ? data.next_start_after : null);
+        setError(null);
+      } catch (e) {
+        // A newer request took over: drop the stale error too, so a failed
+        // old-prefix fetch can neither set nor persist an error under the
+        // new prefix (the success guard above alone would let a late error
+        // land after the newer listing already cleared it).
+        if (seq !== listSeq.current) return;
+        setError(e instanceof Error ? e.message : String(e));
+      }
     },
     // listUrl depends only on bucket — deps like the house containers.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -153,22 +162,15 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
     setEntries(null);
     setFolders([]);
     setNextCursor(null);
-    void fetchPage(prefix, null, false).catch((e) =>
-      setError(e instanceof Error ? e.message : String(e)),
-    );
+    void fetchPage(prefix, null, false);
   }, [prefix, bucket, fetchPage]);
 
   /** Reload after mutations — never throws (errors land in the error state). */
-  const reload = () =>
-    fetchPage(prefixRef.current, null, false).catch((e) =>
-      setError(e instanceof Error ? e.message : String(e)),
-    );
+  const reload = () => fetchPage(prefixRef.current, null, false);
 
   const loadMore = () => {
     if (!nextCursor) return;
-    void fetchPage(prefixRef.current, nextCursor, true).catch((e) =>
-      setError(e instanceof Error ? e.message : String(e)),
-    );
+    void fetchPage(prefixRef.current, nextCursor, true);
   };
 
   const closeDialog = () => {
