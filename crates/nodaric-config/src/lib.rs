@@ -1317,6 +1317,12 @@ impl ConfigRole {
         self.sm.admin_tokens().await
     }
 
+    /// Locally applied user-register view of this role (user management;
+    /// like `local_admin_tokens` — the read path of `/v1/config/users`).
+    pub async fn local_users(&self) -> BTreeMap<String, UserMeta> {
+        self.sm.users().await
+    }
+
     pub fn id(&self) -> NodeId {
         self.id
     }

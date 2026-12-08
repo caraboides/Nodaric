@@ -306,6 +306,7 @@ pub fn rpc_app(state: Arc<AppState>) -> Router {
                     .route("/v1/config/replace-member", post(replace_member))
                     .route("/v1/config/gc", post(gc_once))
                     .route("/v1/config/s3-users", get(s3_user_list).post(s3_user_write))
+                    .route("/v1/config/users", get(user_list).post(user_write))
                     .route(
                         "/v1/config/admin-tokens",
                         get(admin_token_list).post(admin_token_create),
@@ -854,15 +855,27 @@ async fn gc_once(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl
         .into_response()
 }
 
-/// Body of `/v1/config/s3-users` (Plan 3, Task 8): create (`removed=false`,
-/// `access_key` empty = server creates one) or delete (`removed=true`,
-/// `access_key` required).
+/// Body of `/v1/config/s3-users` (Plan 3, Task 8; user management Task 4):
+/// create (`removed=false`, `access_key` empty = server creates one;
+/// `owner`/`label` optional), revoke (`revoked=true`, `access_key`
+/// required) or delete (`removed=true`, `access_key` required).
 #[derive(Debug, Deserialize)]
 pub struct S3UserRequest {
     #[serde(default)]
     pub access_key: String,
     #[serde(default)]
     pub removed: bool,
+    /// `true` = revoke the secret (status -> Revoked); needs `access_key`.
+    #[serde(default)]
+    pub revoked: bool,
+    /// The user (account) that owns this secret (user management). Empty
+    /// = ownerless: the route lands it under the reserved account
+    /// "default" (Ruling 3 — the acceptance scripts stay green).
+    #[serde(default)]
+    pub owner: String,
+    /// Free-form note set at creation (e.g. the client name).
+    #[serde(default)]
+    pub label: String,
 }
 
 /// S3 user management behind G1 + config leadership (same gate as
@@ -892,8 +905,6 @@ async fn s3_user_write(
             nodaric_config::ConfigCmd::S3User {
                 access_key: req.access_key.clone(),
                 secret: String::new(),
-                // The route does not fill user-management data yet (Task 4
-                // of user management adds owner/label/created_ms + revoke).
                 owner: String::new(),
                 label: String::new(),
                 created_ms: 0,
@@ -901,6 +912,28 @@ async fn s3_user_write(
                 revoked: false,
             },
             serde_json::json!({"access_key": req.access_key, "removed": true}),
+        )
+    } else if req.revoked {
+        // Revoke (user management Task 4): only the access key matters
+        // (like the AdminToken revoke — the record fields stay untouched).
+        if req.access_key.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "access_key missing"})),
+            )
+                .into_response();
+        }
+        (
+            nodaric_config::ConfigCmd::S3User {
+                access_key: req.access_key.clone(),
+                secret: String::new(),
+                owner: String::new(),
+                label: String::new(),
+                created_ms: 0,
+                removed: false,
+                revoked: true,
+            },
+            serde_json::json!({"access_key": req.access_key, "revoked": true}),
         )
     } else {
         // Charset at the route (Plan 5, Task 9): '/' in the access key is a
@@ -922,15 +955,23 @@ async fn s3_user_write(
         } else {
             req.access_key
         };
+        // Ruling 3: an ownerless create lands under the reserved implicit
+        // account "default" — it is NOT a registry user, it just exists so
+        // the ownerless path (and the acceptance scripts) keeps working.
+        let owner = if req.owner.is_empty() {
+            "default".to_string()
+        } else {
+            req.owner.clone()
+        };
         (
             nodaric_config::ConfigCmd::S3User {
                 access_key: access_key.clone(),
                 secret: user.secret.clone(),
-                // The route does not fill user-management data yet (Task 4
-                // of user management adds owner/label/created_ms + revoke).
-                owner: String::new(),
-                label: String::new(),
-                created_ms: 0,
+                owner,
+                label: req.label,
+                // The route stamps the creation time (the command carries
+                // it; the apply stores it).
+                created_ms: now_ms(),
                 removed: false,
                 revoked: false,
             },
@@ -939,35 +980,16 @@ async fn s3_user_write(
     };
     match role.execute(cmd).await {
         Ok(resp) if resp.ok => (StatusCode::OK, Json(success)).into_response(),
-        // Apply rejection (duplicate/missing) is not a consensus error: 400 with a reason.
-        Ok(resp) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": resp.reason.unwrap_or_else(|| "rejected".into())
-            })),
-        )
-            .into_response(),
-        Err(e) => {
-            tracing::warn!("s3-user write failed: {e}");
-            let unavailable = matches!(
-                e,
-                nodaric_config::ConfigError::NoLeader
-                    | nodaric_config::ConfigError::ForwardToLeader(_)
-            );
-            (
-                if unavailable {
-                    StatusCode::SERVICE_UNAVAILABLE
-                } else {
-                    StatusCode::INTERNAL_SERVER_ERROR
-                },
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response()
-        }
+        // Apply rejection (duplicate/missing/already revoked) is not a
+        // consensus error: the code maps to 409/404/400.
+        Ok(resp) => config_rejection(&resp),
+        Err(e) => config_err_response("s3-user write", &e),
     }
 }
 
-/// List of S3 users: access key + constantly masked secret.
+/// List of S3 users: access key + constantly masked secret + the
+/// user-management fields (owner/status/created_ms/label). NEVER the
+/// plaintext secret (ledger rule: no secret in status).
 async fn s3_user_list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
     let (_meta, role) = match split_guard(&state, &headers) {
         Ok(v) => v,
@@ -975,11 +997,110 @@ async fn s3_user_list(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
     };
     let users = role.local_s3_users().await;
     let list: Vec<serde_json::Value> = users
-        .keys()
-        .map(|k| {
+        .values()
+        .map(|u| {
+            let status = match u.status {
+                nodaric_s3::SecretStatus::Active => "active",
+                nodaric_s3::SecretStatus::Revoked => "revoked",
+            };
             serde_json::json!({
-                "access_key": k,
+                "access_key": u.access_key,
                 "secret_masked": nodaric_s3::masked_secret(),
+                "owner": u.owner,
+                "status": status,
+                "created_ms": u.created_ms,
+                "label": u.label,
+            })
+        })
+        .collect();
+    (StatusCode::OK, Json(serde_json::json!({"users": list}))).into_response()
+}
+
+/// Body of `/v1/config/users` (user management Task 4): create
+/// (`removed=false`) or delete (`removed=true`). Same gate as the s3-user
+/// route (G1 + config leadership).
+#[derive(Debug, Deserialize)]
+pub struct UserRequest {
+    pub name: String,
+    #[serde(default)]
+    pub removed: bool,
+}
+
+/// Char rule for user names (carry Task-2): like an access key, plus `-`
+/// — non-empty, ASCII alphanumeric + `-`. Checked at the route BEFORE the
+/// command, so a name like "has secrets" can never hit the reason
+/// matching of the apply (the `has secrets` reason would be a substring
+/// collision and answer the wrong code).
+fn valid_user_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// User management behind G1 + config leadership (same gate as the
+/// s3-user route). POST creates or deletes; the name is validated at the
+/// route (see [`valid_user_name`]). Rejections map like the s3-user
+/// write: duplicate -> 409 `already_exists`, delete blocked by secrets
+/// -> 409 `has_secrets`, unknown user -> 404 `not_found`, rest -> 400.
+/// GET lists the users (name + created_ms).
+async fn user_write(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<UserRequest>,
+) -> impl IntoResponse {
+    let (_meta, role) = match split_guard(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if !valid_user_name(&req.name) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "code": nodaric_config::code::INVALID,
+                "error": "name must be non-empty and contain only a-z A-Z 0-9 and - (alphanumeric + dash)",
+            })),
+        )
+            .into_response();
+    }
+    let (cmd, success) = if req.removed {
+        (
+            nodaric_config::ConfigCmd::User {
+                name: req.name.clone(),
+                created_ms: 0,
+                removed: true,
+            },
+            serde_json::json!({"name": req.name, "removed": true}),
+        )
+    } else {
+        let created_ms = now_ms();
+        (
+            nodaric_config::ConfigCmd::User {
+                name: req.name.clone(),
+                created_ms,
+                removed: false,
+            },
+            serde_json::json!({"name": req.name, "created_ms": created_ms}),
+        )
+    };
+    match role.execute(cmd).await {
+        Ok(resp) if resp.ok => (StatusCode::OK, Json(success)).into_response(),
+        Ok(resp) => config_rejection(&resp),
+        Err(e) => config_err_response("user write", &e),
+    }
+}
+
+/// List of users: name + creation time (user management Task 4). The
+/// secrets of a user live in the s3-user list (owner = name).
+async fn user_list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
+    let (_meta, role) = match split_guard(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let users = role.local_users().await;
+    let list: Vec<serde_json::Value> = users
+        .iter()
+        .map(|(name, meta)| {
+            serde_json::json!({
+                "name": name,
+                "created_ms": meta.created_ms,
             })
         })
         .collect();
@@ -1125,6 +1246,30 @@ async fn admin_token_revoke(
         }
         Err(e) => config_err_response("admin-token revoke", &e),
     }
+}
+
+/// Map an apply rejection to HTTP for the user-management surfaces
+/// (`/v1/config/s3-users`, `/v1/config/users`): the code is the contract,
+/// the reason string is the human text. duplicate/has_secrets -> 409,
+/// missing -> 404, the rest (invalid, old data without a code) -> 400.
+/// Internal details never leak.
+fn config_rejection(resp: &nodaric_config::ConfigResponse) -> Response {
+    let code = resp
+        .code
+        .as_deref()
+        .unwrap_or(nodaric_config::code::INVALID);
+    let status = match code {
+        nodaric_config::code::ALREADY_EXISTS | nodaric_config::code::HAS_SECRETS => {
+            StatusCode::CONFLICT
+        }
+        nodaric_config::code::NOT_FOUND => StatusCode::NOT_FOUND,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    (
+        status,
+        Json(serde_json::json!({"code": code, "error": resp.reason})),
+    )
+        .into_response()
 }
 
 /// Request for `POST /v1/config/buckets` (Plan 3, Task 9): bucket name;
@@ -3517,5 +3662,374 @@ mod tests {
         );
         drop(lock);
         set_session_lock_ttl(std::time::Duration::ZERO); // reset the seam
+    }
+
+    // ------------------------------------------------------------------
+    // Task 4 (user management): the config routes on a REAL single-node
+    // config role — the split_guard path (G1 + config leader) for real,
+    // no dev cluster (pattern: the single-node role of the planner test).
+    // ------------------------------------------------------------------
+
+    const RAFT_SECRET: [u8; 32] = [9u8; 32];
+
+    /// Single-node config role + RaftView with the leader gate set — the
+    /// real `split_guard` path for the config route tests.
+    async fn raft_state() -> (Arc<AppState>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = NodeIdentity::generate();
+        let me: RaftNodeId = identity.node_id().into();
+        let mut members = BTreeMap::new();
+        members.insert(
+            me,
+            nodaric_raftbase::NodeInfo {
+                addr: "127.0.0.1:0".into(),
+            },
+        );
+        let role = Arc::new(
+            nodaric_config::ConfigRole::start(
+                me,
+                "127.0.0.1:0".parse().unwrap(),
+                members,
+                dir.path(),
+                RAFT_SECRET,
+            )
+            .await
+            .unwrap(),
+        );
+        role.maybe_bootstrap(true).await.unwrap();
+        role.wait_leader(std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
+        // The pieces RaftView needs (like the runtime): the meta service
+        // over a second redb file, the chunk store, the G1 state with the
+        // same secret.
+        let store = Arc::new(nodaric_store::Store::open(&dir.path().join("meta.redb")).unwrap());
+        let meta = Arc::new(nodaric_meta::MetaService::new(
+            me,
+            "127.0.0.1:0".parse().unwrap(),
+            store,
+            RAFT_SECRET,
+        ));
+        let chunks = Arc::new(ChunkStore::open(&dir.path().join("chunks")).unwrap());
+        let http = RaftHttpState::new(RAFT_SECRET);
+        let view = Arc::new(RaftView::new(
+            http,
+            meta,
+            role,
+            chunks,
+            nodaric_raftbase::http::raft_secret_hex(&RAFT_SECRET),
+        ));
+        // The route gate: config leader = this node.
+        view.set(&ShardMap::default(), Some(identity.node_id()));
+        let mut state = test_state();
+        let self_entry = entry_of(&identity, state.config.weights);
+        let s = Arc::get_mut(&mut state).unwrap();
+        s.self_entry = self_entry;
+        s.raft = Some(view);
+        (state, dir)
+    }
+
+    /// POST with the G1 header + JSON body (config route tests).
+    fn g1_post(path: &str, body: serde_json::Value) -> Request<Body> {
+        Request::post(path)
+            .header("content-type", "application/json")
+            .header(
+                nodaric_raftbase::http::RAFT_AUTH_HEADER,
+                nodaric_raftbase::http::raft_secret_hex(&RAFT_SECRET),
+            )
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    /// GET with the G1 header.
+    fn g1_get(path: &str) -> Request<Body> {
+        Request::get(path)
+            .header(
+                nodaric_raftbase::http::RAFT_AUTH_HEADER,
+                nodaric_raftbase::http::raft_secret_hex(&RAFT_SECRET),
+            )
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    /// Response body as JSON (the tests assert the status themselves).
+    async fn json_of(res: axum::response::Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// Task 4: create with owner+label -> 200 {access_key, secret} ONCE;
+    /// list shows owner/status/created_ms/label + masked secret — never the
+    /// secret; revoke -> 200, double revoke -> 404 not_found.
+    #[tokio::test]
+    async fn s3_user_create_owner_label_and_revoke() {
+        let (state, _dir) = raft_state().await;
+        let app = rpc_app(state);
+        let res = app
+            .clone()
+            .oneshot(g1_post(
+                "/v1/config/s3-users",
+                serde_json::json!({"access_key": "laptop1", "owner": "alice", "label": "cli"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = json_of(res).await;
+        assert_eq!(body["access_key"], serde_json::json!("laptop1"));
+        let secret = body["secret"].as_str().unwrap().to_string();
+        assert_eq!(secret.len(), 40);
+
+        // List: the new fields + constant mask — never the plaintext.
+        let res = app
+            .clone()
+            .oneshot(g1_get("/v1/config/s3-users"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = json_of(res).await;
+        let users = body["users"].as_array().unwrap();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0]["access_key"], serde_json::json!("laptop1"));
+        assert_eq!(users[0]["owner"], serde_json::json!("alice"));
+        assert_eq!(users[0]["status"], serde_json::json!("active"));
+        assert_eq!(users[0]["label"], serde_json::json!("cli"));
+        assert_eq!(users[0]["secret_masked"], serde_json::json!("********"));
+        assert!(users[0]["created_ms"].as_u64().unwrap() > 0);
+        assert!(!body.to_string().contains(&secret));
+
+        // Revoke -> 200; the list now shows revoked.
+        let res = app
+            .clone()
+            .oneshot(g1_post(
+                "/v1/config/s3-users",
+                serde_json::json!({"access_key": "laptop1", "revoked": true}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = app
+            .clone()
+            .oneshot(g1_get("/v1/config/s3-users"))
+            .await
+            .unwrap();
+        let body = json_of(res).await;
+        assert_eq!(body["users"][0]["status"], serde_json::json!("revoked"));
+
+        // Revoke again -> 404 not_found (missing AND already-revoked map
+        // to the same code, like the admin-token revoke).
+        let res = app
+            .clone()
+            .oneshot(g1_post(
+                "/v1/config/s3-users",
+                serde_json::json!({"access_key": "laptop1", "revoked": true}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        assert_eq!(json_of(res).await["code"], serde_json::json!("not_found"));
+    }
+
+    /// Ruling 3: an ownerless create lands under the reserved implicit
+    /// account "default" — the acceptance scripts stay green.
+    #[tokio::test]
+    async fn s3_user_ownerless_create_lands_under_default() {
+        let (state, _dir) = raft_state().await;
+        let app = rpc_app(state);
+        let res = app
+            .clone()
+            .oneshot(g1_post(
+                "/v1/config/s3-users",
+                serde_json::json!({"access_key": "acceptance"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = app.oneshot(g1_get("/v1/config/s3-users")).await.unwrap();
+        let body = json_of(res).await;
+        assert_eq!(body["users"][0]["owner"], serde_json::json!("default"));
+    }
+
+    /// Code mapping: duplicate create -> 409 already_exists (the code is
+    /// the contract now — was 400 before Task 4).
+    #[tokio::test]
+    async fn s3_user_duplicate_create_is_409() {
+        let (state, _dir) = raft_state().await;
+        let app = rpc_app(state);
+        let res = app
+            .clone()
+            .oneshot(g1_post(
+                "/v1/config/s3-users",
+                serde_json::json!({"access_key": "dupkey"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = app
+            .oneshot(g1_post(
+                "/v1/config/s3-users",
+                serde_json::json!({"access_key": "dupkey"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            json_of(res).await["code"],
+            serde_json::json!("already_exists")
+        );
+    }
+
+    /// Task 4: user create/list/delete with the code mapping — duplicate ->
+    /// 409 already_exists; delete while ANY secret (revoked included) has
+    /// the user as owner -> 409 has_secrets; after the secret delete ->
+    /// success; unknown user -> 404; invalid name (space) -> 400 invalid
+    /// BEFORE the reason matching (the "has secrets" collision edge).
+    #[tokio::test]
+    async fn user_routes_lifecycle() {
+        let (state, _dir) = raft_state().await;
+        let app = rpc_app(state);
+
+        // Create the user.
+        let res = app
+            .clone()
+            .oneshot(g1_post(
+                "/v1/config/users",
+                serde_json::json!({"name": "alice"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = json_of(res).await;
+        assert_eq!(body["name"], serde_json::json!("alice"));
+        assert!(body["created_ms"].as_u64().unwrap() > 0);
+
+        // List: name + created_ms.
+        let res = app
+            .clone()
+            .oneshot(g1_get("/v1/config/users"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = json_of(res).await;
+        let users = body["users"].as_array().unwrap();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0]["name"], serde_json::json!("alice"));
+        assert!(users[0]["created_ms"].as_u64().unwrap() > 0);
+
+        // A dash is a valid name char (like the user-name rule).
+        let res = app
+            .clone()
+            .oneshot(g1_post(
+                "/v1/config/users",
+                serde_json::json!({"name": "a-b"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // Duplicate -> 409 already_exists.
+        let res = app
+            .clone()
+            .oneshot(g1_post(
+                "/v1/config/users",
+                serde_json::json!({"name": "alice"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            json_of(res).await["code"],
+            serde_json::json!("already_exists")
+        );
+
+        // A secret owned by alice.
+        let res = app
+            .clone()
+            .oneshot(g1_post(
+                "/v1/config/s3-users",
+                serde_json::json!({"access_key": "alicekey", "owner": "alice"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // Delete while the secret exists -> 409 has_secrets.
+        let res = app
+            .clone()
+            .oneshot(g1_post(
+                "/v1/config/users",
+                serde_json::json!({"name": "alice", "removed": true}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        assert_eq!(json_of(res).await["code"], serde_json::json!("has_secrets"));
+
+        // Revoke the secret — the block stays (revoked included).
+        let res = app
+            .clone()
+            .oneshot(g1_post(
+                "/v1/config/s3-users",
+                serde_json::json!({"access_key": "alicekey", "revoked": true}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = app
+            .clone()
+            .oneshot(g1_post(
+                "/v1/config/users",
+                serde_json::json!({"name": "alice", "removed": true}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        assert_eq!(json_of(res).await["code"], serde_json::json!("has_secrets"));
+
+        // Delete the secret -> then the user delete succeeds.
+        let res = app
+            .clone()
+            .oneshot(g1_post(
+                "/v1/config/s3-users",
+                serde_json::json!({"access_key": "alicekey", "removed": true}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = app
+            .clone()
+            .oneshot(g1_post(
+                "/v1/config/users",
+                serde_json::json!({"name": "alice", "removed": true}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // Unknown user -> 404 not_found.
+        let res = app
+            .clone()
+            .oneshot(g1_post(
+                "/v1/config/users",
+                serde_json::json!({"name": "ghost", "removed": true}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        assert_eq!(json_of(res).await["code"], serde_json::json!("not_found"));
+
+        // Invalid name -> 400 invalid BEFORE the reason matching: a name
+        // like "has secrets" must NOT surface as has_secrets (the
+        // reason-substring collision edge, carry Task-2).
+        let res = app
+            .oneshot(g1_post(
+                "/v1/config/users",
+                serde_json::json!({"name": "has secrets"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(json_of(res).await["code"], serde_json::json!("invalid"));
     }
 }
