@@ -30,6 +30,12 @@ pub struct S3State {
 }
 
 impl S3State {
+    /// State with the given backend (Task 9: the streaming contract test
+    /// drives the object handlers directly).
+    pub(crate) fn new(backend: Option<Arc<dyn S3Backend>>) -> Self {
+        Self { backend }
+    }
+
     /// Backend clone for the handlers (object routes in `objects.rs` and
     /// the list branch of `bucket_get`).
     pub(crate) fn backend(&self) -> Option<Arc<dyn S3Backend>> {
@@ -53,7 +59,7 @@ pub struct AuthUser {
 /// handlers, same middleware — the verification checks the wire path of
 /// the request, both mounts therefore sign identically for clients.
 pub fn s3_router(backend: Option<Arc<dyn S3Backend>>) -> Router {
-    let state = S3State { backend };
+    let state = S3State::new(backend);
     Router::new()
         .merge(s3_routes())
         // The old path prefix as a FLAT route table (not `nest` —

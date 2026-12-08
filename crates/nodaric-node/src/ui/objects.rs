@@ -179,10 +179,11 @@ async fn object_put(
     }
 }
 
-/// GET /v1/ui/buckets/{name}/objects/{key..} — download: bytes from the
-/// get pipeline + `Content-Type` from the register (missing -> S3 default
-/// application/octet-stream). Missing object or bucket -> 404
-/// `not_found`.
+/// GET /v1/ui/buckets/{name}/objects/{key..} — download: the object
+/// streams through (fragment-sized chunks — Task 9 streaming contract,
+/// no whole-object buffering in the node) + `Content-Type` from the
+/// register (missing -> S3 default application/octet-stream). Missing
+/// object or bucket -> 404 `not_found`.
 async fn object_get(
     State(state): State<Arc<crate::http::AppState>>,
     Path((name, key)): Path<(String, String)>,
@@ -212,7 +213,12 @@ async fn object_get(
                     );
                 }
             }
-            res.body(Body::from(obj.bytes)).expect("body from Vec<u8>")
+            // Content-Length: known length (whole object); explicit
+            // because the body streams (Task 9 streaming contract — the
+            // node no longer buffers the whole object).
+            h.insert(header::CONTENT_LENGTH, HeaderValue::from(obj.meta.size));
+            res.body(Body::from_stream(obj.body))
+                .expect("body from stream")
         }
         Err(e) => s3_error_response(e, false),
     }

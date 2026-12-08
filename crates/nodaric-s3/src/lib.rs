@@ -27,7 +27,7 @@ pub mod xml;
 
 pub use buckets::{BucketEntry, S3Backend};
 pub use objects::{
-    ByteRange, ListOutcome, ListParams, ListedObject, ObjectGet, ObjectMeta, ObjectPut,
+    ByteRange, ListOutcome, ListParams, ListedObject, ObjectBody, ObjectGet, ObjectMeta, ObjectPut,
 };
 pub use routes::s3_router;
 pub use sigv4::{parse_authorization, verify_sigv4, Credential, RequestParts, SigV4Error};

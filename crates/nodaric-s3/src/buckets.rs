@@ -72,8 +72,11 @@ pub trait S3Backend: Send + Sync + 'static {
         body: axum::body::Body,
     ) -> BoxFuture<'static, Result<crate::objects::ObjectPut, S3Error>>;
 
-    /// Read object (GetObject): `range` is resolved by the node against
-    /// the register size (unsatisfiable -> InvalidRange/416);
+    /// Read object (GetObject): STREAMING contract (Task 9) — the body
+    /// comes back as fragment-sized chunks ([`crate::objects::ObjectBody`]);
+    /// the node must NOT hold the whole object (memory bounded by the
+    /// fragment size). `range` is resolved by the node against the
+    /// register size (unsatisfiable -> InvalidRange/416);
     /// `None` = whole content.
     fn get_object(
         &self,

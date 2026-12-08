@@ -18,6 +18,9 @@ use serde::{Deserialize, Serialize};
 
 use base64::prelude::BASE64_STANDARD;
 use base64::Engine as _;
+// Task 9 (streaming contract): the download body is a fragment stream —
+// `.map_err` + `.boxed()` map the pipeline stream onto the S3 seam type.
+use futures::{StreamExt as _, TryStreamExt as _};
 use nodaric_config::{PeerWire, ShardMap};
 use nodaric_core::config::NodeConfig;
 use nodaric_core::join::JoinToken;
@@ -1869,19 +1872,29 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                 Err(e) => Err(read_error_to_s3(&e)),
             };
             let register = register?;
-            match nodaric_data::write::get_object_with_register(&deps, register, pipeline_range)
-                .await
-            {
-                Ok(data) => Ok(ObjectGet {
-                    meta: ObjectMeta {
-                        size: data.register.size,
-                        etag: data.register.etag,
-                        mtime_ms: data.register.mtime_ms,
-                        content_type: data.register.content_type,
-                    },
-                    bytes: data.bytes,
-                    range: data.range,
-                }),
+            match nodaric_data::write::get_object_stream(&deps, register, pipeline_range).await {
+                Ok(data) => {
+                    // Streaming contract (Task 9): the body goes through as
+                    // fragment-sized chunks — the node never holds the whole
+                    // object (memory bounded by FRAGMENT_SIZE). A mid-stream
+                    // error truncates the response (the headers are already
+                    // sent); the S3 code name is the error text (no internal
+                    // details leak — same rule as the error XML).
+                    let body = data
+                        .chunks
+                        .map_err(|e| std::io::Error::other(read_error_to_s3(&e).code()))
+                        .boxed();
+                    Ok(ObjectGet {
+                        meta: ObjectMeta {
+                            size: data.register.size,
+                            etag: data.register.etag,
+                            mtime_ms: data.register.mtime_ms,
+                            content_type: data.register.content_type,
+                        },
+                        body,
+                        range: data.range,
+                    })
+                }
                 Err(e) => Err(read_error_to_s3(&e)),
             }
         })

@@ -25,6 +25,8 @@
 //!   DeleteObjects batch), aws_chunked_put_decodes (framing decoding,
 //!   also UploadPart), read_on_follower_forwards (GET/HEAD/Range via
 //!   Meta-Follower), directory_marker_roundtrip (Key "dir/" = object).
+//! - Task 9 (streaming download contract): multi_fragment_download_byte_identical
+//!   (40-MiB download anchor — wire stays identical while the node streams).
 
 mod support;
 
@@ -608,6 +610,93 @@ async fn range_get_across_chunk_boundary() {
         body.contains("<Code>InvalidRange</Code>"),
         "error XML: {body}"
     );
+
+    for h in handles {
+        h.shutdown().await;
+    }
+    drop(dir);
+}
+
+/// Task 9 (streaming download contract): a multi-fragment object
+/// (40 MiB = 3 fragments) downloads byte-identical over the wire — full
+/// GET (200 + Content-Length = size, known length, no chunked
+/// transfer-encoding) and range GET (206 + Content-Range + exact slice).
+/// The md5 of the streamed body is the anchor (same rule as the
+/// s3_clients suite).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_fragment_download_byte_identical() {
+    let (dir, handles) = boot_3().await;
+    let l = config_leader_idx(&handles).await;
+    let (ak, secret) = create_s3_user(&handles[l]).await;
+    let client = reqwest::Client::new();
+    let s3 = handles[meta_leader_idx(&handles).await].s3_addr.unwrap();
+    create_bucket(&client, s3, &ak, &secret, "stream").await;
+
+    let size = 40 * 1024 * 1024usize;
+    let content: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+    let (status, _) = put_object(&client, s3, &ak, &secret, "stream", "big.bin", &content).await;
+    assert_eq!(status, 200, "PUT 40-MiB object");
+
+    // Full GET: 200 + known length + identical bytes (md5 anchor).
+    let res = s3_req(
+        &client,
+        reqwest::Method::GET,
+        s3,
+        "/v1/s3/stream/big.bin",
+        "",
+        &ak,
+        &secret,
+        None,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+    assert!(
+        res.headers().get("transfer-encoding").is_none(),
+        "known length, no chunked transfer-encoding"
+    );
+    assert_eq!(
+        res.headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok()),
+        Some(size.to_string().as_str()),
+        "Content-Length = object size"
+    );
+    let body = res.bytes().await.unwrap();
+    assert_eq!(body.len(), size);
+    assert_eq!(
+        md5_hex(&body),
+        md5_hex(&content),
+        "streamed download byte-identical (md5 anchor)"
+    );
+
+    // Range GET across the fragment-0/1 boundary: 206 + exact slice.
+    let boundary = 16 * 1024 * 1024u64;
+    let (start, end) = (boundary - 8, boundary + 8);
+    let res = s3_req(
+        &client,
+        reqwest::Method::GET,
+        s3,
+        "/v1/s3/stream/big.bin",
+        "",
+        &ak,
+        &secret,
+        None,
+    )
+    .header("range", format!("bytes={start}-{end}"))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 206);
+    assert_eq!(
+        res.headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("bytes {start}-{end}/{size}").as_str())
+    );
+    let slice = res.bytes().await.unwrap();
+    assert_eq!(slice.as_ref(), &content[start as usize..=end as usize]);
 
     for h in handles {
         h.shutdown().await;

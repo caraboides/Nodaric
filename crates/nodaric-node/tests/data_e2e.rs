@@ -38,12 +38,13 @@ mod support;
 
 use std::time::Duration;
 
+use futures::StreamExt;
 use md5::{Digest, Md5};
 use nodaric_config::{ConfigCmd, ShardWire};
 use nodaric_core::identity::ClusterKey;
 use nodaric_data::write::{
-    delete_object, get_object, put_object, DeleteError, ReadError, RingInfo, RingMember, WriteDeps,
-    WriteError, DEFAULT_REPLICATION, FRAGMENT_SIZE,
+    delete_object, get_object, get_object_stream, head_object, put_object, DeleteError, ReadError,
+    RingInfo, RingMember, WriteDeps, WriteError, DEFAULT_REPLICATION, FRAGMENT_SIZE,
 };
 use nodaric_meta::gc_chunks::{orphan_sweep, GcAbortCause, SweepDeps, UPLOAD_SWEEP_AGE};
 use nodaric_meta::{manifest_bytes, meta_group_key, parse_register};
@@ -432,6 +433,58 @@ async fn put_object_multi_chunk_replicates_all_r() {
             );
         }
     }
+
+    for h in handles {
+        h.shutdown().await;
+    }
+}
+
+/// Task 9 (streaming contract): the read pipeline yields fragment-sized
+/// chunks — a 40-MiB object (3 fragments) streams as exactly 3 chunks,
+/// each <= FRAGMENT_SIZE (the whole object is never concatenated inside
+/// the pipeline); the concatenation stays byte-identical.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_object_stream_is_fragment_bounded() {
+    let (_dir, handles) = cluster_with_shard().await;
+    let ring = ring_of(&handles).await;
+    let li = meta_leader_idx(&handles).await;
+    let deps = deps_of(&handles[li], ring);
+
+    let size = 40 * 1024 * 1024;
+    let content: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+    put_object(
+        &deps,
+        "media",
+        "stream.bin",
+        content.as_slice(),
+        None,
+        DEFAULT_REPLICATION,
+    )
+    .await
+    .expect("put 40 MiB");
+
+    let register = head_object(&deps, "media", "stream.bin")
+        .await
+        .expect("register row");
+    let stream = get_object_stream(&deps, register, None)
+        .await
+        .expect("stream read");
+    assert_eq!(stream.register.size, size as u64);
+    assert_eq!(stream.range, None, "whole content");
+    let mut chunks = stream.chunks;
+    let mut all = Vec::new();
+    let mut count = 0;
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.expect("fragment fetch");
+        assert!(
+            chunk.len() <= FRAGMENT_SIZE,
+            "chunk {count} bounded by the fragment size"
+        );
+        all.extend_from_slice(&chunk);
+        count += 1;
+    }
+    assert_eq!(count, 3, "one chunk per fragment (3 fragments)");
+    assert_eq!(all, content, "streaming download stays byte-identical");
 
     for h in handles {
         h.shutdown().await;

@@ -69,13 +69,22 @@ pub struct ObjectPut {
     pub version: u64,
 }
 
+/// Object body as a stream (streaming contract — Plan-6 backlog item 2):
+/// fragment-sized chunks in offset order; the node never holds the whole
+/// object (memory bounded by the fragment size). An error mid-stream
+/// truncates the response body — the headers (Content-Length) are already
+/// sent; that is the inherent streaming trade-off (real S3 behaves the
+/// same: a broken stream truncates the download).
+pub type ObjectBody =
+    futures::stream::BoxStream<'static, Result<axum::body::Bytes, std::io::Error>>;
+
 /// Result of GetObject. `range` = the resolved ABSOLUTE slice bound
 /// (inclusive), `None` = whole content — the node resolves the range
-/// against the register size (416 semantics sit there).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// against the register size (416 semantics sit there). `body` streams
+/// the content (see [`ObjectBody`]) — no whole-object allocation.
 pub struct ObjectGet {
     pub meta: ObjectMeta,
-    pub bytes: Vec<u8>,
+    pub body: ObjectBody,
     pub range: Option<(u64, u64)>,
 }
 
@@ -243,7 +252,7 @@ pub(crate) async fn object_get(
             } else {
                 StatusCode::OK
             };
-            object_response(status, &obj.meta, obj.range, obj.bytes)
+            object_response(status, &obj.meta, obj.range, obj.body)
         }
         Err(e) => e.to_response(),
     }
@@ -384,12 +393,14 @@ async fn copy_object(
             // Content-Type of the source travels with (S3 copy
             // semantics).
             let content_type = src.meta.content_type;
+            // The source body streams into the target pipeline (Task 9:
+            // the copy no longer buffers the whole object either).
             match backend
                 .put_object(
                     bucket.to_string(),
                     key.to_string(),
                     content_type,
-                    Body::from(src.bytes),
+                    Body::from_stream(src.body),
                 )
                 .await
             {
@@ -555,13 +566,15 @@ pub fn delete_result_xml(deleted: &[String], quiet: bool) -> String {
 // ---------------------------------------------------------------------------
 
 /// GET answer: 200 (whole content) or 206 (range slice) + metadata
-/// headers. Content-Length is set by hyper from the body (known
-/// length).
+/// headers. The body STREAMS (fragment-sized chunks — Task 9 streaming
+/// contract); Content-Length is the known length (whole = register size,
+/// range = slice length) — explicit, because a stream body has no auto
+/// length. The wire stays identical to the old whole-object body.
 fn object_response(
     status: StatusCode,
     meta: &ObjectMeta,
     range: Option<(u64, u64)>,
-    bytes: Vec<u8>,
+    body: ObjectBody,
 ) -> Response {
     let mut res = Response::builder().status(status);
     let h = res.headers_mut().expect("ResponseBuilder without errors");
@@ -587,7 +600,14 @@ fn object_response(
             &format!("bytes {start}-{end}/{}", meta.size),
         );
     }
-    res.body(Body::from(bytes)).expect("Body from Vec<u8>")
+    // Content-Length: known length (the old Body::from(Vec) set it
+    // automatically; the stream body needs the explicit value).
+    let len = match range {
+        Some((start, end)) => end - start + 1,
+        None => meta.size,
+    };
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    res.body(Body::from_stream(body)).expect("Body from stream")
 }
 
 /// HEAD answer: same metadata headers, Content-Length = object size,
@@ -871,6 +891,13 @@ fn parse_list_params_v1(raw_query: Option<&str>) -> Result<ListParams, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Streaming contract test (Task 9): fake backend + handler test.
+    use futures::StreamExt;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::buckets::{BoxFuture, BucketEntry};
+    use crate::users::S3User;
 
     /// Range parse: the three single forms; comma/junk/other unit ->
     /// None (whole content — documented shortcut).
@@ -1146,5 +1173,258 @@ mod tests {
         assert_eq!(xml.matches("<Deleted>").count(), 2, "{xml}");
         let quiet = delete_result_xml(&keys, true);
         assert!(!quiet.contains("<Deleted>"), "{quiet}");
+    }
+
+    // -----------------------------------------------------------------------
+    // Streaming contract (Task 9): the GET handler streams the backend's
+    // chunks — the node never holds the whole object (memory bounded by
+    // the fragment size). The fake backend serves a 3000-byte object in
+    // 3 chunks of 1000 bytes ("fragment size" here is a stand-in — the
+    // contract is that the handler consumes the stream lazily, one
+    // fragment at a time, instead of buffering the whole object).
+    // -----------------------------------------------------------------------
+
+    /// Deterministic fake object: 3000 bytes (3 chunks of 1000).
+    fn fake_object() -> Vec<u8> {
+        (0..3000u32).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// Fake backend: only `get_object` serves (the contract test drives
+    /// the GET handler); every other method is unreachable for the test.
+    struct FakeBackend {
+        /// Counts the chunks the fake produced — the handler pulls them
+        /// lazily (streaming), never all at once (buffering).
+        yielded: Arc<AtomicUsize>,
+    }
+
+    impl S3Backend for FakeBackend {
+        fn get_object(
+            &self,
+            _bucket: String,
+            _key: String,
+            range: Option<ByteRange>,
+        ) -> BoxFuture<'static, Result<ObjectGet, S3Error>> {
+            let yielded = self.yielded.clone();
+            Box::pin(async move {
+                let data = fake_object();
+                // Slice like the node's range resolution (the test fixes
+                // the slice directly here).
+                let (start, end) = match range {
+                    None => (0u64, data.len() as u64),
+                    Some(ByteRange::FromTo(a, b)) => (a, b + 1),
+                    Some(ByteRange::From(a)) => (a, data.len() as u64),
+                    Some(ByteRange::Suffix(n)) => (data.len() as u64 - n, data.len() as u64),
+                };
+                let slice = data[start as usize..end as usize].to_vec();
+                // One chunk per 1000 bytes — each chunk is counted when
+                // the handler pulls it from the stream.
+                let chunks = futures::stream::unfold(slice, move |mut rest| {
+                    let yielded = yielded.clone();
+                    async move {
+                        if rest.is_empty() {
+                            return None;
+                        }
+                        let take = std::cmp::min(1000, rest.len());
+                        let chunk: Vec<u8> = rest.drain(..take).collect();
+                        yielded.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Some((Ok(axum::body::Bytes::from(chunk)), rest))
+                    }
+                });
+                Ok(ObjectGet {
+                    meta: ObjectMeta {
+                        size: data.len() as u64,
+                        etag: "fake-etag".into(),
+                        mtime_ms: 1_796_428_800_000,
+                        content_type: None,
+                    },
+                    body: Box::pin(chunks),
+                    range: range.map(|_| (start, end - 1)),
+                })
+            })
+        }
+
+        fn s3_users(&self) -> BoxFuture<'static, BTreeMap<String, S3User>> {
+            Box::pin(async { unreachable!("not used by the contract test") })
+        }
+        fn create_bucket(
+            &self,
+            _name: String,
+            _owner: String,
+        ) -> BoxFuture<'static, Result<(), S3Error>> {
+            Box::pin(async { unreachable!("not used by the contract test") })
+        }
+        fn delete_bucket(&self, _name: String) -> BoxFuture<'static, Result<(), S3Error>> {
+            Box::pin(async { unreachable!("not used by the contract test") })
+        }
+        fn bucket_exists(&self, _name: String) -> BoxFuture<'static, bool> {
+            Box::pin(async { unreachable!("not used by the contract test") })
+        }
+        fn list_buckets(&self) -> BoxFuture<'static, Vec<BucketEntry>> {
+            Box::pin(async { unreachable!("not used by the contract test") })
+        }
+        fn put_object(
+            &self,
+            _bucket: String,
+            _key: String,
+            _content_type: Option<String>,
+            _body: axum::body::Body,
+        ) -> BoxFuture<'static, Result<ObjectPut, S3Error>> {
+            Box::pin(async { unreachable!("not used by the contract test") })
+        }
+        fn head_object(
+            &self,
+            _bucket: String,
+            _key: String,
+        ) -> BoxFuture<'static, Result<ObjectMeta, S3Error>> {
+            Box::pin(async { unreachable!("not used by the contract test") })
+        }
+        fn delete_object(
+            &self,
+            _bucket: String,
+            _key: String,
+        ) -> BoxFuture<'static, Result<bool, S3Error>> {
+            Box::pin(async { unreachable!("not used by the contract test") })
+        }
+        fn list_objects_v2(
+            &self,
+            _bucket: String,
+            _params: ListParams,
+        ) -> BoxFuture<'static, Result<ListOutcome, S3Error>> {
+            Box::pin(async { unreachable!("not used by the contract test") })
+        }
+        fn create_multipart_upload(
+            &self,
+            _bucket: String,
+            _key: String,
+            _upload_id: String,
+        ) -> BoxFuture<'static, Result<(), S3Error>> {
+            Box::pin(async { unreachable!("not used by the contract test") })
+        }
+        fn upload_part(
+            &self,
+            _bucket: String,
+            _key: String,
+            _upload_id: String,
+            _part_number: u32,
+            _body: axum::body::Body,
+        ) -> BoxFuture<'static, Result<crate::multipart::PartPut, S3Error>> {
+            Box::pin(async { unreachable!("not used by the contract test") })
+        }
+        fn list_parts(
+            &self,
+            _bucket: String,
+            _key: String,
+            _upload_id: String,
+        ) -> BoxFuture<'static, Result<crate::multipart::PartsList, S3Error>> {
+            Box::pin(async { unreachable!("not used by the contract test") })
+        }
+        fn complete_multipart_upload(
+            &self,
+            _bucket: String,
+            _key: String,
+            _upload_id: String,
+            _parts: Vec<crate::multipart::CompletePart>,
+        ) -> BoxFuture<'static, Result<crate::multipart::CompleteOut, S3Error>> {
+            Box::pin(async { unreachable!("not used by the contract test") })
+        }
+        fn abort_multipart_upload(
+            &self,
+            _bucket: String,
+            _key: String,
+            _upload_id: String,
+        ) -> BoxFuture<'static, Result<bool, S3Error>> {
+            Box::pin(async { unreachable!("not used by the contract test") })
+        }
+    }
+
+    /// Streaming contract (Task 9): the handler streams the backend's
+    /// chunks — after the first response bytes only the FIRST fragment
+    /// was produced (no whole-object buffering). Bytes stay identical;
+    /// Content-Length = known length.
+    #[tokio::test]
+    async fn download_streams_fragment_by_fragment() {
+        let yielded = Arc::new(AtomicUsize::new(0));
+        let resp = object_get(
+            State(S3State::new(Some(Arc::new(FakeBackend {
+                yielded: yielded.clone(),
+            })))),
+            Extension(AuthUser {
+                access_key: "AK".into(),
+            }),
+            axum::extract::Path(("media".to_string(), "big.bin".to_string())),
+            HeaderMap::new(),
+            axum::extract::RawQuery(None),
+        )
+        .await;
+        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_LENGTH)
+                .map(|v| v.as_bytes()),
+            Some(&b"3000"[..]),
+            "Content-Length = object size (known length)"
+        );
+        let mut body = resp.into_body().into_data_stream();
+        let first = body.next().await.unwrap().unwrap();
+        assert_eq!(first.len(), 1000);
+        assert_eq!(
+            yielded.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "streaming contract: after the first response bytes only the \
+             first fragment was produced — the node never buffers the \
+             whole object"
+        );
+        let mut all = first.to_vec();
+        while let Some(chunk) = body.next().await {
+            all.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(all, fake_object(), "download stays byte-identical");
+        assert_eq!(yielded.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    /// Range download keeps the wire form (Task 9): 206 + Content-Range +
+    /// Content-Length = slice length; the streamed bytes are the slice.
+    #[tokio::test]
+    async fn download_range_keeps_wire_form() {
+        let yielded = Arc::new(AtomicUsize::new(0));
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, "bytes=1500-2499".parse().unwrap());
+        let resp = object_get(
+            State(S3State::new(Some(Arc::new(FakeBackend {
+                yielded: yielded.clone(),
+            })))),
+            Extension(AuthUser {
+                access_key: "AK".into(),
+            }),
+            axum::extract::Path(("media".to_string(), "big.bin".to_string())),
+            headers,
+            axum::extract::RawQuery(None),
+        )
+        .await;
+        assert_eq!(resp.status(), 206);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_RANGE)
+                .map(|v| v.as_bytes()),
+            Some(&b"bytes 1500-2499/3000"[..])
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_LENGTH)
+                .map(|v| v.as_bytes()),
+            Some(&b"1000"[..]),
+            "Content-Length = slice length"
+        );
+        let mut body = resp.into_body().into_data_stream();
+        let mut all = Vec::new();
+        while let Some(chunk) = body.next().await {
+            all.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(all, fake_object()[1500..2500]);
+        assert_eq!(
+            yielded.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the range slice is one fragment here"
+        );
     }
 }

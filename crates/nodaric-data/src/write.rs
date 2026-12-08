@@ -60,8 +60,12 @@
 //! Reading back: `get_object` is the minimal library variant for the T5-e2e
 //! (register -> manifest -> fragments via the owners, BLAKE3 verification);
 //! Task 11 formalizes the S3 surface (range, streaming, headers).
-//! Deliberately in `write.rs` (one object module until T11) — no own
-//! `read.rs`.
+//! Task 9 (Plan-6 backlog — bounded memory): `get_object_stream` is the
+//! streaming variant — fragment-sized chunks instead of the concatenated
+//! whole object (memory bounded by `FRAGMENT_SIZE`);
+//! `get_object_with_register` collects that stream for the whole-object
+//! callers. Deliberately in `write.rs` (one object module until T11) — no
+//! own `read.rs`.
 //!
 //! Deleting (Task 6): `delete_object` deletes ONLY the register row (one
 //! linearizable `MetaCmd::Delete` + all-applied ack) — the chunk/manifest
@@ -72,7 +76,12 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use futures::{future::join_all, AsyncRead, AsyncReadExt};
+use axum::body::Bytes;
+use futures::{
+    future::join_all,
+    stream::{self, BoxStream},
+    AsyncRead, AsyncReadExt, StreamExt,
+};
 use md5::{Digest, Md5};
 use nodaric_meta::{
     manifest_bytes, meta_group_key, object_key, parse_register, register_bytes, Manifest,
@@ -692,9 +701,45 @@ pub async fn get_object(
     get_object_with_register(deps, register, range).await
 }
 
-/// Like `get_object`, but with an already-read register row — manifest
-/// fetch, range resolution, and fragment assembly run identically. Task
-/// 13: read forwarding reads the row on a meta follower via the leader
+/// Result of a streaming read ([`get_object_stream`]): register row +
+/// resolved range + the fragment chunks (each <= `FRAGMENT_SIZE`, in
+/// offset order). The whole object is never concatenated — the caller
+/// streams the chunks through (S3/UI download, Task 9) or collects them
+/// ([`get_object_with_register`], the whole-object callers).
+pub struct ObjectStream {
+    /// Register row of the meta SM (the only truth, design.md:73).
+    pub register: ObjectRegister,
+    /// Manifest chunk (strictly parsed, hash verified).
+    pub manifest: Manifest,
+    /// Fragment chunks in offset order (each <= `FRAGMENT_SIZE` after
+    /// range slicing).
+    pub chunks: BoxStream<'static, Result<Bytes, ReadError>>,
+    /// Resolved ABSOLUTE range of the content (inclusive ends); `None` =
+    /// whole content (Task 11: the S3 layer needs it for Content-Range —
+    /// the node does not know the object size).
+    pub range: Option<(u64, u64)>,
+}
+
+/// State of the fragment stream (see [`get_object_stream`]): the manifest
+/// walk position + the running byte total (the corrupt-manifest guard).
+struct FragmentStream {
+    deps: WriteDeps,
+    manifest: Manifest,
+    start: u64,
+    end: u64,
+    /// Expected total bytes of the resolved range (the guard).
+    want: u64,
+    /// Index of the next manifest entry.
+    next: usize,
+    /// Bytes yielded so far.
+    yielded: u64,
+    /// An error was yielded — the stream is terminal (no more chunks).
+    failed: bool,
+}
+
+/// Like `get_object_with_register`, but with an already-read register row —
+/// manifest fetch, range resolution, and fragment assembly run identically.
+/// Task 13: read forwarding reads the row on a meta follower via the leader
 /// (G1 route) and then assembles here locally (the data ring spans nodes —
 /// only the register read needs the leader).
 ///
@@ -702,11 +747,21 @@ pub async fn get_object(
 /// the hint (Task 7) recomputes the placement internally with r=1
 /// (non-authoritative), the fallback probes all data nodes (drift
 /// tolerance, see `fetch_manifest_for_read`).
-pub async fn get_object_with_register(
+///
+/// Task 9 (Plan-6 backlog — bounded memory): the fragments stream out one
+/// chunk per fragment (BLAKE3-verified via `fetch_chunk`, sliced across
+/// chunk boundaries like the old assembly) — the whole object is NEVER
+/// concatenated, so the memory stays bounded by `FRAGMENT_SIZE`. The
+/// eager part (manifest fetch + range resolution) keeps the 404/416/503
+/// errors synchronous — they surface before any response byte. An error
+/// mid-stream (a fragment turns unreachable while streaming) truncates
+/// the response — the inherent streaming trade-off (real S3 behaves the
+/// same: a broken stream truncates the download).
+pub async fn get_object_stream(
     deps: &WriteDeps,
     register: ObjectRegister,
     range: Option<ByteRange>,
-) -> Result<ObjectData, ReadError> {
+) -> Result<ObjectStream, ReadError> {
     // Manifest chunk: HINT first (Task 7: placement recomputed against the
     // current ring, non-authoritative), then content-addressed fetch from
     // ALL data nodes (pattern Task 14 §2 / gc_chunks) — the fallback is
@@ -721,59 +776,122 @@ pub async fn get_object_with_register(
 
     // Resolve the range against the register size (416 = unsatisfiable).
     let (start, end) = resolve_range(range, register.size)?;
-
-    // Fragments in manifest order (put contract: offset-upward); every
-    // owner entry is recorded at placement (E13). Only fragments that
-    // intersect the range are fetched (Task 11: range across chunk
-    // boundaries — slice per hit). Cap at 1 GiB: a corrupt register with a
-    // huge size must not trigger a giant allocation (extend grows on
-    // demand).
-    let mut bytes = Vec::with_capacity((end - start).min(1 << 30) as usize);
-    for entry in &manifest.entries {
-        let entry_end = entry.offset + entry.len;
-        if entry.offset >= end || entry_end <= start {
-            continue; // Fragment does not lie in the range — no fetch.
-        }
-        let frag = fetch_chunk(
-            deps.meta.raft_client(),
-            &deps.ring,
-            &entry.hash,
-            &entry.hash,
-            &entry.owners,
-        )
-        .await
-        .map_err(ReadError::ChunkUnavailable)?;
-        if frag.len() as u64 != entry.len {
-            return Err(ReadError::Corrupt(format!(
-                "fragment at offset {}: length {} != manifest {}",
-                entry.offset,
-                frag.len(),
-                entry.len
-            )));
-        }
-        let from = (start.max(entry.offset) - entry.offset) as usize;
-        let to = (end.min(entry_end) - entry.offset) as usize;
-        bytes.extend_from_slice(&frag[from..to]);
-    }
     let want = if range.is_none() {
         register.size
     } else {
         end - start
     };
-    if bytes.len() as u64 != want {
-        return Err(ReadError::Corrupt(format!(
-            "total size {} != expected {}",
-            bytes.len(),
-            want
-        )));
-    }
-    Ok(ObjectData {
+
+    let state = FragmentStream {
+        deps: WriteDeps {
+            meta: deps.meta.clone(),
+            data: deps.data.clone(),
+            ring: deps.ring.clone(),
+        },
+        manifest: manifest.clone(),
+        start,
+        end,
+        want,
+        next: 0,
+        yielded: 0,
+        failed: false,
+    };
+    // Fragments in manifest order (put contract: offset-upward); every
+    // owner entry is recorded at placement (E13). Only fragments that
+    // intersect the range are fetched (Task 11: range across chunk
+    // boundaries — slice per hit).
+    let chunks = stream::unfold(state, |mut s| async move {
+        if s.failed {
+            // An error was already yielded — the stream is terminal.
+            return None;
+        }
+        while s.next < s.manifest.entries.len() {
+            let entry = s.manifest.entries[s.next].clone();
+            s.next += 1;
+            let entry_end = entry.offset + entry.len;
+            if entry.offset >= s.end || entry_end <= s.start {
+                continue; // Fragment does not lie in the range — no fetch.
+            }
+            match fetch_chunk(
+                s.deps.meta.raft_client(),
+                &s.deps.ring,
+                &entry.hash,
+                &entry.hash,
+                &entry.owners,
+            )
+            .await
+            {
+                Ok(frag) => {
+                    if frag.len() as u64 != entry.len {
+                        s.failed = true;
+                        return Some((
+                            Err(ReadError::Corrupt(format!(
+                                "fragment at offset {}: length {} != manifest {}",
+                                entry.offset,
+                                frag.len(),
+                                entry.len
+                            ))),
+                            s,
+                        ));
+                    }
+                    let from = (s.start.max(entry.offset) - entry.offset) as usize;
+                    let to = (s.end.min(entry_end) - entry.offset) as usize;
+                    s.yielded += (to - from) as u64;
+                    return Some((Ok(Bytes::from(frag[from..to].to_vec())), s));
+                }
+                Err(e) => {
+                    s.failed = true;
+                    return Some((Err(ReadError::ChunkUnavailable(e)), s));
+                }
+            }
+        }
+        // Total check (the old assembly had the same guard): a corrupt
+        // manifest with gaps would deliver less than the resolved range.
+        if s.yielded != s.want {
+            return Some((
+                Err(ReadError::Corrupt(format!(
+                    "total size {} != expected {}",
+                    s.yielded, s.want
+                ))),
+                s,
+            ));
+        }
+        None
+    });
+    Ok(ObjectStream {
         register,
         manifest,
-        bytes,
+        chunks: Box::pin(chunks),
         // Absolute slice bound (inclusive) for the S3 layer; without a
         // range request: None (whole content, 200 answer).
         range: range.map(|_| (start, end.saturating_sub(1))),
+    })
+}
+
+/// Like [`get_object_stream`], but collects the whole content into
+/// `ObjectData.bytes` (the pipeline/test path wants the whole object —
+/// the same total-size and per-fragment guards run through the stream).
+///
+/// No replication factor (Task 8): the manifest fetch is content-addressed;
+/// the hint (Task 7) recomputes the placement internally with r=1
+/// (non-authoritative), the fallback probes all data nodes (drift
+/// tolerance, see `fetch_manifest_for_read`).
+pub async fn get_object_with_register(
+    deps: &WriteDeps,
+    register: ObjectRegister,
+    range: Option<ByteRange>,
+) -> Result<ObjectData, ReadError> {
+    let stream = get_object_stream(deps, register, range).await?;
+    let mut bytes = Vec::new();
+    let mut chunks = stream.chunks;
+    while let Some(chunk) = chunks.next().await {
+        bytes.extend_from_slice(&chunk?);
+    }
+    Ok(ObjectData {
+        register: stream.register,
+        manifest: stream.manifest,
+        bytes,
+        range: stream.range,
     })
 }
 
