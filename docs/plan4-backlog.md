@@ -16,6 +16,10 @@ Plan: `docs/plans/2026-12-07-restic-maintenance.md`; branch feat/restic-maintena
 below are done (pointer per point). This file stays the collection point for the open
 candidates (Plan-6 section below).
 
+**Update 2026-12-08:** Plan 6 has landed (Plan: `docs/plans/2026-12-07-english-public.md`;
+branch feat/english-public) — all six remaining candidates below are done (pointer per
+point, Tasks 6–11). No open candidates remain in this file.
+
 ## From the Plan-4 backlog (deferred minors + explicit deferrals)
 
 1. **restic compatibility** — explicitly deferred from Plan 3 (operator decision); anti-goal
@@ -85,16 +89,21 @@ create/delete (copy+delete stays an API matter, no UI obligation).
 
 1. **UI RAM growth** — rate map per IP, un-swept sessions, job registry without eviction:
    carried by LAN trust; revalidate on exposure outside LAN (Plan-5/6 candidate).
+   **DONE** (Plan 6 Task 10, commit f485c1a; trade-off comment 0eac228): eviction of the
+   UI rate map, sessions and job registry.
 2. **Download buffering** — the S3Backend contract (`ObjectGet.bytes`) buffers the whole
    object; real streaming as a Plan-5/6 candidate.
+   **DONE** (Plan 6 Task 9, commit 918233c): streaming download contract, bounded memory.
 10. **FileBrowser stale-response guard** (Plan-4 final-review residual, pre-existing):
     `fetchPage` has no request-sequence guard — a slow fetch of the old prefix can land
     under new breadcrumbs after the prefix-switch clear (narrow window, UX nit). Candidate:
     request-ID/AbortController in the next UI task.
+    **DONE** (Plan 6 Task 11, commits 7d4d24c + 39c42dd): request-sequence guard in
+    `fetchPage`; stale errors dropped too.
 
 ## Candidates from Plan 5 (Plan-6 candidates, 2026-12-07)
 
-Open — NOT landed in Plan 5 (review handoffs to the docs pass):
+Handoffs from the Plan-5 review — all six done in Plan 6 (Tasks 6–11):
 
 1. **Keyspace-fence TOCTOU window** (Task-3 residual): between the fence read
    and the commit, a parallel data-plane write (S3 PUT on the same key) can
@@ -102,16 +111,23 @@ Open — NOT landed in Plan 5 (review handoffs to the docs pass):
    (window milliseconds; an attacker would need an exactly racing S3
    PUT). Full atomicity would be a conditional SM check at apply
    (SM-conditional-apply) — Plan-6 candidate.
+   **DONE** (Plan 6 Task 7, commit 8e0765e): conditional apply at commit —
+   the fence check and the write become one atomic step.
 2. **LIST-cursor register naming** (Task-3 minor): the cursor of
    `/v1/meta/list` (`next_start_after` = last scanned raw key) can name a
    register row — enumeration channel weaker than the GET fence target. The fix
    would track the last UNFILTERED key.
+   **DONE** (Plan 6 Task 8, commit 8cee210): the cursor tracks the last
+   unfiltered key and never names a register row.
 3. **Leader-timing flake class: hardening** (stability-task candidate):
    evidence across Tasks 2/4/5/6/8 — `ui_deletes_e2e::full_chain_login_to_bucket_gone`
    (solo green under full load), `bandwidth_cap_respected` premise (rebuild_e2e),
    `learner_gc` (group_gc), `two_nodes_are_read_only_and_rejoin_restores_writes`
    (failure). Class pre-existing, not caused or fixed by Plan 5.
+   **DONE** (Plan 6 Task 6, commits 2cf6751 + dec2752): test-harness hardening
+   for the leader-timing waits (bounded waits; multi_thread runtime for the
+   two-nodes rejoin test).
 
 The three candidates from the Plan-4 final review above (UI RAM growth,
-download buffering, FileBrowser stale-response guard = point 10) stay
-open too — Plan 5 did not treat them.
+download buffering, FileBrowser stale-response guard = point 10) landed in
+Plan 6 too — pointers in that section.
