@@ -20,7 +20,7 @@ use axum::{middleware, Extension, Router};
 
 use crate::buckets::{list_buckets_xml, location_xml, S3Backend};
 use crate::sigv4::{parse_authorization, verify_sigv4, RequestParts, SigV4Error};
-use crate::users::lookup;
+use crate::users::{lookup, SecretStatus};
 use crate::xml::S3Error;
 
 /// Router state: backend of the node (`None` = without `[raft]` layer -> 503).
@@ -166,6 +166,13 @@ async fn sigv4_auth(
     let Some(user) = lookup(&users, cred.access_key) else {
         return S3Error::InvalidAccessKeyId.to_response();
     };
+    // User management (Task 3): a revoked secret is rejected BEFORE the
+    // signature check — it fails exactly like a wrong secret (the
+    // existing AccessDenied error; no new wire error). Active secrets
+    // proceed through verification unchanged.
+    if user.status == SecretStatus::Revoked {
+        return S3Error::AccessDenied.to_response();
+    }
     if let Err(e) = verify_sigv4(&parts, user) {
         return sigv4_error_response(&e);
     }
@@ -360,6 +367,14 @@ fn is_list_type_2(query: Option<&str>) -> bool {
 mod tests {
     use super::*;
 
+    use std::collections::BTreeMap;
+
+    use tower::ServiceExt;
+
+    use crate::buckets::{BoxFuture, BucketEntry};
+    use crate::sigv4::tests::{t_sign_at_now, EMPTY_SHA256};
+    use crate::users::S3User;
+
     /// has_param: `?location`, `?location=` and mixed queries; empty/wrong
     /// -> false.
     #[test]
@@ -402,5 +417,212 @@ mod tests {
         assert!(valid_object_key("a"));
         assert!(!valid_object_key(""));
         assert!(!valid_object_key("s\0ssel"));
+    }
+
+    // ---------------------------------------------------------------------
+    // User management (Task 3): the middleware rejects a REVOKED secret
+    // before the signature check — the same wire error as a wrong secret
+    // (AccessDenied, no new error shape); an Active secret authenticates
+    // exactly as before.
+    // ---------------------------------------------------------------------
+
+    /// Fake backend for the auth test: serves the user register and an
+    /// empty bucket list; everything else is unreachable for this test
+    /// (pattern like the FakeBackend in objects.rs).
+    struct FakeAuthBackend {
+        users: BTreeMap<String, S3User>,
+    }
+
+    impl S3Backend for FakeAuthBackend {
+        fn s3_users(&self) -> BoxFuture<'static, BTreeMap<String, S3User>> {
+            let users = self.users.clone();
+            Box::pin(async move { users })
+        }
+
+        fn list_buckets(&self) -> BoxFuture<'static, Vec<BucketEntry>> {
+            Box::pin(async { Vec::new() })
+        }
+
+        fn create_bucket(
+            &self,
+            _name: String,
+            _owner: String,
+        ) -> BoxFuture<'static, Result<(), S3Error>> {
+            Box::pin(async { unreachable!("not used by the auth test") })
+        }
+        fn delete_bucket(&self, _name: String) -> BoxFuture<'static, Result<(), S3Error>> {
+            Box::pin(async { unreachable!("not used by the auth test") })
+        }
+        fn bucket_exists(&self, _name: String) -> BoxFuture<'static, bool> {
+            Box::pin(async { unreachable!("not used by the auth test") })
+        }
+        fn put_object(
+            &self,
+            _bucket: String,
+            _key: String,
+            _content_type: Option<String>,
+            _body: axum::body::Body,
+        ) -> BoxFuture<'static, Result<crate::objects::ObjectPut, S3Error>> {
+            Box::pin(async { unreachable!("not used by the auth test") })
+        }
+        fn get_object(
+            &self,
+            _bucket: String,
+            _key: String,
+            _range: Option<crate::objects::ByteRange>,
+        ) -> BoxFuture<'static, Result<crate::objects::ObjectGet, S3Error>> {
+            Box::pin(async { unreachable!("not used by the auth test") })
+        }
+        fn head_object(
+            &self,
+            _bucket: String,
+            _key: String,
+        ) -> BoxFuture<'static, Result<crate::objects::ObjectMeta, S3Error>> {
+            Box::pin(async { unreachable!("not used by the auth test") })
+        }
+        fn delete_object(
+            &self,
+            _bucket: String,
+            _key: String,
+        ) -> BoxFuture<'static, Result<bool, S3Error>> {
+            Box::pin(async { unreachable!("not used by the auth test") })
+        }
+        fn list_objects_v2(
+            &self,
+            _bucket: String,
+            _params: crate::objects::ListParams,
+        ) -> BoxFuture<'static, Result<crate::objects::ListOutcome, S3Error>> {
+            Box::pin(async { unreachable!("not used by the auth test") })
+        }
+        fn create_multipart_upload(
+            &self,
+            _bucket: String,
+            _key: String,
+            _upload_id: String,
+        ) -> BoxFuture<'static, Result<(), S3Error>> {
+            Box::pin(async { unreachable!("not used by the auth test") })
+        }
+        fn upload_part(
+            &self,
+            _bucket: String,
+            _key: String,
+            _upload_id: String,
+            _part_number: u32,
+            _body: axum::body::Body,
+        ) -> BoxFuture<'static, Result<crate::multipart::PartPut, S3Error>> {
+            Box::pin(async { unreachable!("not used by the auth test") })
+        }
+        fn list_parts(
+            &self,
+            _bucket: String,
+            _key: String,
+            _upload_id: String,
+        ) -> BoxFuture<'static, Result<crate::multipart::PartsList, S3Error>> {
+            Box::pin(async { unreachable!("not used by the auth test") })
+        }
+        fn complete_multipart_upload(
+            &self,
+            _bucket: String,
+            _key: String,
+            _upload_id: String,
+            _parts: Vec<crate::multipart::CompletePart>,
+        ) -> BoxFuture<'static, Result<crate::multipart::CompleteOut, S3Error>> {
+            Box::pin(async { unreachable!("not used by the auth test") })
+        }
+        fn abort_multipart_upload(
+            &self,
+            _bucket: String,
+            _key: String,
+            _upload_id: String,
+        ) -> BoxFuture<'static, Result<bool, S3Error>> {
+            Box::pin(async { unreachable!("not used by the auth test") })
+        }
+    }
+
+    /// GET `/` carrying the signed header list of [`t_sign_at_now`].
+    fn signed_get(headers: Vec<(String, String)>) -> axum::extract::Request {
+        let mut req = axum::extract::Request::get("/")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        for (k, v) in headers {
+            req.headers_mut().insert(
+                k.parse::<axum::http::HeaderName>().unwrap(),
+                v.parse().unwrap(),
+            );
+        }
+        req
+    }
+
+    /// A request signed with the REVOKED secret is rejected before the
+    /// signature check: 403 with the existing AccessDenied error (a
+    /// revoked secret fails like a wrong secret — no new wire error).
+    /// The same request shape with the ACTIVE secret authenticates
+    /// (200 ListBuckets) — the Active path is unchanged.
+    #[tokio::test]
+    async fn revoked_secret_is_access_denied() {
+        const ACTIVE_AK: &str = "ACTIVEACCESSKEY00001";
+        const REVOKED_AK: &str = "REVOKEDACCESSKEY0001";
+        // Both users share one secret: between the two cases only the
+        // status differs (the signature of both requests is valid).
+        const SECRET: &str = "TESTSECRET0123456789TESTSECRET0123456789";
+        let mut users = BTreeMap::new();
+        users.insert(
+            ACTIVE_AK.into(),
+            S3User {
+                access_key: ACTIVE_AK.into(),
+                secret: SECRET.into(),
+                owner: String::new(),
+                status: SecretStatus::Active,
+                created_ms: 0,
+                label: String::new(),
+            },
+        );
+        users.insert(
+            REVOKED_AK.into(),
+            S3User {
+                access_key: REVOKED_AK.into(),
+                secret: SECRET.into(),
+                owner: String::new(),
+                status: SecretStatus::Revoked,
+                created_ms: 0,
+                label: String::new(),
+            },
+        );
+        let app = s3_router(Some(Arc::new(FakeAuthBackend { users })));
+        let sign = |ak: &str| {
+            t_sign_at_now(
+                ak,
+                SECRET,
+                "GET",
+                "/",
+                "",
+                &[
+                    ("host", "nodaric.local"),
+                    ("x-amz-content-sha256", EMPTY_SHA256),
+                ],
+                &["host", "x-amz-content-sha256", "x-amz-date"],
+                EMPTY_SHA256,
+            )
+        };
+
+        // Revoked secret: rejected with the existing error shape.
+        let resp = app
+            .clone()
+            .oneshot(signed_get(sign(REVOKED_AK)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            body.contains("<Code>AccessDenied</Code>"),
+            "a revoked secret fails like a wrong secret: {body}"
+        );
+
+        // Active secret: the same request shape authenticates.
+        let resp = app.oneshot(signed_get(sign(ACTIVE_AK))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 }
