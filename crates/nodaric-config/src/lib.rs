@@ -22,7 +22,7 @@ use nodaric_raftbase::{
     authenticated_client, group_id_for_range, raft_router, HttpFactory, LogStore, RaftHttpState,
     RaftInstance, SnapshotBytes,
 };
-use nodaric_s3::S3User;
+use nodaric_s3::{S3User, SecretStatus};
 use nodaric_store::{group_key, Store, SM_TABLE};
 use openraft::async_runtime::WatchReceiver;
 use openraft::entry::RaftEntry;
@@ -216,6 +216,14 @@ pub struct AdminTokenRecord {
     pub token_hash: String,
     pub created_at_ms: u64,
     pub revoked: bool,
+}
+
+/// One entry of the user register (user management): the name is the map
+/// key, only the creation time lives here. The secrets of a user live in
+/// `s3_users` with this name as their `owner`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserMeta {
+    pub created_ms: u64,
 }
 
 /// Hash derivation for admin tokens (Plan 4, Task 1 — contract pin):
@@ -478,6 +486,10 @@ pub struct StateMachineData {
     /// persisted/snapshot states without the field stay readable.
     #[serde(default)]
     pub admin_tokens: BTreeMap<String, AdminTokenRecord>,
+    /// Users by name (user management). `serde(default)`: older
+    /// persisted/snapshot states without the field stay readable.
+    #[serde(default)]
+    pub users: BTreeMap<String, UserMeta>,
 }
 
 impl StateMachineData {
@@ -686,6 +698,12 @@ impl StateMachineData {
                         S3User {
                             access_key: access_key.clone(),
                             secret: secret.clone(),
+                            // The create command fills owner/label/created_ms
+                            // (user management); a created secret is Active.
+                            owner: String::new(),
+                            status: SecretStatus::Active,
+                            created_ms: 0,
+                            label: String::new(),
                         },
                     );
                     Ok(())
@@ -1732,6 +1750,10 @@ mod tests {
             nodaric_s3::S3User {
                 access_key: "ALT/KEY".into(),
                 secret: "S".into(),
+                owner: String::new(),
+                status: nodaric_s3::SecretStatus::Active,
+                created_ms: 0,
+                label: String::new(),
             },
         );
         sm.apply(&ConfigCmd::S3User {

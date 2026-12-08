@@ -20,3 +20,5 @@ thiserror.workspace = true
 [dev-dependencies]
 # Task 9 (streaming contract test): the handler test is async.
 tokio = { workspace = true }
+# User management (Task 1): the model test round-trips S3User through JSON.
+serde_json.workspace = true

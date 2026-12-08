@@ -530,6 +530,10 @@ mod tests {
         S3User {
             access_key: access_key.into(),
             secret: secret.into(),
+            owner: String::new(),
+            status: crate::users::SecretStatus::Active,
+            created_ms: 0,
+            label: String::new(),
         }
     }
 
