@@ -9,7 +9,7 @@ use nodaric_core::identity::{ClusterKey, NodeIdentity};
 use nodaric_core::join::{JoinClaims, JoinToken};
 
 #[derive(Debug, Parser)]
-#[command(name = "nodaric", about = "Nodaric P2P-Speichercluster")]
+#[command(name = "nodaric", about = "Nodaric P2P storage cluster")]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
