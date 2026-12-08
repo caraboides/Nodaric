@@ -364,7 +364,7 @@ async fn rate_limit_after_ten_failures() {
     let id = create_token(leader, &token).await;
     wait_leader_token(leader, &id, false).await;
 
-    // Zehn Fehlschlaege derselben IP -> je 401.
+    // Ten failures from the same IP -> each 401.
     for i in 1..=10u8 {
         let res = client
             .post(ui(leader, "/v1/ui/login"))
@@ -372,7 +372,7 @@ async fn rate_limit_after_ten_failures() {
             .send()
             .await
             .unwrap();
-        assert_eq!(res.status(), 401, "Fehlschlag {i} -> 401");
+        assert_eq!(res.status(), 401, "failure {i} -> 401");
     }
     // Eleventh request -> 429 (also with a valid token during the lockout).
     let res = client

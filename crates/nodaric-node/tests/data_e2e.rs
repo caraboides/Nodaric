@@ -320,7 +320,7 @@ async fn put_object_small_and_get_over_owners() {
     // r=3 on 3 nodes: every owner holds the fragment.
     let mut distinct = std::collections::HashSet::new();
     for o in &e.owners {
-        assert!(distinct.insert(*o), "Owner-Set disjunkt");
+        assert!(distinct.insert(*o), "owner set disjoint");
     }
     let hex = blake3_hex(&content);
     for owner in &e.owners {
@@ -401,7 +401,7 @@ async fn put_object_multi_chunk_replicates_all_r() {
     assert_eq!(obj.manifest.entries.len(), 3, "40 MiB -> 3 fragments");
 
     // Manifest sorted by offset; gapless over the total size;
-    // Owner-Sets je Fragment disjunkt (place-Invariante len==r).
+    // Owner sets per fragment disjoint (place invariant len==r).
     let mut expect_offset = 0u64;
     for (i, e) in obj.manifest.entries.iter().enumerate() {
         assert_eq!(e.offset, expect_offset, "manifest sorted by offset");
@@ -411,10 +411,10 @@ async fn put_object_multi_chunk_replicates_all_r() {
             (size - 2 * FRAGMENT_SIZE) as u64
         };
         assert_eq!(e.len, want, "fragment {i} length");
-        assert_eq!(e.owners.len(), DEFAULT_REPLICATION, "r Owner je Fragment");
+        assert_eq!(e.owners.len(), DEFAULT_REPLICATION, "r owners per fragment");
         let mut seen = std::collections::HashSet::new();
         for o in &e.owners {
-            assert!(seen.insert(*o), "Owner-Set {i} disjunkt");
+            assert!(seen.insert(*o), "owner set {i} disjoint");
         }
         expect_offset += e.len;
     }

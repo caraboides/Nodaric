@@ -791,7 +791,7 @@ async fn s3_write_on_follower_forwards_to_leader() {
 }
 
 /// Auth rejections as S3-XML: unsigned -> 403 AccessDenied; wrong
-/// Secret -> 403 SignatureDoesNotMatch; unbekannter Access-Key -> 403
+/// Secret -> 403 SignatureDoesNotMatch; unknown access key -> 403
 /// InvalidAccessKeyId. A validly signed request reaches the handler
 /// (200s path, see lifecycle test).
 #[tokio::test]
@@ -836,14 +836,14 @@ async fn s3_auth_rejections() {
         "error XML: {body}"
     );
 
-    // Unbekannter Access-Key -> 403 InvalidAccessKeyId.
+    // unknown access key -> 403 InvalidAccessKeyId.
     let res = s3_req(
         &client,
         reqwest::Method::PUT,
         s3,
-        "/v1/s3/fremder-key",
+        "/v1/s3/foreign-key",
         "",
-        "UNBEKANNT0000000000",
+        "UNKNOWN0000000000",
         &secret,
     )
     .send()

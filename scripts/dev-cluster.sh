@@ -18,7 +18,7 @@ if [[ "${1:-}" == "--reset" ]]; then
 fi
 
 if [[ ! -x "$BIN" ]]; then
-  echo "Baue nodaric-node (debug)…"
+  echo "Building nodaric-node (debug)…"
   cargo build -p nodaric-node --quiet
 fi
 mkdir -p "$DIR/logs"

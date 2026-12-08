@@ -712,7 +712,7 @@ fn spawn_config_join_server(plane: Arc<RaftPlane>) -> JoinHandle<()> {
 /// Errors (leadership change, no majority) are only logged; the
 /// next tick tries again. Shutdown: like the watcher —
 /// `NodeHandle::shutdown` cancels the task (and cleans up the split flight,
-/// siehe `RaftPlane::shutdown`).
+/// see `RaftPlane::shutdown`).
 fn spawn_planner(plane: Arc<RaftPlane>) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(PLANNER_INTERVAL);

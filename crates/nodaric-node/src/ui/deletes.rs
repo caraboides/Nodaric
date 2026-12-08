@@ -136,7 +136,7 @@ impl DeleteRegistry {
     }
 
     /// Set state + actual state (queued -> running, interim state per batch,
-    /// Finalstate); unbekannte id -> no-op.
+    /// final state); unknown id -> no-op.
     pub fn update(&self, id: &str, state: JobState, deleted_keys: u64, error: Option<String>) {
         if let Some(entry) = self.lock().get_mut(id) {
             entry.job.state = state;
@@ -258,8 +258,8 @@ pub fn ui_routes() -> Router<Arc<crate::http::AppState>> {
         .route("/v1/ui/deletes/{job_id}/cancel", post(delete_cancel))
 }
 
-/// POST /v1/ui/buckets/{name}/folders/{folder}/delete — rekursive
-/// Folder deletion as job: 202 `{job_id, total_keys}`; the prefix
+/// POST /v1/ui/buckets/{name}/folders/{folder}/delete — recursive
+/// folder deletion as job: 202 `{job_id, total_keys}`; the prefix
 /// INCLUDES the marker itself (`backup/` counts marker + children).
 /// `?dry_run=true` (strict, like Task 4) only counts: 200 `{count}`, no job.
 /// Unknown bucket -> 404 `not_found`; empty/NUL folder -> 400
@@ -734,7 +734,7 @@ mod tests {
 
     /// Batch limit: 2500 keys -> three list runs with DELETE_BATCH
     /// requested keys each (1000/1000/500 per page), all deleted, progress
-    /// je Batch gemeldet.
+    /// reported per batch.
     #[tokio::test]
     async fn job_core_batch_limit() {
         let limits = Rc::new(RefCell::new(Vec::new()));
@@ -751,7 +751,7 @@ mod tests {
         assert_eq!(
             *limits.borrow(),
             vec![DELETE_BATCH, DELETE_BATCH, DELETE_BATCH],
-            "drei List-Laufe, je {DELETE_BATCH} angeforderte Keys"
+            "three list runs, {DELETE_BATCH} requested keys each"
         );
         assert_eq!(*progress.borrow(), vec![1000, 2000, 2500]);
     }

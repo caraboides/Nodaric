@@ -8,13 +8,13 @@
 //!
 //! Covered (brief steps 1-4 + follower forward):
 //! - s3_object_roundtrip_signed: put -> head (Last-Modified != 0, ETag=MD5,
-//!   Content-Length = Objektgroesse) -> get identische Bytes -> delete (204)
+//!   Content-Length = object size) -> get identical bytes -> delete (204)
 //!   -> get 404 NoSuchKey; delete again -> 204 (idempotent).
 //! - range_get_across_chunk_boundary: 40-MiB object (3 fragments), range across
 //!   over the chunk-1/2 boundary -> exact bytes + 206 + Content-Range;
-//!   unerfuellbare Range -> 416 InvalidRange.
-//! - copy_object_works: gleiches Bucket (neue Version) + unterschiedliches
-//!   bucket;source missing -> 404 NoSuchKey.
+//!   impossible range -> 416 InvalidRange.
+//! - copy_object_works: same bucket (new version) + different
+//!   bucket; source missing -> 404 NoSuchKey.
 //! - list_objects_v2_prefix_delimiter_pagination: dir/ structure — cp group
 //!   exactly once over pages, continuation loop collects all keys exactly
 //!   once, max-keys respected, start-after.
@@ -80,7 +80,7 @@ fn t_hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
 
 /// Signs `method path?query` against the user; `payload_sha256` is the
 /// wire value of x-amz-content-sha256 (hex of the body or empty body).
-/// Liefert Authorization + verwendeten x-amz-date-Stempel (Plan 5, Task 9:
+/// Provides Authorization + the x-amz-date stamp used (Plan 5, Task 9:
 /// dynamic date — the skew window accepts only current time).
 fn sign(
     method: &str,
@@ -396,7 +396,7 @@ async fn s3_object_roundtrip_signed() {
     let (status, etag) =
         put_object(&client, s3, &ak, &secret, "media", "hello.txt", &content).await;
     assert_eq!(status, 200, "PUT object");
-    let etag = etag.expect("PUT liefert ETag-Header");
+    let etag = etag.expect("PUT provides ETag header");
     let etag_unquoted = etag.trim_matches('"');
     assert_eq!(
         etag_unquoted,
@@ -424,7 +424,7 @@ async fn s3_object_roundtrip_signed() {
         .headers()
         .get("last-modified")
         .and_then(|v| v.to_str().ok())
-        .unwrap_or_else(|| panic!("HEAD liefert Last-Modified: {res:?}"))
+        .unwrap_or_else(|| panic!("HEAD provides Last-Modified: {res:?}"))
         .to_string();
     assert!(
         last_modified.ends_with("GMT") && !last_modified.starts_with("Thu, 01 Jan 1970"),
@@ -440,10 +440,10 @@ async fn s3_object_roundtrip_signed() {
             .get("content-length")
             .and_then(|v| v.to_str().ok()),
         Some(content.len().to_string().as_str()),
-        "HEAD-Content-Length = Objektgroesse"
+        "HEAD-Content-Length = object size"
     );
 
-    // GET: identische Bytes.
+    // GET: identical bytes.
     let res = s3_req(
         &client,
         reqwest::Method::GET,
@@ -647,7 +647,7 @@ async fn copy_object_works() {
     .send()
     .await
     .unwrap();
-    assert_eq!(res.status(), 200, "Copy gleiches Bucket");
+    assert_eq!(res.status(), 200, "Copy same bucket");
     let res = s3_req(
         &client,
         reqwest::Method::GET,
@@ -679,7 +679,7 @@ async fn copy_object_works() {
     .send()
     .await
     .unwrap();
-    assert_eq!(res.status(), 200, "Copy unterschiedliches Bucket");
+    assert_eq!(res.status(), 200, "Copy different bucket");
     let res = s3_req(
         &client,
         reqwest::Method::GET,
@@ -1240,7 +1240,7 @@ async fn root_mount_and_delete_objects() {
     .unwrap();
     assert_eq!(res.status(), 204);
 
-    // DeleteObjects-Batch (Root-Mount): drei Keys, zwei gehen.
+    // DeleteObjects batch (root mount): three keys, two go through.
     for k in ["a.txt", "dir/b.txt", "dir/c.txt"] {
         let (status, _) = put_object(&client, s3, &ak, &secret, "acc-bucket", k, b"x").await;
         assert_eq!(status, 200, "setup {k}");

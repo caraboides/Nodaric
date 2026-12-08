@@ -910,7 +910,7 @@ async fn list_order_and_cursor() {
     }
 }
 
-/// Task 12 Kernzusage: SM-Zaehler -> GET /v1/meta/stats -> Config-Poll ->
+/// Task 12 core promise: SM counter -> GET /v1/meta/stats -> Config-Poll ->
 /// Planner tick -> /v1/status. After 100 PUTs the config leader reports in its
 /// status the group with writes_1s > 0 and size_bytes >= the exact
 /// byte sum from known payloads (key `bucket++[0]++path` plus
@@ -1020,7 +1020,7 @@ async fn stats_flow_to_config_status() {
         assert!(e["size_bytes"].as_u64().unwrap() >= expected_size);
         assert!(
             e["writes_total"].as_u64().unwrap() >= 100,
-            "kumulative Zaehler >= 100 applied puts: {e}"
+            "cumulative counter >= 100 applied puts: {e}"
         );
         if e["is_leader"].as_bool().unwrap() {
             leader_hits += 1;
@@ -1357,7 +1357,7 @@ async fn split_prepare_success_quiesced_writes_hang_then_read_works() {
 }
 
 // ---------------------------------------------------------------------------
-// Task 14 e2e: Split-Commit (prepare->commit Zwei-Phasen + One-Shot-Seam),
+// Task 14 e2e: Split-Commit (prepare->commit two-phase + One-Shot-Seam),
 // fencing (570, refetch exactly once, exhaustion -> 503) and the
 // route behavior after the map change.
 // ---------------------------------------------------------------------------
@@ -1496,7 +1496,7 @@ async fn mother_residue_gc_holds_owner_walk_green() {
     }
 }
 
-/// Kernzusage Task 14 (Brief Schritt 1 + Deliverables 2/4/7): Drei-Node-
+/// Core promise Task 14 (brief step 1 + Deliverables 2/4/7): three-node-
 /// Cluster, seed keys over the future split boundary, two-phase split
 /// (prepare -> commit) via the G1 seams. Proves:
 ///
@@ -1758,7 +1758,7 @@ async fn split_routes_writes_correctly() {
     let v = put_ok(&handles[ml], bucket, "pinprobe", "\"P2\"").await;
     assert!(v["version"].as_u64().unwrap() >= 1);
 
-    // --- Angehaltener Node: pinn-forward -> 570 -> einmal refetch -> 570 -> 503 ---
+    // --- Held node: pin-forward -> 570 -> refetch once -> 570 -> 503 ---
     let r = put_raw(
         &handles[stale],
         &json!({"bucket": bucket, "path": "r1", "etag": "\"V1\""}),
@@ -1863,14 +1863,14 @@ async fn split_routes_writes_correctly() {
         "second split raises the epoch again"
     );
     wait_until(Duration::from_secs(30), || async {
-        let mut drei = true;
+        let mut all_three = true;
         for h in handles.iter() {
             if status(h).await["shards"] != json!(3) {
-                drei = false;
+                all_three = false;
                 break;
             }
         }
-        drei
+        all_three
     })
     .await;
     // "z-after"/"z" (>= b\0z) now live in child no. 3, "late" stays in the
@@ -1974,14 +1974,14 @@ async fn split_commit_reprepares_after_gate_reopen() {
     // After the split: the write acked in the window is in the genesis of the
     // right child — public read on all nodes delivers "mid".
     wait_until(Duration::from_secs(30), || async {
-        let mut zwei = true;
+        let mut all_two = true;
         for h in handles.iter() {
             if status(h).await["shards"] != json!(2) {
-                zwei = false;
+                all_two = false;
                 break;
             }
         }
-        zwei
+        all_two
     })
     .await;
     for h in handles.iter() {
@@ -2122,13 +2122,13 @@ async fn split_reset_refuses_map_live_group() {
     .await;
     assert_eq!(code, 200, "commit");
     wait_until(Duration::from_secs(30), || async {
-        let mut zwei = true;
+        let mut all_two = true;
         for h in handles.iter() {
             if status(h).await["shards"] != json!(2) {
-                zwei = false;
+                all_two = false;
             }
         }
-        zwei
+        all_two
     })
     .await;
 
@@ -2179,7 +2179,7 @@ async fn split_reset_refuses_map_live_group() {
 
     // Proof of integrity: applied unchanged, leader lists the same
     // row, new right write keeps serving (group neither stopped nor
-    // gepurged), public read correct.
+    // purged), public read correct.
     for (i, h) in handles.iter().enumerate() {
         assert_eq!(
             applied_at(h, &rkey).await,
@@ -2323,13 +2323,13 @@ async fn second_prepare_after_commit_aborts_not_purges() {
         );
     }
     wait_until(Duration::from_secs(20), || async {
-        let mut zwei = true;
+        let mut all_two = true;
         for h in handles.iter() {
             if status(h).await["shards"] != json!(2) {
-                zwei = false;
+                all_two = false;
             }
         }
-        zwei
+        all_two
     })
     .await;
 
@@ -2662,7 +2662,7 @@ async fn register_keyspace_fence_from_meta_api() {
         &json!({
             "bucket": "fence",
             "path": "obj.bin",
-            "etag": "\"angreifer\"",
+            "etag": "\"attacker\"",
             "size": 1,
         }),
         false,
@@ -2742,7 +2742,7 @@ async fn register_keyspace_fence_from_meta_api() {
         &json!({
             "bucket": "fence",
             "path": "obj.bin",
-            "etag": "\"angreifer\"",
+            "etag": "\"attacker\"",
             "size": 1,
         }),
         false,

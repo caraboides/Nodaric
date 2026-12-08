@@ -335,8 +335,8 @@ async fn dry_run_count(plane: &UiPlane, name: &str) -> Response {
     match count {
         Ok(n) => (StatusCode::OK, Json(serde_json::json!({"count": n}))).into_response(),
         Err(e) => {
-            // No shard/no leader/unreachable: no proof, no half
-            // Zahl — wiederholbarer 503.
+            // No shard/no leader/unreachable: no proof, no partial
+            // count — retryable 503.
             tracing::warn!("UI dry_run counting failed: {e}");
             ui_error(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -375,7 +375,6 @@ pub(crate) fn plane(state: &Arc<crate::http::AppState>) -> Option<UiPlane> {
 /// Run a bucket write command: on the leader commit directly,
 /// on the follower forward exactly once to the G1-admin route of the
 /// leader (house pattern `forward_bucket_write`: one attempt, no
-/// Retry-Loop; toter/unbekannter Leader = wiederholbarer 503
 /// retry loop; dead leader is a retryable 503 `forward_failed`). `Err` is the response for the client. pub(crate)
 /// since Plan 4 Task 6: the delete-job runner commits the
 /// RemoveBucket after the last batch.
@@ -507,11 +506,11 @@ fn config_error(e: nodaric_config::ConfigError) -> Response {
             forward_failed()
         }
         other => {
-            tracing::warn!("UI-Bucket-Schreibfehler: {other}");
+            tracing::warn!("UI bucket write error: {other}");
             ui_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 CODE_INTERNAL,
-                "Config-Schreibfehler",
+                "Config write error",
             )
         }
     }

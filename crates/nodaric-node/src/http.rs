@@ -1683,8 +1683,8 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
             // — a single shard_for(prefix) shard misses
             // rows in the right shard (silent deletion of a full
             // bucket; Task 10 review finding). So scan over all
-            // Shards, deren Range [prefix, upper) schneidet; limit=1 pro
-            // shards is enough for the emptiness question. Empty result +
+            // shards whose range intersects [prefix, upper); limit=1 per
+            // shard is enough for the emptiness question. Empty result +
             // bucket in the map => no row anywhere => empty (documented
             // case); NoSuchBucket still comes from RemoveBucket.
             let prefix = nodaric_meta::object_key(&name, "");
@@ -1852,7 +1852,7 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                 ByteRange::Suffix(n) => nodaric_data::write::ByteRange::Suffix(n),
             });
             // Register row: locally linearizable, or — on a meta-
-            // Follower — einmalig forwardet (Task 13, Read-Forwarding).
+            // Follower — forwards once (Task 13, Read-Forwarding).
             // Then manifest + fragments run LOCALLY (the data ring is
             // node-crossing; only the register read needs the
             // leader of the meta group).
@@ -2418,7 +2418,7 @@ fn delete_error_to_s3(e: &DeleteError) -> S3Error {
 }
 
 /// Leader address for a ForwardToLeader (same source as the
-/// Bucket-Forwards); None = unbekannt -> wiederholbarer 503.
+/// Bucket-Forwards); None = unknown -> retryable 503.
 async fn forward_target(
     role: &Arc<nodaric_config::ConfigRole>,
     leader: Option<RaftNodeId>,
@@ -3169,11 +3169,11 @@ mod tests {
             config_rejection_to_s3(&rejection(nodaric_config::code::NOT_FOUND)),
             S3Error::NoSuchBucket
         ));
-        // invalid_factor/invalid/unbekannt -> InvalidRequest (400).
+        // invalid_factor/invalid/unknown -> InvalidRequest (400).
         for code in [
             nodaric_config::code::INVALID_FACTOR,
             nodaric_config::code::INVALID,
-            "irgendein_alter_code",
+            "some_old_code",
         ] {
             assert!(matches!(
                 config_rejection_to_s3(&rejection(code)),
@@ -3461,7 +3461,7 @@ mod tests {
         let lock = session_part_lock(key);
         assert_eq!(session_lock_holders(key), Some(1));
         evict_session_lock(key); // holder active -> entry stays
-        assert_eq!(session_lock_holders(key), Some(1), "Lock waehrend Upload");
+        assert_eq!(session_lock_holders(key), Some(1), "Lock during upload");
         drop(lock); // last holder releases -> retire triggers deletion
         assert_eq!(session_lock_holders(key), None, "eviction after release");
     }

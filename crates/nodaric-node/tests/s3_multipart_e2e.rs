@@ -7,7 +7,7 @@
 //! `support::now_amz_stamp`.
 //!
 //! Covered (brief steps + ledger mandatory):
-//! - multipart_full_flow: 2 Parts à 16 MiB -> complete -> GET identische
+//! - multipart_full_flow: 2 Parts of 16 MiB -> complete -> GET identical
 //!   bytes -> ETag ends on "-2" -> HEAD size 32 MiB.
 //! - multipart_abort_removes_part_chunks: abort deletes ONLY the row
 //!   (row-only, ledger H1 — the part chunks will lie as orphans
@@ -82,7 +82,7 @@ fn t_hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
 
 /// Signs `method path?query` against the user; `payload_sha256` is the
 /// wire value of x-amz-content-sha256 (hex of the body or empty body).
-/// Liefert Authorization + verwendeten x-amz-date-Stempel (Plan 5, Task 9:
+/// Provides Authorization + the x-amz-date stamp used (Plan 5, Task 9:
 /// dynamic date — the skew window accepts only current time).
 fn sign(
     method: &str,
@@ -456,7 +456,7 @@ async fn initiate(
     (status, upload_id)
 }
 
-/// PUT ?partNumber=N&uploadId= — UploadPart; liefert Status + ETag-Header.
+/// PUT ?partNumber=N&uploadId= — UploadPart; provides status + ETag header.
 // shortcut: 9 arguments — mirrors the wire form 1:1 (test helper like the
 // signer; splitting would be less clear here).
 #[allow(clippy::too_many_arguments)]
@@ -532,7 +532,7 @@ async fn complete(
     (status, body)
 }
 
-/// GET ?uploadId= — ListParts; liefert Status + Body.
+/// GET ?uploadId= — ListParts; provides status + body.
 async fn list_parts(
     client: &reqwest::Client,
     s3: std::net::SocketAddr,
@@ -680,7 +680,7 @@ async fn multipart_full_flow() {
     );
     assert!(body.contains("<CompleteMultipartUploadResult>"), "{body}");
 
-    // (4) GET: identische 32-MiB-Bytes.
+    // (4) GET: identical 32-MiB bytes.
     let res = s3_req(
         &client,
         reqwest::Method::GET,
@@ -1029,7 +1029,7 @@ async fn listparts_sorted() {
     assert!(body.contains("<Size>5242880</Size>"), "{body}");
     assert!(body.contains("<ListPartsResult"), "{body}");
 
-    // Unbekannte UploadId -> 404 NoSuchUpload.
+    // unknown UploadId -> 404 NoSuchUpload.
     let (st, body) = list_parts(
         &client,
         s3,
@@ -1083,7 +1083,7 @@ async fn listparts_sorted() {
 
 /// Deliverable 5 (S3 rule): non-last part < 5 MiB -> 400
 /// EntityTooSmall (checked at complete); last part < 5 MiB -> allowed;
-/// partNumber ausserhalb 1..=10000 -> InvalidArgument.
+/// partNumber outside 1..=10000 -> InvalidArgument.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn part_size_validation() {
     let (dir, handles) = boot_3().await;

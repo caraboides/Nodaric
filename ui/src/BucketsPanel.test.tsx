@@ -45,7 +45,7 @@ function stubFetch(routes: (call: Call) => { ok: boolean; status: number; json: 
       const call = { url: String(input), init };
       calls.push(call);
       const answer = routes(call);
-      if (!answer) throw new Error(`unerwartete URL: ${call.url}`);
+      if (!answer) throw new Error(`unexpected URL: ${call.url}`);
       return answer;
     }),
   );
@@ -59,7 +59,7 @@ const listRoute = (buckets: UiBucket[] = [BUCKET]) => (call: Call) => {
   return undefined;
 };
 
-// Fake-Timer-Flush: mount-Effekt + Fetch-Kette (mehrere Microtask-Hops) +
+// Fake-timer flush: mount effect + fetch chain (several microtask hops) +
 // React commit. advanceTimersByTimeAsync(0) does not fire the 2000-ms poll timers.
 async function flush() {
   for (let i = 0; i < 3; i++) {
@@ -189,7 +189,7 @@ describe("BucketsPanel", () => {
     let jobReads = 0;
     // Poll 1 stays open (deferred): the house proof for sequential
     // polling (await-then-schedule like RebuildPanel) — an early tick must not
-    // KEINEN zweiten Fetch produzieren.
+    // produce a second fetch.
     let settlePoll1!: (value: UiDeleteJob) => void;
     const pendingPoll1 = new Promise<UiDeleteJob>((resolve) => {
       settlePoll1 = resolve;
@@ -275,9 +275,9 @@ describe("BucketsPanel", () => {
     render(<BucketsPanel />);
     await flush();
 
-    const rekursiv = () => screen.getByRole("button", { name: "Delete recursively" });
-    expect(rekursiv()).toBeEnabled();
-    fireEvent.click(rekursiv());
+    const recursive = () => screen.getByRole("button", { name: "Delete recursively" });
+    expect(recursive()).toBeEnabled();
+    fireEvent.click(recursive());
     await flush();
     fireEvent.click(screen.getByRole("button", { name: "Yes, delete recursively" }));
     await flush();
@@ -285,7 +285,7 @@ describe("BucketsPanel", () => {
     // B1 (final review): while the job view is open, a second
     // recursive delete run would orphan the first job view — the button stays
     // locked (symmetric to FileBrowser.tsx).
-    expect(rekursiv()).toBeDisabled();
+    expect(recursive()).toBeDisabled();
 
     // After closing the job view (end state) it is free again.
     job = { ...job, state: "done", deleted_keys: 3 };
@@ -294,7 +294,7 @@ describe("BucketsPanel", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     await flush();
-    expect(rekursiv()).toBeEnabled();
+    expect(recursive()).toBeEnabled();
   });
 
   it("cancel_button_sends_cancel", async () => {

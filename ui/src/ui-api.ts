@@ -1,7 +1,7 @@
 /**
  * UI fetch helper (Plan 4, Task 7): the only access to the /v1/ui/* routes.
  *
- * Vertrags-Fixpunkte (Task-3-Report):
+ * Contract fixed points (Task-3 report):
  * - `credentials: "include"` — the session cookie `nodaric_ui_session` travels
  *   with it (HttpOnly; the browser carries it anyway, the helper makes sure).
  * - Writes (everything except GET/HEAD) carry `X-Nodar-UI: 1` — without the header

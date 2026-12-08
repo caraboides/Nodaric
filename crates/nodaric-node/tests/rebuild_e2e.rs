@@ -23,7 +23,7 @@
 //! - `bandwidth_cap_respected`: max_parallel=1 (seam) with two jobs — one
 //!   pass never issues more than the cap; both jobs finish.
 //!
-//! Plan 3, Task 16: Rebuild-Telemetrie (GET /api/v1/rebuild).
+//! Plan 3, Task 16: rebuild telemetry (GET /api/v1/rebuild).
 //!
 //! - `telemetry_visible_during_rebuild`: 3-node cluster, 16-MiB object
 //!   (r=2, node1 owner), node1 stopped -> the coordinator UI endpoint
@@ -352,7 +352,7 @@ async fn rebuild_detects_killed_node() {
 
     // (3) stop node1 (in-process; SIGKILL equivalent — the service is
     // dead, the committed membership stays: removal is a
-    // spaeterer Task).
+    // later task).
     let n1 = handles.remove(0);
     n1.shutdown().await;
 
@@ -398,7 +398,7 @@ async fn rebuild_detects_killed_node() {
     // is therefore queued (not taken yet), running (worker runs) or
     // done (worker finished). The job FORM (below) is state-independent and
     // the actual proof of detection; the state transition itself is
-    // Task-15-Verhalten (siehe rebuild_restores_replication).
+    // Task-15 behavior (see rebuild_restores_replication).
     assert!(
         ["queued", "running", "done"].contains(&job["state"].as_str().unwrap_or("")),
         "job in a valid lifecycle state (worker claims in the same tick)"
@@ -492,7 +492,7 @@ async fn rebuild_detects_killed_node() {
     .await;
     assert_eq!(n1, 0, "job already exists — dedupe");
     assert_eq!(n2, 0, "job already exists — dedupe");
-    assert_eq!(jobs1, q2.jobs(), "zwei Paesse -> gleicher Job-Satz");
+    assert_eq!(jobs1, q2.jobs(), "two attempts -> same job set");
 
     for h in handles {
         h.shutdown().await;
@@ -599,11 +599,11 @@ async fn rebuild_restores_replication() {
         "register points to the successor"
     );
     assert_eq!(obj2.manifest.version, 2, "Manifest V2");
-    assert_eq!(obj2.manifest.prev, Some(v1_hash), "prev = V1-Hash (Kette)");
+    assert_eq!(obj2.manifest.prev, Some(v1_hash), "prev = V1 hash (chain)");
     let entry2 = &obj2.manifest.entries[0];
     assert!(!entry2.owners.contains(&node1), "dead owner replaced");
     assert!(entry2.owners.contains(&target_id), "new owner = target");
-    assert_eq!(entry2.owners.len(), 2, "r=2 erhalten");
+    assert_eq!(entry2.owners.len(), 2, "r=2 kept");
 
     // (7) The chunk is fetchable at EVERY owner (GET with G1 header — incl.
     //     of the new owner).
@@ -620,7 +620,7 @@ async fn rebuild_restores_replication() {
         assert_eq!(
             res.status(),
             reqwest::StatusCode::OK,
-            "Owner {owner} liefert"
+            "owner {owner} answers"
         );
         let bytes = res.bytes().await.unwrap();
         assert_eq!(bytes, content.as_slice(), "content at owner {owner}");
@@ -892,7 +892,7 @@ async fn bandwidth_cap_respected() {
         cluster_id: "test",
         dead: &|hex: &str| hex == node1_hex,
         queue: queue.clone(),
-        max_parallel: 1, // Kappe!
+        max_parallel: 1, // cap!
         cap_mib_per_s: 0,
         max_attempts: 3,
         retry_backoff: Duration::from_secs(10),
@@ -951,7 +951,7 @@ async fn bandwidth_cap_respected() {
 }
 
 // ---------------------------------------------------------------------------
-// Task 16: Rebuild-Telemetrie (GET /api/v1/rebuild).
+// Task 16: rebuild telemetry (GET /api/v1/rebuild).
 // ---------------------------------------------------------------------------
 
 /// Brief Step 1 (Task 16): `telemetry_visible_during_rebuild` — 3-node
@@ -1072,7 +1072,7 @@ async fn telemetry_visible_during_rebuild() {
                 assert!(h["finished_ms"].as_u64().unwrap_or(0) > 0);
                 assert!(
                     h["mb_per_s"].as_u64().unwrap_or(0) > 0,
-                    "Endrate > 0 (16 MiB / elapsed >= 1 ms)"
+                    "end rate > 0 (16 MiB / elapsed >= 1 ms)"
                 );
             }
         }

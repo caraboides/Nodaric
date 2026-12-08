@@ -389,7 +389,7 @@ mod tests {
         assert!(store.valid_session(&id, 1_200).is_none());
         assert!(store.valid_session(&id, 1_000).is_none());
         // Unknown id: never valid.
-        assert!(store.valid_session("neue-id", 1_000).is_none());
+        assert!(store.valid_session("new-id", 1_000).is_none());
         // Prod-Default = 12 h.
         assert_eq!(UiSessionStore::default().ttl_ms(), SESSION_TTL_MS_DEFAULT);
     }

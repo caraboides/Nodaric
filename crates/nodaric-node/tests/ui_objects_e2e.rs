@@ -518,7 +518,7 @@ async fn upload_20mib_fragmented_and_download_identical() {
 
 /// Brief Step 1: listing with delimiter=/ — dir/a + dir/b -> common_prefixes
 /// ["dir/"], top -> entries; keys WITHOUT `bucket\0` prefix (exact string-
-/// Matches). Zusaetzlich: Pagination (max_keys + truncated + start_after).
+/// Matches). Additionally: pagination (max_keys + truncated + start_after).
 #[tokio::test]
 async fn listing_with_delimiter_shows_folder() {
     let (dir, handles) = boot_3().await;
@@ -611,37 +611,37 @@ async fn listing_with_delimiter_shows_folder() {
         b"3".to_vec(),
     )
     .await;
-    let seite1: Value = wait_listing_result(
+    let page1: Value = wait_listing_result(
         &client,
         node,
         &cookie,
         "/v1/ui/buckets/pages/objects?max_keys=2",
     )
     .await;
-    let keys: Vec<String> = seite1["entries"]
+    let keys: Vec<String> = page1["entries"]
         .as_array()
         .unwrap()
         .iter()
         .map(|e| e["key"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(keys, vec!["a.txt".to_string(), "b.txt".to_string()]);
-    assert_eq!(seite1["truncated"], json!(true));
-    assert_eq!(seite1["next_start_after"], json!("b.txt"));
-    let seite2: Value = wait_listing_result(
+    assert_eq!(page1["truncated"], json!(true));
+    assert_eq!(page1["next_start_after"], json!("b.txt"));
+    let page2: Value = wait_listing_result(
         &client,
         node,
         &cookie,
         "/v1/ui/buckets/pages/objects?start_after=b.txt",
     )
     .await;
-    let keys: Vec<String> = seite2["entries"]
+    let keys: Vec<String> = page2["entries"]
         .as_array()
         .unwrap()
         .iter()
         .map(|e| e["key"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(keys, vec!["c.txt".to_string()]);
-    assert_eq!(seite2["truncated"], json!(false));
+    assert_eq!(page2["truncated"], json!(false));
 
     // Junk list parameters -> 400 `invalid` (strict decoding like
     // the S3 ListObjectsV2 edge).
@@ -950,7 +950,7 @@ async fn ui_header_for_upload_delete() {
 /// via the one-time forward to the leader (register row); reads
 /// forward similarly. Then the leader-change window: leader + one
 /// more follower dead -> the remaining node does not replicate the fragments
-/// all-r-ACK-faehig -> wiederholbarer 503 `replica_unavailable`.
+/// no all-r ACK possible -> retryable 503 `replica_unavailable`.
 #[tokio::test]
 async fn ui_write_on_follower_forwards() {
     let (dir, handles) = boot_3().await;

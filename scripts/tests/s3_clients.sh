@@ -150,7 +150,7 @@ rclone() { command rclone --config "$WORK/rclone.conf" "$@"; }
 step "create test data"
 mkdir -p "$WORK/src/sub"
 echo "hello acceptance" >"$WORK/src/small.txt"
-echo "unterordner" >"$WORK/src/sub/note.txt"
+echo "subfolder" >"$WORK/src/sub/note.txt"
 head -c $((17 * 1024 * 1024)) /dev/urandom >"$WORK/src/big.bin"   # > 16-MiB threshold
 head -c $((50 * 1024 * 1024)) /dev/urandom >"$WORK/src/multipart.bin"
 SMALL_MD5=$(md5sum "$WORK/src/small.txt" | cut -d' ' -f1)
@@ -234,7 +234,7 @@ S3FS_STATE="skipped"
 step "s3fs"
 if ! command -v s3fs >/dev/null || [ ! -e /dev/fuse ]; then
   echo "SKIP: s3fs not installed or no /dev/fuse — manual guide:"
-  echo "      docs/runbook-dev-cluster.md (Abschnitt S3-Clients)"
+  echo "      docs/runbook-dev-cluster.md (section S3-Clients)"
 else
   printf '%s:%s\n' "$AK" "$SEC" >"$WORK/s3fs.passwd"
   chmod 600 "$WORK/s3fs.passwd"

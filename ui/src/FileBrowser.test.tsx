@@ -71,7 +71,7 @@ function stubFetch(
       const call = { url: String(input), init };
       calls.push(call);
       const answer = routes(call);
-      if (!answer) throw new Error(`unerwartete URL: ${call.url}`);
+      if (!answer) throw new Error(`unexpected URL: ${call.url}`);
       return answer;
     }),
   );
@@ -90,7 +90,7 @@ const listRoute = (pages: Record<string, UiObjectList> = { "": LIST_ROOT }) => (
 
 const listCalls = (calls: Call[]) => calls.filter((c) => c.url.startsWith("/v1/ui/buckets/media/objects?"));
 
-/** Fake-Timer-Flush: mount-Effekt + Fetch-Kette (mehrere Microtask-Hops) +
+/** Fake-timer flush: mount effect + fetch chain (several microtask hops) +
  *  React commit. advanceTimersByTimeAsync(0) does not fire the 2000-ms poll timers. */
 async function flush() {
   for (let i = 0; i < 3; i++) {

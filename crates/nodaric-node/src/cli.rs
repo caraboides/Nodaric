@@ -97,7 +97,7 @@ pub enum BucketAction {
         /// Name of the bucket.
         #[arg(long)]
         name: String,
-        /// Replikationsfaktor (Default 3).
+        /// Replication factor (default 3).
         #[arg(long, default_value_t = 3)]
         factor: u16,
     },

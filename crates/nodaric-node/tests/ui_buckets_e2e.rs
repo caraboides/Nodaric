@@ -691,7 +691,7 @@ async fn delete_non_empty_bucket_409() {
 /// Brief Step 1: 3 keys -> dry_run count 3; dry_run changes NOTHING (bucket
 /// stays, counting reproducible, real DELETE stays 409); `?dry_run=`
 /// is strict ("false" and without parameter = real delete path); dry_run on
-/// unbekanntes Bucket -> 404.
+/// unknown bucket -> 404.
 #[tokio::test]
 async fn dry_run_count_matches() {
     let (dir, handles) = boot_3().await;

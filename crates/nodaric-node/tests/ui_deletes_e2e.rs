@@ -884,7 +884,7 @@ async fn cancel_between_batches() {
 /// Brief Step 1: dry_run changes nothing — the counting is reproducible,
 /// rows + bucket stay; `?dry_run=false` is NOT dry_run (real job);
 /// unknown bucket -> 404; junk folder -> 400 `invalid`;
-/// unbekannter Job -> 404 (GET + cancel).
+/// unknown job -> 404 (GET + cancel).
 #[tokio::test]
 async fn dry_run_changes_nothing() {
     let b = boot_3().await;
@@ -977,7 +977,7 @@ async fn dry_run_changes_nothing() {
     assert!(body["job_id"].as_str().is_some());
     assert_eq!(body["total_keys"], json!(3));
 
-    // Unbekanntes Bucket -> 404 not_found.
+    // unknown bucket -> 404 not_found.
     let res = ui_req(
         &client,
         node,
@@ -1007,7 +1007,7 @@ async fn dry_run_changes_nothing() {
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["code"], json!("invalid"));
 
-    // Unbekannter Job -> 404 (GET + cancel).
+    // unknown job -> 404 (GET + cancel).
     let res = ui_req(
         &client,
         node,

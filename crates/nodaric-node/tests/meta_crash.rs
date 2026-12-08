@@ -253,7 +253,7 @@ async fn put_until_ok(
         }
         assert!(
             code == Some(503) || code.is_none(),
-            "put {bucket}/{path}: unerwarteter status {code:?} — {body}"
+            "put {bucket}/{path}: unexpected status {code:?} — {body}"
         );
         if Instant::now() >= deadline {
             panic!("put {bucket}/{path}: no 200 within {budget:?} (last {code:?} {body})");
@@ -456,7 +456,7 @@ async fn kill_9_during_writes_recovers_no_loss() {
         }
         assert!(
             code == Some(503) || code.is_none(),
-            "recovery probe: unerwarteter status {code:?} — {body}"
+            "recovery probe: unexpected status {code:?} — {body}"
         );
         if Instant::now() > rec_deadline {
             panic!("writes not restored after rejoin (90 s) — last: {code:?} {body}");
@@ -485,7 +485,7 @@ async fn kill_9_during_writes_recovers_no_loss() {
             m.odd.clone(),
         )
     };
-    assert!(odd.is_empty(), "unerwartete statuscodes: {:?}", odd);
+    assert!(odd.is_empty(), "unexpected status codes: {:?}", odd);
     assert!(
         acked.len() >= 300,
         "with ~20 s window >>300 acks remain — otherwise the cluster does not write"
@@ -898,7 +898,7 @@ async fn leader_transfer_stability() {
                     }
                     assert!(
                         code == Some(503) || code.is_none(),
-                        "put {path}: unerwarteter status {code:?} — {body}"
+                        "put {path}: unexpected status {code:?} — {body}"
                     );
                     tried += 1;
                     tokio::time::sleep(Duration::from_millis(400)).await;
