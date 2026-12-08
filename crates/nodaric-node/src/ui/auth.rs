@@ -216,7 +216,12 @@ impl UiLoginRates {
         if !entries.contains_key(&ip) && entries.len() >= self.cap {
             // Full map: drop the entry whose useful life ends first.
             // Reachable only when more than `cap` distinct IPs are live
-            // at once — normal rate limiting is unchanged.
+            // at once. Trade-off: under such a flood this can evict a
+            // blocked entry (lifting its lockout early) or reset a
+            // nearly-blocked entry's window — the memory cap wins over
+            // lockout persistence here. The TTL sweep above keeps blocked
+            // entries for their whole lockout; this cap path does not.
+            // Normal rate limiting (fewer than `cap` IPs) is unchanged.
             let oldest = entries
                 .iter()
                 .min_by_key(|(other, e)| (e.blocked_until_ms.max(e.window_start_ms), *other))
