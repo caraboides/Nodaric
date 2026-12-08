@@ -101,6 +101,12 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
   const prefixRef = useRef(prefix);
   prefixRef.current = prefix;
 
+  // Stale-response guard (Plan-4 residual): the number grows with every
+  // prefix/bucket change; a listing fetch only renders when its number is
+  // still the latest — a slow answer from an old prefix can never land
+  // under the new breadcrumbs.
+  const listSeq = useRef(0);
+
   const listUrl = (p: string, startAfter: string | null): string => {
     const q = new URLSearchParams({ prefix: p, delimiter: "/" });
     if (startAfter) q.set("start_after", startAfter);
@@ -121,7 +127,10 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
 
   const fetchPage = useCallback(
     async (p: string, startAfter: string | null, append: boolean) => {
+      const seq = listSeq.current;
       const data = await uiJson<UiObjectList>(listUrl(p, startAfter));
+      // A newer request took over (navigation): drop the stale answer.
+      if (seq !== listSeq.current) return;
       setEntries((prev) => (append && prev ? [...prev, ...data.entries] : data.entries));
       // Multi-page pages can deliver the same prefix again — dedupe.
       setFolders((prev) =>
@@ -136,6 +145,8 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
   );
 
   useEffect(() => {
+    // Navigation: every in-flight fetch becomes stale (guard, see listSeq).
+    listSeq.current += 1;
     // B3 (final review): prefix/bucket change discards the old listing —
     // otherwise it hangs under the new breadcrumbs until the new fetch
     // arrives (the mount path is unchanged: everything is already empty).

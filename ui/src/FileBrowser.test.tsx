@@ -259,6 +259,49 @@ describe("FileBrowser", () => {
     expect(screen.queryByTestId("file-row-top.txt")).toBeNull();
   });
 
+  it("stale_response_from_old_prefix_is_dropped", async () => {
+    vi.useFakeTimers();
+    // Plan-4 residual: the fetch for "backup/" stays open (slow). The user
+    // navigates back to the root before it arrives — the late answer must
+    // NOT render under the root breadcrumbs.
+    let settleBackup!: (value: UiObjectList) => void;
+    const pendingBackup = new Promise<UiObjectList>((resolve) => {
+      settleBackup = resolve;
+    });
+    stubFetch((call) => {
+      if (call.url.startsWith("/v1/ui/buckets/media/objects?") && (call.init?.method ?? "GET") === "GET") {
+        const prefix = new URL(call.url, "http://local").searchParams.get("prefix") ?? "";
+        if (prefix === "backup/") return { ok: true, status: 200, json: () => pendingBackup };
+        return jsonResponse(LIST_ROOT);
+      }
+      return undefined;
+    });
+    render(<FileBrowser bucket="media" />);
+    await flush();
+    expect(screen.getByTestId("file-row-top.txt")).toBeInTheDocument();
+
+    // Into "backup/": the fetch stays open — the listing is discarded
+    // (loading note), the breadcrumbs show "backup".
+    fireEvent.click(within(screen.getByTestId("folder-row-backup")).getByRole("button", { name: "backup" }));
+    await flush();
+    expect(screen.getByText("Loading objects…")).toBeInTheDocument();
+
+    // Back to the root before the "backup/" answer arrives: the root
+    // listing renders again.
+    fireEvent.click(within(screen.getByTestId("breadcrumbs")).getByRole("button", { name: "media" }));
+    await flush();
+    expect(screen.getByTestId("file-row-top.txt")).toBeInTheDocument();
+
+    // The slow "backup/" answer lands LATE under the root breadcrumbs:
+    // its entries must NOT render (the stale response is dropped).
+    await act(async () => {
+      settleBackup(LIST_BACKUP);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.queryByTestId("folder-row-backup/2026")).toBeNull();
+    expect(screen.getByTestId("file-row-top.txt")).toBeInTheDocument();
+  });
+
   it("upload_show_progress", async () => {
     vi.useFakeTimers();
     vi.stubGlobal("XMLHttpRequest", FakeXHR);
