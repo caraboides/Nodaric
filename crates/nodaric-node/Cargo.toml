@@ -18,11 +18,11 @@ base64.workspace = true
 blake3.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true
-# Task 11: der Put-Handler streamt den axum-Body als AsyncRead in die
-# Task-5-Pipeline (BoxStream + poll_next + AsyncRead-Trait).
+# Task 11: the put handler streams the axum body as AsyncRead into the
+# Task-5 pipeline (BoxStream + poll_next + AsyncRead trait).
 futures = "0.3"
-# Plan 4, Task 2: Zufallsbytes fuer Admin-Token-id (Route) und -Klartext (CLI)
-# — derselbe OS-Zufallspfad wie `generate_user` in nodaric-s3.
+# Plan 4, Task 2: random bytes for admin token id (route) and plaintext
+# (CLI) — the same OS random path as `generate_user` in nodaric-s3.
 getrandom.workspace = true
 percent-encoding = "2"
 rand.workspace = true

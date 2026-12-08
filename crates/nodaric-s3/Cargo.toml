@@ -7,11 +7,11 @@ license.workspace = true
 [dependencies]
 axum.workspace = true
 getrandom.workspace = true
-# Task 13 (aws-chunked): der Dekodierer ist ein Stream-Adapter ueber den
-# Body-Strom (gleiche Crate- wie in nodaric-node).
+# Task 13 (aws-chunked): the decoder is a stream adapter over the body
+# stream (same crates as in nodaric-node).
 futures = "0.3"
-# Task 11 (ListObjectsV2): strenge Prozent-Dekodierung der Query-Werte
-# (Meta-API-Regel 5 — defekte Bytes sind 400, kein U+FFFD-Silent-Miss).
+# Task 11 (ListObjectsV2): strict percent-decoding of query values
+# (meta API rule 5 — corrupt bytes are 400, no U+FFFD silent miss).
 percent-encoding = "2"
 serde.workspace = true
 sha2.workspace = true
