@@ -172,19 +172,50 @@ pub enum ConfigCmd {
     SetBucketFactor { name: String, factor: u16 },
     #[error("RemoveBucket({name})")]
     RemoveBucket { name: String },
-    /// S3 user (Plan 3, Task 8): `removed=false` creates the user
-    /// (duplicate -> rejection), `removed=true` deletes it (missing ->
-    /// rejection). The secret is a plaintext field of the config SM
-    /// (trust domain like raft-secret); Display/Logs NEVER show the secret
-    /// (Ledger rule). Charset rule (Plan 5, Task 9): created keys must be
-    /// ASCII-alphanumeric (`a-z A-Z 0-9`) — a `/` would split the credential
-    /// scope of the SigV4 verification and make the key never
-    /// authenticatable. Deleting happens WITHOUT charset check: old keys
-    /// (e.g. with `/`) stay deletable (rotation path: delete + create new).
+    /// S3 user (Plan 3, Task 8; lifecycle extended by user management):
+    /// `removed=false, revoked=false` creates the secret (duplicate ->
+    /// rejection), `revoked=true` revokes an existing secret (missing or
+    /// already revoked -> rejection, mirroring AdminToken), `removed=true`
+    /// deletes it (missing -> rejection). `owner`/`label`/`created_ms` fill
+    /// the record at create. The new fields are `serde(default)`: old log
+    /// entries without them stay replayable (AddBucketWithFactor lesson —
+    /// the serde_json LogStore replays old entries). The secret is a
+    /// plaintext field of the config SM (trust domain like raft-secret);
+    /// Display/Logs NEVER show the secret (Ledger rule). Charset rule
+    /// (Plan 5, Task 9): created keys must be ASCII-alphanumeric
+    /// (`a-z A-Z 0-9`) — a `/` would split the credential scope of the
+    /// SigV4 verification and make the key never authenticatable. Deleting
+    /// happens WITHOUT charset check: old keys (e.g. with `/`) stay
+    /// deletable (rotation path: delete + create new).
     #[error("S3User({access_key}, removed={removed})")]
     S3User {
         access_key: String,
         secret: String,
+        /// The user (account) that owns this secret; empty = unassigned.
+        #[serde(default)]
+        owner: String,
+        /// Free-form note set at creation (e.g. the client name).
+        #[serde(default)]
+        label: String,
+        /// Creation time in milliseconds since the epoch; 0 = unset.
+        #[serde(default)]
+        created_ms: u64,
+        removed: bool,
+        /// `true` = revoke the secret (status -> Revoked); the other
+        /// fields are ignored on revoke (like AdminToken).
+        #[serde(default)]
+        revoked: bool,
+    },
+    /// User register entry (user management): `removed=false` creates the
+    /// user (duplicate -> rejection), `removed=true` deletes it — but a
+    /// delete is REJECTED while ANY secret in `s3_users` still has this
+    /// name as owner (revoked included; code `has_secrets`). Deleting an
+    /// unknown user is a rejection (like RemoveBucket). Mirrors the
+    /// AdminToken shape: the command carries `created_ms`.
+    #[error("User({name}, removed={removed})")]
+    User {
+        name: String,
+        created_ms: u64,
         removed: bool,
     },
     /// Admin token of the UI (Plan 4, Task 1): `revoked=false` creates the
@@ -252,6 +283,9 @@ pub mod code {
     pub const REMOVED_OK: &str = "removed_ok";
     /// Already exists (duplicate bucket/shard/user). HTTP: 409.
     pub const ALREADY_EXISTS: &str = "already_exists";
+    /// User delete blocked: at least one secret (revoked included) still
+    /// has this user as owner. HTTP: 409.
+    pub const HAS_SECRETS: &str = "has_secrets";
     /// Entry missing (delete/drop/update of an unknown entry).
     /// HTTP: 404 (Ledger T6->T9: DropShard/missing -> 404).
     pub const NOT_FOUND: &str = "not_found";
@@ -279,7 +313,9 @@ pub mod code {
 pub fn success_code(cmd: &ConfigCmd) -> &'static str {
     match cmd {
         ConfigCmd::RemoveBucket { .. } | ConfigCmd::DropShard { .. } => code::REMOVED_OK,
-        ConfigCmd::S3User { removed: true, .. } => code::REMOVED_OK,
+        ConfigCmd::S3User { removed: true, .. } | ConfigCmd::User { removed: true, .. } => {
+            code::REMOVED_OK
+        }
         _ => code::OK,
     }
 }
@@ -352,6 +388,20 @@ pub fn rejection_code(cmd: &ConfigCmd, reason: &str) -> &'static str {
         ConfigCmd::RemoveBucket { .. } => code::NOT_FOUND,
         ConfigCmd::S3User { .. } => {
             if reason.contains("already exists") {
+                code::ALREADY_EXISTS
+            } else if reason.contains("missing") || reason.contains("already revoked") {
+                // Unknown key AND already revoked: for the client there is
+                // no revocable secret under this key -> 404 (mirrors
+                // AdminToken).
+                code::NOT_FOUND
+            } else {
+                code::INVALID
+            }
+        }
+        ConfigCmd::User { .. } => {
+            if reason.contains("has secrets") {
+                code::HAS_SECRETS
+            } else if reason.contains("already exists") {
                 code::ALREADY_EXISTS
             } else if reason.contains("missing") {
                 code::NOT_FOUND
@@ -670,13 +720,31 @@ impl StateMachineData {
             ConfigCmd::S3User {
                 access_key,
                 secret,
+                owner,
+                label,
+                created_ms,
                 removed,
+                revoked,
             } => {
                 if *removed {
                     // Consistent with RemoveBucket/DropShard: missing -> rejection.
                     if self.s3_users.remove(access_key).is_none() {
                         return Err(format!("s3-user {access_key} missing"));
                     }
+                    Ok(())
+                } else if *revoked {
+                    // Revoke (user management): only existing, not-yet-revoked
+                    // secrets — unknown key and double revoke are rejected
+                    // (both map to not_found, mirroring AdminToken). The
+                    // record fields stay untouched. (`removed` is checked
+                    // first: a command with both flags deletes.)
+                    let Some(user) = self.s3_users.get_mut(access_key) else {
+                        return Err(format!("s3-user {access_key} missing"));
+                    };
+                    if user.status == SecretStatus::Revoked {
+                        return Err(format!("s3-user {access_key} is already revoked"));
+                    }
+                    user.status = SecretStatus::Revoked;
                     Ok(())
                 } else {
                     if access_key.is_empty() || secret.is_empty() {
@@ -700,10 +768,50 @@ impl StateMachineData {
                             secret: secret.clone(),
                             // The create command fills owner/label/created_ms
                             // (user management); a created secret is Active.
-                            owner: String::new(),
+                            owner: owner.clone(),
                             status: SecretStatus::Active,
-                            created_ms: 0,
-                            label: String::new(),
+                            created_ms: *created_ms,
+                            label: label.clone(),
+                        },
+                    );
+                    Ok(())
+                }
+            }
+            ConfigCmd::User {
+                name,
+                created_ms,
+                removed,
+            } => {
+                if *removed {
+                    // Empty name is checked BEFORE the guard/lookup — like
+                    // SetBucketOwner (Final-Review C2): invalid, not
+                    // not_found/has_secrets. (Unassigned secrets carry
+                    // owner "" — an empty name must never reach the guard.)
+                    if name.is_empty() {
+                        return Err("user needs a name".into());
+                    }
+                    // Guard: ANY secret (revoked included) with this owner
+                    // blocks the delete — the audit trail stays intact.
+                    // The guard runs first: the block is unconditional.
+                    if self.s3_users.values().any(|u| u.owner == *name) {
+                        return Err(format!("user {name} has secrets"));
+                    }
+                    // Consistent with RemoveBucket/S3User delete: missing -> rejection.
+                    if self.users.remove(name).is_none() {
+                        return Err(format!("user {name} missing"));
+                    }
+                    Ok(())
+                } else {
+                    if name.is_empty() {
+                        return Err("user needs a name".into());
+                    }
+                    if self.users.contains_key(name) {
+                        return Err(format!("user {name} already exists"));
+                    }
+                    self.users.insert(
+                        name.clone(),
+                        UserMeta {
+                            created_ms: *created_ms,
                         },
                     );
                     Ok(())
@@ -841,6 +949,13 @@ impl StateMachineStore {
     /// access key -> user.
     pub async fn s3_users(&self) -> BTreeMap<String, S3User> {
         self.inner.lock().await.state.s3_users.clone()
+    }
+
+    /// Applied user-register view (read path of the UI user management):
+    /// user name -> meta; the secrets of a user live in `s3_users` with
+    /// this name as their `owner`.
+    pub async fn users(&self) -> BTreeMap<String, UserMeta> {
+        self.inner.lock().await.state.users.clone()
     }
 
     /// Applied admin-token view (read path of the UI auth, Plan 4): token id
@@ -1696,14 +1811,22 @@ mod tests {
         sm.apply(&ConfigCmd::S3User {
             access_key: user.access_key.clone(),
             secret: user.secret.clone(),
+            owner: String::new(),
+            label: String::new(),
+            created_ms: 0,
             removed: false,
+            revoked: false,
         })
         .expect("create");
         let err = sm
             .apply(&ConfigCmd::S3User {
                 access_key: user.access_key.clone(),
                 secret: user.secret.clone(),
+                owner: String::new(),
+                label: String::new(),
+                created_ms: 0,
                 removed: false,
+                revoked: false,
             })
             .expect_err("duplicate rejected");
         assert!(err.contains("already exists"), "reason: {err}");
@@ -1711,7 +1834,11 @@ mod tests {
             .apply(&ConfigCmd::S3User {
                 access_key: String::new(),
                 secret: String::new(),
+                owner: String::new(),
+                label: String::new(),
+                created_ms: 0,
                 removed: false,
+                revoked: false,
             })
             .is_err());
         // Charset (Plan 5, Task 9): '/' is the fail-closed footgun
@@ -1721,26 +1848,42 @@ mod tests {
             .apply(&ConfigCmd::S3User {
                 access_key: "AKID/SLASH".into(),
                 secret: "S".into(),
+                owner: String::new(),
+                label: String::new(),
+                created_ms: 0,
                 removed: false,
+                revoked: false,
             })
             .is_err());
         assert!(sm
             .apply(&ConfigCmd::S3User {
                 access_key: "AK ID".into(),
                 secret: "S".into(),
+                owner: String::new(),
+                label: String::new(),
+                created_ms: 0,
                 removed: false,
+                revoked: false,
             })
             .is_err());
         sm.apply(&ConfigCmd::S3User {
             access_key: "acceptance".into(),
             secret: "S".into(),
+            owner: String::new(),
+            label: String::new(),
+            created_ms: 0,
             removed: false,
+            revoked: false,
         })
         .expect("alphanumeric (lowercase) counts");
         sm.apply(&ConfigCmd::S3User {
             access_key: "acceptance".into(),
             secret: String::new(),
+            owner: String::new(),
+            label: String::new(),
+            created_ms: 0,
             removed: true,
+            revoked: false,
         })
         .expect("delete");
         // Old keys (pre-existing, e.g. with '/') are NOT migrated, but stay
@@ -1759,7 +1902,11 @@ mod tests {
         sm.apply(&ConfigCmd::S3User {
             access_key: "ALT/KEY".into(),
             secret: String::new(),
+            owner: String::new(),
+            label: String::new(),
+            created_ms: 0,
             removed: true,
+            revoked: false,
         })
         .expect("old key with '/' must stay deletable");
         // Persistence/snapshot form: StateMachineData carries s3_users directly.
@@ -1773,7 +1920,11 @@ mod tests {
         let cmd = ConfigCmd::S3User {
             access_key: user.access_key.clone(),
             secret: user.secret.clone(),
+            owner: String::new(),
+            label: String::new(),
+            created_ms: 0,
             removed: false,
+            revoked: false,
         };
         let json = serde_json::to_string(&cmd).unwrap();
         assert_eq!(serde_json::from_str::<ConfigCmd>(&json).unwrap(), cmd);
@@ -1785,7 +1936,11 @@ mod tests {
         sm.apply(&ConfigCmd::S3User {
             access_key: user.access_key.clone(),
             secret: String::new(),
+            owner: String::new(),
+            label: String::new(),
+            created_ms: 0,
             removed: true,
+            revoked: false,
         })
         .expect("delete");
         assert!(sm.s3_users.is_empty());
@@ -1793,9 +1948,119 @@ mod tests {
             .apply(&ConfigCmd::S3User {
                 access_key: user.access_key.clone(),
                 secret: String::new(),
+                owner: String::new(),
+                label: String::new(),
+                created_ms: 0,
+                removed: true,
+                revoked: false,
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn secret_lifecycle_and_user_delete_guard() {
+        let mut sm = StateMachineData::default();
+        // Create a secret under owner "laptop".
+        sm.apply(&ConfigCmd::S3User {
+            access_key: "AK".repeat(10),
+            secret: "S".repeat(40),
+            owner: "laptop".into(),
+            label: "cli".into(),
+            created_ms: 1,
+            removed: false,
+            revoked: false,
+        })
+        .expect("create");
+        assert_eq!(sm.s3_users[&"AK".repeat(10)].status, SecretStatus::Active);
+        // User create, then user delete is REJECTED while the secret exists.
+        sm.apply(&ConfigCmd::User {
+            name: "laptop".into(),
+            created_ms: 1,
+            removed: false,
+        })
+        .expect("user create");
+        let err = sm
+            .apply(&ConfigCmd::User {
+                name: "laptop".into(),
+                created_ms: 1,
+                removed: true,
+            })
+            .expect_err("delete must be rejected");
+        assert!(err.contains("has secrets"), "{err}");
+        assert_eq!(
+            rejection_code(
+                &ConfigCmd::User {
+                    name: "laptop".into(),
+                    created_ms: 1,
+                    removed: true,
+                },
+                &err
+            ),
+            code::HAS_SECRETS
+        );
+        // Revoke the secret -> status Revoked, still blocks delete (revoked included).
+        sm.apply(&ConfigCmd::S3User {
+            access_key: "AK".repeat(10),
+            secret: String::new(),
+            owner: String::new(),
+            label: String::new(),
+            created_ms: 0,
+            removed: false,
+            revoked: true,
+        })
+        .expect("revoke");
+        assert_eq!(sm.s3_users[&"AK".repeat(10)].status, SecretStatus::Revoked);
+        assert!(sm
+            .apply(&ConfigCmd::User {
+                name: "laptop".into(),
+                created_ms: 1,
                 removed: true,
             })
             .is_err());
+        // Delete the secret -> now the user deletes.
+        sm.apply(&ConfigCmd::S3User {
+            access_key: "AK".repeat(10),
+            secret: String::new(),
+            owner: String::new(),
+            label: String::new(),
+            created_ms: 0,
+            removed: true,
+            revoked: false,
+        })
+        .expect("delete");
+        sm.apply(&ConfigCmd::User {
+            name: "laptop".into(),
+            created_ms: 1,
+            removed: true,
+        })
+        .expect("user delete");
+        assert!(sm.users.is_empty());
+        // Command roundtrips stably over the raft wire (serde/JSON).
+        let cmd = ConfigCmd::User {
+            name: "laptop".into(),
+            created_ms: 1,
+            removed: false,
+        };
+        let json = serde_json::to_string(&cmd).unwrap();
+        assert_eq!(serde_json::from_str::<ConfigCmd>(&json).unwrap(), cmd);
+        // Old log entries (before the lifecycle fields) stay replayable:
+        // missing fields default (owner/label empty, created_ms 0,
+        // revoked false) — apply then behaves exactly as before.
+        let old: ConfigCmd =
+            serde_json::from_str(r#"{"S3User":{"access_key":"AK","secret":"S","removed":false}}"#)
+                .unwrap();
+        assert_eq!(
+            old,
+            ConfigCmd::S3User {
+                access_key: "AK".into(),
+                secret: "S".into(),
+                owner: String::new(),
+                label: String::new(),
+                created_ms: 0,
+                removed: false,
+                revoked: false,
+            }
+        );
     }
 
     #[test]
@@ -2152,7 +2417,11 @@ mod tests {
         sm.apply(&ConfigCmd::S3User {
             access_key: user.access_key.clone(),
             secret: user.secret.clone(),
+            owner: String::new(),
+            label: String::new(),
+            created_ms: 0,
             removed: false,
+            revoked: false,
         })
         .unwrap();
         assert_eq!(
@@ -2161,7 +2430,11 @@ mod tests {
                 &ConfigCmd::S3User {
                     access_key: user.access_key.clone(),
                     secret: user.secret.clone(),
+                    owner: String::new(),
+                    label: String::new(),
+                    created_ms: 0,
                     removed: false,
+                    revoked: false,
                 }
             ),
             "already_exists"
@@ -2172,7 +2445,11 @@ mod tests {
                 &ConfigCmd::S3User {
                     access_key: String::new(),
                     secret: String::new(),
+                    owner: String::new(),
+                    label: String::new(),
+                    created_ms: 0,
                     removed: false,
+                    revoked: false,
                 }
             ),
             "invalid"
@@ -2185,7 +2462,11 @@ mod tests {
                 &ConfigCmd::S3User {
                     access_key: "AKID/SLASH".into(),
                     secret: "S".into(),
+                    owner: String::new(),
+                    label: String::new(),
+                    created_ms: 0,
                     removed: false,
+                    revoked: false,
                 }
             ),
             "invalid"
@@ -2196,10 +2477,136 @@ mod tests {
                 &ConfigCmd::S3User {
                     access_key: "missing".into(),
                     secret: String::new(),
+                    owner: String::new(),
+                    label: String::new(),
+                    created_ms: 0,
+                    removed: true,
+                    revoked: false,
+                }
+            ),
+            "not_found"
+        );
+        // Secret revoke (user management): success sets the status; an
+        // unknown key and a double revoke both land on not_found (mirror
+        // AdminToken).
+        sm.apply(&ConfigCmd::S3User {
+            access_key: user.access_key.clone(),
+            secret: String::new(),
+            owner: String::new(),
+            label: String::new(),
+            created_ms: 0,
+            removed: false,
+            revoked: true,
+        })
+        .expect("revoke");
+        assert_eq!(sm.s3_users[&user.access_key].status, SecretStatus::Revoked);
+        assert_eq!(
+            reject(
+                &mut sm,
+                &ConfigCmd::S3User {
+                    access_key: user.access_key.clone(),
+                    secret: String::new(),
+                    owner: String::new(),
+                    label: String::new(),
+                    created_ms: 0,
+                    removed: false,
+                    revoked: true,
+                }
+            ),
+            "not_found"
+        );
+        assert_eq!(
+            reject(
+                &mut sm,
+                &ConfigCmd::S3User {
+                    access_key: "never-existed".into(),
+                    secret: String::new(),
+                    owner: String::new(),
+                    label: String::new(),
+                    created_ms: 0,
+                    removed: false,
+                    revoked: true,
+                }
+            ),
+            "not_found"
+        );
+        // User register (user management): duplicate create ->
+        // already_exists, empty name -> invalid, unknown delete ->
+        // not_found, delete while a secret exists -> has_secrets.
+        sm.apply(&ConfigCmd::User {
+            name: "laptop".into(),
+            created_ms: 1,
+            removed: false,
+        })
+        .unwrap();
+        assert_eq!(
+            reject(
+                &mut sm,
+                &ConfigCmd::User {
+                    name: "laptop".into(),
+                    created_ms: 1,
+                    removed: false,
+                }
+            ),
+            "already_exists"
+        );
+        assert_eq!(
+            reject(
+                &mut sm,
+                &ConfigCmd::User {
+                    name: String::new(),
+                    created_ms: 0,
+                    removed: false,
+                }
+            ),
+            "invalid"
+        );
+        // Empty name on DELETE is invalid too (checked before the guard —
+        // unassigned secrets carry owner "").
+        assert_eq!(
+            reject(
+                &mut sm,
+                &ConfigCmd::User {
+                    name: String::new(),
+                    created_ms: 0,
+                    removed: true,
+                }
+            ),
+            "invalid"
+        );
+        assert_eq!(
+            reject(
+                &mut sm,
+                &ConfigCmd::User {
+                    name: "ghost".into(),
+                    created_ms: 0,
                     removed: true,
                 }
             ),
             "not_found"
+        );
+        // A secret with owner "laptop" (create command fills owner) blocks
+        // the user delete.
+        sm.apply(&ConfigCmd::S3User {
+            access_key: "AK".repeat(10),
+            secret: "S".repeat(40),
+            owner: "laptop".into(),
+            label: String::new(),
+            created_ms: 1,
+            removed: false,
+            revoked: false,
+        })
+        .expect("create with owner");
+        assert_eq!(
+            reject(
+                &mut sm,
+                &ConfigCmd::User {
+                    name: "laptop".into(),
+                    created_ms: 1,
+                    removed: true,
+                }
+            ),
+            "has_secrets"
         );
 
         // Shard cases (Ledger T6->T9: collision on the right split ID =
@@ -2331,9 +2738,34 @@ mod tests {
             success_code(&ConfigCmd::S3User {
                 access_key: "k".into(),
                 secret: String::new(),
+                owner: String::new(),
+                label: String::new(),
+                created_ms: 0,
+                removed: true,
+                revoked: false,
+            }),
+            "removed_ok"
+        );
+        // User delete -> removed_ok; secret revoke -> ok (nothing deleted).
+        assert_eq!(
+            success_code(&ConfigCmd::User {
+                name: "x".into(),
+                created_ms: 0,
                 removed: true,
             }),
             "removed_ok"
+        );
+        assert_eq!(
+            success_code(&ConfigCmd::S3User {
+                access_key: "k".into(),
+                secret: String::new(),
+                owner: String::new(),
+                label: String::new(),
+                created_ms: 0,
+                removed: false,
+                revoked: true,
+            }),
+            "ok"
         );
         assert_eq!(
             success_code(&ConfigCmd::AddBucket {

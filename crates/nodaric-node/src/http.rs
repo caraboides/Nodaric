@@ -892,7 +892,13 @@ async fn s3_user_write(
             nodaric_config::ConfigCmd::S3User {
                 access_key: req.access_key.clone(),
                 secret: String::new(),
+                // The route does not fill user-management data yet (Task 4
+                // of user management adds owner/label/created_ms + revoke).
+                owner: String::new(),
+                label: String::new(),
+                created_ms: 0,
                 removed: true,
+                revoked: false,
             },
             serde_json::json!({"access_key": req.access_key, "removed": true}),
         )
@@ -920,7 +926,13 @@ async fn s3_user_write(
             nodaric_config::ConfigCmd::S3User {
                 access_key: access_key.clone(),
                 secret: user.secret.clone(),
+                // The route does not fill user-management data yet (Task 4
+                // of user management adds owner/label/created_ms + revoke).
+                owner: String::new(),
+                label: String::new(),
+                created_ms: 0,
                 removed: false,
+                revoked: false,
             },
             serde_json::json!({"access_key": access_key, "secret": user.secret}),
         )
