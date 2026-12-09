@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { StatusTable } from "./StatusTable";
 import type { StatusResponse } from "./types";
@@ -38,6 +38,53 @@ describe("StatusTable", () => {
     render(<StatusTable status={sample} />);
     expect(screen.getByText("cccc")).toBeInTheDocument();
     expect(screen.getByText("suspect")).toBeInTheDocument();
+  });
+
+  it("marks the config leader row with a leader badge", () => {
+    render(<StatusTable status={{ ...sample, config_leader: "bbbb" }} />);
+    const leaderRow = screen.getByText("bbbb").closest("tr");
+    expect(within(leaderRow!).getByText("leader")).toHaveClass("badge", "bg-primary-lt");
+    const otherRow = screen.getByText("aaaa").closest("tr");
+    expect(within(otherRow!).queryByText("leader")).toBeNull();
+  });
+
+  it("renders member states as soft badges", () => {
+    const withAllStates: StatusResponse = {
+      ...sample,
+      members: [
+        { ...sample.members[0], state: "alive" },
+        { node_id: "cccc", addr: "127.0.0.1:9003", state: "suspect", metadata_weight: 5000, data_weight: 5000 },
+        { node_id: "dddd", addr: "127.0.0.1:9004", state: "dead", metadata_weight: 5000, data_weight: 5000 },
+      ],
+    };
+    render(<StatusTable status={withAllStates} />);
+    expect(screen.getByText("alive")).toHaveClass("badge", "bg-success-lt");
+    expect(screen.getByText("suspect")).toHaveClass("badge", "bg-warning-lt");
+    expect(screen.getByText("dead")).toHaveClass("badge", "bg-danger-lt");
+  });
+
+  it("lists write rates per group when the leader reports them", () => {
+    render(
+      <StatusTable
+        status={{
+          ...sample,
+          meta_stats: [
+            { group_id: 1, size_bytes: 1572864, writes_1s: 42 },
+            { group_id: 2, size_bytes: 512, writes_1s: 0 },
+          ],
+        }}
+      />,
+    );
+    expect(screen.getByText("Write rates")).toBeInTheDocument();
+    expect(screen.getByText("group 1")).toBeInTheDocument();
+    expect(screen.getByText("1.5 MiB")).toBeInTheDocument();
+    expect(screen.getByText("42 writes/s")).toBeInTheDocument();
+    expect(screen.getByText("512 B")).toBeInTheDocument();
+  });
+
+  it("guides to the leader when write rates are unavailable", () => {
+    render(<StatusTable status={sample} />);
+    expect(screen.getByText("Available on the config leader")).toBeInTheDocument();
   });
 
   // Structural pin (Tabler migration, ruling P2; design pass: SOFT badges):
