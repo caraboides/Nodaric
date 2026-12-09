@@ -166,7 +166,6 @@ export function App() {
                 <UsersPanel />
               </>
             )}
-            <p className="text-secondary small mt-4">No Docker</p>
           </main>
         </div>
       </div>
