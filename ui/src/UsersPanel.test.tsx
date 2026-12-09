@@ -96,6 +96,10 @@ describe("UsersPanel", () => {
     expect(within(secretRow).getByRole("button", { name: "Delete" })).toBeInTheDocument();
 
     expect(screen.getByRole("button", { name: "Create user" })).toBeInTheDocument();
+    // Design pass (package A): action buttons carry a decorative icon.
+    expect(
+      screen.getByRole("button", { name: "Create user" }).querySelector("svg[aria-hidden='true']"),
+    ).not.toBeNull();
     // Secret creation lives in the user context: the button sits in the user
     // row (next to "Delete user") — there is no panel-level create-secret.
     expect(within(userRow).getByRole("button", { name: "Create secret" })).toBeInTheDocument();

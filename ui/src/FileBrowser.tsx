@@ -3,6 +3,16 @@ import type { ChangeEvent, FormEvent } from "react";
 import { uiFetch, uiJson, uiUpload } from "./ui-api";
 import { DeleteJobView } from "./BucketsPanel";
 import type { UiObjectEntry, UiObjectList } from "./types";
+import {
+  IconAlertTriangle,
+  IconArrowLeft,
+  IconDownload,
+  IconFileOff,
+  IconPlus,
+  IconRefresh,
+  IconTrash,
+  IconUpload,
+} from "@tabler/icons-react";
 
 /**
  * File browser (Plan 4, Task 8; contracts Task 5 + Task 6): folder/object-
@@ -65,8 +75,12 @@ function MkdirDialog({
             />
           </div>
           {error && <p className="text-danger">{error}</p>}
-          <button type="submit" className="btn btn-primary btn-sm" disabled={busy}>
-            Create
+          <button
+            type="submit"
+            className="btn btn-primary btn-sm d-inline-flex align-items-center gap-1"
+            disabled={busy}
+          >
+            <IconPlus aria-hidden="true" size={16} /> Create
           </button>
           <button type="button" className="btn btn-ghost btn-sm ms-2" onClick={onClose}>
             Cancel
@@ -280,12 +294,20 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
       <div className="card-body">
         <div className="mb-2 d-flex flex-wrap align-items-center gap-2">
           {onBack && (
-            <button type="button" className="btn btn-ghost btn-sm" onClick={onBack}>
-              Back to bucket list
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm d-inline-flex align-items-center gap-1"
+              onClick={onBack}
+            >
+              <IconArrowLeft aria-hidden="true" size={16} /> Back to bucket list
             </button>
           )}
-          <button type="button" className="btn btn-outline-primary btn-sm" onClick={() => setDialog({ kind: "mkdir" })}>
-            Create folder
+          <button
+            type="button"
+            className="btn btn-outline-primary btn-sm d-inline-flex align-items-center gap-1"
+            onClick={() => setDialog({ kind: "mkdir" })}
+          >
+            <IconPlus aria-hidden="true" size={16} /> Create folder
           </button>
           <input
             ref={fileInputRef}
@@ -296,11 +318,11 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
           />
           <button
             type="button"
-            className="btn btn-primary btn-sm"
+            className="btn btn-primary btn-sm d-inline-flex align-items-center gap-1"
             disabled={uploadPct !== null}
             onClick={() => fileInputRef.current?.click()}
           >
-            Upload
+            <IconUpload aria-hidden="true" size={16} /> Upload
           </button>
           {uploadPct !== null && (
             <div className="progress" style={{ minWidth: 200, maxWidth: 320 }}>
@@ -342,7 +364,10 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
         {error && <p className="text-danger">{error}</p>}
         {entries === null && !error && <p className="text-secondary">Loading objects…</p>}
         {entries !== null && entries.length === 0 && folders.length === 0 && (
-          <p className="text-secondary">No objects in this folder</p>
+          <div data-testid="objects-empty" className="text-secondary py-3 d-flex align-items-center gap-2">
+            <IconFileOff aria-hidden="true" size={32} />
+            <p className="mb-0">No objects in this folder</p>
+          </div>
         )}
         {entries !== null && (entries.length > 0 || folders.length > 0) && (
           <table className="table table-striped">
@@ -374,11 +399,11 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
                           could not leave the view orphaned. */}
                       <button
                         type="button"
-                        className="btn btn-outline-danger btn-sm"
+                        className="btn btn-outline-danger btn-sm d-inline-flex align-items-center gap-1"
                         disabled={deleteJobId !== null}
                         onClick={() => void startFolderDelete(f)}
                       >
-                        Delete
+                        <IconTrash aria-hidden="true" size={16} /> Delete
                       </button>
                     </td>
                   </tr>
@@ -391,15 +416,19 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
                   <td>{e.size}</td>
                   <td>{new Date(e.last_modified_ms).toISOString()}</td>
                   <td>
-                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => void download(e)}>
-                      Download
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm d-inline-flex align-items-center gap-1"
+                      onClick={() => void download(e)}
+                    >
+                      <IconDownload aria-hidden="true" size={16} /> Download
                     </button>
                     <button
                       type="button"
-                      className="btn btn-outline-danger btn-sm ms-1"
+                      className="btn btn-outline-danger btn-sm ms-1 d-inline-flex align-items-center gap-1"
                       onClick={() => setDialog({ kind: "deleteFile", entry: e })}
                     >
-                      Delete
+                      <IconTrash aria-hidden="true" size={16} /> Delete
                     </button>
                   </td>
                 </tr>
@@ -408,8 +437,12 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
           </table>
         )}
         {nextCursor && (
-          <button type="button" className="btn btn-ghost btn-sm mt-2" onClick={loadMore}>
-            Load more
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm mt-2 d-inline-flex align-items-center gap-1"
+            onClick={loadMore}
+          >
+            <IconRefresh aria-hidden="true" size={16} /> Load more
           </button>
         )}
 
@@ -419,7 +452,10 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
         {dialog?.kind === "deleteFile" && (
           <div className="card mt-4" data-testid="delete-file-dialog">
             <div className="card-body">
-              <p>Delete object «{dialog.entry.key}»?</p>
+              <p className="d-flex align-items-start gap-2">
+                <IconAlertTriangle aria-hidden="true" size={18} className="text-warning flex-shrink-0" />
+                <span>Delete object «{dialog.entry.key}»?</span>
+              </p>
               {dialogError && <p className="text-danger">{dialogError}</p>}
               <button
                 type="button"
@@ -427,7 +463,7 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
                 disabled={dialogBusy}
                 onClick={() => void deleteFile(dialog.entry)}
               >
-                Delete permanently
+                <IconTrash aria-hidden="true" size={16} /> Delete permanently
               </button>
               <button type="button" className="btn btn-ghost btn-sm ms-2" onClick={closeDialog}>
                 Cancel
@@ -438,9 +474,12 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
         {dialog?.kind === "deleteFolder" && (
           <div className="card mt-4" data-testid="folder-delete-dialog">
             <div className="card-body">
-              <p>
-                Folder «{dialog.prefix}» contains {dialog.count} keys (incl. marker). Delete
-                recursively — all keys and the marker disappear?
+              <p className="d-flex align-items-start gap-2">
+                <IconAlertTriangle aria-hidden="true" size={18} className="text-warning flex-shrink-0" />
+                <span>
+                  Folder «{dialog.prefix}» contains {dialog.count} keys (incl. marker). Delete
+                  recursively — all keys and the marker disappear?
+                </span>
               </p>
               {dialogError && <p className="text-danger">{dialogError}</p>}
               <button
@@ -449,7 +488,7 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
                 disabled={dialogBusy}
                 onClick={() => void confirmFolderDelete(dialog.prefix)}
               >
-                Yes, delete
+                <IconTrash aria-hidden="true" size={16} /> Yes, delete
               </button>
               <button type="button" className="btn btn-ghost btn-sm ms-2" onClick={closeDialog}>
                 No

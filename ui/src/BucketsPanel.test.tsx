@@ -403,4 +403,16 @@ describe("BucketsPanel", () => {
     expect(dialog).toHaveClass("card");
     expect(dialog.querySelector(".card-body")).not.toBeNull();
   });
+
+  // Design pass (package A): the empty state carries a muted icon.
+  it("shows an icon in the empty state", async () => {
+    vi.useFakeTimers();
+    stubFetch(() => jsonResponse([], 200));
+    render(<BucketsPanel />);
+    await flush();
+
+    const empty = screen.getByTestId("buckets-empty");
+    expect(within(empty).getByText(/No buckets yet/)).toBeInTheDocument();
+    expect(empty.querySelector("svg[aria-hidden='true']")).not.toBeNull();
+  });
 });

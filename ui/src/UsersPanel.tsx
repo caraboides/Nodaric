@@ -3,6 +3,15 @@ import type { FormEvent } from "react";
 import { UiError, uiFetch, uiJson } from "./ui-api";
 import type { UiSecret, UiUser, UiUserList } from "./types";
 import { timeAgo } from "./time";
+import {
+  IconAlertTriangle,
+  IconBan,
+  IconCopy,
+  IconDownload,
+  IconPlus,
+  IconTrash,
+  IconUsersGroup,
+} from "@tabler/icons-react";
 
 /**
  * Users page (user management Task 7; Task-6 contract): the users and
@@ -65,14 +74,18 @@ function SecretsTable({
               {s.status === "active" && (
                 <button
                   type="button"
-                  className="btn btn-outline-warning btn-sm"
+                  className="btn btn-outline-warning btn-sm d-inline-flex align-items-center gap-1"
                   onClick={() => onRevoke(s)}
                 >
-                  Revoke
+                  <IconBan aria-hidden="true" size={16} /> Revoke
                 </button>
               )}
-              <button type="button" className="btn btn-outline-danger btn-sm ms-1" onClick={() => onDelete(s)}>
-                Delete
+              <button
+                type="button"
+                className="btn btn-outline-danger btn-sm ms-1 d-inline-flex align-items-center gap-1"
+                onClick={() => onDelete(s)}
+              >
+                <IconTrash aria-hidden="true" size={16} /> Delete
               </button>
             </td>
           </tr>
@@ -117,8 +130,11 @@ function CreateUserDialog({
             />
           </div>
           {error && <p className="text-danger">{error}</p>}
-          <button type="submit" className="btn btn-primary btn-sm">
-            Create
+          <button
+            type="submit"
+            className="btn btn-primary btn-sm d-inline-flex align-items-center gap-1"
+          >
+            <IconPlus aria-hidden="true" size={16} /> Create
           </button>
           <button type="button" className="btn btn-ghost btn-sm ms-2" onClick={onClose}>
             Cancel
@@ -168,8 +184,11 @@ function CreateSecretDialog({
             />
           </div>
           {error && <p className="text-danger">{error}</p>}
-          <button type="submit" className="btn btn-primary btn-sm">
-            Create
+          <button
+            type="submit"
+            className="btn btn-primary btn-sm d-inline-flex align-items-center gap-1"
+          >
+            <IconPlus aria-hidden="true" size={16} /> Create
           </button>
           <button type="button" className="btn btn-ghost btn-sm ms-2" onClick={onClose}>
             Cancel
@@ -320,16 +339,19 @@ export function UsersPanel() {
         <div className="mb-3 d-flex flex-wrap gap-2">
           <button
             type="button"
-            className="btn btn-primary btn-sm"
+            className="btn btn-primary btn-sm d-inline-flex align-items-center gap-1"
             onClick={() => setDialog({ kind: "create-user" })}
           >
-            Create user
+            <IconPlus aria-hidden="true" size={16} /> Create user
           </button>
         </div>
         {error && <p className="text-danger">Users unreachable: {error}</p>}
         {data === null && !error && <p className="text-secondary">Loading users…</p>}
         {data !== null && data.users.length === 0 && !error && (
-          <p className="text-secondary">No users yet — «Create user» adds the first one.</p>
+          <div data-testid="users-empty" className="text-secondary py-3 d-flex align-items-center gap-2">
+            <IconUsersGroup aria-hidden="true" size={32} />
+            <p className="mb-0">No users yet — «Create user» adds the first one.</p>
+          </div>
         )}
 
         {data?.users.map((u) => (
@@ -345,17 +367,17 @@ export function UsersPanel() {
                 </span>
                 <button
                   type="button"
-                  className="btn btn-outline-primary btn-sm ms-auto"
+                  className="btn btn-outline-primary btn-sm ms-auto d-inline-flex align-items-center gap-1"
                   onClick={() => setDialog({ kind: "create-secret", user: u.name })}
                 >
-                  Create secret
+                  <IconPlus aria-hidden="true" size={16} /> Create secret
                 </button>
                 <button
                   type="button"
-                  className="btn btn-outline-danger btn-sm"
+                  className="btn btn-outline-danger btn-sm d-inline-flex align-items-center gap-1"
                   onClick={() => setDialog({ kind: "delete-user", user: u })}
                 >
-                  Delete user
+                  <IconTrash aria-hidden="true" size={16} /> Delete user
                 </button>
               </div>
               {data.secrets.filter((s) => s.owner === u.name).length === 0 ? (
@@ -393,9 +415,12 @@ export function UsersPanel() {
           <div className="card mt-4 border-warning" data-testid="secret-once">
             <div className="card-body">
               <h3 className="h5">New secret — shown one time only</h3>
-              <div className="alert alert-warning" role="alert">
-                Save it now: this is the only time the secret is shown. The list keeps the mask
-                only.
+              <div className="alert alert-warning d-flex align-items-start gap-2" role="alert">
+                <IconAlertTriangle aria-hidden="true" size={18} className="flex-shrink-0" />
+                <span>
+                  Save it now: this is the only time the secret is shown. The list keeps the mask
+                  only.
+                </span>
               </div>
               <p>
                 Access key: <code>{once.access_key}</code>
@@ -403,15 +428,19 @@ export function UsersPanel() {
               <p>
                 Secret: <code>{once.secret}</code>
               </p>
-              <button type="button" className="btn btn-primary btn-sm" onClick={downloadOnce}>
-                Download
+              <button
+                type="button"
+                className="btn btn-primary btn-sm d-inline-flex align-items-center gap-1"
+                onClick={downloadOnce}
+              >
+                <IconDownload aria-hidden="true" size={16} /> Download
               </button>
               <button
                 type="button"
-                className="btn btn-ghost btn-sm ms-2"
+                className="btn btn-ghost btn-sm ms-2 d-inline-flex align-items-center gap-1"
                 onClick={copyOnce}
               >
-                Copy secret
+                <IconCopy aria-hidden="true" size={16} /> Copy secret
               </button>
               <button
                 type="button"
@@ -438,17 +467,20 @@ export function UsersPanel() {
         {dialog?.kind === "delete-user" && (
           <div className="card mt-4" data-testid="delete-user-dialog">
             <div className="card-body">
-              <p>
-                Delete user «{dialog.user.name}»? Only users without secrets can be deleted — a
-                user with secrets (revoked included) is blocked and stays.
+              <p className="d-flex align-items-start gap-2">
+                <IconAlertTriangle aria-hidden="true" size={18} className="text-warning flex-shrink-0" />
+                <span>
+                  Delete user «{dialog.user.name}»? Only users without secrets can be deleted — a
+                  user with secrets (revoked included) is blocked and stays.
+                </span>
               </p>
               {dialogError && <p className="text-danger">{dialogError}</p>}
               <button
                 type="button"
-                className="btn btn-danger btn-sm"
+                className="btn btn-danger btn-sm d-inline-flex align-items-center gap-1"
                 onClick={() => deleteUser(dialog.user)}
               >
-                Delete permanently
+                <IconTrash aria-hidden="true" size={16} /> Delete permanently
               </button>
               <button type="button" className="btn btn-ghost btn-sm ms-2" onClick={closeDialog}>
                 Cancel
@@ -459,17 +491,20 @@ export function UsersPanel() {
         {dialog?.kind === "delete-secret" && (
           <div className="card mt-3" data-testid="delete-secret-dialog">
             <div className="card-body">
-              <p>
-                Delete secret «{dialog.secret.access_key}»? It stops working at once and cannot be
-                restored.
+              <p className="d-flex align-items-start gap-2">
+                <IconAlertTriangle aria-hidden="true" size={18} className="text-warning flex-shrink-0" />
+                <span>
+                  Delete secret «{dialog.secret.access_key}»? It stops working at once and cannot be
+                  restored.
+                </span>
               </p>
               {dialogError && <p className="text-danger">{dialogError}</p>}
               <button
                 type="button"
-                className="btn btn-danger btn-sm"
+                className="btn btn-danger btn-sm d-inline-flex align-items-center gap-1"
                 onClick={() => deleteSecret(dialog.secret.access_key)}
               >
-                Delete permanently
+                <IconTrash aria-hidden="true" size={16} /> Delete permanently
               </button>
               <button type="button" className="btn btn-ghost btn-sm ms-2" onClick={closeDialog}>
                 Cancel
@@ -480,7 +515,10 @@ export function UsersPanel() {
         {dialog?.kind === "revoke-secret" && (
           <div className="card mt-4" data-testid="revoke-secret-dialog">
             <div className="card-body">
-              <h3 className="h5">Revoke secret</h3>
+              <h3 className="h5 d-flex align-items-center gap-2">
+                <IconAlertTriangle aria-hidden="true" size={18} className="text-warning" /> Revoke
+                secret
+              </h3>
               <p>
                 Revoke secret «{dialog.secret.access_key}»? It stops working at once and cannot be
                 restored.
@@ -488,10 +526,10 @@ export function UsersPanel() {
               {dialogError && <p className="text-danger">{dialogError}</p>}
               <button
                 type="button"
-                className="btn btn-warning btn-sm"
+                className="btn btn-warning btn-sm d-inline-flex align-items-center gap-1"
                 onClick={() => revokeSecret(dialog.secret.access_key)}
               >
-                Revoke permanently
+                <IconBan aria-hidden="true" size={16} /> Revoke permanently
               </button>
               <button type="button" className="btn btn-ghost btn-sm ms-2" onClick={closeDialog}>
                 Cancel

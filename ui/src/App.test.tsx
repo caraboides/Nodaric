@@ -186,4 +186,23 @@ describe("App shell", () => {
     expect(screen.getByRole("heading", { level: 2, name: "Status" })).toBeInTheDocument();
     expect(screen.getByText("Cluster health and member weights")).toBeInTheDocument();
   });
+
+  // Design pass (package A): every view header carries an aria-hidden icon.
+  it("gives every view header an aria-hidden icon", async () => {
+    stubFetch(shellRoutes);
+    render(<App />);
+    await flush();
+
+    const expectHeaderIcon = () => {
+      const heading = screen.getByRole("heading", { level: 2 });
+      expect(heading.querySelector("svg[aria-hidden='true']")).not.toBeNull();
+    };
+    expectHeaderIcon(); // Status (start view)
+    for (const label of ["Rebuild", "Buckets", "Users"]) {
+      const button = navButtons().find((b) => b.textContent?.includes(label));
+      fireEvent.click(button!);
+      await flush();
+      expectHeaderIcon();
+    }
+  });
 });

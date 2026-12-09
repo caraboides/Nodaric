@@ -121,7 +121,9 @@ export function App() {
           <main id="main-content" className="container-xl">
             {tab === "status" && (
               <>
-                <h2 className="mb-2">Status</h2>
+                <h2 className="mb-2 d-flex align-items-center gap-2">
+                  <IconActivity aria-hidden="true" size={20} /> Status
+                </h2>
                 <p className="text-secondary mb-4">Cluster health and member weights</p>
                 <StatusCards status={status} />
                 <div className="row mb-4">
@@ -146,7 +148,9 @@ export function App() {
             )}
             {tab === "rebuild" && (
               <>
-                <h2 className="mb-2">Rebuild</h2>
+                <h2 className="mb-2 d-flex align-items-center gap-2">
+                  <IconRefresh aria-hidden="true" size={20} /> Rebuild
+                </h2>
                 <p className="text-secondary mb-4">Node ring and rebuild jobs</p>
                 <RebuildPanel members={status.members} />
               </>
@@ -156,14 +160,18 @@ export function App() {
                 <FileBrowser bucket={browserBucket.name} onBack={() => setBrowserBucket(null)} />
               ) : (
                 <>
-                  <h2 className="mb-2">Buckets</h2>
+                  <h2 className="mb-2 d-flex align-items-center gap-2">
+                    <IconDatabase aria-hidden="true" size={20} /> Buckets
+                  </h2>
                   <p className="text-secondary mb-4">Create, edit and delete buckets</p>
                   <BucketsPanel onOpenBrowser={setBrowserBucket} />
                 </>
               ))}
             {tab === "users" && (
               <>
-                <h2 className="mb-2">Users</h2>
+                <h2 className="mb-2 d-flex align-items-center gap-2">
+                  <IconUsers aria-hidden="true" size={20} /> Users
+                </h2>
                 <p className="text-secondary mb-4">S3 accounts and their secrets</p>
                 <UsersPanel />
               </>

@@ -177,6 +177,10 @@ describe("FileBrowser", () => {
     // Toolbar + no pagination at truncated=false.
     expect(screen.getByRole("button", { name: "Create folder" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Upload" })).toBeInTheDocument();
+    // Design pass (package A): action buttons carry a decorative icon.
+    expect(
+      screen.getByRole("button", { name: "Upload" }).querySelector("svg[aria-hidden='true']"),
+    ).not.toBeNull();
     expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
 
     // Click on the folder name navigates via prefix into the folder.

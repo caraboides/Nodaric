@@ -3,6 +3,12 @@ import type { FormEvent } from "react";
 import { uiFetch, uiJson } from "./ui-api";
 import type { UiBucket, UiDeleteJob, UiDeleteJobState } from "./types";
 import { timeAgo } from "./time";
+import {
+  IconAlertTriangle,
+  IconBucketOff,
+  IconPlus,
+  IconTrash,
+} from "@tabler/icons-react";
 
 /**
  * Poll tick for delete jobs: ~2 s sequential (await-then-schedule — like
@@ -211,8 +217,11 @@ function CreateDialog({
             />
           </div>
           {error && <p className="text-danger">{error}</p>}
-          <button type="submit" className="btn btn-primary btn-sm">
-            Create
+          <button
+            type="submit"
+            className="btn btn-primary btn-sm d-inline-flex align-items-center gap-1"
+          >
+            <IconPlus aria-hidden="true" size={16} /> Create
           </button>
           <button type="button" className="btn btn-ghost btn-sm ms-2" onClick={onClose}>
             Cancel
@@ -406,14 +415,21 @@ export function BucketsPanel({
     <div className="card">
       <div className="card-body">
         <div className="mb-3">
-          <button type="button" className="btn btn-primary btn-sm" onClick={() => setDialog({ kind: "create" })}>
-            Create bucket
+          <button
+            type="button"
+            className="btn btn-primary btn-sm d-inline-flex align-items-center gap-1"
+            onClick={() => setDialog({ kind: "create" })}
+          >
+            <IconPlus aria-hidden="true" size={16} /> Create bucket
           </button>
         </div>
         {error && <p className="text-danger">Buckets unreachable: {error}</p>}
         {buckets === null && !error && <p className="text-secondary">Loading buckets…</p>}
         {buckets !== null && buckets.length === 0 && !error && (
-          <p className="text-secondary">No buckets yet — «Create bucket» adds the first one.</p>
+          <div data-testid="buckets-empty" className="text-secondary py-3 d-flex align-items-center gap-2">
+            <IconBucketOff aria-hidden="true" size={32} />
+            <p className="mb-0">No buckets yet — «Create bucket» adds the first one.</p>
+          </div>
         )}
         {buckets !== null && buckets.length > 0 && (
           <table className="table table-striped">
@@ -452,10 +468,10 @@ export function BucketsPanel({
                     )}
                     <button
                       type="button"
-                      className="btn btn-outline-danger btn-sm ms-1"
+                      className="btn btn-outline-danger btn-sm ms-1 d-inline-flex align-items-center gap-1"
                       onClick={() => setDialog({ kind: "delete", bucket: b })}
                     >
-                      Delete
+                      <IconTrash aria-hidden="true" size={16} /> Delete
                     </button>
                     {/* M2/B1 (final review): while a job is running in the
                         view, the button stays locked — a second
@@ -464,11 +480,11 @@ export function BucketsPanel({
                         Symmetric to FileBrowser.tsx. */}
                     <button
                       type="button"
-                      className="btn btn-outline-danger btn-sm ms-1"
+                      className="btn btn-outline-danger btn-sm ms-1 d-inline-flex align-items-center gap-1"
                       disabled={job !== null}
                       onClick={() => startRecursive(b)}
                     >
-                      Delete recursively
+                      <IconTrash aria-hidden="true" size={16} /> Delete recursively
                     </button>
                   </td>
                 </tr>
@@ -491,13 +507,20 @@ export function BucketsPanel({
         {dialog?.kind === "delete" && (
           <div className="card mt-4" data-testid="delete-dialog">
             <div className="card-body">
-              <p>
-                Delete bucket «{dialog.bucket.name}»? Only empty buckets can be deleted
-                this way — non-empty show 409 and stay.
+              <p className="d-flex align-items-start gap-2">
+                <IconAlertTriangle aria-hidden="true" size={18} className="text-warning flex-shrink-0" />
+                <span>
+                  Delete bucket «{dialog.bucket.name}»? Only empty buckets can be deleted
+                  this way — non-empty show 409 and stay.
+                </span>
               </p>
               {dialogError && <p className="text-danger">{dialogError}</p>}
-              <button type="button" className="btn btn-danger btn-sm" onClick={() => deleteEmpty(dialog.bucket.name)}>
-                Delete permanently
+              <button
+                type="button"
+                className="btn btn-danger btn-sm d-inline-flex align-items-center gap-1"
+                onClick={() => deleteEmpty(dialog.bucket.name)}
+              >
+                <IconTrash aria-hidden="true" size={16} /> Delete permanently
               </button>
               <button type="button" className="btn btn-ghost btn-sm ms-2" onClick={closeDialog}>
                 Cancel
@@ -508,13 +531,20 @@ export function BucketsPanel({
         {dialog?.kind === "recursive" && (
           <div className="card mt-4" data-testid="recursive-dialog">
             <div className="card-body">
-              <p>
-                Bucket «{dialog.bucket.name}» contains {dialog.count} keys. Delete recursively — all
-                keys and the bucket disappear?
+              <p className="d-flex align-items-start gap-2">
+                <IconAlertTriangle aria-hidden="true" size={18} className="text-warning flex-shrink-0" />
+                <span>
+                  Bucket «{dialog.bucket.name}» contains {dialog.count} keys. Delete recursively —
+                  all keys and the bucket disappear?
+                </span>
               </p>
               {dialogError && <p className="text-danger">{dialogError}</p>}
-              <button type="button" className="btn btn-danger btn-sm" onClick={() => confirmRecursive(dialog.bucket)}>
-                Yes, delete recursively
+              <button
+                type="button"
+                className="btn btn-danger btn-sm d-inline-flex align-items-center gap-1"
+                onClick={() => confirmRecursive(dialog.bucket)}
+              >
+                <IconTrash aria-hidden="true" size={16} /> Yes, delete recursively
               </button>
               <button type="button" className="btn btn-ghost btn-sm ms-2" onClick={closeDialog}>
                 No
