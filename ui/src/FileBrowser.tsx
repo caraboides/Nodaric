@@ -307,6 +307,7 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
               <div
                 className="progress-bar"
                 role="progressbar"
+                aria-label="Upload progress"
                 aria-valuenow={uploadPct}
                 aria-valuemin={0}
                 aria-valuemax={100}

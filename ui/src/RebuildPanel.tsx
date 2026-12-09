@@ -140,6 +140,7 @@ function FlowTable({ jobs }: { jobs: RebuildJob[] }) {
                 <div
                   className={`progress-bar bg-${STATE_COLOR[job.state]}`}
                   role="progressbar"
+                  aria-label="Rebuild job progress"
                   aria-valuenow={job.pct}
                   aria-valuemin={0}
                   aria-valuemax={100}

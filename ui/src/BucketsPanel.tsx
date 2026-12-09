@@ -128,6 +128,7 @@ export function DeleteJobView({
           <div
             className={`progress-bar bg-${JOB_STATE_COLOR[job.state]}`}
             role="progressbar"
+            aria-label="Delete job progress"
             aria-valuenow={pct}
             aria-valuemin={0}
             aria-valuemax={100}
