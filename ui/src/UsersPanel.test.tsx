@@ -127,7 +127,7 @@ describe("UsersPanel", () => {
     // distinct, and no Revoke button remains (revoked is the end state).
     const row = screen.getByTestId("secret-row-AKIAEXAMPLE");
     expect(within(row).getByText("Revoked")).toBeInTheDocument();
-    expect(row).toHaveClass("text-medium-emphasis");
+    expect(row).toHaveClass("text-secondary");
     expect(within(row).queryByRole("button", { name: "Revoke" })).toBeNull();
     expect(within(row).getByRole("button", { name: "Delete" })).toBeInTheDocument();
   });
@@ -266,5 +266,112 @@ describe("UsersPanel", () => {
     expect(screen.getByTestId("secret-row-AKIAEXAMPLE")).toBeInTheDocument();
     expect(screen.getByText("default")).toBeInTheDocument();
     expect(screen.getByText(/without a user account/i)).toBeInTheDocument();
+  });
+
+  // Migration-completeness pins (task 4, ruling P2/R-T2a): the panel chrome
+  // is NEW under Tabler markup — genuine RED before conversion. The semantic
+  // .table rows are byte-identical CoreUI→Tabler and cannot go red (DOM probe
+  // documented in the task-4 report); they stay as permanent completeness
+  // pins.
+  it("wraps the panel in Tabler card chrome with a .table secrets list", async () => {
+    stubFetch(listRoute());
+    render(<UsersPanel />);
+    await flush();
+
+    expect(
+      screen.getByRole("button", { name: "Create user" }).closest(".card > .card-body"),
+    ).not.toBeNull();
+    expect(
+      document.querySelector(
+        "table.table.table-striped tbody tr[data-testid='secret-row-AKIAEXAMPLE']",
+      ),
+    ).not.toBeNull();
+  });
+
+  // Invariant pin (Review Focus 3): Active/Revoked badges carry distinct
+  // Tabler styling hooks. The badge classes themselves are byte-identical
+  // CoreUI→Tabler (CBadge emits badge bg-*), but the muted Revoked row class
+  // is a migration change (text-medium-emphasis → text-secondary) — genuine
+  // RED before conversion.
+  it("renders Active and Revoked badges with distinct Tabler styling hooks", async () => {
+    stubFetch(
+      listRoute({
+        users: [USER, { name: "phone", created_ms: 1796515200000 }],
+        secrets: [
+          SECRET,
+          { ...SECRET, access_key: "AKIAREVOKED", owner: "phone", status: "revoked", label: "old" },
+        ],
+      }),
+    );
+    render(<UsersPanel />);
+    await flush();
+
+    expect(within(screen.getByTestId("secret-row-AKIAEXAMPLE")).getByText("Active")).toHaveClass(
+      "badge",
+      "bg-success",
+    );
+    const revokedRow = screen.getByTestId("secret-row-AKIAREVOKED");
+    expect(within(revokedRow).getByText("Revoked")).toHaveClass("badge", "bg-secondary");
+    expect(revokedRow).toHaveClass("text-secondary");
+  });
+
+  // Invariant pin (Review Focus 2): the one-time plaintext card stays a
+  // Tabler .card with native .btn Download/Copy affordances, and the
+  // plaintext shows EXACTLY once. Byte-identical CoreUI→Tabler (CCard/CButton
+  // emit exactly these classes) — permanent completeness pin.
+  it("shows the one-time plaintext in a Tabler card with btn Download/Copy", async () => {
+    const PLAIN = "wJalrXUtnFEMIPLAINtextSECRETvalue0000000002";
+    stubFetch((call) => {
+      if (call.url === "/v1/ui/users/secrets" && call.init?.method === "POST") {
+        return jsonResponse({ access_key: "AKIANEW2", secret: PLAIN });
+      }
+      return listRoute()(call);
+    });
+    render(<UsersPanel />);
+    await flush();
+
+    fireEvent.click(screen.getByRole("button", { name: "Create secret" }));
+    expect(screen.getByTestId("create-secret-dialog")).toHaveClass("card");
+    fireEvent.click(
+      within(screen.getByTestId("create-secret-dialog")).getByRole("button", { name: "Create" }),
+    );
+    await flush();
+
+    const once = screen.getByTestId("secret-once");
+    expect(once).toHaveClass("card");
+    expect(once.querySelector(".card-body")).not.toBeNull();
+    expect(screen.queryAllByText(PLAIN)).toHaveLength(1);
+    expect(within(once).getByRole("button", { name: "Download" })).toHaveClass("btn");
+    expect(within(once).getByRole("button", { name: "Copy secret" })).toHaveClass("btn");
+  });
+
+  // Invariant pin (Review Focus 3): the 409 has_secrets reason renders
+  // INSIDE the dialog card (visible, never a silent failure). Byte-identical
+  // CoreUI→Tabler (CCard emits .card/.card-body) — permanent completeness
+  // pin.
+  it("surfaces the blocked-delete reason inside the dialog card", async () => {
+    stubFetch((call) => {
+      if (call.url === "/v1/ui/users/laptop" && call.init?.method === "DELETE") {
+        return errorResponse(409, { error: "user laptop has secrets", code: "has_secrets" });
+      }
+      return listRoute()(call);
+    });
+    render(<UsersPanel />);
+    await flush();
+
+    fireEvent.click(
+      within(screen.getByTestId("user-row-laptop")).getByRole("button", { name: "Delete user" }),
+    );
+    fireEvent.click(
+      within(screen.getByTestId("delete-user-dialog")).getByRole("button", {
+        name: "Delete permanently",
+      }),
+    );
+    await flush();
+
+    const dialog = screen.getByTestId("delete-user-dialog");
+    expect(dialog).toHaveClass("card");
+    expect(dialog.querySelector(".card-body")).not.toBeNull();
+    expect(within(dialog).getByText(/still has secrets/)).toBeInTheDocument();
   });
 });

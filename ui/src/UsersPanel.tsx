@@ -1,19 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
 import type { FormEvent } from "react";
-import {
-  CBadge,
-  CButton,
-  CCard,
-  CCardBody,
-  CFormInput,
-  CFormLabel,
-  CTable,
-  CTableBody,
-  CTableDataCell,
-  CTableHead,
-  CTableHeaderCell,
-  CTableRow,
-} from "@coreui/react";
 import { UiError, uiFetch, uiJson } from "./ui-api";
 import type { UiSecret, UiUser, UiUserList } from "./types";
 
@@ -44,55 +30,54 @@ function SecretsTable({
   onDelete: (secret: UiSecret) => void;
 }) {
   return (
-    <CTable striped>
-      <CTableHead>
-        <CTableRow>
-          <CTableHeaderCell>Access key</CTableHeaderCell>
-          {showOwner && <CTableHeaderCell>Owner</CTableHeaderCell>}
-          <CTableHeaderCell>Secret</CTableHeaderCell>
-          <CTableHeaderCell>Status</CTableHeaderCell>
-          <CTableHeaderCell>Created</CTableHeaderCell>
-          <CTableHeaderCell>Label</CTableHeaderCell>
-          <CTableHeaderCell>Actions</CTableHeaderCell>
-        </CTableRow>
-      </CTableHead>
-      <CTableBody>
+    <table className="table table-striped">
+      <thead>
+        <tr>
+          <th>Access key</th>
+          {showOwner && <th>Owner</th>}
+          <th>Secret</th>
+          <th>Status</th>
+          <th>Created</th>
+          <th>Label</th>
+          <th>Actions</th>
+        </tr>
+      </thead>
+      <tbody>
         {secrets.map((s) => (
-          <CTableRow
+          <tr
             key={s.access_key}
             data-testid={`secret-row-${s.access_key}`}
             // Revoked secrets stay visible — but visually distinct.
-            className={s.status === "revoked" ? "text-medium-emphasis" : undefined}
+            className={s.status === "revoked" ? "text-secondary" : undefined}
           >
-            <CTableDataCell>{s.access_key}</CTableDataCell>
-            {showOwner && <CTableDataCell>{s.owner}</CTableDataCell>}
-            <CTableDataCell>{s.secret_masked}</CTableDataCell>
-            <CTableDataCell>
-              <CBadge color={s.status === "active" ? "success" : "secondary"}>
+            <td>{s.access_key}</td>
+            {showOwner && <td>{s.owner}</td>}
+            <td>{s.secret_masked}</td>
+            <td>
+              <span className={`badge bg-${s.status === "active" ? "success" : "secondary"}`}>
                 {s.status === "active" ? "Active" : "Revoked"}
-              </CBadge>
-            </CTableDataCell>
-            <CTableDataCell>{new Date(s.created_ms).toISOString()}</CTableDataCell>
-            <CTableDataCell>{s.label}</CTableDataCell>
-            <CTableDataCell>
+              </span>
+            </td>
+            <td>{new Date(s.created_ms).toISOString()}</td>
+            <td>{s.label}</td>
+            <td>
               {s.status === "active" && (
-                <CButton color="warning" size="sm" onClick={() => onRevoke(s.access_key)}>
+                <button
+                  type="button"
+                  className="btn btn-warning btn-sm"
+                  onClick={() => onRevoke(s.access_key)}
+                >
                   Revoke
-                </CButton>
+                </button>
               )}
-              <CButton
-                color="danger"
-                size="sm"
-                className="ms-1"
-                onClick={() => onDelete(s)}
-              >
+              <button type="button" className="btn btn-danger btn-sm ms-1" onClick={() => onDelete(s)}>
                 Delete
-              </CButton>
-            </CTableDataCell>
-          </CTableRow>
+              </button>
+            </td>
+          </tr>
         ))}
-      </CTableBody>
-    </CTable>
+      </tbody>
+    </table>
   );
 }
 
@@ -114,29 +99,32 @@ function CreateUserDialog({
   };
 
   return (
-    <CCard className="mt-3" data-testid="create-user-dialog">
-      <CCardBody>
+    <div className="card mt-3" data-testid="create-user-dialog">
+      <div className="card-body">
         <h2 className="h5">Create user</h2>
         <form onSubmit={submit}>
           <div className="mb-2">
-            <CFormLabel htmlFor="user-name">Name</CFormLabel>
-            <CFormInput
+            <label className="form-label" htmlFor="user-name">
+              Name
+            </label>
+            <input
               id="user-name"
+              className="form-control"
               value={name}
               onChange={(e) => setName(e.target.value)}
               required
             />
           </div>
           {error && <p className="text-danger">{error}</p>}
-          <CButton type="submit" color="primary" size="sm">
+          <button type="submit" className="btn btn-primary btn-sm">
             Create
-          </CButton>
-          <CButton type="button" color="secondary" size="sm" className="ms-2" onClick={onClose}>
+          </button>
+          <button type="button" className="btn btn-secondary btn-sm ms-2" onClick={onClose}>
             Cancel
-          </CButton>
+          </button>
         </form>
-      </CCardBody>
-    </CCard>
+      </div>
+    </div>
   );
 }
 
@@ -161,37 +149,43 @@ function CreateSecretDialog({
   };
 
   return (
-    <CCard className="mt-3" data-testid="create-secret-dialog">
-      <CCardBody>
+    <div className="card mt-3" data-testid="create-secret-dialog">
+      <div className="card-body">
         <h2 className="h5">Create secret</h2>
         <form onSubmit={submit}>
           <div className="mb-2">
-            <CFormLabel htmlFor="secret-owner">Owner</CFormLabel>
-            <CFormInput
+            <label className="form-label" htmlFor="secret-owner">
+              Owner
+            </label>
+            <input
               id="secret-owner"
+              className="form-control"
               value={owner}
               onChange={(e) => setOwner(e.target.value)}
               placeholder="empty = the default account"
             />
           </div>
           <div className="mb-2">
-            <CFormLabel htmlFor="secret-label">Label</CFormLabel>
-            <CFormInput
+            <label className="form-label" htmlFor="secret-label">
+              Label
+            </label>
+            <input
               id="secret-label"
+              className="form-control"
               value={label}
               onChange={(e) => setLabel(e.target.value)}
             />
           </div>
           {error && <p className="text-danger">{error}</p>}
-          <CButton type="submit" color="primary" size="sm">
+          <button type="submit" className="btn btn-primary btn-sm">
             Create
-          </CButton>
-          <CButton type="button" color="secondary" size="sm" className="ms-2" onClick={onClose}>
+          </button>
+          <button type="button" className="btn btn-secondary btn-sm ms-2" onClick={onClose}>
             Cancel
-          </CButton>
+          </button>
         </form>
-      </CCardBody>
-    </CCard>
+      </div>
+    </div>
   );
 }
 
@@ -331,141 +325,161 @@ export function UsersPanel() {
     : [];
 
   return (
-    <div>
-      <div className="mb-2 d-flex flex-wrap gap-2">
-        <CButton color="primary" size="sm" onClick={() => setDialog({ kind: "create-user" })}>
-          Create user
-        </CButton>
-        <CButton color="primary" size="sm" onClick={() => setDialog({ kind: "create-secret" })}>
-          Create secret
-        </CButton>
-      </div>
-      {error && <p className="text-danger">Users unreachable: {error}</p>}
-      {data === null && !error && <p className="text-medium-emphasis">Loading users…</p>}
-      {data !== null && data.users.length === 0 && !error && (
-        <p className="text-medium-emphasis">No users</p>
-      )}
+    <div className="card">
+      <div className="card-body">
+        <div className="mb-2 d-flex flex-wrap gap-2">
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={() => setDialog({ kind: "create-user" })}
+          >
+            Create user
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={() => setDialog({ kind: "create-secret" })}
+          >
+            Create secret
+          </button>
+        </div>
+        {error && <p className="text-danger">Users unreachable: {error}</p>}
+        {data === null && !error && <p className="text-secondary">Loading users…</p>}
+        {data !== null && data.users.length === 0 && !error && (
+          <p className="text-secondary">No users</p>
+        )}
 
-      {data?.users.map((u) => (
-        <CCard key={u.name} className="mb-2" data-testid={`user-row-${u.name}`}>
-          <CCardBody>
-            <div className="d-flex flex-wrap align-items-center gap-2 mb-2">
-              <strong>{u.name}</strong>
-              <span className="text-medium-emphasis">
-                created {new Date(u.created_ms).toISOString()}
-              </span>
-              <CButton
-                color="danger"
-                size="sm"
-                className="ms-auto"
-                onClick={() => setDialog({ kind: "delete-user", user: u })}
-              >
-                Delete user
-              </CButton>
+        {data?.users.map((u) => (
+          <div key={u.name} className="card mb-2" data-testid={`user-row-${u.name}`}>
+            <div className="card-body">
+              <div className="d-flex flex-wrap align-items-center gap-2 mb-2">
+                <strong>{u.name}</strong>
+                <span className="text-secondary">
+                  created {new Date(u.created_ms).toISOString()}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm ms-auto"
+                  onClick={() => setDialog({ kind: "delete-user", user: u })}
+                >
+                  Delete user
+                </button>
+              </div>
+              {data.secrets.filter((s) => s.owner === u.name).length === 0 ? (
+                <p className="text-secondary">No secrets</p>
+              ) : (
+                <SecretsTable
+                  secrets={data.secrets.filter((s) => s.owner === u.name)}
+                  onRevoke={revokeSecret}
+                  onDelete={(s) => setDialog({ kind: "delete-secret", secret: s })}
+                />
+              )}
             </div>
-            {data.secrets.filter((s) => s.owner === u.name).length === 0 ? (
-              <p className="text-medium-emphasis">No secrets</p>
-            ) : (
+          </div>
+        ))}
+
+        {orphans.length > 0 && (
+          <div className="card mb-2" data-testid="other-secrets">
+            <div className="card-body">
+              <p className="mb-2">
+                Secrets without a user account <span className="text-secondary">(the implicit
+                &quot;default&quot; account or an unknown owner)</span>
+              </p>
               <SecretsTable
-                secrets={data.secrets.filter((s) => s.owner === u.name)}
+                secrets={orphans}
+                showOwner
                 onRevoke={revokeSecret}
                 onDelete={(s) => setDialog({ kind: "delete-secret", secret: s })}
               />
-            )}
-          </CCardBody>
-        </CCard>
-      ))}
+            </div>
+          </div>
+        )}
 
-      {orphans.length > 0 && (
-        <CCard className="mb-2" data-testid="other-secrets">
-          <CCardBody>
-            <p className="mb-2">
-              Secrets without a user account <span className="text-medium-emphasis">(the implicit
-              &quot;default&quot; account or an unknown owner)</span>
-            </p>
-            <SecretsTable
-              secrets={orphans}
-              showOwner
-              onRevoke={revokeSecret}
-              onDelete={(s) => setDialog({ kind: "delete-secret", secret: s })}
-            />
-          </CCardBody>
-        </CCard>
-      )}
+        {/* The one-time secret: the ONLY place the plaintext is shown. */}
+        {once && (
+          <div className="card mt-3 border-warning" data-testid="secret-once">
+            <div className="card-body">
+              <h2 className="h5">New secret — shown one time only</h2>
+              <p className="text-danger">
+                Save it now: this is the only time the secret is shown. The list keeps the mask
+                only.
+              </p>
+              <p>
+                Access key: <code>{once.access_key}</code>
+              </p>
+              <p>
+                Secret: <code>{once.secret}</code>
+              </p>
+              <button type="button" className="btn btn-primary btn-sm" onClick={downloadOnce}>
+                Download
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm ms-2"
+                onClick={copyOnce}
+              >
+                Copy secret
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm ms-2"
+                onClick={() => setOnce(null)}
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        )}
 
-      {/* The one-time secret: the ONLY place the plaintext is shown. */}
-      {once && (
-        <CCard className="mt-3 border-warning" data-testid="secret-once">
-          <CCardBody>
-            <h2 className="h5">New secret — shown one time only</h2>
-            <p className="text-danger">
-              Save it now: this is the only time the secret is shown. The list keeps the mask
-              only.
-            </p>
-            <p>
-              Access key: <code>{once.access_key}</code>
-            </p>
-            <p>
-              Secret: <code>{once.secret}</code>
-            </p>
-            <CButton color="primary" size="sm" onClick={downloadOnce}>
-              Download
-            </CButton>
-            <CButton color="secondary" size="sm" className="ms-2" onClick={copyOnce}>
-              Copy secret
-            </CButton>
-            <CButton
-              color="secondary"
-              size="sm"
-              className="ms-2"
-              onClick={() => setOnce(null)}
-            >
-              Close
-            </CButton>
-          </CCardBody>
-        </CCard>
-      )}
-
-      {dialog?.kind === "create-user" && (
-        <CreateUserDialog onClose={closeDialog} onSubmit={createUser} error={dialogError} />
-      )}
-      {dialog?.kind === "create-secret" && (
-        <CreateSecretDialog onClose={closeDialog} onSubmit={createSecret} error={dialogError} />
-      )}
-      {dialog?.kind === "delete-user" && (
-        <CCard className="mt-3" data-testid="delete-user-dialog">
-          <CCardBody>
-            <p>
-              Delete user «{dialog.user.name}»? Only users without secrets can be deleted — a
-              user with secrets (revoked included) is blocked and stays.
-            </p>
-            {dialogError && <p className="text-danger">{dialogError}</p>}
-            <CButton color="danger" size="sm" onClick={() => deleteUser(dialog.user)}>
-              Delete permanently
-            </CButton>
-            <CButton color="secondary" size="sm" className="ms-2" onClick={closeDialog}>
-              Cancel
-            </CButton>
-          </CCardBody>
-        </CCard>
-      )}
-      {dialog?.kind === "delete-secret" && (
-        <CCard className="mt-3" data-testid="delete-secret-dialog">
-          <CCardBody>
-            <p>
-              Delete secret «{dialog.secret.access_key}»? It stops working at once and cannot be
-              restored.
-            </p>
-            {dialogError && <p className="text-danger">{dialogError}</p>}
-            <CButton color="danger" size="sm" onClick={() => deleteSecret(dialog.secret.access_key)}>
-              Delete permanently
-            </CButton>
-            <CButton color="secondary" size="sm" className="ms-2" onClick={closeDialog}>
-              Cancel
-            </CButton>
-          </CCardBody>
-        </CCard>
-      )}
+        {dialog?.kind === "create-user" && (
+          <CreateUserDialog onClose={closeDialog} onSubmit={createUser} error={dialogError} />
+        )}
+        {dialog?.kind === "create-secret" && (
+          <CreateSecretDialog onClose={closeDialog} onSubmit={createSecret} error={dialogError} />
+        )}
+        {dialog?.kind === "delete-user" && (
+          <div className="card mt-3" data-testid="delete-user-dialog">
+            <div className="card-body">
+              <p>
+                Delete user «{dialog.user.name}»? Only users without secrets can be deleted — a
+                user with secrets (revoked included) is blocked and stays.
+              </p>
+              {dialogError && <p className="text-danger">{dialogError}</p>}
+              <button
+                type="button"
+                className="btn btn-danger btn-sm"
+                onClick={() => deleteUser(dialog.user)}
+              >
+                Delete permanently
+              </button>
+              <button type="button" className="btn btn-secondary btn-sm ms-2" onClick={closeDialog}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+        {dialog?.kind === "delete-secret" && (
+          <div className="card mt-3" data-testid="delete-secret-dialog">
+            <div className="card-body">
+              <p>
+                Delete secret «{dialog.secret.access_key}»? It stops working at once and cannot be
+                restored.
+              </p>
+              {dialogError && <p className="text-danger">{dialogError}</p>}
+              <button
+                type="button"
+                className="btn btn-danger btn-sm"
+                onClick={() => deleteSecret(dialog.secret.access_key)}
+              >
+                Delete permanently
+              </button>
+              <button type="button" className="btn btn-secondary btn-sm ms-2" onClick={closeDialog}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   );
 }
