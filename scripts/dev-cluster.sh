@@ -17,10 +17,13 @@ if [[ "${1:-}" == "--reset" ]]; then
   rm -rf "$DIR"
 fi
 
-if [[ ! -x "$BIN" ]]; then
-  echo "Building nodaric-node (debug)…"
-  cargo build -p nodaric-node --quiet
-fi
+# Always run cargo build: it is a fast no-op when nothing changed, but after a
+# pull of backend changes it rebuilds instead of silently reusing a stale binary
+# (which would serve outdated routes/endpoints — e.g. a new UI tab calling an API
+# route the old binary never had). Cargo's own fingerprinting is the authority on
+# staleness, so there is no manual mtime check here (unlike the UI below).
+echo "Building nodaric-node (debug)…"
+cargo build -p nodaric-node --quiet
 
 # The node serves the built UI from ui/dist (gitignored — it never arrives via
 # a pull), so rebuild it when it is missing or older than the frontend sources.
