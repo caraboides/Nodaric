@@ -20,8 +20,8 @@ function apply(theme: Theme): void {
   document.documentElement.dataset.bsTheme = theme;
 }
 
-// Apply the stored theme at module load — before first paint, so no
-// wrong-theme flash. The hook keeps <html> in sync afterwards.
+// Apply the stored theme at module load (idempotent; index.html's inline
+// script is the pre-paint guarantee). The hook keeps <html> in sync after.
 apply(readStored());
 
 export function useTheme(): { theme: Theme; toggleTheme(): void } {

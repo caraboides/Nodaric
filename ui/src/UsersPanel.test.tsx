@@ -291,8 +291,8 @@ describe("UsersPanel", () => {
   // Invariant pin (Review Focus 3): Active/Revoked badges carry distinct
   // Tabler styling hooks. The badge classes themselves are byte-identical
   // CoreUI→Tabler (CBadge emits badge bg-*), but the muted Revoked row class
-  // is a migration change (text-medium-emphasis → text-secondary) — genuine
-  // RED before conversion.
+  // is a migration change (CoreUI muted-emphasis class → text-secondary) —
+  // genuine RED before conversion.
   it("renders Active and Revoked badges with distinct Tabler styling hooks", async () => {
     stubFetch(
       listRoute({

@@ -1,9 +1,19 @@
 <!doctype html>
-<html lang="de">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Nodaric — Admin</title>
+    <script>
+      // Pre-paint theme guarantee: apply the stored Tabler theme before any
+      // paint; theme.ts re-applies it idempotently at module load.
+      try {
+        document.documentElement.dataset.bsTheme =
+          localStorage.getItem("nodaric-theme") === "dark" ? "dark" : "light";
+      } catch {
+        document.documentElement.dataset.bsTheme = "light";
+      }
+    </script>
   </head>
   <body>
     <div id="root"></div>
