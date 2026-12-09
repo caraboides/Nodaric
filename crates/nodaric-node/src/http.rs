@@ -1268,7 +1268,9 @@ fn config_rejection(resp: &nodaric_config::ConfigResponse) -> Response {
     };
     (
         status,
-        Json(serde_json::json!({"code": code, "error": resp.reason})),
+        Json(serde_json::json!(
+            {"code": code, "error": resp.reason.as_deref().unwrap_or("rejected")}
+        )),
     )
         .into_response()
 }

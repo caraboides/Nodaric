@@ -187,7 +187,7 @@ pub enum ConfigCmd {
     /// SigV4 verification and make the key never authenticatable. Deleting
     /// happens WITHOUT charset check: old keys (e.g. with `/`) stay
     /// deletable (rotation path: delete + create new).
-    #[error("S3User({access_key}, removed={removed})")]
+    #[error("S3User({access_key}, removed={removed}, revoked={revoked})")]
     S3User {
         access_key: String,
         secret: String,
