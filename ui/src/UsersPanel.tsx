@@ -128,43 +128,33 @@ function CreateUserDialog({
   );
 }
 
-/** Create-secret dialog: POST /v1/ui/users/secrets {"owner"?, "label"?}.
- *  Owner and label are both optional (an empty owner lands under the
- *  implicit account "default" — Task-6 Ruling 3). */
+/** Create-secret dialog for ONE user context: POST /v1/ui/users/secrets
+ *  {"owner": <user>, "label"?}. The owner IS the context (the user row the
+ *  button lives in) — there is no owner field; only the label is optional.
+ *  Ownerless secrets ("default") are created via CLI/API, never here. */
 function CreateSecretDialog({
+  user,
   onClose,
   onSubmit,
   error,
 }: {
+  user: string;
   onClose: () => void;
-  onSubmit: (owner: string, label: string) => Promise<void>;
+  onSubmit: (label: string) => Promise<void>;
   error: string | null;
 }) {
-  const [owner, setOwner] = useState("");
   const [label, setLabel] = useState("");
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    void onSubmit(owner, label);
+    void onSubmit(label);
   };
 
   return (
     <div className="card mt-3" data-testid="create-secret-dialog">
       <div className="card-body">
-        <h2 className="h5">Create secret</h2>
+        <h2 className="h5">Create secret for «{user}»</h2>
         <form onSubmit={submit}>
-          <div className="mb-2">
-            <label className="form-label" htmlFor="secret-owner">
-              Owner
-            </label>
-            <input
-              id="secret-owner"
-              className="form-control"
-              value={owner}
-              onChange={(e) => setOwner(e.target.value)}
-              placeholder="empty = the default account"
-            />
-          </div>
           <div className="mb-2">
             <label className="form-label" htmlFor="secret-label">
               Label
@@ -191,7 +181,7 @@ function CreateSecretDialog({
 
 type UserDialog =
   | { kind: "create-user" }
-  | { kind: "create-secret" }
+  | { kind: "create-secret"; user: string }
   | { kind: "delete-user"; user: UiUser }
   | { kind: "delete-secret"; secret: UiSecret }
   | null;
@@ -245,13 +235,13 @@ export function UsersPanel() {
       });
     });
 
-  /** Create secret: on success the plaintext lands in the one-time card
-   *  (shown ONCE) and the dialog closes + the list reloads. */
-  const createSecret = async (owner: string, label: string) => {
+  /** Create secret for one user: the owner is the context user (always sent).
+   *  On success the plaintext lands in the one-time card (shown ONCE) and
+   *  the dialog closes + the list reloads. */
+  const createSecret = async (user: string, label: string) => {
     setDialogError(null);
     try {
-      const body: { owner?: string; label?: string } = {};
-      if (owner !== "") body.owner = owner;
+      const body: { owner: string; label?: string } = { owner: user };
       if (label !== "") body.label = label;
       const created = await uiJson<{ access_key: string; secret: string }>("/v1/ui/users/secrets", {
         method: "POST",
@@ -335,13 +325,6 @@ export function UsersPanel() {
           >
             Create user
           </button>
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            onClick={() => setDialog({ kind: "create-secret" })}
-          >
-            Create secret
-          </button>
         </div>
         {error && <p className="text-danger">Users unreachable: {error}</p>}
         {data === null && !error && <p className="text-secondary">Loading users…</p>}
@@ -359,7 +342,14 @@ export function UsersPanel() {
                 </span>
                 <button
                   type="button"
-                  className="btn btn-danger btn-sm ms-auto"
+                  className="btn btn-primary btn-sm ms-auto"
+                  onClick={() => setDialog({ kind: "create-secret", user: u.name })}
+                >
+                  Create secret
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
                   onClick={() => setDialog({ kind: "delete-user", user: u })}
                 >
                   Delete user
@@ -435,7 +425,12 @@ export function UsersPanel() {
           <CreateUserDialog onClose={closeDialog} onSubmit={createUser} error={dialogError} />
         )}
         {dialog?.kind === "create-secret" && (
-          <CreateSecretDialog onClose={closeDialog} onSubmit={createSecret} error={dialogError} />
+          <CreateSecretDialog
+            user={dialog.user}
+            onClose={closeDialog}
+            onSubmit={(label) => createSecret(dialog.user, label)}
+            error={dialogError}
+          />
         )}
         {dialog?.kind === "delete-user" && (
           <div className="card mt-3" data-testid="delete-user-dialog">

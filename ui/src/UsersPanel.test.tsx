@@ -92,7 +92,9 @@ describe("UsersPanel", () => {
     expect(within(secretRow).getByRole("button", { name: "Delete" })).toBeInTheDocument();
 
     expect(screen.getByRole("button", { name: "Create user" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Create secret" })).toBeInTheDocument();
+    // Secret creation lives in the user context: the button sits in the user
+    // row (next to "Delete user") — there is no panel-level create-secret.
+    expect(within(userRow).getByRole("button", { name: "Create secret" })).toBeInTheDocument();
   });
 
   it("revoke_calls_endpoint_and_shows_revoked", async () => {
@@ -155,9 +157,14 @@ describe("UsersPanel", () => {
     render(<UsersPanel />);
     await flush();
 
-    fireEvent.click(screen.getByRole("button", { name: "Create secret" }));
+    // The button lives in the user row; the dialog is scoped to that user —
+    // there is NO owner field anymore (the owner IS the context).
+    fireEvent.click(
+      within(screen.getByTestId("user-row-laptop")).getByRole("button", { name: "Create secret" }),
+    );
     const dialog = screen.getByTestId("create-secret-dialog");
-    fireEvent.change(within(dialog).getByLabelText("Owner"), { target: { value: "laptop" } });
+    expect(within(dialog).getByText(/for «laptop»/)).toBeInTheDocument();
+    expect(within(dialog).queryByLabelText("Owner")).toBeNull();
     fireEvent.change(within(dialog).getByLabelText("Label"), { target: { value: "cli" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
     await flush();
@@ -268,6 +275,38 @@ describe("UsersPanel", () => {
     expect(screen.getByText(/without a user account/i)).toBeInTheDocument();
   });
 
+  // User-context creation (operator request 2026-12-09): every user row
+  // carries its own "Create secret" button; the dialog is scoped to that
+  // user; the request always sends owner = that user. Exactly one button
+  // per user — a panel-level global button would make the count higher.
+  it("creates a secret in the clicked user's context", async () => {
+    const calls = stubFetch((call) => {
+      if (call.url === "/v1/ui/users/secrets" && call.init?.method === "POST") {
+        return jsonResponse({ access_key: "AKIAPHONE", secret: "PLAINPHONESecretValue00000000001" });
+      }
+      return listRoute({
+        users: [USER, { name: "phone", created_ms: 1796515200000 }],
+        secrets: [],
+      })(call);
+    });
+    render(<UsersPanel />);
+    await flush();
+
+    expect(screen.getAllByRole("button", { name: "Create secret" })).toHaveLength(2);
+    fireEvent.click(
+      within(screen.getByTestId("user-row-phone")).getByRole("button", { name: "Create secret" }),
+    );
+    const dialog = screen.getByTestId("create-secret-dialog");
+    expect(within(dialog).getByText(/for «phone»/)).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+    await flush();
+
+    const post = calls.find((c) => c.url === "/v1/ui/users/secrets" && c.init?.method === "POST");
+    expect(post).toBeDefined();
+    expect(JSON.parse(String(post?.init?.body))).toEqual({ owner: "phone" });
+    expect(new Headers(post?.init?.headers).get("X-Nodar-UI")).toBe("1");
+  });
+
   // Migration-completeness pins (task 4, ruling P2/R-T2a): the panel chrome
   // is NEW under Tabler markup — genuine RED before conversion. The semantic
   // .table rows are byte-identical CoreUI→Tabler and cannot go red (DOM probe
@@ -330,7 +369,9 @@ describe("UsersPanel", () => {
     render(<UsersPanel />);
     await flush();
 
-    fireEvent.click(screen.getByRole("button", { name: "Create secret" }));
+    fireEvent.click(
+      within(screen.getByTestId("user-row-laptop")).getByRole("button", { name: "Create secret" }),
+    );
     expect(screen.getByTestId("create-secret-dialog")).toHaveClass("card");
     fireEvent.click(
       within(screen.getByTestId("create-secret-dialog")).getByRole("button", { name: "Create" }),
