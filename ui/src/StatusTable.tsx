@@ -1,42 +1,33 @@
-import {
-  CBadge,
-  CTable,
-  CTableBody,
-  CTableDataCell,
-  CTableHead,
-  CTableHeaderCell,
-  CTableRow,
-} from "@coreui/react";
 import type { StatusResponse } from "./types";
 
 export function StatusTable({ status }: { status: StatusResponse }) {
   return (
     <>
-      <CBadge color={status.writable ? "success" : "warning"}>
+      <span className={`badge ${status.writable ? "bg-success" : "bg-warning"}`}>
         {status.writable ? "Writing allowed" : "Writing locked"}
-      </CBadge>
-      <CTable striped>
-        <CTableHead>
-          <CTableRow>
-            <CTableHeaderCell>Node</CTableHeaderCell>
-            <CTableHeaderCell>Address</CTableHeaderCell>
-            <CTableHeaderCell>Status</CTableHeaderCell>
-            <CTableHeaderCell>Metadata</CTableHeaderCell>
-            <CTableHeaderCell>Data</CTableHeaderCell>
-          </CTableRow>
-        </CTableHead>
-        <CTableBody>
+      </span>
+      <table className="table table-striped">
+        <thead>
+          <tr>
+            <th>Node</th>
+            <th>Address</th>
+            <th>Status</th>
+            <th>Metadata</th>
+            <th>Data</th>
+          </tr>
+        </thead>
+        <tbody>
           {status.members.map((m) => (
-            <CTableRow key={m.node_id}>
-              <CTableDataCell>{m.node_id}</CTableDataCell>
-              <CTableDataCell>{m.addr}</CTableDataCell>
-              <CTableDataCell>{m.state}</CTableDataCell>
-              <CTableDataCell>{m.metadata_weight / 100}%</CTableDataCell>
-              <CTableDataCell>{m.data_weight / 100}%</CTableDataCell>
-            </CTableRow>
+            <tr key={m.node_id}>
+              <td>{m.node_id}</td>
+              <td>{m.addr}</td>
+              <td>{m.state}</td>
+              <td>{m.metadata_weight / 100}%</td>
+              <td>{m.data_weight / 100}%</td>
+            </tr>
           ))}
-        </CTableBody>
-      </CTable>
+        </tbody>
+      </table>
     </>
   );
 }

@@ -1,14 +1,4 @@
 import { useEffect, useState } from "react";
-import {
-  CBadge,
-  CProgressBar,
-  CTable,
-  CTableBody,
-  CTableDataCell,
-  CTableHead,
-  CTableHeaderCell,
-  CTableRow,
-} from "@coreui/react";
 import type { MemberInfo, RebuildHistoryEntry, RebuildJob, RebuildJobState, RebuildReport } from "./types";
 import "./rebuild.css";
 
@@ -104,23 +94,23 @@ function flowEdges(jobs: RebuildJob[], nodes: RingNode[]): FlowEdge[] {
 
 function StateBadge({ state }: { state: RebuildJobState }) {
   return (
-    <CBadge color={STATE_COLOR[state]} className={state === "done" ? "rebuild-state-done" : undefined}>
+    <span className={`badge bg-${STATE_COLOR[state]}${state === "done" ? " rebuild-state-done" : ""}`}>
       {STATE_LABEL[state]}
-    </CBadge>
+    </span>
   );
 }
 
 function FlowCells({ job }: { job: RebuildJob }) {
   return (
     <>
-      <CTableDataCell>
+      <td>
         {job.from.join(", ")} &rarr; <span title={job.to}>{shortId(job.to)}</span>
-      </CTableDataCell>
-      <CTableDataCell>
+      </td>
+      <td>
         <code className="rebuild-object" title={job.object}>
           {job.object}
         </code>
-      </CTableDataCell>
+      </td>
     </>
   );
 }
@@ -128,68 +118,75 @@ function FlowCells({ job }: { job: RebuildJob }) {
 /** Flow table under the ring: active jobs (queued/running). */
 function FlowTable({ jobs }: { jobs: RebuildJob[] }) {
   return (
-    <CTable striped>
-      <CTableHead>
-        <CTableRow>
-          <CTableHeaderCell>From &rarr; To</CTableHeaderCell>
-          <CTableHeaderCell>Object</CTableHeaderCell>
-          <CTableHeaderCell>MB/s</CTableHeaderCell>
-          <CTableHeaderCell>Progress</CTableHeaderCell>
-          <CTableHeaderCell>ETA</CTableHeaderCell>
-          <CTableHeaderCell>Status</CTableHeaderCell>
-          <CTableHeaderCell>Attempts</CTableHeaderCell>
-        </CTableRow>
-      </CTableHead>
-      <CTableBody>
+    <table className="table table-striped">
+      <thead>
+        <tr>
+          <th>From &rarr; To</th>
+          <th>Object</th>
+          <th>MB/s</th>
+          <th>Progress</th>
+          <th>ETA</th>
+          <th>Status</th>
+          <th>Attempts</th>
+        </tr>
+      </thead>
+      <tbody>
         {jobs.map((job) => (
-          <CTableRow key={job.id} data-testid={`rebuild-job-${job.id}`}>
+          <tr key={job.id} data-testid={`rebuild-job-${job.id}`}>
             <FlowCells job={job} />
-            <CTableDataCell>{job.mb_per_s}</CTableDataCell>
-            <CTableDataCell>
+            <td>{job.mb_per_s}</td>
+            <td>
               <div className="progress">
-                <CProgressBar color={STATE_COLOR[job.state]} value={job.pct}>
+                <div
+                  className={`progress-bar bg-${STATE_COLOR[job.state]}`}
+                  role="progressbar"
+                  aria-valuenow={job.pct}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  style={{ width: `${job.pct}%` }}
+                >
                   {job.pct} %
-                </CProgressBar>
+                </div>
               </div>
-            </CTableDataCell>
-            <CTableDataCell>{job.eta_s > 0 ? `${job.eta_s} s` : "—"}</CTableDataCell>
-            <CTableDataCell>
+            </td>
+            <td>{job.eta_s > 0 ? `${job.eta_s} s` : "—"}</td>
+            <td>
               <StateBadge state={job.state} />
-            </CTableDataCell>
-            <CTableDataCell>{job.attempts}</CTableDataCell>
-          </CTableRow>
+            </td>
+            <td>{job.attempts}</td>
+          </tr>
         ))}
-      </CTableBody>
-    </CTable>
+      </tbody>
+    </table>
   );
 }
 
 /** History: the last 20 done/failed (newest first) with duration. */
 function HistoryTable({ history }: { history: RebuildHistoryEntry[] }) {
   return (
-    <CTable striped>
-      <CTableHead>
-        <CTableRow>
-          <CTableHeaderCell>From &rarr; To</CTableHeaderCell>
-          <CTableHeaderCell>Object</CTableHeaderCell>
-          <CTableHeaderCell>Status</CTableHeaderCell>
-          <CTableHeaderCell>Duration</CTableHeaderCell>
-          <CTableHeaderCell>Attempts</CTableHeaderCell>
-        </CTableRow>
-      </CTableHead>
-      <CTableBody>
+    <table className="table table-striped">
+      <thead>
+        <tr>
+          <th>From &rarr; To</th>
+          <th>Object</th>
+          <th>Status</th>
+          <th>Duration</th>
+          <th>Attempts</th>
+        </tr>
+      </thead>
+      <tbody>
         {history.map((entry) => (
-          <CTableRow key={entry.id} data-testid={`rebuild-history-${entry.id}`}>
+          <tr key={entry.id} data-testid={`rebuild-history-${entry.id}`}>
             <FlowCells job={entry} />
-            <CTableDataCell>
+            <td>
               <StateBadge state={entry.state} />
-            </CTableDataCell>
-            <CTableDataCell>{entry.duration_s > 0 ? `${entry.duration_s} s` : "—"}</CTableDataCell>
-            <CTableDataCell>{entry.attempts}</CTableDataCell>
-          </CTableRow>
+            </td>
+            <td>{entry.duration_s > 0 ? `${entry.duration_s} s` : "—"}</td>
+            <td>{entry.attempts}</td>
+          </tr>
         ))}
-      </CTableBody>
-    </CTable>
+      </tbody>
+    </table>
   );
 }
 
@@ -204,50 +201,52 @@ export function RebuildView({ report, members }: { report: RebuildReport; member
   const noHistory = report.history.length === 0;
 
   return (
-    <div>
-      {report.coordinator !== null && (
-        <p className="text-medium-emphasis mb-2">Coordinator: {report.coordinator}</p>
-      )}
-      <svg
-        className="rebuild-ring"
-        viewBox={`0 0 ${RING.size} ${RING.size}`}
-        width={RING.size}
-        height={RING.size}
-        role="img"
-        aria-label="Rebuild ring: nodes and active data flows"
-      >
-        {edges.map((e) => (
-          <line
-            key={e.key}
-            x1={e.x1}
-            y1={e.y1}
-            x2={e.x2}
-            y2={e.y2}
-            className={`rebuild-edge rebuild-edge-${e.state}`}
-          />
-        ))}
-        {nodes.map((n) => (
-          <g key={n.node_id}>
-            <circle className="rebuild-node" cx={n.x} cy={n.y} r={RING.nodeRadius} />
-            <text
-              className="rebuild-node-label"
-              x={n.x}
-              y={n.y + RING.labelOffset}
-              textAnchor="middle"
-            >
-              {shortId(n.node_id)}
-            </text>
-          </g>
-        ))}
-      </svg>
-      {noJobs && noHistory && <p className="text-medium-emphasis">No rebuild active</p>}
-      {!noJobs && <FlowTable jobs={report.jobs} />}
-      {!noHistory && (
-        <>
-          <h3 className="mt-3">History (last 20)</h3>
-          <HistoryTable history={report.history} />
-        </>
-      )}
+    <div className="card">
+      <div className="card-body">
+        {report.coordinator !== null && (
+          <p className="text-secondary mb-2">Coordinator: {report.coordinator}</p>
+        )}
+        <svg
+          className="rebuild-ring"
+          viewBox={`0 0 ${RING.size} ${RING.size}`}
+          width={RING.size}
+          height={RING.size}
+          role="img"
+          aria-label="Rebuild ring: nodes and active data flows"
+        >
+          {edges.map((e) => (
+            <line
+              key={e.key}
+              x1={e.x1}
+              y1={e.y1}
+              x2={e.x2}
+              y2={e.y2}
+              className={`rebuild-edge rebuild-edge-${e.state}`}
+            />
+          ))}
+          {nodes.map((n) => (
+            <g key={n.node_id}>
+              <circle className="rebuild-node" cx={n.x} cy={n.y} r={RING.nodeRadius} />
+              <text
+                className="rebuild-node-label"
+                x={n.x}
+                y={n.y + RING.labelOffset}
+                textAnchor="middle"
+              >
+                {shortId(n.node_id)}
+              </text>
+            </g>
+          ))}
+        </svg>
+        {noJobs && noHistory && <p className="text-secondary">No rebuild active</p>}
+        {!noJobs && <FlowTable jobs={report.jobs} />}
+        {!noHistory && (
+          <>
+            <h3 className="mt-3">History (last 20)</h3>
+            <HistoryTable history={report.history} />
+          </>
+        )}
+      </div>
     </div>
   );
 }
@@ -293,10 +292,10 @@ export function RebuildPanel({ members }: { members: MemberInfo[] }) {
   }, []);
 
   if (error && !report) {
-    return <p className="text-medium-emphasis">Rebuild telemetry unreachable: {error}</p>;
+    return <p className="text-secondary">Rebuild telemetry unreachable: {error}</p>;
   }
   if (!report) {
-    return <p className="text-medium-emphasis">Loading rebuild…</p>;
+    return <p className="text-secondary">Loading rebuild…</p>;
   }
   return <RebuildView report={report} members={members} />;
 }

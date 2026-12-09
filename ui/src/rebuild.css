@@ -1,5 +1,7 @@
 /* Task 17: rebuild ring — node circle + animated flow edges.
-   Pure CSS (no new deps); colors = CoreUI/Bootstrap tokens. */
+   Pure CSS (no new deps); colors = Tabler theme tokens (--tblr-*), so the
+   ring follows the light/dark theme. Layout/animation rules kept as-is:
+   they encode real behavior Tabler utilities cannot express. */
 
 .rebuild-ring {
   display: block;
@@ -8,15 +10,15 @@
 }
 
 .rebuild-node {
-  fill: #f8f9fa;
-  stroke: #6c757d;
+  fill: var(--tblr-bg-surface);
+  stroke: var(--tblr-secondary);
   stroke-width: 2;
 }
 
 .rebuild-node-label {
   font-family: ui-monospace, SFMono-Regular, monospace;
   font-size: 10px;
-  fill: #212529;
+  fill: var(--tblr-body-color);
 }
 
 /* Object hex (bucket\0key) can be long: truncate visually, full
@@ -37,7 +39,7 @@
 
 /* running: green, dashed edge flows from source to target + pulsing */
 .rebuild-edge-running {
-  stroke: #198754;
+  stroke: var(--tblr-success);
   stroke-dasharray: 6 6;
   animation:
     rebuild-flow 0.9s linear infinite,
@@ -46,7 +48,7 @@
 
 /* queued: gray, static */
 .rebuild-edge-queued {
-  stroke: #6c757d;
+  stroke: var(--tblr-secondary);
   stroke-dasharray: 3 7;
 }
 

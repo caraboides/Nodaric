@@ -106,6 +106,13 @@ describe("RebuildPanel (polling container)", () => {
 });
 
 describe("RebuildView (rendering)", () => {
+  // Structural pin (Tabler migration, controller ruling P2): the panel chrome
+  // must be Tabler card markup (.card > .card-body).
+  it("wraps the panel content in Tabler card chrome", () => {
+    render(<RebuildView report={emptyReport} members={members} />);
+    expect(document.querySelector(".card .card-body")).not.toBeNull();
+  });
+
   it("shows the empty state when there are no jobs and no coordinator", () => {
     render(<RebuildView report={emptyReport} members={members} />);
     expect(screen.getByText("No rebuild active")).toBeInTheDocument();
