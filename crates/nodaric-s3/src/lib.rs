@@ -18,6 +18,7 @@
 
 pub mod buckets;
 pub mod chunked;
+pub mod metrics;
 pub mod multipart;
 pub mod objects;
 pub mod routes;
