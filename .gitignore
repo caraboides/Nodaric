@@ -6,3 +6,16 @@ ui/dist/
 review-*.diff
 task-*-report.md
 session.json
+
+# Agent/editor skill artifacts (installed locally, not part of the project)
+.agents/
+.aider/
+.cursorrules
+.lovable
+.windsurfrules
+AGENTS.md
+CLAUDE.md
+skills-lock.json
+# skills-src is a SYMLINK to the local skill store — no trailing slash
+# (a slash pattern only matches directories, not symlink entries).
+skills-src
