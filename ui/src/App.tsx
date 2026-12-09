@@ -8,6 +8,7 @@ import {
   IconUsers,
 } from "@tabler/icons-react";
 import { StatusTable } from "./StatusTable";
+import { StatusCards } from "./StatusCards";
 import { RebuildPanel } from "./RebuildPanel";
 import { BucketsPanel } from "./BucketsPanel";
 import { UsersPanel } from "./UsersPanel";
@@ -122,6 +123,7 @@ export function App() {
               <>
                 <h2 className="mb-2">Status</h2>
                 <p className="text-secondary mb-4">Cluster health and member weights</p>
+                <StatusCards status={status} />
                 <div className="row mb-4">
                   <div className="col-12 col-md-6">
                     <div className="progress">

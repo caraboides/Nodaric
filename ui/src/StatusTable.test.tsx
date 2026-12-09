@@ -9,13 +9,18 @@ const sample: StatusResponse = {
   version: "0.1.0",
   uptime_s: 12,
   writable: false,
-  buckets: null,
+  buckets: [],
   objects: null,
   members: [
     { node_id: "aaaa", addr: "127.0.0.1:9001", state: "alive", metadata_weight: 5000, data_weight: 5000 },
     { node_id: "bbbb", addr: "127.0.0.1:9002", state: "alive", metadata_weight: 5000, data_weight: 5000 },
     { node_id: "cccc", addr: "127.0.0.1:9003", state: "suspect", metadata_weight: 5000, data_weight: 5000 },
   ],
+  shards: 0,
+  shard_map_version: 0,
+  config_leader: null,
+  meta_stats: null,
+  gc_health: null,
 };
 
 describe("StatusTable", () => {

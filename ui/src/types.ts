@@ -12,9 +12,39 @@ export interface StatusResponse {
   version: string;
   uptime_s: number;
   writable: boolean;
-  buckets: number | null;
+  buckets: BucketStatus[];
   objects: number | null;
   members: MemberInfo[];
+  shards: number;
+  shard_map_version: number;
+  config_leader: string | null;
+  meta_stats: MetaStatEntry[] | null;
+  gc_health: GcHealthStatus | null;
+}
+
+// /v1/status sub-structures — field by field against crates/nodaric-node/
+// src/http.rs (BucketStatus, MetaStatEntry, GcHealthStatus; watcher view
+// <= 2 s old). consecutive_failures keys are the GcAbortCause variants
+// (serde snake_case).
+export interface BucketStatus {
+  name: string;
+  factor: number;
+  owner: string;
+  /** Epoch SECONDS (register writes seconds — x1000 for display). */
+  created_at: number;
+}
+
+export interface MetaStatEntry {
+  group_id: number;
+  size_bytes: number;
+  writes_1s: number;
+}
+
+export interface GcHealthStatus {
+  state: "healthy" | "frozen";
+  consecutive_failures: Record<string, number>;
+  last_error: string | null;
+  last_success_ms: number | null;
 }
 
 // ---------------------------------------------------------------------------
