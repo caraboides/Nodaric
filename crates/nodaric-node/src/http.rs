@@ -1030,8 +1030,9 @@ pub struct UserRequest {
 /// — non-empty, ASCII alphanumeric + `-`. Checked at the route BEFORE the
 /// command, so a name like "has secrets" can never hit the reason
 /// matching of the apply (the `has secrets` reason would be a substring
-/// collision and answer the wrong code).
-fn valid_user_name(name: &str) -> bool {
+/// collision and answer the wrong code). pub(crate) since user-management
+/// Task 6: the UI user routes (ui/users.rs) check the same rule.
+pub(crate) fn valid_user_name(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
@@ -4031,5 +4032,342 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         assert_eq!(json_of(res).await["code"], serde_json::json!("invalid"));
+    }
+
+    // ------------------------------------------------------------------
+    // Task 6 (user management): the UI routes /v1/ui/users — the same
+    // session + CSRF gate as the UI bucket surface, on a REAL
+    // single-node config role (setup like the config route tests above).
+    // ------------------------------------------------------------------
+
+    /// UI test app: the UI port routes + the connect-info the login
+    /// rate limit needs.
+    fn ui_test_app(state: Arc<AppState>) -> Router {
+        ui_app(state).layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 5555))))
+    }
+
+    /// Commit an admin token on the role (test setup — the plaintext
+    /// exists only here, like the CLI create). Returns the plaintext.
+    async fn ui_test_token(state: &Arc<AppState>) -> String {
+        let token = random_hex(32);
+        let id = random_hex(8);
+        let token_hash = nodaric_config::admin_token_hash(&id, &token);
+        state
+            .raft
+            .as_ref()
+            .unwrap()
+            .role
+            .execute(nodaric_config::ConfigCmd::AdminToken {
+                id,
+                token_hash,
+                created_at_ms: 0,
+                revoked: false,
+            })
+            .await
+            .unwrap();
+        token
+    }
+
+    /// Login via /v1/ui/login; returns the session cookie value.
+    async fn ui_login(app: &Router, token: &str) -> String {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/ui/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::json!({"token": token}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let cookie = res
+            .headers()
+            .get(axum::http::header::SET_COOKIE)
+            .expect("login sets the session cookie")
+            .to_str()
+            .unwrap()
+            .to_string();
+        cookie
+            .split(';')
+            .next()
+            .unwrap()
+            .strip_prefix("nodaric_ui_session=")
+            .unwrap()
+            .to_string()
+    }
+
+    /// POST to a UI route with session + CSRF header.
+    fn ui_post(path: &str, body: serde_json::Value, session: &str) -> Request<Body> {
+        Request::post(path)
+            .header("content-type", "application/json")
+            .header("cookie", format!("nodaric_ui_session={session}"))
+            .header("x-nodar-ui", "1")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    /// GET to a UI route with the session (GET needs no CSRF header).
+    fn ui_get(path: &str, session: &str) -> Request<Body> {
+        Request::get(path)
+            .header("cookie", format!("nodaric_ui_session={session}"))
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    /// DELETE to a UI route with session + CSRF header.
+    fn ui_delete(path: &str, session: &str) -> Request<Body> {
+        Request::delete(path)
+            .header("cookie", format!("nodaric_ui_session={session}"))
+            .header("x-nodar-ui", "1")
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    /// Gate: without a session 401 (read + write alike); with a session
+    /// but without the CSRF header 400 `csrf_guard`; with both the GET
+    /// serves the (empty) lists.
+    #[tokio::test]
+    async fn ui_users_gated_by_session_and_csrf() {
+        let (state, _dir) = raft_state().await;
+        let app = ui_test_app(state.clone());
+        // No session: 401 — no enumeration, generic like the middleware.
+        let res = app
+            .clone()
+            .oneshot(Request::get("/v1/ui/users").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let res = app
+            .clone()
+            .oneshot(ui_post(
+                "/v1/ui/users",
+                serde_json::json!({"name": "alice"}),
+                "",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        // Session + write WITHOUT the CSRF header: 400 csrf_guard.
+        let token = ui_test_token(&state).await;
+        let session = ui_login(&app, &token).await;
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/ui/users")
+                    .header("content-type", "application/json")
+                    .header("cookie", format!("nodaric_ui_session={session}"))
+                    .body(Body::from(r#"{"name":"alice"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(json_of(res).await["code"], serde_json::json!("csrf_guard"));
+        // Session + GET: 200 with the empty lists.
+        let res = app.oneshot(ui_get("/v1/ui/users", &session)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = json_of(res).await;
+        assert_eq!(body["users"], serde_json::json!([]));
+        assert_eq!(body["secrets"], serde_json::json!([]));
+    }
+
+    /// Lifecycle: create user (201) -> duplicate 409 / invalid name 400
+    /// -> create secret (plaintext ONCE) -> list (masked, never the
+    /// plaintext) -> user delete blocked with 409 has_secrets (revoked
+    /// included) -> revoke (double revoke 404) -> secret delete -> user
+    /// delete -> unknown entries 404.
+    #[tokio::test]
+    async fn ui_users_secret_lifecycle() {
+        let (state, _dir) = raft_state().await;
+        let app = ui_test_app(state.clone());
+        let token = ui_test_token(&state).await;
+        let session = ui_login(&app, &token).await;
+
+        // Create the user.
+        let res = app
+            .clone()
+            .oneshot(ui_post(
+                "/v1/ui/users",
+                serde_json::json!({"name": "alice"}),
+                &session,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let body = json_of(res).await;
+        assert_eq!(body["name"], serde_json::json!("alice"));
+        assert!(body["created_ms"].as_u64().unwrap() > 0);
+
+        // Duplicate -> 409 already_exists.
+        let res = app
+            .clone()
+            .oneshot(ui_post(
+                "/v1/ui/users",
+                serde_json::json!({"name": "alice"}),
+                &session,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            json_of(res).await["code"],
+            serde_json::json!("already_exists")
+        );
+
+        // Invalid name -> 400 invalid BEFORE the reason matching (the
+        // "has secrets" collision edge, carry Task-2).
+        let res = app
+            .clone()
+            .oneshot(ui_post(
+                "/v1/ui/users",
+                serde_json::json!({"name": "has secrets"}),
+                &session,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(json_of(res).await["code"], serde_json::json!("invalid"));
+
+        // Create the secret for alice: the plaintext ONCE.
+        let res = app
+            .clone()
+            .oneshot(ui_post(
+                "/v1/ui/users/secrets",
+                serde_json::json!({"owner": "alice", "label": "ui-test"}),
+                &session,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = json_of(res).await;
+        let access_key = body["access_key"].as_str().unwrap().to_string();
+        let secret = body["secret"].as_str().unwrap().to_string();
+        assert_eq!(secret.len(), 40);
+
+        // List: users + secrets with the constant mask — never the
+        // plaintext (ledger rule: no secret in status).
+        let res = app
+            .clone()
+            .oneshot(ui_get("/v1/ui/users", &session))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = json_of(res).await;
+        let users = body["users"].as_array().unwrap();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0]["name"], serde_json::json!("alice"));
+        assert!(users[0]["created_ms"].as_u64().unwrap() > 0);
+        let secrets = body["secrets"].as_array().unwrap();
+        assert_eq!(secrets.len(), 1);
+        assert_eq!(secrets[0]["access_key"], serde_json::json!(access_key));
+        assert_eq!(secrets[0]["owner"], serde_json::json!("alice"));
+        assert_eq!(secrets[0]["status"], serde_json::json!("active"));
+        assert_eq!(secrets[0]["label"], serde_json::json!("ui-test"));
+        assert_eq!(secrets[0]["secret_masked"], serde_json::json!("********"));
+        assert!(secrets[0]["created_ms"].as_u64().unwrap() > 0);
+        assert!(!body.to_string().contains(&secret));
+
+        // Delete the user while the secret exists -> 409 has_secrets.
+        let res = app
+            .clone()
+            .oneshot(ui_delete("/v1/ui/users/alice", &session))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        assert_eq!(json_of(res).await["code"], serde_json::json!("has_secrets"));
+
+        // Revoke -> 204; the block stays (revoked included).
+        let res = app
+            .clone()
+            .oneshot(ui_post(
+                &format!("/v1/ui/users/secrets/{access_key}/revoke"),
+                serde_json::json!({}),
+                &session,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        let res = app
+            .clone()
+            .oneshot(ui_delete("/v1/ui/users/alice", &session))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        assert_eq!(json_of(res).await["code"], serde_json::json!("has_secrets"));
+
+        // Revoke again -> 404 not_found (missing == already revoked,
+        // like the config route).
+        let res = app
+            .clone()
+            .oneshot(ui_post(
+                &format!("/v1/ui/users/secrets/{access_key}/revoke"),
+                serde_json::json!({}),
+                &session,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        assert_eq!(json_of(res).await["code"], serde_json::json!("not_found"));
+
+        // Delete the secret -> then the user delete succeeds.
+        let res = app
+            .clone()
+            .oneshot(ui_delete(
+                &format!("/v1/ui/users/secrets/{access_key}"),
+                &session,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        let res = app
+            .clone()
+            .oneshot(ui_delete("/v1/ui/users/alice", &session))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+        // Unknown secret / user -> 404 not_found.
+        let res = app
+            .clone()
+            .oneshot(ui_delete("/v1/ui/users/secrets/ghost", &session))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        assert_eq!(json_of(res).await["code"], serde_json::json!("not_found"));
+        let res = app
+            .oneshot(ui_delete("/v1/ui/users/ghost", &session))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        assert_eq!(json_of(res).await["code"], serde_json::json!("not_found"));
+    }
+
+    /// Ruling 3 via the UI: an ownerless secret create lands under the
+    /// reserved implicit account "default" — and the list never shows
+    /// the plaintext.
+    #[tokio::test]
+    async fn ui_users_ownerless_secret_lands_under_default() {
+        let (state, _dir) = raft_state().await;
+        let app = ui_test_app(state.clone());
+        let token = ui_test_token(&state).await;
+        let session = ui_login(&app, &token).await;
+        let res = app
+            .clone()
+            .oneshot(ui_post(
+                "/v1/ui/users/secrets",
+                serde_json::json!({}),
+                &session,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = json_of(res).await;
+        let secret = body["secret"].as_str().unwrap().to_string();
+        let res = app.oneshot(ui_get("/v1/ui/users", &session)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = json_of(res).await;
+        assert_eq!(body["secrets"][0]["owner"], serde_json::json!("default"));
+        assert!(!body.to_string().contains(&secret));
     }
 }
