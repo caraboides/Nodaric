@@ -1,6 +1,6 @@
 # Admin UI: Observability & Polish — Design
 
-Date: 2026-12-09. Status: draft — builder check pending, operator approval pending.
+Date: 2026-12-09. Status: APPROVED by the operator (2026-12-09), after builder check.
 Location note: the repo convention is `docs/design-*.md` (see `design-user-management.md`,
 `design-tabler-ui.md`), so this spec lives there instead of `docs/superpowers/specs/`.
 
