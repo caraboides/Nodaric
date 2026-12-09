@@ -26,7 +26,7 @@ function SecretsTable({
 }: {
   secrets: UiSecret[];
   showOwner?: boolean;
-  onRevoke: (accessKey: string) => void;
+  onRevoke: (secret: UiSecret) => void;
   onDelete: (secret: UiSecret) => void;
 }) {
   return (
@@ -54,7 +54,7 @@ function SecretsTable({
             {showOwner && <td>{s.owner}</td>}
             <td>{s.secret_masked}</td>
             <td>
-              <span className={`badge bg-${s.status === "active" ? "success" : "secondary"}`}>
+              <span className={`badge bg-${s.status === "active" ? "success-lt" : "secondary-lt"}`}>
                 {s.status === "active" ? "Active" : "Revoked"}
               </span>
             </td>
@@ -64,13 +64,13 @@ function SecretsTable({
               {s.status === "active" && (
                 <button
                   type="button"
-                  className="btn btn-warning btn-sm"
-                  onClick={() => onRevoke(s.access_key)}
+                  className="btn btn-outline-warning btn-sm"
+                  onClick={() => onRevoke(s)}
                 >
                   Revoke
                 </button>
               )}
-              <button type="button" className="btn btn-danger btn-sm ms-1" onClick={() => onDelete(s)}>
+              <button type="button" className="btn btn-outline-danger btn-sm ms-1" onClick={() => onDelete(s)}>
                 Delete
               </button>
             </td>
@@ -99,9 +99,9 @@ function CreateUserDialog({
   };
 
   return (
-    <div className="card mt-3" data-testid="create-user-dialog">
+    <div className="card mt-4" data-testid="create-user-dialog">
       <div className="card-body">
-        <h2 className="h5">Create user</h2>
+        <h3 className="h5">Create user</h3>
         <form onSubmit={submit}>
           <div className="mb-2">
             <label className="form-label" htmlFor="user-name">
@@ -119,7 +119,7 @@ function CreateUserDialog({
           <button type="submit" className="btn btn-primary btn-sm">
             Create
           </button>
-          <button type="button" className="btn btn-secondary btn-sm ms-2" onClick={onClose}>
+          <button type="button" className="btn btn-ghost btn-sm ms-2" onClick={onClose}>
             Cancel
           </button>
         </form>
@@ -151,9 +151,9 @@ function CreateSecretDialog({
   };
 
   return (
-    <div className="card mt-3" data-testid="create-secret-dialog">
+    <div className="card mt-4" data-testid="create-secret-dialog">
       <div className="card-body">
-        <h2 className="h5">Create secret for «{user}»</h2>
+        <h3 className="h5">Create secret for «{user}»</h3>
         <form onSubmit={submit}>
           <div className="mb-2">
             <label className="form-label" htmlFor="secret-label">
@@ -170,7 +170,7 @@ function CreateSecretDialog({
           <button type="submit" className="btn btn-primary btn-sm">
             Create
           </button>
-          <button type="button" className="btn btn-secondary btn-sm ms-2" onClick={onClose}>
+          <button type="button" className="btn btn-ghost btn-sm ms-2" onClick={onClose}>
             Cancel
           </button>
         </form>
@@ -183,6 +183,7 @@ type UserDialog =
   | { kind: "create-user" }
   | { kind: "create-secret"; user: string }
   | { kind: "delete-user"; user: UiUser }
+  | { kind: "revoke-secret"; secret: UiSecret }
   | { kind: "delete-secret"; secret: UiSecret }
   | null;
 
@@ -257,16 +258,14 @@ export function UsersPanel() {
     }
   };
 
-  const revokeSecret = async (accessKey: string) => {
-    try {
+  /** Revoking is TERMINAL (no un-revoke) — the dialog confirms first;
+   *  runDialogAction closes + reloads on success, errors stay in the dialog. */
+  const revokeSecret = (accessKey: string) =>
+    runDialogAction(async () => {
       await uiFetch(`/v1/ui/users/secrets/${encodeURIComponent(accessKey)}/revoke`, {
         method: "POST",
       });
-      await load();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    }
-  };
+    });
 
   const deleteSecret = (accessKey: string) =>
     runDialogAction(async () => {
@@ -317,7 +316,7 @@ export function UsersPanel() {
   return (
     <div className="card">
       <div className="card-body">
-        <div className="mb-2 d-flex flex-wrap gap-2">
+        <div className="mb-3 d-flex flex-wrap gap-2">
           <button
             type="button"
             className="btn btn-primary btn-sm"
@@ -329,11 +328,11 @@ export function UsersPanel() {
         {error && <p className="text-danger">Users unreachable: {error}</p>}
         {data === null && !error && <p className="text-secondary">Loading users…</p>}
         {data !== null && data.users.length === 0 && !error && (
-          <p className="text-secondary">No users</p>
+          <p className="text-secondary">No users yet — «Create user» adds the first one.</p>
         )}
 
         {data?.users.map((u) => (
-          <div key={u.name} className="card mb-2" data-testid={`user-row-${u.name}`}>
+          <div key={u.name} className="card mb-3" data-testid={`user-row-${u.name}`}>
             <div className="card-body">
               <div className="d-flex flex-wrap align-items-center gap-2 mb-2">
                 <strong>{u.name}</strong>
@@ -342,14 +341,14 @@ export function UsersPanel() {
                 </span>
                 <button
                   type="button"
-                  className="btn btn-primary btn-sm ms-auto"
+                  className="btn btn-outline-primary btn-sm ms-auto"
                   onClick={() => setDialog({ kind: "create-secret", user: u.name })}
                 >
                   Create secret
                 </button>
                 <button
                   type="button"
-                  className="btn btn-danger btn-sm"
+                  className="btn btn-outline-danger btn-sm"
                   onClick={() => setDialog({ kind: "delete-user", user: u })}
                 >
                   Delete user
@@ -360,7 +359,7 @@ export function UsersPanel() {
               ) : (
                 <SecretsTable
                   secrets={data.secrets.filter((s) => s.owner === u.name)}
-                  onRevoke={revokeSecret}
+                  onRevoke={(s) => setDialog({ kind: "revoke-secret", secret: s })}
                   onDelete={(s) => setDialog({ kind: "delete-secret", secret: s })}
                 />
               )}
@@ -369,7 +368,7 @@ export function UsersPanel() {
         ))}
 
         {orphans.length > 0 && (
-          <div className="card mb-2" data-testid="other-secrets">
+          <div className="card mb-3" data-testid="other-secrets">
             <div className="card-body">
               <p className="mb-2">
                 Secrets without a user account <span className="text-secondary">(the implicit
@@ -378,7 +377,7 @@ export function UsersPanel() {
               <SecretsTable
                 secrets={orphans}
                 showOwner
-                onRevoke={revokeSecret}
+                onRevoke={(s) => setDialog({ kind: "revoke-secret", secret: s })}
                 onDelete={(s) => setDialog({ kind: "delete-secret", secret: s })}
               />
             </div>
@@ -387,13 +386,13 @@ export function UsersPanel() {
 
         {/* The one-time secret: the ONLY place the plaintext is shown. */}
         {once && (
-          <div className="card mt-3 border-warning" data-testid="secret-once">
+          <div className="card mt-4 border-warning" data-testid="secret-once">
             <div className="card-body">
-              <h2 className="h5">New secret — shown one time only</h2>
-              <p className="text-danger">
+              <h3 className="h5">New secret — shown one time only</h3>
+              <div className="alert alert-warning" role="alert">
                 Save it now: this is the only time the secret is shown. The list keeps the mask
                 only.
-              </p>
+              </div>
               <p>
                 Access key: <code>{once.access_key}</code>
               </p>
@@ -405,14 +404,14 @@ export function UsersPanel() {
               </button>
               <button
                 type="button"
-                className="btn btn-secondary btn-sm ms-2"
+                className="btn btn-ghost btn-sm ms-2"
                 onClick={copyOnce}
               >
                 Copy secret
               </button>
               <button
                 type="button"
-                className="btn btn-secondary btn-sm ms-2"
+                className="btn btn-ghost btn-sm ms-2"
                 onClick={() => setOnce(null)}
               >
                 Close
@@ -433,7 +432,7 @@ export function UsersPanel() {
           />
         )}
         {dialog?.kind === "delete-user" && (
-          <div className="card mt-3" data-testid="delete-user-dialog">
+          <div className="card mt-4" data-testid="delete-user-dialog">
             <div className="card-body">
               <p>
                 Delete user «{dialog.user.name}»? Only users without secrets can be deleted — a
@@ -447,7 +446,7 @@ export function UsersPanel() {
               >
                 Delete permanently
               </button>
-              <button type="button" className="btn btn-secondary btn-sm ms-2" onClick={closeDialog}>
+              <button type="button" className="btn btn-ghost btn-sm ms-2" onClick={closeDialog}>
                 Cancel
               </button>
             </div>
@@ -468,7 +467,29 @@ export function UsersPanel() {
               >
                 Delete permanently
               </button>
-              <button type="button" className="btn btn-secondary btn-sm ms-2" onClick={closeDialog}>
+              <button type="button" className="btn btn-ghost btn-sm ms-2" onClick={closeDialog}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+        {dialog?.kind === "revoke-secret" && (
+          <div className="card mt-4" data-testid="revoke-secret-dialog">
+            <div className="card-body">
+              <h3 className="h5">Revoke secret</h3>
+              <p>
+                Revoke secret «{dialog.secret.access_key}»? It stops working at once and cannot be
+                restored.
+              </p>
+              {dialogError && <p className="text-danger">{dialogError}</p>}
+              <button
+                type="button"
+                className="btn btn-warning btn-sm"
+                onClick={() => revokeSecret(dialog.secret.access_key)}
+              >
+                Revoke permanently
+              </button>
+              <button type="button" className="btn btn-ghost btn-sm ms-2" onClick={closeDialog}>
                 Cancel
               </button>
             </div>

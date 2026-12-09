@@ -119,6 +119,11 @@ describe("UsersPanel", () => {
     );
     await flush();
 
+    // Revoke is TERMINAL (no un-revoke) — it confirms first (design pass).
+    const confirmDialog = screen.getByTestId("revoke-secret-dialog");
+    fireEvent.click(within(confirmDialog).getByRole("button", { name: "Revoke permanently" }));
+    await flush();
+
     const post = calls.find((c) => c.url === `/v1/ui/users/secrets/${SECRET.access_key}/revoke`);
     expect(post).toBeDefined();
     // Contract task 3/6: POST + CSRF header (write).
@@ -347,10 +352,10 @@ describe("UsersPanel", () => {
 
     expect(within(screen.getByTestId("secret-row-AKIAEXAMPLE")).getByText("Active")).toHaveClass(
       "badge",
-      "bg-success",
+      "bg-success-lt",
     );
     const revokedRow = screen.getByTestId("secret-row-AKIAREVOKED");
-    expect(within(revokedRow).getByText("Revoked")).toHaveClass("badge", "bg-secondary");
+    expect(within(revokedRow).getByText("Revoked")).toHaveClass("badge", "bg-secondary-lt");
     expect(revokedRow).toHaveClass("text-secondary");
   });
 
@@ -414,5 +419,40 @@ describe("UsersPanel", () => {
     expect(dialog).toHaveClass("card");
     expect(dialog.querySelector(".card-body")).not.toBeNull();
     expect(within(dialog).getByText(/still has secrets/)).toBeInTheDocument();
+  });
+
+  // Design pass: revoke is TERMINAL (no un-revoke) — it confirms first, and
+  // cancel leaves the secret untouched.
+  it("canceling the revoke dialog leaves the secret active", async () => {
+    const calls = stubFetch(listRoute());
+    render(<UsersPanel />);
+    await flush();
+
+    fireEvent.click(
+      within(screen.getByTestId("secret-row-AKIAEXAMPLE")).getByRole("button", { name: "Revoke" }),
+    );
+    await flush();
+    expect(screen.getByTestId("revoke-secret-dialog")).toBeInTheDocument();
+    fireEvent.click(
+      within(screen.getByTestId("revoke-secret-dialog")).getByRole("button", { name: "Cancel" }),
+    );
+    await flush();
+
+    expect(calls.some((c) => c.url.includes("/revoke"))).toBe(false);
+    expect(
+      within(screen.getByTestId("secret-row-AKIAEXAMPLE")).getByText("Active"),
+    ).toBeInTheDocument();
+  });
+
+  // Design pass (ux-design: empty states carry a call to action): the empty
+  // state points at the toolbar primary — guidance, never a duplicate button
+  // (ui-design: one primary CTA per viewport).
+  it("points at the create action when no users exist", async () => {
+    stubFetch(listRoute({ users: [], secrets: [] }));
+    render(<UsersPanel />);
+    await flush();
+
+    expect(screen.getByText(/No users yet/)).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "Create user" })).toHaveLength(1);
   });
 });

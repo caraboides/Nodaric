@@ -48,9 +48,9 @@ function MkdirDialog({
   };
 
   return (
-    <div className="card mt-3" data-testid="mkdir-dialog">
+    <div className="card mt-4" data-testid="mkdir-dialog">
       <div className="card-body">
-        <h2 className="h5">Create folder</h2>
+        <h3 className="h5">Create folder</h3>
         <form onSubmit={submit}>
           <div className="mb-2">
             <label className="form-label" htmlFor="mkdir-name">
@@ -68,7 +68,7 @@ function MkdirDialog({
           <button type="submit" className="btn btn-primary btn-sm" disabled={busy}>
             Create
           </button>
-          <button type="button" className="btn btn-secondary btn-sm ms-2" onClick={onClose}>
+          <button type="button" className="btn btn-ghost btn-sm ms-2" onClick={onClose}>
             Cancel
           </button>
         </form>
@@ -280,11 +280,11 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
       <div className="card-body">
         <div className="mb-2 d-flex flex-wrap align-items-center gap-2">
           {onBack && (
-            <button type="button" className="btn btn-secondary btn-sm" onClick={onBack}>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={onBack}>
               Back to bucket list
             </button>
           )}
-          <button type="button" className="btn btn-primary btn-sm" onClick={() => setDialog({ kind: "mkdir" })}>
+          <button type="button" className="btn btn-outline-primary btn-sm" onClick={() => setDialog({ kind: "mkdir" })}>
             Create folder
           </button>
           <input
@@ -374,7 +374,7 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
                           could not leave the view orphaned. */}
                       <button
                         type="button"
-                        className="btn btn-danger btn-sm"
+                        className="btn btn-outline-danger btn-sm"
                         disabled={deleteJobId !== null}
                         onClick={() => void startFolderDelete(f)}
                       >
@@ -391,12 +391,12 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
                   <td>{e.size}</td>
                   <td>{new Date(e.last_modified_ms).toISOString()}</td>
                   <td>
-                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => void download(e)}>
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => void download(e)}>
                       Download
                     </button>
                     <button
                       type="button"
-                      className="btn btn-danger btn-sm ms-1"
+                      className="btn btn-outline-danger btn-sm ms-1"
                       onClick={() => setDialog({ kind: "deleteFile", entry: e })}
                     >
                       Delete
@@ -408,7 +408,7 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
           </table>
         )}
         {nextCursor && (
-          <button type="button" className="btn btn-secondary btn-sm mt-2" onClick={loadMore}>
+          <button type="button" className="btn btn-ghost btn-sm mt-2" onClick={loadMore}>
             Load more
           </button>
         )}
@@ -417,7 +417,7 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
           <MkdirDialog onClose={closeDialog} onSubmit={createFolder} error={dialogError} busy={dialogBusy} />
         )}
         {dialog?.kind === "deleteFile" && (
-          <div className="card mt-3" data-testid="delete-file-dialog">
+          <div className="card mt-4" data-testid="delete-file-dialog">
             <div className="card-body">
               <p>Delete object «{dialog.entry.key}»?</p>
               {dialogError && <p className="text-danger">{dialogError}</p>}
@@ -429,14 +429,14 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
               >
                 Delete permanently
               </button>
-              <button type="button" className="btn btn-secondary btn-sm ms-2" onClick={closeDialog}>
+              <button type="button" className="btn btn-ghost btn-sm ms-2" onClick={closeDialog}>
                 Cancel
               </button>
             </div>
           </div>
         )}
         {dialog?.kind === "deleteFolder" && (
-          <div className="card mt-3" data-testid="folder-delete-dialog">
+          <div className="card mt-4" data-testid="folder-delete-dialog">
             <div className="card-body">
               <p>
                 Folder «{dialog.prefix}» contains {dialog.count} keys (incl. marker). Delete
@@ -451,7 +451,7 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
               >
                 Yes, delete
               </button>
-              <button type="button" className="btn btn-secondary btn-sm ms-2" onClick={closeDialog}>
+              <button type="button" className="btn btn-ghost btn-sm ms-2" onClick={closeDialog}>
                 No
               </button>
             </div>

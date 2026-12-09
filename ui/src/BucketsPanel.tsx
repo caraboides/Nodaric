@@ -115,12 +115,12 @@ export function DeleteJobView({
   const active = job.state === "queued" || job.state === "running";
   const terminal = TERMINAL_STATES.has(job.state);
   return (
-    <div className="card mt-3" data-testid={`delete-job-${job.id}`}>
+    <div className="card mt-4" data-testid={`delete-job-${job.id}`}>
       <div className="card-body">
         <p>
           Job {job.id} · {job.kind === "bucket_recursive" ? "Bucket" : "Folder"} «{job.bucket}
           {job.prefix}» ·{" "}
-          <span className={`badge bg-${JOB_STATE_COLOR[job.state]}`}>
+          <span className={`badge bg-${JOB_STATE_COLOR[job.state]}-lt`}>
             {JOB_STATE_LABEL[job.state]}
           </span>
         </p>
@@ -147,12 +147,12 @@ export function DeleteJobView({
           <p className="text-secondary">Cancelled — the rest stays.</p>
         )}
         {active && (
-          <button type="button" className="btn btn-danger btn-sm" onClick={cancel}>
+          <button type="button" className="btn btn-outline-warning btn-sm" onClick={cancel}>
             Cancel
           </button>
         )}
         {terminal && (
-          <button type="button" className="btn btn-secondary btn-sm ms-2" onClick={onClose}>
+          <button type="button" className="btn btn-ghost btn-sm ms-2" onClick={onClose}>
             Close
           </button>
         )}
@@ -180,9 +180,9 @@ function CreateDialog({
   };
 
   return (
-    <div className="card mt-3" data-testid="create-dialog">
+    <div className="card mt-4" data-testid="create-dialog">
       <div className="card-body">
-        <h2 className="h5">Create bucket</h2>
+        <h3 className="h5">Create bucket</h3>
         <form onSubmit={submit}>
           <div className="mb-2">
             <label className="form-label" htmlFor="create-name">
@@ -213,7 +213,7 @@ function CreateDialog({
           <button type="submit" className="btn btn-primary btn-sm">
             Create
           </button>
-          <button type="button" className="btn btn-secondary btn-sm ms-2" onClick={onClose}>
+          <button type="button" className="btn btn-ghost btn-sm ms-2" onClick={onClose}>
             Cancel
           </button>
         </form>
@@ -248,9 +248,9 @@ function PatchDialog({
   };
 
   return (
-    <div className="card mt-3" data-testid="patch-dialog">
+    <div className="card mt-4" data-testid="patch-dialog">
       <div className="card-body">
-        <h2 className="h5">Edit bucket «{bucket.name}»</h2>
+        <h3 className="h5">Edit bucket «{bucket.name}»</h3>
         <form onSubmit={submit}>
           <div className="mb-2">
             <label className="form-label" htmlFor="patch-factor">
@@ -280,7 +280,7 @@ function PatchDialog({
           <button type="submit" className="btn btn-primary btn-sm">
             Save
           </button>
-          <button type="button" className="btn btn-secondary btn-sm ms-2" onClick={onClose}>
+          <button type="button" className="btn btn-ghost btn-sm ms-2" onClick={onClose}>
             Cancel
           </button>
         </form>
@@ -404,7 +404,7 @@ export function BucketsPanel({
   return (
     <div className="card">
       <div className="card-body">
-        <div className="mb-2">
+        <div className="mb-3">
           <button type="button" className="btn btn-primary btn-sm" onClick={() => setDialog({ kind: "create" })}>
             Create bucket
           </button>
@@ -412,7 +412,7 @@ export function BucketsPanel({
         {error && <p className="text-danger">Buckets unreachable: {error}</p>}
         {buckets === null && !error && <p className="text-secondary">Loading buckets…</p>}
         {buckets !== null && buckets.length === 0 && !error && (
-          <p className="text-secondary">No buckets</p>
+          <p className="text-secondary">No buckets yet — «Create bucket» adds the first one.</p>
         )}
         {buckets !== null && buckets.length > 0 && (
           <table className="table table-striped">
@@ -435,7 +435,7 @@ export function BucketsPanel({
                   <td>
                     <button
                       type="button"
-                      className="btn btn-secondary btn-sm"
+                      className="btn btn-ghost btn-sm"
                       onClick={() => setDialog({ kind: "patch", bucket: b })}
                     >
                       Edit
@@ -443,7 +443,7 @@ export function BucketsPanel({
                     {onOpenBrowser && (
                       <button
                         type="button"
-                        className="btn btn-secondary btn-sm ms-1"
+                        className="btn btn-ghost btn-sm ms-1"
                         onClick={() => onOpenBrowser(b)}
                       >
                         Browser
@@ -451,7 +451,7 @@ export function BucketsPanel({
                     )}
                     <button
                       type="button"
-                      className="btn btn-danger btn-sm ms-1"
+                      className="btn btn-outline-danger btn-sm ms-1"
                       onClick={() => setDialog({ kind: "delete", bucket: b })}
                     >
                       Delete
@@ -463,7 +463,7 @@ export function BucketsPanel({
                         Symmetric to FileBrowser.tsx. */}
                     <button
                       type="button"
-                      className="btn btn-danger btn-sm ms-1"
+                      className="btn btn-outline-danger btn-sm ms-1"
                       disabled={job !== null}
                       onClick={() => startRecursive(b)}
                     >
@@ -488,7 +488,7 @@ export function BucketsPanel({
           />
         )}
         {dialog?.kind === "delete" && (
-          <div className="card mt-3" data-testid="delete-dialog">
+          <div className="card mt-4" data-testid="delete-dialog">
             <div className="card-body">
               <p>
                 Delete bucket «{dialog.bucket.name}»? Only empty buckets can be deleted
@@ -498,14 +498,14 @@ export function BucketsPanel({
               <button type="button" className="btn btn-danger btn-sm" onClick={() => deleteEmpty(dialog.bucket.name)}>
                 Delete permanently
               </button>
-              <button type="button" className="btn btn-secondary btn-sm ms-2" onClick={closeDialog}>
+              <button type="button" className="btn btn-ghost btn-sm ms-2" onClick={closeDialog}>
                 Cancel
               </button>
             </div>
           </div>
         )}
         {dialog?.kind === "recursive" && (
-          <div className="card mt-3" data-testid="recursive-dialog">
+          <div className="card mt-4" data-testid="recursive-dialog">
             <div className="card-body">
               <p>
                 Bucket «{dialog.bucket.name}» contains {dialog.count} keys. Delete recursively — all
@@ -515,7 +515,7 @@ export function BucketsPanel({
               <button type="button" className="btn btn-danger btn-sm" onClick={() => confirmRecursive(dialog.bucket)}>
                 Yes, delete recursively
               </button>
-              <button type="button" className="btn btn-secondary btn-sm ms-2" onClick={closeDialog}>
+              <button type="button" className="btn btn-ghost btn-sm ms-2" onClick={closeDialog}>
                 No
               </button>
             </div>

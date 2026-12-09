@@ -35,15 +35,15 @@ describe("StatusTable", () => {
     expect(screen.getByText("suspect")).toBeInTheDocument();
   });
 
-  // Structural pin (Tabler migration, controller ruling P2): the writability
-  // state must stay a .badge with bg-success/bg-warning semantics and the
-  // member list a .table element.
+  // Structural pin (Tabler migration, ruling P2; design pass: SOFT badges):
+  // the writability state stays a .badge with the soft bg-success-lt/
+  // bg-warning-lt semantics, and the member list a .table element.
   it("marks writability as a Tabler badge and lists members in a .table", () => {
     const { unmount } = render(<StatusTable status={sample} />);
-    expect(document.querySelector(".badge.bg-success, .badge.bg-warning")).not.toBeNull();
+    expect(document.querySelector(".badge.bg-success-lt, .badge.bg-warning-lt")).not.toBeNull();
     expect(document.querySelector(".table")).toBeInTheDocument();
     unmount();
     render(<StatusTable status={{ ...sample, writable: true }} />);
-    expect(document.querySelector(".badge.bg-success")).not.toBeNull();
+    expect(document.querySelector(".badge.bg-success-lt")).not.toBeNull();
   });
 });

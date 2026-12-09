@@ -110,12 +110,12 @@ describe("App shell", () => {
     fireEvent.click(within(screen.getByRole("navigation", { name: "Views" })).getByRole("button", { name: "Buckets" }));
     await flush();
     expect(navButtons().find((b) => b.textContent === "Buckets")).toHaveAttribute("aria-current", "page");
-    expect(screen.getByText("No buckets")).toBeInTheDocument();
+    expect(screen.getByText(/No buckets/)).toBeInTheDocument();
 
     fireEvent.click(within(screen.getByRole("navigation", { name: "Views" })).getByRole("button", { name: "Users" }));
     await flush();
     expect(navButtons().find((b) => b.textContent === "Users")).toHaveAttribute("aria-current", "page");
-    expect(screen.getByText("No users")).toBeInTheDocument();
+    expect(screen.getByText(/No users/)).toBeInTheDocument();
   });
 
   it("theme_defaults_to_light_without_stored_choice", async () => {
@@ -165,5 +165,20 @@ describe("App shell", () => {
     expect(screen.getByText("Nodaric sign-in")).toBeInTheDocument();
     expect(screen.queryByRole("table")).toBeNull();
     expect(screen.queryByRole("navigation", { name: "Views" })).toBeNull();
+  });
+
+  // Design pass (accessibility + typography contract): a skip-to-content link
+  // targeting <main>, and every view carries a title layer (h2 + description).
+  it("has a skip link to main and view title layers", async () => {
+    stubFetch(shellRoutes);
+    render(<App />);
+    await flush();
+
+    const skip = screen.getByRole("link", { name: "Skip to content" });
+    expect(skip).toHaveAttribute("href", "#main-content");
+    expect(document.getElementById("main-content")?.tagName).toBe("MAIN");
+
+    expect(screen.getByRole("heading", { level: 2, name: "Status" })).toBeInTheDocument();
+    expect(screen.getByText("Cluster health and member weights")).toBeInTheDocument();
   });
 });

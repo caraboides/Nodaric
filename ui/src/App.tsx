@@ -72,6 +72,9 @@ export function App() {
   const up = status.members.filter((m) => m.state === "alive").length;
   return (
     <div className="page">
+      <a className="visually-hidden-focusable" href="#main-content">
+        Skip to content
+      </a>
       <aside className="navbar navbar-vertical navbar-expand-md">
         <div className="container-fluid">
           <h1 className="navbar-brand">Nodaric</h1>
@@ -100,7 +103,7 @@ export function App() {
       </aside>
       <div className="page-wrapper">
         <header className="navbar">
-          <p className="mb-0 text-secondary">
+          <p className="mb-0 text-secondary small">
             Node {status.node_id} · Version {status.version} · Uptime {status.uptime_s}s ·{" "}
             {status.members.length} members ({up} alive)
           </p>
@@ -114,10 +117,12 @@ export function App() {
           </button>
         </header>
         <div className="page-body">
-          <main className="container-xl">
+          <main id="main-content" className="container-xl">
             {tab === "status" && (
               <>
-                <div className="row mb-3">
+                <h2 className="mb-2">Status</h2>
+                <p className="text-secondary mb-4">Cluster health and member weights</p>
+                <div className="row mb-4">
                   <div className="col-12 col-md-6">
                     <div className="progress">
                       <div
@@ -139,7 +144,8 @@ export function App() {
             )}
             {tab === "rebuild" && (
               <>
-                <h2 className="mb-3">Rebuild</h2>
+                <h2 className="mb-2">Rebuild</h2>
+                <p className="text-secondary mb-4">Node ring and rebuild jobs</p>
                 <RebuildPanel members={status.members} />
               </>
             )}
@@ -148,17 +154,19 @@ export function App() {
                 <FileBrowser bucket={browserBucket.name} onBack={() => setBrowserBucket(null)} />
               ) : (
                 <>
-                  <h2 className="mb-3">Buckets</h2>
+                  <h2 className="mb-2">Buckets</h2>
+                  <p className="text-secondary mb-4">Create, edit and delete buckets</p>
                   <BucketsPanel onOpenBrowser={setBrowserBucket} />
                 </>
               ))}
             {tab === "users" && (
               <>
-                <h2 className="mb-3">Users</h2>
+                <h2 className="mb-2">Users</h2>
+                <p className="text-secondary mb-4">S3 accounts and their secrets</p>
                 <UsersPanel />
               </>
             )}
-            <p className="text-secondary mt-3">No Docker</p>
+            <p className="text-secondary small mt-4">No Docker</p>
           </main>
         </div>
       </div>

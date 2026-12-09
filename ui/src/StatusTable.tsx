@@ -3,7 +3,7 @@ import type { StatusResponse } from "./types";
 export function StatusTable({ status }: { status: StatusResponse }) {
   return (
     <>
-      <span className={`badge ${status.writable ? "bg-success" : "bg-warning"}`}>
+      <span className={`badge ${status.writable ? "bg-success-lt" : "bg-warning-lt"}`}>
         {status.writable ? "Writing allowed" : "Writing locked"}
       </span>
       <table className="table table-striped">

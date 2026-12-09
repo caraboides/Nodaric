@@ -94,7 +94,7 @@ function flowEdges(jobs: RebuildJob[], nodes: RingNode[]): FlowEdge[] {
 
 function StateBadge({ state }: { state: RebuildJobState }) {
   return (
-    <span className={`badge bg-${STATE_COLOR[state]}${state === "done" ? " rebuild-state-done" : ""}`}>
+    <span className={`badge bg-${STATE_COLOR[state]}-lt${state === "done" ? " rebuild-state-done" : ""}`}>
       {STATE_LABEL[state]}
     </span>
   );
@@ -243,7 +243,7 @@ export function RebuildView({ report, members }: { report: RebuildReport; member
         {!noJobs && <FlowTable jobs={report.jobs} />}
         {!noHistory && (
           <>
-            <h3 className="mt-3">History (last 20)</h3>
+            <h3 className="mt-4">History (last 20)</h3>
             <HistoryTable history={report.history} />
           </>
         )}
