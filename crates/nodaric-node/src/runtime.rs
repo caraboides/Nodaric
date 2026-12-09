@@ -225,6 +225,7 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
         ui_sessions: UiSessionStore::default(),
         ui_login_rates: UiLoginRates::default(),
         ui_deletes: DeleteRegistry::default(),
+        metrics: Arc::new(nodaric_s3::metrics::MetricsRegistry::new()),
     });
 
     let client = reqwest::Client::builder()
@@ -298,7 +299,7 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
                 role, meta, chunks, cluster_id, secret_hex,
             )) as Arc<dyn nodaric_s3::S3Backend>
         });
-        let app = nodaric_s3::s3_router(backend);
+        let app = nodaric_s3::s3_router(backend, state.metrics.clone());
         tasks.push(tokio::spawn(async move {
             axum::serve(listener, app).await.ok();
         }));

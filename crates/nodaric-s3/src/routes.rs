@@ -58,7 +58,10 @@ pub struct AuthUser {
 /// second route table (Task-10/11/12-e2e contract): same
 /// handlers, same middleware — the verification checks the wire path of
 /// the request, both mounts therefore sign identically for clients.
-pub fn s3_router(backend: Option<Arc<dyn S3Backend>>) -> Router {
+pub fn s3_router(
+    backend: Option<Arc<dyn S3Backend>>,
+    metrics: Arc<crate::metrics::MetricsRegistry>,
+) -> Router {
     let state = S3State::new(backend);
     Router::new()
         .merge(s3_routes())
@@ -69,9 +72,74 @@ pub fn s3_router(backend: Option<Arc<dyn S3Backend>>) -> Router {
         // contract stays 1:1.
         .merge(s3_prefixed_routes())
         // Order per axum docs: routes first, then layers (they only
-        // act on existing routes).
+        // act on existing routes). Layers stack last-added-outermost:
+        // sigv4_auth first (inner), metrics_record last (outermost —
+        // it counts every response, including the auth rejections).
         .layer(middleware::from_fn_with_state(state.clone(), sigv4_auth))
+        .layer(middleware::from_fn_with_state(metrics, metrics_record))
         .with_state(state)
+}
+
+/// Maps an S3 request to (bucket, operation class) — pure fn for
+/// testability. Strips the flat `/v1/s3` prefix first (Task-10/11/12-e2e
+/// contract: same handlers, same middleware); the first path segment is
+/// the bucket, except at the root (`/` or `/v1/s3/` -> ListBuckets, no
+/// bucket to attribute).
+pub fn classify(
+    method: &str,
+    path: &str,
+    query: Option<&str>,
+) -> (Option<String>, crate::metrics::OpClass) {
+    use crate::metrics::OpClass;
+    let path = path.strip_prefix("/v1/s3").unwrap_or(path);
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.is_empty() {
+        return (None, OpClass::ListBuckets);
+    }
+    let bucket = segments[0].to_string();
+    if segments.len() == 1 {
+        // Bucket-level operation (trailing-slash form == no slash).
+        let op = match method {
+            "PUT" => OpClass::CreateBucket,
+            "DELETE" => OpClass::DeleteBucket,
+            "HEAD" => OpClass::HeadBucket,
+            "POST" if has_param(query, "delete") => OpClass::DeleteObjects,
+            "GET" if has_param(query, "list-type") => OpClass::ListObjects,
+            "GET" => OpClass::HeadBucket,
+            _ => OpClass::Other,
+        };
+        return (Some(bucket), op);
+    }
+    // Object-level operation.
+    let op = match method {
+        "GET" => OpClass::GetObject,
+        "HEAD" => OpClass::HeadObject,
+        "PUT" if has_param(query, "uploads") || has_param(query, "partNumber") => {
+            OpClass::Multipart
+        }
+        "PUT" => OpClass::PutObject,
+        "DELETE" => OpClass::DeleteObject,
+        "POST" => OpClass::Multipart,
+        _ => OpClass::Other,
+    };
+    (Some(bucket), op)
+}
+
+/// Records every S3-surface response (outermost layer — counts auth
+/// rejections and a missing backend too) and passes the response through
+/// UNCHANGED. Design 2026-12-09, package B: the counters must never
+/// alter the wire.
+async fn metrics_record(
+    State(metrics): State<Arc<crate::metrics::MetricsRegistry>>,
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    let (bucket, op) = classify(req.method().as_str(), req.uri().path(), req.uri().query());
+    let res = next.run(req).await;
+    if let Some(bucket) = bucket {
+        metrics.record(&bucket, op, res.status().as_u16());
+    }
+    res
 }
 
 /// The root route set (Task 13): ListBuckets on `/`, bucket operations on
@@ -492,7 +560,17 @@ mod tests {
             _bucket: String,
             _params: crate::objects::ListParams,
         ) -> BoxFuture<'static, Result<crate::objects::ListOutcome, S3Error>> {
-            Box::pin(async { unreachable!("not used by the auth test") })
+            // Empty listing — enough for the metrics passthrough test
+            // (200 + ListBucketResult XML), unlike the other ops which
+            // stay unreachable (auth tests never reach them).
+            Box::pin(async {
+                Ok(crate::objects::ListOutcome {
+                    contents: Vec::new(),
+                    common_prefixes: Vec::new(),
+                    truncated: false,
+                    next_token: None,
+                })
+            })
         }
         fn create_multipart_upload(
             &self,
@@ -588,7 +666,10 @@ mod tests {
                 label: String::new(),
             },
         );
-        let app = s3_router(Some(Arc::new(FakeAuthBackend { users })));
+        let app = s3_router(
+            Some(Arc::new(FakeAuthBackend { users })),
+            Arc::new(crate::metrics::MetricsRegistry::new()),
+        );
         let sign = |ak: &str| {
             t_sign_at_now(
                 ak,
@@ -624,5 +705,126 @@ mod tests {
         // Active secret: the same request shape authenticates.
         let resp = app.oneshot(signed_get(sign(ACTIVE_AK))).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    // -- Metrics recording (design 2026-12-09, package B, Task 6) ----------
+
+    /// classify: path + method + query -> (bucket, op). The design table —
+    /// both mounts (`/` and `/v1/s3/...`) map identically.
+    #[test]
+    fn classify_table() {
+        use crate::metrics::OpClass;
+        let b = |s: &str| Some(s.to_string());
+        assert_eq!(classify("GET", "/", None), (None, OpClass::ListBuckets));
+        assert_eq!(classify("PUT", "/mybucket", None), (b("mybucket"), OpClass::CreateBucket));
+        assert_eq!(classify("DELETE", "/mybucket", None), (b("mybucket"), OpClass::DeleteBucket));
+        assert_eq!(classify("HEAD", "/mybucket", None), (b("mybucket"), OpClass::HeadBucket));
+        assert_eq!(
+            classify("GET", "/mybucket", Some("list-type=2")),
+            (b("mybucket"), OpClass::ListObjects)
+        );
+        assert_eq!(classify("GET", "/mybucket", None), (b("mybucket"), OpClass::HeadBucket));
+        assert_eq!(
+            classify("POST", "/mybucket", Some("delete")),
+            (b("mybucket"), OpClass::DeleteObjects)
+        );
+        assert_eq!(classify("GET", "/mybucket/a/b.txt", None), (b("mybucket"), OpClass::GetObject));
+        assert_eq!(classify("HEAD", "/mybucket/a.txt", None), (b("mybucket"), OpClass::HeadObject));
+        assert_eq!(classify("PUT", "/mybucket/a.txt", None), (b("mybucket"), OpClass::PutObject));
+        assert_eq!(classify("PUT", "/mybucket/a.txt", Some("uploads")), (b("mybucket"), OpClass::Multipart));
+        assert_eq!(classify("PUT", "/mybucket/a.txt", Some("partNumber=1")), (b("mybucket"), OpClass::Multipart));
+        assert_eq!(classify("DELETE", "/mybucket/a.txt", None), (b("mybucket"), OpClass::DeleteObject));
+        assert_eq!(classify("POST", "/mybucket/a.txt", None), (b("mybucket"), OpClass::Multipart));
+        // The flat /v1/s3 prefix maps identically.
+        assert_eq!(classify("GET", "/v1/s3/", None), (None, OpClass::ListBuckets));
+        assert_eq!(classify("PUT", "/v1/s3/mybucket", None), (b("mybucket"), OpClass::CreateBucket));
+        assert_eq!(classify("GET", "/v1/s3/mybucket/a.txt", None), (b("mybucket"), OpClass::GetObject));
+    }
+
+    /// The metrics middleware is the OUTERMOST layer: a successful
+    /// ListObjects passes through unchanged (200 + XML body) AND the
+    /// registry records (bucket, ListObjects, ok).
+    #[tokio::test]
+    async fn metrics_record_passthrough_and_records() {
+        use crate::metrics::{MetricsRegistry, OpClass};
+        const AK: &str = "ACTIVEACCESSKEY00001";
+        const SECRET: &str = "TESTSECRET0123456789TESTSECRET0123456789";
+        let mut users = BTreeMap::new();
+        users.insert(
+            AK.into(),
+            S3User {
+                access_key: AK.into(),
+                secret: SECRET.into(),
+                owner: String::new(),
+                status: SecretStatus::Active,
+                created_ms: 0,
+                label: String::new(),
+            },
+        );
+        let registry = Arc::new(MetricsRegistry::new());
+        let app = s3_router(Some(Arc::new(FakeAuthBackend { users })), registry.clone());
+
+        let sign = t_sign_at_now(
+            AK,
+            SECRET,
+            "GET",
+            "/mybucket",
+            "list-type=2",
+            &[("host", "nodaric.local"), ("x-amz-content-sha256", EMPTY_SHA256)],
+            &["host", "x-amz-content-sha256", "x-amz-date"],
+            EMPTY_SHA256,
+        );
+        let mut req = axum::extract::Request::get("/mybucket?list-type=2")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        for (k, v) in sign {
+            req.headers_mut().insert(
+                k.parse::<axum::http::HeaderName>().unwrap(),
+                v.parse().unwrap(),
+            );
+        }
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            body.contains("ListBucketResult"),
+            "the ListObjects XML passes through untouched: {body}"
+        );
+
+        let snap = registry.snapshot();
+        assert_eq!(snap.buckets.len(), 1);
+        assert_eq!(snap.buckets[0].bucket, "mybucket");
+        assert_eq!(snap.buckets[0].total, 1);
+        assert_eq!(snap.buckets[0].by_op[&OpClass::ListObjects].ok, 1);
+        assert_eq!(snap.buckets[0].by_op[&OpClass::ListObjects].client_err, 0);
+    }
+
+    /// An unauthenticated request (403 from sigv4_auth) still counts —
+    /// the middleware sits OUTSIDE the auth layer.
+    #[tokio::test]
+    async fn metrics_record_counts_auth_rejections() {
+        use crate::metrics::{MetricsRegistry, OpClass};
+        let users = BTreeMap::new();
+        let registry = Arc::new(MetricsRegistry::new());
+        let app = s3_router(Some(Arc::new(FakeAuthBackend { users })), registry.clone());
+
+        let req = axum::extract::Request::get("/mybucket")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains("AccessDenied"), "the 403 passes through: {body}");
+
+        let snap = registry.snapshot();
+        assert_eq!(snap.buckets.len(), 1);
+        assert_eq!(snap.buckets[0].bucket, "mybucket");
+        assert_eq!(snap.buckets[0].by_op[&OpClass::HeadBucket].client_err, 1);
     }
 }

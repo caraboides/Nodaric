@@ -67,6 +67,10 @@ pub struct AppState {
     /// (GET -> 404, honest); the delete commits themselves
     /// survive.
     pub ui_deletes: DeleteRegistry,
+    /// Request metrics for the S3 surface (design 2026-12-09, package B):
+    /// written by the metrics_record middleware (nodaric-s3), read by
+    /// GET /v1/ui/metrics. RAM only — resets on restart.
+    pub metrics: Arc<nodaric_s3::metrics::MetricsRegistry>,
 }
 
 /// Read-only view of the raft plane on the HTTP side: the shared
@@ -3306,6 +3310,7 @@ mod tests {
             ui_sessions: UiSessionStore::default(),
             ui_login_rates: UiLoginRates::default(),
             ui_deletes: DeleteRegistry::default(),
+            metrics: Arc::new(nodaric_s3::metrics::MetricsRegistry::new()),
         })
     }
 
@@ -3498,6 +3503,7 @@ mod tests {
             ui_sessions: UiSessionStore::default(),
             ui_login_rates: UiLoginRates::default(),
             ui_deletes: DeleteRegistry::default(),
+            metrics: Arc::new(nodaric_s3::metrics::MetricsRegistry::new()),
         });
         let res = app(state.clone())
             .oneshot(
