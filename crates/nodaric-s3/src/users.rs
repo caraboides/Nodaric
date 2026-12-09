@@ -7,12 +7,35 @@
 
 use std::collections::BTreeMap;
 
-/// One S3 user. Generated form (AWS-compatible): 20 chars access key,
-/// 40 chars secret, both uppercase letters + digits.
+/// Lifecycle of one secret: `Active` authenticates like always, `Revoked`
+/// is rejected (user management). Old states default to `Active`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum SecretStatus {
+    #[default]
+    Active,
+    Revoked,
+}
+
+/// One S3 user (one secret = one access-key/secret pair). Generated form
+/// (AWS-compatible): 20 chars access key, 40 chars secret, both uppercase
+/// letters + digits. The extra fields (`owner`/`status`/`created_ms`/
+/// `label`) are user-management data; `serde(default)` keeps old-shape
+/// state readable (owner/label empty, status Active, created_ms 0).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct S3User {
     pub access_key: String,
     pub secret: String,
+    /// The user (account) that owns this secret; empty = unassigned.
+    #[serde(default)]
+    pub owner: String,
+    #[serde(default)]
+    pub status: SecretStatus,
+    /// Creation time in milliseconds since the epoch; 0 = unset.
+    #[serde(default)]
+    pub created_ms: u64,
+    /// Free-form note set at creation (e.g. the client name); empty = unset.
+    #[serde(default)]
+    pub label: String,
 }
 
 const ACCESS_KEY_LEN: usize = 20;
@@ -40,11 +63,17 @@ fn random_string(len: usize) -> String {
     (0..len).map(|_| random_char()).collect()
 }
 
-/// Generates a fresh S3 user with OS randomness (20/40 chars).
+/// Generates a fresh S3 user with OS randomness (20/40 chars). The user is
+/// Active; owner/label/created_ms stay empty/0 — the creating command
+/// fills them.
 pub fn generate_user() -> S3User {
     S3User {
         access_key: random_string(ACCESS_KEY_LEN),
         secret: random_string(SECRET_LEN),
+        owner: String::new(),
+        status: SecretStatus::Active,
+        created_ms: 0,
+        label: String::new(),
     }
 }
 
@@ -122,11 +151,36 @@ mod tests {
     }
 
     #[test]
+    fn s3_user_new_fields_serialize_and_default() {
+        // New shape round-trips with owner/status/created_ms/label.
+        let u = S3User {
+            access_key: "AK".repeat(10),
+            secret: "S".repeat(40),
+            owner: "laptop".into(),
+            status: SecretStatus::Revoked,
+            created_ms: 7,
+            label: "cli".into(),
+        };
+        let j = serde_json::to_string(&u).unwrap();
+        let back: S3User = serde_json::from_str(&j).unwrap();
+        assert_eq!(back, u);
+        // A stale (old-shape) JSON without the new fields still deserializes.
+        let old = serde_json::json!({"access_key":"AK","secret":"S"}).to_string();
+        let back: S3User = serde_json::from_str(&old).unwrap();
+        assert_eq!(back.status, SecretStatus::Active);
+        assert_eq!(back.owner, "");
+    }
+
+    #[test]
     fn lookup_and_masking() {
         let mut users = BTreeMap::new();
         let u = S3User {
             access_key: "AK".repeat(10),
             secret: "S".repeat(40),
+            owner: String::new(),
+            status: SecretStatus::Active,
+            created_ms: 0,
+            label: String::new(),
         };
         users.insert(u.access_key.clone(), u);
         assert!(lookup(&users, &"AK".repeat(10)).is_some());

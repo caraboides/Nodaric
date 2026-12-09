@@ -6,6 +6,7 @@ pub mod auth;
 pub mod buckets;
 pub mod deletes;
 pub mod objects;
+pub mod users;
 
 use std::sync::Arc;
 
@@ -14,7 +15,8 @@ use axum::{middleware, Router};
 use crate::http::AppState;
 
 /// UI router: login/logout + bucket routes (Task 4) + object routes
-/// (Task 5) + delete jobs (Task 6) + auth middleware. Sub-routes are built as
+/// (Task 5) + delete jobs (Task 6) + user routes (user management Task 6)
+/// + auth middleware. Sub-routes are built as
 /// `merge` BEFORE the layer (axum layers only act on routes that
 /// already exist; pattern s3 routes.rs): sub-routes as
 /// `Router<Arc<AppState>>` (WITHOUT `with_state`) and merge here.
@@ -27,6 +29,7 @@ pub fn ui_router(state: Arc<AppState>) -> Router {
         .merge(buckets::ui_routes())
         .merge(objects::ui_routes())
         .merge(deletes::ui_routes())
+        .merge(users::ui_routes())
         .layer(middleware::from_fn_with_state(state.clone(), auth::ui_auth))
         .with_state(state)
 }

@@ -81,6 +81,12 @@ pub enum Command {
         #[command(subcommand)]
         action: AdminTokenAction,
     },
+    /// User (account) management (user management Task 5) via the G1 route
+    /// `/v1/config/users` of the config leader.
+    User {
+        #[command(subcommand)]
+        action: UserAction,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -128,6 +134,9 @@ pub enum S3UserAction {
     /// Create a new S3 user; access key and secret are printed EXACTLY ONCE
     /// to stdout (the secret exists nowhere else — the list shows
     /// only masks). `--access-key` empty = server creates one (20 chars).
+    /// `--owner` and `--label` are optional; without `--owner` the user
+    /// lands under the reserved account "default" (the ownerless path
+    /// keeps working).
     Create {
         #[arg(long)]
         addr: std::net::SocketAddr,
@@ -137,14 +146,33 @@ pub enum S3UserAction {
         /// Desired access key; leave empty for auto-generation.
         #[arg(long, default_value = "")]
         access_key: String,
+        /// Owner of the secret (a user from `user create`); empty = "default".
+        #[arg(long, default_value = "")]
+        owner: String,
+        /// Free-form note set at creation (e.g. the client name).
+        #[arg(long, default_value = "")]
+        label: String,
     },
-    /// List access keys with masked secrets (never the full secrets).
+    /// List access keys with masked secrets (never the full secrets),
+    /// owner, status and label.
     List {
         #[arg(long)]
         addr: std::net::SocketAddr,
         /// Raft secret (hex, 64 chars) — G1 header of the admin route.
         #[arg(long)]
         secret: String,
+    },
+    /// Revoke an S3 user secret — the secret stops working at once
+    /// (SigV4 rejects it). The record stays in the list (status "revoked").
+    Revoke {
+        #[arg(long)]
+        addr: std::net::SocketAddr,
+        /// Raft secret (hex, 64 chars) — G1 header of the admin route.
+        #[arg(long)]
+        secret: String,
+        /// Access key to revoke.
+        #[arg(long)]
+        access_key: String,
     },
     /// Delete S3 user.
     Delete {
@@ -190,6 +218,43 @@ pub enum AdminTokenAction {
         /// Id of the token (16 hex chars from `create`).
         #[arg(long)]
         id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum UserAction {
+    /// Create a user (account). A user holds no secret — S3 secrets come
+    /// from `s3-user create --owner <name>`. Nothing secret is printed.
+    Create {
+        #[arg(long)]
+        addr: std::net::SocketAddr,
+        /// Raft secret (hex, 64 chars) — G1 header of the admin route.
+        #[arg(long)]
+        secret: String,
+        /// Name of the user (a-z A-Z 0-9 and -).
+        #[arg(long)]
+        name: String,
+    },
+    /// List users with their creation time.
+    List {
+        #[arg(long)]
+        addr: std::net::SocketAddr,
+        /// Raft secret (hex, 64 chars) — G1 header of the admin route.
+        #[arg(long)]
+        secret: String,
+    },
+    /// Delete a user. A user with S3 secrets cannot be deleted — the
+    /// server answers 409 with the reason (revoke or delete the secrets
+    /// first).
+    Delete {
+        #[arg(long)]
+        addr: std::net::SocketAddr,
+        /// Raft secret (hex, 64 chars) — G1 header of the admin route.
+        #[arg(long)]
+        secret: String,
+        /// Name of the user to delete.
+        #[arg(long)]
+        name: String,
     },
 }
 
@@ -544,12 +609,15 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                 addr,
                 secret,
                 access_key,
+                owner,
+                label,
             } => {
                 let res = reqwest::Client::new()
                     .post(format!("http://{addr}/v1/config/s3-users"))
                     .header("x-nodar-raft", secret)
                     .json(&serde_json::json!({
-                        "access_key": access_key, "removed": false
+                        "access_key": access_key, "removed": false,
+                        "owner": owner, "label": label
                     }))
                     .send()
                     .await?;
@@ -577,11 +645,34 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                 println!("{} S3 users", users.len());
                 for u in users {
                     println!(
-                        "  {}  {}",
+                        "  {}  {}  owner {}  status {}  label {}",
                         u["access_key"].as_str().unwrap_or("?"),
-                        u["secret_masked"].as_str().unwrap_or("?")
+                        u["secret_masked"].as_str().unwrap_or("?"),
+                        u["owner"].as_str().unwrap_or("?"),
+                        u["status"].as_str().unwrap_or("?"),
+                        u["label"].as_str().unwrap_or("?")
                     );
                 }
+                Ok(())
+            }
+            S3UserAction::Revoke {
+                addr,
+                secret,
+                access_key,
+            } => {
+                let res = reqwest::Client::new()
+                    .post(format!("http://{addr}/v1/config/s3-users"))
+                    .header("x-nodar-raft", secret)
+                    .json(&serde_json::json!({
+                        "access_key": access_key, "revoked": true
+                    }))
+                    .send()
+                    .await?;
+                let (status, body) = meta_body(res).await;
+                if !status.is_success() {
+                    return Err(meta_err("s3-user revoke", status, &body).into());
+                }
+                println!("revoked: {access_key}");
                 Ok(())
             }
             S3UserAction::Delete {
@@ -734,6 +825,60 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                     return Err(meta_err("admin-token revoke", status, &body).into());
                 }
                 println!("revoked: {id}");
+                Ok(())
+            }
+        },
+        Command::User { action } => match action {
+            UserAction::Create { addr, secret, name } => {
+                let res = reqwest::Client::new()
+                    .post(format!("http://{addr}/v1/config/users"))
+                    .header("x-nodar-raft", secret)
+                    .json(&serde_json::json!({ "name": name, "removed": false }))
+                    .send()
+                    .await?;
+                let (status, body) = meta_body(res).await;
+                if !status.is_success() {
+                    return Err(meta_err("user create", status, &body).into());
+                }
+                // A user holds no secret — nothing secret is printed.
+                println!("created: {name}");
+                Ok(())
+            }
+            UserAction::List { addr, secret } => {
+                let res = reqwest::Client::new()
+                    .get(format!("http://{addr}/v1/config/users"))
+                    .header("x-nodar-raft", secret)
+                    .send()
+                    .await?;
+                let (status, body) = meta_body(res).await;
+                if !status.is_success() {
+                    return Err(meta_err("user list", status, &body).into());
+                }
+                let users = body["users"].as_array().cloned().unwrap_or_default();
+                println!("{} users", users.len());
+                for u in users {
+                    println!(
+                        "  {}  created {}",
+                        u["name"].as_str().unwrap_or("?"),
+                        u["created_ms"].as_u64().unwrap_or(0)
+                    );
+                }
+                Ok(())
+            }
+            UserAction::Delete { addr, secret, name } => {
+                let res = reqwest::Client::new()
+                    .post(format!("http://{addr}/v1/config/users"))
+                    .header("x-nodar-raft", secret)
+                    .json(&serde_json::json!({ "name": name, "removed": true }))
+                    .send()
+                    .await?;
+                let (status, body) = meta_body(res).await;
+                if !status.is_success() {
+                    // A has_secrets rejection (409) lands here: meta_err
+                    // shows the server reason (the `error` field).
+                    return Err(meta_err("user delete", status, &body).into());
+                }
+                println!("deleted: {name}");
                 Ok(())
             }
         },
@@ -1320,6 +1465,160 @@ mod tests {
             "nodaric",
             "admin-token",
             "revoke",
+            "--addr",
+            "127.0.0.1:9001",
+            "--secret",
+            &"07".repeat(32),
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn parses_user_and_s3_user_revoke_commands() {
+        // s3-user revoke: access_key required.
+        let cli = Cli::try_parse_from([
+            "nodaric",
+            "s3-user",
+            "revoke",
+            "--addr",
+            "127.0.0.1:9001",
+            "--secret",
+            &"07".repeat(32),
+            "--access-key",
+            "AKIEXAMPLEEXAMPLE1",
+        ])
+        .unwrap();
+        let Command::S3User {
+            action: S3UserAction::Revoke { access_key, .. },
+        } = cli.command
+        else {
+            panic!("wrong subcommand");
+        };
+        assert_eq!(access_key, "AKIEXAMPLEEXAMPLE1");
+        assert!(Cli::try_parse_from([
+            "nodaric",
+            "s3-user",
+            "revoke",
+            "--addr",
+            "127.0.0.1:9001",
+            "--secret",
+            &"07".repeat(32),
+        ])
+        .is_err());
+        // s3-user create: owner and label are optional — ownerless create
+        // still works (the route puts it under the reserved account "default").
+        let cli = Cli::try_parse_from([
+            "nodaric",
+            "s3-user",
+            "create",
+            "--addr",
+            "127.0.0.1:9001",
+            "--secret",
+            &"07".repeat(32),
+        ])
+        .unwrap();
+        let Command::S3User {
+            action: S3UserAction::Create { owner, label, .. },
+        } = cli.command
+        else {
+            panic!("wrong subcommand");
+        };
+        assert_eq!(owner, "", "ownerless create stays ownerless");
+        assert_eq!(label, "", "no label by default");
+        // With owner and label.
+        let cli = Cli::try_parse_from([
+            "nodaric",
+            "s3-user",
+            "create",
+            "--addr",
+            "127.0.0.1:9001",
+            "--secret",
+            &"07".repeat(32),
+            "--owner",
+            "alice",
+            "--label",
+            "photo client",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::S3User {
+                action: S3UserAction::Create { .. }
+            }
+        ));
+        // user create: name required (no secret involved).
+        let cli = Cli::try_parse_from([
+            "nodaric",
+            "user",
+            "create",
+            "--addr",
+            "127.0.0.1:9001",
+            "--secret",
+            &"07".repeat(32),
+            "--name",
+            "alice",
+        ])
+        .unwrap();
+        let Command::User {
+            action: UserAction::Create { name, .. },
+        } = cli.command
+        else {
+            panic!("wrong subcommand");
+        };
+        assert_eq!(name, "alice");
+        assert!(Cli::try_parse_from([
+            "nodaric",
+            "user",
+            "create",
+            "--addr",
+            "127.0.0.1:9001",
+            "--secret",
+            &"07".repeat(32),
+        ])
+        .is_err());
+        // user list: addr + secret required.
+        let cli = Cli::try_parse_from([
+            "nodaric",
+            "user",
+            "list",
+            "--addr",
+            "127.0.0.1:9001",
+            "--secret",
+            &"07".repeat(32),
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::User {
+                action: UserAction::List { .. }
+            }
+        ));
+        assert!(
+            Cli::try_parse_from(["nodaric", "user", "list", "--addr", "127.0.0.1:9001"]).is_err()
+        );
+        // user delete: name required.
+        let cli = Cli::try_parse_from([
+            "nodaric",
+            "user",
+            "delete",
+            "--addr",
+            "127.0.0.1:9001",
+            "--secret",
+            &"07".repeat(32),
+            "--name",
+            "alice",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::User {
+                action: UserAction::Delete { .. }
+            }
+        ));
+        assert!(Cli::try_parse_from([
+            "nodaric",
+            "user",
+            "delete",
             "--addr",
             "127.0.0.1:9001",
             "--secret",

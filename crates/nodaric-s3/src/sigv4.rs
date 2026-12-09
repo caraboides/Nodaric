@@ -423,8 +423,10 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// `pub(crate)` since Task 3: the routes auth test reuses the signing
+/// helper (`t_sign_at_now`) — one signer for the whole crate's tests.
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // ---------------------------------------------------------------------
@@ -438,7 +440,8 @@ mod tests {
     const S3_SECRET: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
     const S3_DATE: &str = "20130524";
     const S3_AMZ_DATE: &str = "20130524T000000Z";
-    const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    pub(crate) const EMPTY_SHA256: &str =
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     const S3_SIGNATURE: &str = "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41";
     const S3_CANONICAL: &str = "GET\n/test.txt\n\nhost:examplebucket.s3.amazonaws.com\nrange:bytes=0-9\nx-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nx-amz-date:20130524T000000Z\n\nhost;range;x-amz-content-sha256;x-amz-date\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     /// Signing key of the chain for the same vector (docs computation).
@@ -530,6 +533,10 @@ mod tests {
         S3User {
             access_key: access_key.into(),
             secret: secret.into(),
+            owner: String::new(),
+            status: crate::users::SecretStatus::Active,
+            created_ms: 0,
+            label: String::new(),
         }
     }
 
@@ -605,7 +612,13 @@ mod tests {
     /// `test_signer_uses_aws_test_vectors`; here only the date is
     /// dynamic. Returns the complete header list including
     /// Authorization (x-amz-date is inserted by the helper itself).
-    fn t_sign_at_now(
+    /// `access_key`/`secret` name the user the request signs as —
+    /// Task 3: the routes auth test signs two users with this one
+    /// helper (same secret, only the status differs).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn t_sign_at_now(
+        access_key: &str,
+        secret: &str,
         method: &str,
         path: &str,
         query_canonical: &str,
@@ -622,7 +635,7 @@ mod tests {
         let mut full: Vec<(&str, &str)> = headers.to_vec();
         full.push(("x-amz-date", amz.as_str()));
         let sig = t_sign(
-            S3_SECRET,
+            secret,
             &date,
             &amz,
             "us-east-1",
@@ -641,7 +654,7 @@ mod tests {
         out.push((
             "authorization".into(),
             format!(
-                "AWS4-HMAC-SHA256 Credential={S3_AK}/{date}/us-east-1/s3/aws4_request, SignedHeaders={}, Signature={sig}",
+                "AWS4-HMAC-SHA256 Credential={access_key}/{date}/us-east-1/s3/aws4_request, SignedHeaders={}, Signature={sig}",
                 signed.join(";")
             ),
         ));
@@ -692,6 +705,8 @@ mod tests {
         // unchanged (t_sign pinned at the AWS fixed vector, see test
         // above).
         let owned = t_sign_at_now(
+            S3_AK,
+            S3_SECRET,
             "GET",
             "/test.txt",
             "",
@@ -738,6 +753,8 @@ mod tests {
     fn tampered_secret_rejected() {
         // Adapted (Plan 5 Task 9): dynamic date (see t_sign_at_now).
         let owned = t_sign_at_now(
+            S3_AK,
+            S3_SECRET,
             "GET",
             "/test.txt",
             "",
@@ -806,6 +823,8 @@ mod tests {
         // UNSIGNED-PAYLOAD as declared payload hash (plan decision).
         // Adapted (Plan 5 Task 9): dynamic date (see t_sign_at_now).
         let owned = t_sign_at_now(
+            S3_AK,
+            S3_SECRET,
             "PUT",
             "/bucket/object",
             "",
@@ -832,6 +851,8 @@ mod tests {
         let base: &[(&str, &str)] = &[("host", "examplebucket.s3.amazonaws.com")];
         // Raw query unsorted, canonically signed WITH sorting.
         let owned_sorted = t_sign_at_now(
+            S3_AK,
+            S3_SECRET,
             "GET",
             "/bucket",
             "a=1&b=2",
@@ -849,6 +870,8 @@ mod tests {
         verify_sigv4(&req, &t_user(S3_AK, S3_SECRET)).expect("sorted canonicalization");
         // Negative case: whoever signs unsorted does not match.
         let owned_unsorted = t_sign_at_now(
+            S3_AK,
+            S3_SECRET,
             "GET",
             "/bucket",
             "b=2&a=1",
