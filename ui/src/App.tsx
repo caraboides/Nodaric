@@ -3,14 +3,16 @@ import { CButton, CContainer, CProgressBar, CRow, CCol } from "@coreui/react";
 import { StatusTable } from "./StatusTable";
 import { RebuildPanel } from "./RebuildPanel";
 import { BucketsPanel } from "./BucketsPanel";
+import { UsersPanel } from "./UsersPanel";
 import { FileBrowser } from "./FileBrowser";
 import { LoginPanel } from "./LoginPanel";
 import { setUnauthorizedHandler } from "./ui-api";
 import type { StatusResponse, UiBucket } from "./types";
 
 /** Navigation (Plan 4, Task 7): status and rebuild run without a UI session;
- *  buckets goes behind the login gate (401 from ui-api flips to the panel). */
-type Tab = "status" | "rebuild" | "buckets";
+ *  buckets and users go behind the login gate (401 from ui-api flips to the
+ *  panel; user management Task 7). */
+type Tab = "status" | "rebuild" | "buckets" | "users";
 
 export function App() {
   const [status, setStatus] = useState<StatusResponse | null>(null);
@@ -80,6 +82,13 @@ export function App() {
         >
           Buckets
         </CButton>
+        <CButton
+          color={tab === "users" ? "primary" : "secondary"}
+          size="sm"
+          onClick={() => setTab("users")}
+        >
+          Users
+        </CButton>
       </div>
       {tab === "status" && (
         <>
@@ -108,6 +117,12 @@ export function App() {
             <BucketsPanel onOpenBrowser={setBrowserBucket} />
           </>
         ))}
+      {tab === "users" && (
+        <>
+          <h2 className="mt-2">Users</h2>
+          <UsersPanel />
+        </>
+      )}
       <p className="text-medium-emphasis mt-3">No Docker</p>
     </CContainer>
   );

@@ -140,3 +140,37 @@ export interface UiObjectList {
   truncated: boolean;
   next_start_after: string | null;
 }
+
+// ---------------------------------------------------------------------------
+// User management Task 7: UI users + their secrets (Task-6 contract —
+// GET /v1/ui/users). Secrets never leak: the list shows the constant mask
+// only; the plaintext appears ONCE in the create answer. The wire status
+// is lowercase ("active"/"revoked" — ui/users.rs); the panel shows the
+// labels "Active"/"Revoked".
+// ---------------------------------------------------------------------------
+
+/** One user row of the UI list. */
+export interface UiUser {
+  name: string;
+  /** Epoch ms at creation. */
+  created_ms: number;
+}
+
+/** One secret row of the UI list. `secret_masked` is the constant mask —
+ *  NEVER the plaintext (that exists once, at create). */
+export interface UiSecret {
+  access_key: string;
+  secret_masked: string;
+  /** Owner: a user name, or "default" for the implicit account. */
+  owner: string;
+  status: "active" | "revoked";
+  /** Epoch ms at creation. */
+  created_ms: number;
+  label: string;
+}
+
+/** Answer of GET /v1/ui/users: users + their secrets (masked). */
+export interface UiUserList {
+  users: UiUser[];
+  secrets: UiSecret[];
+}
