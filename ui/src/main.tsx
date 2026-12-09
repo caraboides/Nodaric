@@ -1,6 +1,7 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import "@coreui/coreui/dist/css/coreui.min.css";
+import "@tabler/core/dist/css/tabler.min.css";
 import { App } from "./App";
 
 ReactDOM.createRoot(document.getElementById("root")!).render(

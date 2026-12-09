@@ -1,5 +1,12 @@
 import { useEffect, useState } from "react";
-import { CButton, CContainer, CProgressBar, CRow, CCol } from "@coreui/react";
+import {
+  IconActivity,
+  IconDatabase,
+  IconMoon,
+  IconRefresh,
+  IconSun,
+  IconUsers,
+} from "@tabler/icons-react";
 import { StatusTable } from "./StatusTable";
 import { RebuildPanel } from "./RebuildPanel";
 import { BucketsPanel } from "./BucketsPanel";
@@ -7,6 +14,7 @@ import { UsersPanel } from "./UsersPanel";
 import { FileBrowser } from "./FileBrowser";
 import { LoginPanel } from "./LoginPanel";
 import { setUnauthorizedHandler } from "./ui-api";
+import { useTheme } from "./theme";
 import type { StatusResponse, UiBucket } from "./types";
 
 /** Navigation (Plan 4, Task 7): status and rebuild run without a UI session;
@@ -14,12 +22,21 @@ import type { StatusResponse, UiBucket } from "./types";
  *  panel; user management Task 7). */
 type Tab = "status" | "rebuild" | "buckets" | "users";
 
+/** Sidebar entries (Tabler UI redesign): the old top tab row, now nav items. */
+const NAV_ENTRIES: readonly { id: Tab; label: string; Icon: typeof IconActivity }[] = [
+  { id: "status", label: "Status", Icon: IconActivity },
+  { id: "rebuild", label: "Rebuild", Icon: IconRefresh },
+  { id: "buckets", label: "Buckets", Icon: IconDatabase },
+  { id: "users", label: "Users", Icon: IconUsers },
+];
+
 export function App() {
   const [status, setStatus] = useState<StatusResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>("status");
   const [showLogin, setShowLogin] = useState(false);
   const [browserBucket, setBrowserBucket] = useState<UiBucket | null>(null);
+  const { theme, toggleTheme } = useTheme();
 
   // 401 event from ui-api (session expired or token revoked — Task 3:
   // immediate death) flips the app to the LoginPanel.
@@ -54,76 +71,97 @@ export function App() {
 
   const up = status.members.filter((m) => m.state === "alive").length;
   return (
-    <CContainer className="py-4">
-      <h1>Nodaric — {status.cluster_id}</h1>
-      <p>
-        Node {status.node_id} · Version {status.version} · Uptime {status.uptime_s}s ·{" "}
-        {status.members.length} members ({up} alive)
-      </p>
-      <div className="btn-group mb-3" role="group" aria-label="Navigation">
-        <CButton
-          color={tab === "status" ? "primary" : "secondary"}
-          size="sm"
-          onClick={() => setTab("status")}
-        >
-          Status
-        </CButton>
-        <CButton
-          color={tab === "rebuild" ? "primary" : "secondary"}
-          size="sm"
-          onClick={() => setTab("rebuild")}
-        >
-          Rebuild
-        </CButton>
-        <CButton
-          color={tab === "buckets" ? "primary" : "secondary"}
-          size="sm"
-          onClick={() => setTab("buckets")}
-        >
-          Buckets
-        </CButton>
-        <CButton
-          color={tab === "users" ? "primary" : "secondary"}
-          size="sm"
-          onClick={() => setTab("users")}
-        >
-          Users
-        </CButton>
+    <div className="page">
+      <aside className="navbar navbar-vertical navbar-expand-md">
+        <div className="container-fluid">
+          <h1 className="navbar-brand">Nodaric</h1>
+          <p className="text-secondary small px-3 mb-2">Cluster {status.cluster_id}</p>
+          <nav aria-label="Views">
+            <ul className="navbar-nav">
+              {NAV_ENTRIES.map(({ id, label, Icon }) => {
+                const active = tab === id;
+                return (
+                  <li className={active ? "nav-item active" : "nav-item"} key={id}>
+                    <button
+                      type="button"
+                      className="nav-link w-100 text-start"
+                      aria-current={active ? "page" : undefined}
+                      onClick={() => setTab(id)}
+                    >
+                      <Icon className="icon me-2" />
+                      <span className="nav-link-title">{label}</span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </nav>
+        </div>
+      </aside>
+      <div className="page-wrapper">
+        <header className="navbar">
+          <p className="mb-0 text-secondary">
+            Node {status.node_id} · Version {status.version} · Uptime {status.uptime_s}s ·{" "}
+            {status.members.length} members ({up} alive)
+          </p>
+          <button
+            type="button"
+            className="btn ms-auto"
+            aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+            onClick={toggleTheme}
+          >
+            {theme === "dark" ? <IconSun className="icon" /> : <IconMoon className="icon" />}
+          </button>
+        </header>
+        <div className="page-body">
+          <main className="container-xl">
+            {tab === "status" && (
+              <>
+                <div className="row mb-3">
+                  <div className="col-12 col-md-6">
+                    <div className="progress">
+                      <div
+                        className={`progress-bar ${status.writable ? "bg-success" : "bg-warning text-dark"}`}
+                        role="progressbar"
+                        aria-label="Cluster writability"
+                        aria-valuenow={status.writable ? 100 : 30}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        style={{ width: status.writable ? "100%" : "30%" }}
+                      >
+                        {status.writable ? "Cluster writable" : "Cluster read-only"}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <StatusTable status={status} />
+              </>
+            )}
+            {tab === "rebuild" && (
+              <>
+                <h2 className="mb-3">Rebuild</h2>
+                <RebuildPanel members={status.members} />
+              </>
+            )}
+            {tab === "buckets" &&
+              (browserBucket ? (
+                <FileBrowser bucket={browserBucket.name} onBack={() => setBrowserBucket(null)} />
+              ) : (
+                <>
+                  <h2 className="mb-3">Buckets</h2>
+                  <BucketsPanel onOpenBrowser={setBrowserBucket} />
+                </>
+              ))}
+            {tab === "users" && (
+              <>
+                <h2 className="mb-3">Users</h2>
+                <UsersPanel />
+              </>
+            )}
+            <p className="text-secondary mt-3">No Docker</p>
+          </main>
+        </div>
       </div>
-      {tab === "status" && (
-        <>
-          <CRow className="mb-3">
-            <CCol md={6}>
-              <CProgressBar color={status.writable ? "success" : "warning"} value={status.writable ? 100 : 30}>
-                {status.writable ? "Cluster writable" : "Cluster read-only"}
-              </CProgressBar>
-            </CCol>
-          </CRow>
-          <StatusTable status={status} />
-        </>
-      )}
-      {tab === "rebuild" && (
-        <>
-          <h2 className="mt-2">Rebuild</h2>
-          <RebuildPanel members={status.members} />
-        </>
-      )}
-      {tab === "buckets" &&
-        (browserBucket ? (
-          <FileBrowser bucket={browserBucket.name} onBack={() => setBrowserBucket(null)} />
-        ) : (
-          <>
-            <h2 className="mt-2">Buckets</h2>
-            <BucketsPanel onOpenBrowser={setBrowserBucket} />
-          </>
-        ))}
-      {tab === "users" && (
-        <>
-          <h2 className="mt-2">Users</h2>
-          <UsersPanel />
-        </>
-      )}
-      <p className="text-medium-emphasis mt-3">No Docker</p>
-    </CContainer>
+    </div>
   );
 }
