@@ -370,4 +370,37 @@ describe("BucketsPanel", () => {
     expect(screen.getByText("2 / 2100 keys deleted")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Close" })).toBeInTheDocument();
   });
+
+  // Migration-completeness pins (task 3, ruling P2/R-T2a). The card chrome is
+  // NEW under Tabler markup — genuine RED before conversion. The .table part
+  // is byte-identical between CoreUI and Tabler output and cannot go red
+  // (DOM probe documented in the task-3 report); it stays as a permanent
+  // completeness pin.
+  it("wraps the panel in Tabler card chrome with a .table list", async () => {
+    vi.useFakeTimers();
+    stubFetch(listRoute());
+    render(<BucketsPanel />);
+    await flush();
+
+    expect(
+      screen.getByTestId("bucket-row-media").closest(".card .card-body"),
+    ).not.toBeNull();
+    expect(
+      document.querySelector("table.table.table-striped tbody tr[data-testid='bucket-row-media']"),
+    ).not.toBeNull();
+  });
+
+  // Dialog cards carry .card classes — byte-identical CoreUI→Tabler (CCard
+  // emits exactly these classes), kept as a permanent completeness pin.
+  it("dialogs render as Tabler .card cards", async () => {
+    vi.useFakeTimers();
+    stubFetch(listRoute());
+    render(<BucketsPanel />);
+    await flush();
+
+    fireEvent.click(screen.getByRole("button", { name: "Create bucket" }));
+    const dialog = screen.getByTestId("create-dialog");
+    expect(dialog).toHaveClass("card");
+    expect(dialog.querySelector(".card-body")).not.toBeNull();
+  });
 });

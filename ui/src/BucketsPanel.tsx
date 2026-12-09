@@ -1,20 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
 import type { FormEvent } from "react";
-import {
-  CBadge,
-  CButton,
-  CCard,
-  CCardBody,
-  CFormInput,
-  CFormLabel,
-  CProgressBar,
-  CTable,
-  CTableBody,
-  CTableDataCell,
-  CTableHead,
-  CTableHeaderCell,
-  CTableRow,
-} from "@coreui/react";
 import { uiFetch, uiJson } from "./ui-api";
 import type { UiBucket, UiDeleteJob, UiDeleteJobState } from "./types";
 
@@ -123,46 +108,55 @@ export function DeleteJobView({
     return <p className="text-danger mt-3">Delete job unreachable: {error}</p>;
   }
   if (!job) {
-    return <p className="text-medium-emphasis mt-3">Loading delete job…</p>;
+    return <p className="text-secondary mt-3">Loading delete job…</p>;
   }
 
   const pct = jobPct(job);
   const active = job.state === "queued" || job.state === "running";
   const terminal = TERMINAL_STATES.has(job.state);
   return (
-    <CCard className="mt-3" data-testid={`delete-job-${job.id}`}>
-      <CCardBody>
+    <div className="card mt-3" data-testid={`delete-job-${job.id}`}>
+      <div className="card-body">
         <p>
           Job {job.id} · {job.kind === "bucket_recursive" ? "Bucket" : "Folder"} «{job.bucket}
           {job.prefix}» ·{" "}
-          <CBadge color={JOB_STATE_COLOR[job.state]}>{JOB_STATE_LABEL[job.state]}</CBadge>
+          <span className={`badge bg-${JOB_STATE_COLOR[job.state]}`}>
+            {JOB_STATE_LABEL[job.state]}
+          </span>
         </p>
         <div className="progress">
-          <CProgressBar color={JOB_STATE_COLOR[job.state]} value={pct}>
+          <div
+            className={`progress-bar bg-${JOB_STATE_COLOR[job.state]}`}
+            role="progressbar"
+            aria-valuenow={pct}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            style={{ width: `${pct}%` }}
+          >
             {pct} %
-          </CProgressBar>
+          </div>
         </div>
         {/* Honest raw numbers (ledger M4): even 5/3 stays visible — only the
             Balken klemmt. */}
-        <p className="text-medium-emphasis">
+        <p className="text-secondary">
           {job.deleted_keys} / {job.total_keys} keys deleted
         </p>
         {job.state === "failed" && job.error && <p className="text-danger">{job.error}</p>}
         {job.state === "cancelled" && (
-          <p className="text-medium-emphasis">Cancelled — the rest stays.</p>
+          <p className="text-secondary">Cancelled — the rest stays.</p>
         )}
         {active && (
-          <CButton color="danger" size="sm" onClick={cancel}>
+          <button type="button" className="btn btn-danger btn-sm" onClick={cancel}>
             Cancel
-          </CButton>
+          </button>
         )}
         {terminal && (
-          <CButton color="secondary" size="sm" className="ms-2" onClick={onClose}>
+          <button type="button" className="btn btn-secondary btn-sm ms-2" onClick={onClose}>
             Close
-          </CButton>
+          </button>
         )}
-      </CCardBody>
-    </CCard>
+      </div>
+    </div>
   );
 }
 
@@ -185,23 +179,29 @@ function CreateDialog({
   };
 
   return (
-    <CCard className="mt-3" data-testid="create-dialog">
-      <CCardBody>
+    <div className="card mt-3" data-testid="create-dialog">
+      <div className="card-body">
         <h2 className="h5">Create bucket</h2>
         <form onSubmit={submit}>
           <div className="mb-2">
-            <CFormLabel htmlFor="create-name">Name</CFormLabel>
-            <CFormInput
+            <label className="form-label" htmlFor="create-name">
+              Name
+            </label>
+            <input
               id="create-name"
+              className="form-control"
               value={name}
               onChange={(e) => setName(e.target.value)}
               required
             />
           </div>
           <div className="mb-2">
-            <CFormLabel htmlFor="create-factor">Factor</CFormLabel>
-            <CFormInput
+            <label className="form-label" htmlFor="create-factor">
+              Factor
+            </label>
+            <input
               id="create-factor"
+              className="form-control"
               type="number"
               min={3}
               value={factor}
@@ -209,15 +209,15 @@ function CreateDialog({
             />
           </div>
           {error && <p className="text-danger">{error}</p>}
-          <CButton type="submit" color="primary" size="sm">
+          <button type="submit" className="btn btn-primary btn-sm">
             Create
-          </CButton>
-          <CButton type="button" color="secondary" size="sm" className="ms-2" onClick={onClose}>
+          </button>
+          <button type="button" className="btn btn-secondary btn-sm ms-2" onClick={onClose}>
             Cancel
-          </CButton>
+          </button>
         </form>
-      </CCardBody>
-    </CCard>
+      </div>
+    </div>
   );
 }
 
@@ -247,14 +247,17 @@ function PatchDialog({
   };
 
   return (
-    <CCard className="mt-3" data-testid="patch-dialog">
-      <CCardBody>
+    <div className="card mt-3" data-testid="patch-dialog">
+      <div className="card-body">
         <h2 className="h5">Edit bucket «{bucket.name}»</h2>
         <form onSubmit={submit}>
           <div className="mb-2">
-            <CFormLabel htmlFor="patch-factor">Factor</CFormLabel>
-            <CFormInput
+            <label className="form-label" htmlFor="patch-factor">
+              Factor
+            </label>
+            <input
               id="patch-factor"
+              className="form-control"
               type="number"
               min={3}
               value={factor}
@@ -262,23 +265,26 @@ function PatchDialog({
             />
           </div>
           <div className="mb-2">
-            <CFormLabel htmlFor="patch-owner">Owner</CFormLabel>
-            <CFormInput
+            <label className="form-label" htmlFor="patch-owner">
+              Owner
+            </label>
+            <input
               id="patch-owner"
+              className="form-control"
               value={owner}
               onChange={(e) => setOwner(e.target.value)}
             />
           </div>
           {error && <p className="text-danger">{error}</p>}
-          <CButton type="submit" color="primary" size="sm">
+          <button type="submit" className="btn btn-primary btn-sm">
             Save
-          </CButton>
-          <CButton type="button" color="secondary" size="sm" className="ms-2" onClick={onClose}>
+          </button>
+          <button type="button" className="btn btn-secondary btn-sm ms-2" onClick={onClose}>
             Cancel
-          </CButton>
+          </button>
         </form>
-      </CCardBody>
-    </CCard>
+      </div>
+    </div>
   );
 }
 
@@ -395,129 +401,128 @@ export function BucketsPanel({
     });
 
   return (
-    <div>
-      <div className="mb-2">
-        <CButton color="primary" size="sm" onClick={() => setDialog({ kind: "create" })}>
-          Create bucket
-        </CButton>
-      </div>
-      {error && <p className="text-danger">Buckets unreachable: {error}</p>}
-      {buckets === null && !error && <p className="text-medium-emphasis">Loading buckets…</p>}
-      {buckets !== null && buckets.length === 0 && !error && (
-        <p className="text-medium-emphasis">No buckets</p>
-      )}
-      {buckets !== null && buckets.length > 0 && (
-        <CTable striped>
-          <CTableHead>
-            <CTableRow>
-              <CTableHeaderCell>Name</CTableHeaderCell>
-              <CTableHeaderCell>Factor</CTableHeaderCell>
-              <CTableHeaderCell>Owner</CTableHeaderCell>
-              <CTableHeaderCell>Created</CTableHeaderCell>
-              <CTableHeaderCell>Actions</CTableHeaderCell>
-            </CTableRow>
-          </CTableHead>
-          <CTableBody>
-            {buckets.map((b) => (
-              <CTableRow key={b.name} data-testid={`bucket-row-${b.name}`}>
-                <CTableDataCell>{b.name}</CTableDataCell>
-                <CTableDataCell>{b.factor}</CTableDataCell>
-                <CTableDataCell>{b.owner}</CTableDataCell>
-                <CTableDataCell>{new Date(b.created_at_ms).toISOString()}</CTableDataCell>
-                <CTableDataCell>
-                  <CButton
-                    color="secondary"
-                    size="sm"
-                    onClick={() => setDialog({ kind: "patch", bucket: b })}
-                  >
-                    Edit
-                  </CButton>
-                  {onOpenBrowser && (
-                    <CButton
-                      color="secondary"
-                      size="sm"
-                      className="ms-1"
-                      onClick={() => onOpenBrowser(b)}
+    <div className="card">
+      <div className="card-body">
+        <div className="mb-2">
+          <button type="button" className="btn btn-primary btn-sm" onClick={() => setDialog({ kind: "create" })}>
+            Create bucket
+          </button>
+        </div>
+        {error && <p className="text-danger">Buckets unreachable: {error}</p>}
+        {buckets === null && !error && <p className="text-secondary">Loading buckets…</p>}
+        {buckets !== null && buckets.length === 0 && !error && (
+          <p className="text-secondary">No buckets</p>
+        )}
+        {buckets !== null && buckets.length > 0 && (
+          <table className="table table-striped">
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Factor</th>
+                <th>Owner</th>
+                <th>Created</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {buckets.map((b) => (
+                <tr key={b.name} data-testid={`bucket-row-${b.name}`}>
+                  <td>{b.name}</td>
+                  <td>{b.factor}</td>
+                  <td>{b.owner}</td>
+                  <td>{new Date(b.created_at_ms).toISOString()}</td>
+                  <td>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => setDialog({ kind: "patch", bucket: b })}
                     >
-                      Browser
-                    </CButton>
-                  )}
-                  <CButton
-                    color="danger"
-                    size="sm"
-                    className="ms-1"
-                    onClick={() => setDialog({ kind: "delete", bucket: b })}
-                  >
-                    Delete
-                  </CButton>
-                  {/* M2/B1 (final review): while a job is running in the
-                      view, the button stays locked — a second
-                      recursive delete run would leave the first job view
-                      orphaned (server keeps deleting, no re-track path).
-                      Symmetric to FileBrowser.tsx. */}
-                  <CButton
-                    color="danger"
-                    size="sm"
-                    className="ms-1"
-                    disabled={job !== null}
-                    onClick={() => startRecursive(b)}
-                  >
-                    Delete recursively
-                  </CButton>
-                </CTableDataCell>
-              </CTableRow>
-            ))}
-          </CTableBody>
-        </CTable>
-      )}
+                      Edit
+                    </button>
+                    {onOpenBrowser && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm ms-1"
+                        onClick={() => onOpenBrowser(b)}
+                      >
+                        Browser
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm ms-1"
+                      onClick={() => setDialog({ kind: "delete", bucket: b })}
+                    >
+                      Delete
+                    </button>
+                    {/* M2/B1 (final review): while a job is running in the
+                        view, the button stays locked — a second
+                        recursive delete run would leave the first job view
+                        orphaned (server keeps deleting, no re-track path).
+                        Symmetric to FileBrowser.tsx. */}
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm ms-1"
+                      disabled={job !== null}
+                      onClick={() => startRecursive(b)}
+                    >
+                      Delete recursively
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
 
-      {dialog?.kind === "create" && (
-        <CreateDialog onClose={closeDialog} onSubmit={createBucket} error={dialogError} />
-      )}
-      {dialog?.kind === "patch" && (
-        <PatchDialog
-          bucket={dialog.bucket}
-          onClose={closeDialog}
-          onSubmit={(factor, owner) => patchBucket(dialog.bucket.name, factor, owner)}
-          error={dialogError}
-        />
-      )}
-      {dialog?.kind === "delete" && (
-        <CCard className="mt-3" data-testid="delete-dialog">
-          <CCardBody>
-            <p>
-              Delete bucket «{dialog.bucket.name}»? Only empty buckets can be deleted
-              this way — non-empty show 409 and stay.
-            </p>
-            {dialogError && <p className="text-danger">{dialogError}</p>}
-            <CButton color="danger" size="sm" onClick={() => deleteEmpty(dialog.bucket.name)}>
-              Delete permanently
-            </CButton>
-            <CButton color="secondary" size="sm" className="ms-2" onClick={closeDialog}>
-              Cancel
-            </CButton>
-          </CCardBody>
-        </CCard>
-      )}
-      {dialog?.kind === "recursive" && (
-        <CCard className="mt-3" data-testid="recursive-dialog">
-          <CCardBody>
-            <p>
-              Bucket «{dialog.bucket.name}» contains {dialog.count} keys. Delete recursively — all
-              keys and the bucket disappear?
-            </p>
-            {dialogError && <p className="text-danger">{dialogError}</p>}
-            <CButton color="danger" size="sm" onClick={() => confirmRecursive(dialog.bucket)}>
-              Yes, delete recursively
-            </CButton>
-            <CButton color="secondary" size="sm" className="ms-2" onClick={closeDialog}>
-              No
-            </CButton>
-          </CCardBody>
-        </CCard>
-      )}
+        {dialog?.kind === "create" && (
+          <CreateDialog onClose={closeDialog} onSubmit={createBucket} error={dialogError} />
+        )}
+        {dialog?.kind === "patch" && (
+          <PatchDialog
+            bucket={dialog.bucket}
+            onClose={closeDialog}
+            onSubmit={(factor, owner) => patchBucket(dialog.bucket.name, factor, owner)}
+            error={dialogError}
+          />
+        )}
+        {dialog?.kind === "delete" && (
+          <div className="card mt-3" data-testid="delete-dialog">
+            <div className="card-body">
+              <p>
+                Delete bucket «{dialog.bucket.name}»? Only empty buckets can be deleted
+                this way — non-empty show 409 and stay.
+              </p>
+              {dialogError && <p className="text-danger">{dialogError}</p>}
+              <button type="button" className="btn btn-danger btn-sm" onClick={() => deleteEmpty(dialog.bucket.name)}>
+                Delete permanently
+              </button>
+              <button type="button" className="btn btn-secondary btn-sm ms-2" onClick={closeDialog}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+        {dialog?.kind === "recursive" && (
+          <div className="card mt-3" data-testid="recursive-dialog">
+            <div className="card-body">
+              <p>
+                Bucket «{dialog.bucket.name}» contains {dialog.count} keys. Delete recursively — all
+                keys and the bucket disappear?
+              </p>
+              {dialogError && <p className="text-danger">{dialogError}</p>}
+              <button type="button" className="btn btn-danger btn-sm" onClick={() => confirmRecursive(dialog.bucket)}>
+                Yes, delete recursively
+              </button>
+              <button type="button" className="btn btn-secondary btn-sm ms-2" onClick={closeDialog}>
+                No
+              </button>
+            </div>
+          </div>
+        )}
 
-      {job && <DeleteJobView jobId={job.jobId} onDone={load} onClose={() => setJob(null)} />}
+        {job && <DeleteJobView jobId={job.jobId} onDone={load} onClose={() => setJob(null)} />}
+      </div>
     </div>
   );
 }

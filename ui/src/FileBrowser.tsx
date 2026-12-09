@@ -1,19 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ChangeEvent, FormEvent } from "react";
-import {
-  CButton,
-  CCard,
-  CCardBody,
-  CFormInput,
-  CFormLabel,
-  CProgressBar,
-  CTable,
-  CTableBody,
-  CTableDataCell,
-  CTableHead,
-  CTableHeaderCell,
-  CTableRow,
-} from "@coreui/react";
 import { uiFetch, uiJson, uiUpload } from "./ui-api";
 import { DeleteJobView } from "./BucketsPanel";
 import type { UiObjectEntry, UiObjectList } from "./types";
@@ -62,24 +48,32 @@ function MkdirDialog({
   };
 
   return (
-    <CCard className="mt-3" data-testid="mkdir-dialog">
-      <CCardBody>
+    <div className="card mt-3" data-testid="mkdir-dialog">
+      <div className="card-body">
         <h2 className="h5">Create folder</h2>
         <form onSubmit={submit}>
           <div className="mb-2">
-            <CFormLabel htmlFor="mkdir-name">Folder name</CFormLabel>
-            <CFormInput id="mkdir-name" value={name} onChange={(e) => setName(e.target.value)} required />
+            <label className="form-label" htmlFor="mkdir-name">
+              Folder name
+            </label>
+            <input
+              id="mkdir-name"
+              className="form-control"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              required
+            />
           </div>
           {error && <p className="text-danger">{error}</p>}
-          <CButton type="submit" color="primary" size="sm" disabled={busy}>
+          <button type="submit" className="btn btn-primary btn-sm" disabled={busy}>
             Create
-          </CButton>
-          <CButton type="button" color="secondary" size="sm" className="ms-2" onClick={onClose}>
+          </button>
+          <button type="button" className="btn btn-secondary btn-sm ms-2" onClick={onClose}>
             Cancel
-          </CButton>
+          </button>
         </form>
-      </CCardBody>
-    </CCard>
+      </div>
+    </div>
   );
 }
 
@@ -282,188 +276,197 @@ export function FileBrowser({ bucket, onBack }: { bucket: string; onBack?: () =>
   const segments = prefix ? prefix.split("/").filter((s) => s !== "") : [];
 
   return (
-    <div>
-      <div className="mb-2 d-flex flex-wrap align-items-center gap-2">
-        {onBack && (
-          <CButton color="secondary" size="sm" onClick={onBack}>
-            Back to bucket list
-          </CButton>
-        )}
-        <CButton color="primary" size="sm" onClick={() => setDialog({ kind: "mkdir" })}>
-          Create folder
-        </CButton>
-        <input
-          ref={fileInputRef}
-          type="file"
-          data-testid="upload-input"
-          className="d-none"
-          onChange={onUploadPicked}
-        />
-        <CButton
-          color="primary"
-          size="sm"
-          disabled={uploadPct !== null}
-          onClick={() => fileInputRef.current?.click()}
-        >
-          Upload
-        </CButton>
-        {uploadPct !== null && (
-          <div className="progress" style={{ minWidth: 200, maxWidth: 320 }}>
-            <CProgressBar value={uploadPct}>{uploadPct} %</CProgressBar>
-          </div>
-        )}
-      </div>
+    <div className="card">
+      <div className="card-body">
+        <div className="mb-2 d-flex flex-wrap align-items-center gap-2">
+          {onBack && (
+            <button type="button" className="btn btn-secondary btn-sm" onClick={onBack}>
+              Back to bucket list
+            </button>
+          )}
+          <button type="button" className="btn btn-primary btn-sm" onClick={() => setDialog({ kind: "mkdir" })}>
+            Create folder
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            data-testid="upload-input"
+            className="d-none"
+            onChange={onUploadPicked}
+          />
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            disabled={uploadPct !== null}
+            onClick={() => fileInputRef.current?.click()}
+          >
+            Upload
+          </button>
+          {uploadPct !== null && (
+            <div className="progress" style={{ minWidth: 200, maxWidth: 320 }}>
+              <div
+                className="progress-bar"
+                role="progressbar"
+                aria-valuenow={uploadPct}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                style={{ width: `${uploadPct}%` }}
+              >
+                {uploadPct} %
+              </div>
+            </div>
+          )}
+        </div>
 
-      {/* Breadcrumbs (delimiter navigation): bucket root + per segment a
-          click point that sets the prefix to this depth. */}
-      <nav aria-label="Navigation" data-testid="breadcrumbs" className="mb-2">
-        <CButton color="link" size="sm" className="p-0" onClick={() => setPrefix("")}>
-          {bucket}
-        </CButton>
-        {segments.map((seg, i) => (
-          <span key={i}>
-            <span className="mx-1">/</span>
-            <CButton
-              color="link"
-              size="sm"
-              className="p-0"
-              onClick={() => setPrefix(segments.slice(0, i + 1).join("/") + "/")}
-            >
-              {seg}
-            </CButton>
-          </span>
-        ))}
-      </nav>
+        {/* Breadcrumbs (delimiter navigation): bucket root + per segment a
+            click point that sets the prefix to this depth. */}
+        <nav aria-label="Navigation" data-testid="breadcrumbs" className="mb-2">
+          <button type="button" className="btn btn-link btn-sm p-0" onClick={() => setPrefix("")}>
+            {bucket}
+          </button>
+          {segments.map((seg, i) => (
+            <span key={i}>
+              <span className="mx-1">/</span>
+              <button
+                type="button"
+                className="btn btn-link btn-sm p-0"
+                onClick={() => setPrefix(segments.slice(0, i + 1).join("/") + "/")}
+              >
+                {seg}
+              </button>
+            </span>
+          ))}
+        </nav>
 
-      {error && <p className="text-danger">{error}</p>}
-      {entries === null && !error && <p className="text-medium-emphasis">Loading objects…</p>}
-      {entries !== null && entries.length === 0 && folders.length === 0 && (
-        <p className="text-medium-emphasis">No objects in this folder</p>
-      )}
-      {entries !== null && (entries.length > 0 || folders.length > 0) && (
-        <CTable striped>
-          <CTableHead>
-            <CTableRow>
-              <CTableHeaderCell>Name</CTableHeaderCell>
-              <CTableHeaderCell>Type</CTableHeaderCell>
-              <CTableHeaderCell>Size</CTableHeaderCell>
-              <CTableHeaderCell>Modified</CTableHeaderCell>
-              <CTableHeaderCell>Actions</CTableHeaderCell>
-            </CTableRow>
-          </CTableHead>
-          <CTableBody>
-            {folders.map((f) => {
-              const name = f.endsWith("/") ? f.slice(0, -1) : f;
-              return (
-                <CTableRow key={f} data-testid={`folder-row-${name}`}>
-                  <CTableDataCell>
-                    <CButton color="link" size="sm" className="p-0" onClick={() => setPrefix(f)}>
-                      {name}
-                    </CButton>
-                  </CTableDataCell>
-                  <CTableDataCell>Folder</CTableDataCell>
-                  <CTableDataCell>—</CTableDataCell>
-                  <CTableDataCell>—</CTableDataCell>
-                  <CTableDataCell>
-                    {/* M2: while a delete job runs, the button stays locked,
-                        until the job view is closed — a second job
-                        could not leave the view orphaned. */}
-                    <CButton
-                      color="danger"
-                      size="sm"
-                      disabled={deleteJobId !== null}
-                      onClick={() => void startFolderDelete(f)}
+        {error && <p className="text-danger">{error}</p>}
+        {entries === null && !error && <p className="text-secondary">Loading objects…</p>}
+        {entries !== null && entries.length === 0 && folders.length === 0 && (
+          <p className="text-secondary">No objects in this folder</p>
+        )}
+        {entries !== null && (entries.length > 0 || folders.length > 0) && (
+          <table className="table table-striped">
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Type</th>
+                <th>Size</th>
+                <th>Modified</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {folders.map((f) => {
+                const name = f.endsWith("/") ? f.slice(0, -1) : f;
+                return (
+                  <tr key={f} data-testid={`folder-row-${name}`}>
+                    <td>
+                      <button type="button" className="btn btn-link btn-sm p-0" onClick={() => setPrefix(f)}>
+                        {name}
+                      </button>
+                    </td>
+                    <td>Folder</td>
+                    <td>—</td>
+                    <td>—</td>
+                    <td>
+                      {/* M2: while a delete job runs, the button stays locked,
+                          until the job view is closed — a second job
+                          could not leave the view orphaned. */}
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-sm"
+                        disabled={deleteJobId !== null}
+                        onClick={() => void startFolderDelete(f)}
+                      >
+                        Delete
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+              {entries.map((e) => (
+                <tr key={e.key} data-testid={`file-row-${e.key}`}>
+                  <td>{e.key}</td>
+                  <td>File</td>
+                  <td>{e.size}</td>
+                  <td>{new Date(e.last_modified_ms).toISOString()}</td>
+                  <td>
+                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => void download(e)}>
+                      Download
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm ms-1"
+                      onClick={() => setDialog({ kind: "deleteFile", entry: e })}
                     >
                       Delete
-                    </CButton>
-                  </CTableDataCell>
-                </CTableRow>
-              );
-            })}
-            {entries.map((e) => (
-              <CTableRow key={e.key} data-testid={`file-row-${e.key}`}>
-                <CTableDataCell>{e.key}</CTableDataCell>
-                <CTableDataCell>File</CTableDataCell>
-                <CTableDataCell>{e.size}</CTableDataCell>
-                <CTableDataCell>{new Date(e.last_modified_ms).toISOString()}</CTableDataCell>
-                <CTableDataCell>
-                  <CButton color="secondary" size="sm" onClick={() => void download(e)}>
-                    Download
-                  </CButton>
-                  <CButton
-                    color="danger"
-                    size="sm"
-                    className="ms-1"
-                    onClick={() => setDialog({ kind: "deleteFile", entry: e })}
-                  >
-                    Delete
-                  </CButton>
-                </CTableDataCell>
-              </CTableRow>
-            ))}
-          </CTableBody>
-        </CTable>
-      )}
-      {nextCursor && (
-        <CButton color="secondary" size="sm" className="mt-2" onClick={loadMore}>
-          Load more
-        </CButton>
-      )}
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+        {nextCursor && (
+          <button type="button" className="btn btn-secondary btn-sm mt-2" onClick={loadMore}>
+            Load more
+          </button>
+        )}
 
-      {dialog?.kind === "mkdir" && (
-        <MkdirDialog onClose={closeDialog} onSubmit={createFolder} error={dialogError} busy={dialogBusy} />
-      )}
-      {dialog?.kind === "deleteFile" && (
-        <CCard className="mt-3" data-testid="delete-file-dialog">
-          <CCardBody>
-            <p>Delete object «{dialog.entry.key}»?</p>
-            {dialogError && <p className="text-danger">{dialogError}</p>}
-            <CButton
-              color="danger"
-              size="sm"
-              disabled={dialogBusy}
-              onClick={() => void deleteFile(dialog.entry)}
-            >
-              Delete permanently
-            </CButton>
-            <CButton color="secondary" size="sm" className="ms-2" onClick={closeDialog}>
-              Cancel
-            </CButton>
-          </CCardBody>
-        </CCard>
-      )}
-      {dialog?.kind === "deleteFolder" && (
-        <CCard className="mt-3" data-testid="folder-delete-dialog">
-          <CCardBody>
-            <p>
-              Folder «{dialog.prefix}» contains {dialog.count} keys (incl. marker). Delete
-              recursively — all keys and the marker disappear?
-            </p>
-            {dialogError && <p className="text-danger">{dialogError}</p>}
-            <CButton
-              color="danger"
-              size="sm"
-              disabled={dialogBusy}
-              onClick={() => void confirmFolderDelete(dialog.prefix)}
-            >
-              Yes, delete
-            </CButton>
-            <CButton color="secondary" size="sm" className="ms-2" onClick={closeDialog}>
-              No
-            </CButton>
-          </CCardBody>
-        </CCard>
-      )}
+        {dialog?.kind === "mkdir" && (
+          <MkdirDialog onClose={closeDialog} onSubmit={createFolder} error={dialogError} busy={dialogBusy} />
+        )}
+        {dialog?.kind === "deleteFile" && (
+          <div className="card mt-3" data-testid="delete-file-dialog">
+            <div className="card-body">
+              <p>Delete object «{dialog.entry.key}»?</p>
+              {dialogError && <p className="text-danger">{dialogError}</p>}
+              <button
+                type="button"
+                className="btn btn-danger btn-sm"
+                disabled={dialogBusy}
+                onClick={() => void deleteFile(dialog.entry)}
+              >
+                Delete permanently
+              </button>
+              <button type="button" className="btn btn-secondary btn-sm ms-2" onClick={closeDialog}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+        {dialog?.kind === "deleteFolder" && (
+          <div className="card mt-3" data-testid="folder-delete-dialog">
+            <div className="card-body">
+              <p>
+                Folder «{dialog.prefix}» contains {dialog.count} keys (incl. marker). Delete
+                recursively — all keys and the marker disappear?
+              </p>
+              {dialogError && <p className="text-danger">{dialogError}</p>}
+              <button
+                type="button"
+                className="btn btn-danger btn-sm"
+                disabled={dialogBusy}
+                onClick={() => void confirmFolderDelete(dialog.prefix)}
+              >
+                Yes, delete
+              </button>
+              <button type="button" className="btn btn-secondary btn-sm ms-2" onClick={closeDialog}>
+                No
+              </button>
+            </div>
+          </div>
+        )}
 
-      {/* Shared job view (Task 6/7): sequential polling, M4 clamp,
-          Cancel + end states — here with onDone = reload listing. */}
-      {deleteJobId && (
-        <DeleteJobView
-          jobId={deleteJobId}
-          onDone={() => void reload()}
-          onClose={() => setDeleteJobId(null)}
-        />
-      )}
+        {/* Shared job view (Task 6/7): sequential polling, M4 clamp,
+            Cancel + end states — here with onDone = reload listing. */}
+        {deleteJobId && (
+          <DeleteJobView
+            jobId={deleteJobId}
+            onDone={() => void reload()}
+            onClose={() => setDeleteJobId(null)}
+          />
+        )}
+      </div>
     </div>
   );
 }

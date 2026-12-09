@@ -639,4 +639,23 @@ describe("FileBrowser", () => {
     expect(screen.getByText("100 %")).toBeInTheDocument();
     expect(jobReads).toBe(2);
   });
+
+  // Migration-completeness pin (task 3, ruling P2/R-T2a): the toolbar/listing
+  // sits in NEW Tabler card chrome (.card > .card-body) — genuine RED before
+  // conversion. The striped .table is byte-identical CoreUI→Tabler and cannot
+  // go red (DOM probe documented in the task-3 report); kept as a permanent
+  // completeness pin.
+  it("renders the listing in Tabler card chrome above a .table", async () => {
+    vi.useFakeTimers();
+    stubFetch(listRoute());
+    render(<FileBrowser bucket="media" />);
+    await flush();
+
+    expect(
+      screen.getByTestId("file-row-top.txt").closest(".card .card-body"),
+    ).not.toBeNull();
+    expect(
+      document.querySelector("table.table.table-striped tbody tr[data-testid='folder-row-backup']"),
+    ).not.toBeNull();
+  });
 });
