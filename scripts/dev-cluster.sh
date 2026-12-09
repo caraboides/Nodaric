@@ -21,6 +21,23 @@ if [[ ! -x "$BIN" ]]; then
   echo "Building nodaric-node (debug)…"
   cargo build -p nodaric-node --quiet
 fi
+
+# The node serves the built UI from ui/dist (gitignored — it never arrives via
+# a pull), so rebuild it when it is missing or older than the frontend sources.
+# Otherwise a fresh checkout, or a pull of UI changes, keeps serving the stale
+# bundle (e.g. a tab that is in the source but never appears) until someone
+# rebuilds by hand. Fast restarts with no source change skip this entirely.
+if [[ ! -f ui/dist/index.html ]] \
+  || find ui/src ui/index.html ui/package.json ui/vite.config.ts \
+       -newer ui/dist/index.html -print -quit 2>/dev/null | grep -q .; then
+  if command -v npm >/dev/null 2>&1; then
+    echo "Building web UI (ui/dist)…"
+    ( cd ui && { [[ -d node_modules ]] || npm ci --no-audit --no-fund; } && npm run build ) \
+      || echo "Warning: web UI build failed — serving the existing ui/dist (may be stale)."
+  else
+    echo "Warning: npm not found — skipped the UI rebuild. Run: cd ui && npm ci && npm run build"
+  fi
+fi
 mkdir -p "$DIR/logs"
 
 # Cluster key: keygen is idempotent (existing seed is kept).
