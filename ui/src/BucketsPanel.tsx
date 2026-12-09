@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { uiFetch, uiJson } from "./ui-api";
 import type { UiBucket, UiDeleteJob, UiDeleteJobState } from "./types";
+import { timeAgo } from "./time";
 
 /**
  * Poll tick for delete jobs: ~2 s sequential (await-then-schedule — like
@@ -431,7 +432,7 @@ export function BucketsPanel({
                   <td>{b.name}</td>
                   <td>{b.factor}</td>
                   <td>{b.owner}</td>
-                  <td>{new Date(b.created_at_ms).toISOString()}</td>
+                  <td title={new Date(b.created_at_ms).toISOString()}>{timeAgo(b.created_at_ms)}</td>
                   <td>
                     <button
                       type="button"

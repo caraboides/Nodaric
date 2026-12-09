@@ -67,18 +67,22 @@ describe("UsersPanel", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   it("list_renders_users_and_masked_secrets", async () => {
+    // "created" renders relative (timeAgo) — fix the clock BEFORE the render
+    // (Date only; the flush() setTimeout stays real) so it is deterministic.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(USER.created_ms + 5 * 86_400_000);
+
     stubFetch(listRoute());
     render(<UsersPanel />);
     await flush();
 
     const userRow = screen.getByTestId("user-row-laptop");
     expect(within(userRow).getByText("laptop")).toBeInTheDocument();
-    expect(
-      within(userRow).getByText(`created ${new Date(USER.created_ms).toISOString()}`),
-    ).toBeInTheDocument();
+    expect(within(userRow).getByText("created 5 d ago")).toBeInTheDocument();
     expect(within(userRow).getByRole("button", { name: "Delete user" })).toBeInTheDocument();
 
     // The secret row shows the MASK only — the plaintext exists nowhere

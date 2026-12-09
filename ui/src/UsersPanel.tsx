@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { UiError, uiFetch, uiJson } from "./ui-api";
 import type { UiSecret, UiUser, UiUserList } from "./types";
+import { timeAgo } from "./time";
 
 /**
  * Users page (user management Task 7; Task-6 contract): the users and
@@ -58,7 +59,7 @@ function SecretsTable({
                 {s.status === "active" ? "Active" : "Revoked"}
               </span>
             </td>
-            <td>{new Date(s.created_ms).toISOString()}</td>
+            <td title={new Date(s.created_ms).toISOString()}>{timeAgo(s.created_ms)}</td>
             <td>{s.label}</td>
             <td>
               {s.status === "active" && (
@@ -336,8 +337,11 @@ export function UsersPanel() {
             <div className="card-body">
               <div className="d-flex flex-wrap align-items-center gap-2 mb-2">
                 <strong>{u.name}</strong>
-                <span className="text-secondary">
-                  created {new Date(u.created_ms).toISOString()}
+                <span
+                  className="text-secondary"
+                  title={new Date(u.created_ms).toISOString()}
+                >
+                  created {timeAgo(u.created_ms)}
                 </span>
                 <button
                   type="button"

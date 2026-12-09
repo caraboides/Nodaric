@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { MemberInfo, RebuildHistoryEntry, RebuildJob, RebuildJobState, RebuildReport } from "./types";
+import { timeAgo } from "./time";
 import "./rebuild.css";
 
 /** Poll tick: ~2 s sequential (await-then-schedule — mandatory rule ledger T16 review). */
@@ -172,6 +173,7 @@ function HistoryTable({ history }: { history: RebuildHistoryEntry[] }) {
           <th>Object</th>
           <th>Status</th>
           <th>Duration</th>
+          <th>Finished</th>
           <th>Attempts</th>
         </tr>
       </thead>
@@ -183,6 +185,7 @@ function HistoryTable({ history }: { history: RebuildHistoryEntry[] }) {
               <StateBadge state={entry.state} />
             </td>
             <td>{entry.duration_s > 0 ? `${entry.duration_s} s` : "—"}</td>
+            <td title={new Date(entry.finished_ms).toISOString()}>{timeAgo(entry.finished_ms)}</td>
             <td>{entry.attempts}</td>
           </tr>
         ))}
