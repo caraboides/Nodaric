@@ -3,6 +3,7 @@ import {
   IconActivity,
   IconChartHistogram,
   IconDatabase,
+  IconFileText,
   IconMoon,
   IconRefresh,
   IconSun,
@@ -14,6 +15,7 @@ import { RebuildPanel } from "./RebuildPanel";
 import { BucketsPanel } from "./BucketsPanel";
 import { UsersPanel } from "./UsersPanel";
 import { MetricsPanel } from "./MetricsPanel";
+import { LogsPanel } from "./LogsPanel";
 import { FileBrowser } from "./FileBrowser";
 import { LoginPanel } from "./LoginPanel";
 import { setUnauthorizedHandler } from "./ui-api";
@@ -23,7 +25,7 @@ import type { StatusResponse, UiBucket } from "./types";
 /** Navigation (Plan 4, Task 7): status and rebuild run without a UI session;
  *  buckets and users go behind the login gate (401 from ui-api flips to the
  *  panel; user management Task 7). */
-type Tab = "status" | "rebuild" | "buckets" | "users" | "metrics";
+type Tab = "status" | "rebuild" | "buckets" | "users" | "metrics" | "logs";
 
 /** Sidebar entries (Tabler UI redesign): the old top tab row, now nav items. */
 const NAV_ENTRIES: readonly { id: Tab; label: string; Icon: typeof IconActivity }[] = [
@@ -32,6 +34,7 @@ const NAV_ENTRIES: readonly { id: Tab; label: string; Icon: typeof IconActivity 
   { id: "buckets", label: "Buckets", Icon: IconDatabase },
   { id: "users", label: "Users", Icon: IconUsers },
   { id: "metrics", label: "Metrics", Icon: IconChartHistogram },
+  { id: "logs", label: "Logs", Icon: IconFileText },
 ];
 
 export function App() {
@@ -186,6 +189,15 @@ export function App() {
                 </h2>
                 <p className="text-secondary mb-4">S3 request counters per bucket</p>
                 <MetricsPanel />
+              </>
+            )}
+            {tab === "logs" && (
+              <>
+                <h2 className="mb-2 d-flex align-items-center gap-2">
+                  <IconFileText aria-hidden="true" size={20} /> Logs
+                </h2>
+                <p className="text-secondary mb-4">Node log stream (RAM, resets on restart)</p>
+                <LogsPanel />
               </>
             )}
           </main>

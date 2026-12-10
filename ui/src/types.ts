@@ -72,6 +72,25 @@ export interface MetricsSnapshot {
 }
 
 // ---------------------------------------------------------------------------
+// design 2026-12-09, package C: node log ring (GET /v1/ui/logs).
+// Field by field against crates/nodaric-node/src/logring.rs verified
+// (LogEntry; `fields` is the captured tracing fields as key=value text,
+// empty when the event has none). RAM only — resets on restart.
+// ---------------------------------------------------------------------------
+
+export interface LogEntry {
+  ts_ms: number;
+  level: string;
+  target: string;
+  message: string;
+  fields: string;
+}
+
+export interface LogsAnswer {
+  entries: LogEntry[];
+}
+
+// ---------------------------------------------------------------------------
 // plan 3, task 17: rebuild telemetry (GET /api/v1/rebuild) — contract task-16
 // §1, field by field against rebuild.rs (JobReport/HistoryEntry/RebuildReport)
 // and the handler (node/http.rs `rebuild`) verified.

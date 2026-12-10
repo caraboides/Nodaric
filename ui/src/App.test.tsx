@@ -60,6 +60,7 @@ function shellRoutes(call: Call) {
   if (call.url === "/v1/ui/buckets") return jsonResponse([]);
   if (call.url === "/v1/ui/users") return jsonResponse({ users: [], secrets: [] });
   if (call.url === "/v1/ui/metrics") return jsonResponse({ since_ms: 0, buckets: [] });
+  if (call.url.startsWith("/v1/ui/logs")) return jsonResponse({ entries: [] });
   return undefined;
 }
 
@@ -94,10 +95,10 @@ describe("App shell", () => {
     expect(screen.getByRole("heading", { name: "Nodaric" })).toBeInTheDocument();
     expect(screen.getByText(/Node aaaa · Version 0\.1\.0 · Uptime 12s/)).toBeInTheDocument();
 
-    // Five nav entries (Status/Rebuild/Buckets/Users/Metrics), each carrying
-    // an icon.
+    // Six nav entries (Status/Rebuild/Buckets/Users/Metrics/Logs), each
+    // carrying an icon.
     const buttons = navButtons();
-    expect(buttons).toHaveLength(5);
+    expect(buttons).toHaveLength(6);
     buttons.forEach((button) => expect(button.querySelector("svg")).not.toBeNull());
 
     // Status starts current.
@@ -130,6 +131,13 @@ describe("App shell", () => {
     await flush();
     expect(navButtons().find((b) => b.textContent === "Metrics")).toHaveAttribute("aria-current", "page");
     expect(screen.getByText(/No S3 requests recorded yet/)).toBeInTheDocument();
+
+    // Logs (design 2026-12-09, package C) switches the same way — the
+    // empty answer lands in the guidance empty state.
+    fireEvent.click(within(screen.getByRole("navigation", { name: "Views" })).getByRole("button", { name: "Logs" }));
+    await flush();
+    expect(navButtons().find((b) => b.textContent === "Logs")).toHaveAttribute("aria-current", "page");
+    expect(screen.getByText(/No log entries/)).toBeInTheDocument();
   });
 
   it("theme_defaults_to_light_without_stored_choice", async () => {
@@ -207,7 +215,7 @@ describe("App shell", () => {
       expect(heading.querySelector("svg[aria-hidden='true']")).not.toBeNull();
     };
     expectHeaderIcon(); // Status (start view)
-    for (const label of ["Rebuild", "Buckets", "Users", "Metrics"]) {
+    for (const label of ["Rebuild", "Buckets", "Users", "Metrics", "Logs"]) {
       const button = navButtons().find((b) => b.textContent?.includes(label));
       fireEvent.click(button!);
       await flush();
