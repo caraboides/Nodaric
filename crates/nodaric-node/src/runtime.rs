@@ -150,7 +150,19 @@ impl NodeHandle {
     }
 }
 
+/// Start with a fresh (empty) log ring — for tests and callers that do
+/// not need the UI log stream. Production (cli) uses
+/// [`start_with_log_ring`] with the ring the capture layer feeds.
 pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
+    start_with_log_ring(config, Arc::new(crate::logring::LogRing::new())).await
+}
+
+/// Start with the log ring the tracing capture layer feeds (design
+/// 2026-12-09, package C): the UI's Logs endpoint reads it.
+pub async fn start_with_log_ring(
+    config: NodeConfig,
+    log_ring: Arc<crate::logring::LogRing>,
+) -> Result<NodeHandle, NodeError> {
     let identity = NodeIdentity::load_or_create(&config.node.identity_path)?;
     let rpc_listener = tokio::net::TcpListener::bind(config.node.listen).await?;
     let ui_listener = tokio::net::TcpListener::bind(config.node.ui_listen).await?;
@@ -226,6 +238,7 @@ pub async fn start(config: NodeConfig) -> Result<NodeHandle, NodeError> {
         ui_login_rates: UiLoginRates::default(),
         ui_deletes: DeleteRegistry::default(),
         metrics: Arc::new(nodaric_s3::metrics::MetricsRegistry::new()),
+        log_ring,
     });
 
     let client = reqwest::Client::builder()

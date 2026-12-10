@@ -71,6 +71,10 @@ pub struct AppState {
     /// written by the metrics_record middleware (nodaric-s3), read by
     /// GET /v1/ui/metrics. RAM only — resets on restart.
     pub metrics: Arc<nodaric_s3::metrics::MetricsRegistry>,
+    /// Node log ring (design 2026-12-09, package C): fed by the tracing
+    /// capture layer (main.rs), read by GET /v1/ui/logs. RAM only —
+    /// resets on restart.
+    pub log_ring: Arc<crate::logring::LogRing>,
 }
 
 /// Read-only view of the raft plane on the HTTP side: the shared
@@ -3311,6 +3315,7 @@ mod tests {
             ui_login_rates: UiLoginRates::default(),
             ui_deletes: DeleteRegistry::default(),
             metrics: Arc::new(nodaric_s3::metrics::MetricsRegistry::new()),
+            log_ring: Arc::new(crate::logring::LogRing::new()),
         })
     }
 
@@ -3504,6 +3509,7 @@ mod tests {
             ui_login_rates: UiLoginRates::default(),
             ui_deletes: DeleteRegistry::default(),
             metrics: Arc::new(nodaric_s3::metrics::MetricsRegistry::new()),
+            log_ring: Arc::new(crate::logring::LogRing::new()),
         });
         let res = app(state.clone())
             .oneshot(

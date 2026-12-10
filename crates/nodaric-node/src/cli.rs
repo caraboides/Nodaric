@@ -373,12 +373,15 @@ pub enum TokenAction {
     },
 }
 
-pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
+pub async fn run(
+    command: Command,
+    log_ring: std::sync::Arc<crate::logring::LogRing>,
+) -> Result<(), Box<dyn std::error::Error>> {
     match command {
         Command::Node { config } => {
             let text = std::fs::read_to_string(&config)?;
             let cfg = NodeConfig::from_toml_str(&text)?;
-            let handle = crate::runtime::start(cfg).await?;
+            let handle = crate::runtime::start_with_log_ring(cfg, log_ring).await?;
             tracing::info!(node = %handle.node_id, rpc = %handle.rpc_addr, ui = %handle.ui_addr, "started");
             tokio::signal::ctrl_c().await?;
             handle.shutdown().await;
