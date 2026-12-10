@@ -4378,4 +4378,34 @@ mod tests {
         assert_eq!(body["secrets"][0]["owner"], serde_json::json!("default"));
         assert!(!body.to_string().contains(&secret));
     }
+
+    /// GET /v1/ui/metrics (design 2026-12-09, package B): gated by the
+    /// session; 200 + the registry snapshot shape; records show up.
+    #[tokio::test]
+    async fn ui_metrics_gated_and_reports_registry() {
+        let (state, _dir) = raft_state().await;
+        let app = ui_test_app(state.clone());
+
+        // No session: 401 — generic like the middleware.
+        let res = app
+            .clone()
+            .oneshot(Request::get("/v1/ui/metrics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // Session: 200 + shape. Record first — the endpoint reads the
+        // same registry the middleware writes.
+        let token = ui_test_token(&state).await;
+        let session = ui_login(&app, &token).await;
+        state.metrics.record("media", nodaric_s3::metrics::OpClass::PutObject, 200);
+        let res = app.oneshot(ui_get("/v1/ui/metrics", &session)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = json_of(res).await;
+        assert!(body["since_ms"].is_number(), "since_ms in the snapshot");
+        assert_eq!(body["buckets"].as_array().unwrap().len(), 1);
+        assert_eq!(body["buckets"][0]["bucket"], serde_json::json!("media"));
+        assert_eq!(body["buckets"][0]["total"], serde_json::json!(1));
+        assert_eq!(body["buckets"][0]["by_op"]["put_object"]["ok"], serde_json::json!(1));
+    }
 }

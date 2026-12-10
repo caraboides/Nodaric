@@ -5,6 +5,7 @@
 pub mod auth;
 pub mod buckets;
 pub mod deletes;
+pub mod metrics;
 pub mod objects;
 pub mod users;
 
@@ -30,6 +31,7 @@ pub fn ui_router(state: Arc<AppState>) -> Router {
         .merge(objects::ui_routes())
         .merge(deletes::ui_routes())
         .merge(users::ui_routes())
+        .merge(metrics::ui_routes())
         .layer(middleware::from_fn_with_state(state.clone(), auth::ui_auth))
         .with_state(state)
 }
