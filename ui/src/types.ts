@@ -48,6 +48,30 @@ export interface GcHealthStatus {
 }
 
 // ---------------------------------------------------------------------------
+// design 2026-12-09, package B: request metrics (GET /v1/ui/metrics).
+// Field by field against crates/nodaric-s3/src/metrics.rs verified
+// (MetricsSnapshot / BucketMetrics / OpCounts; op keys are the serde
+// snake_case OpClass variants). RAM only — counters reset on restart.
+// ---------------------------------------------------------------------------
+
+export interface OpCounts {
+  ok: number;
+  client_err: number;
+  server_err: number;
+}
+
+export interface BucketMetrics {
+  bucket: string;
+  total: number;
+  by_op: Partial<Record<string, OpCounts>>;
+}
+
+export interface MetricsSnapshot {
+  since_ms: number;
+  buckets: BucketMetrics[];
+}
+
+// ---------------------------------------------------------------------------
 // plan 3, task 17: rebuild telemetry (GET /api/v1/rebuild) — contract task-16
 // §1, field by field against rebuild.rs (JobReport/HistoryEntry/RebuildReport)
 // and the handler (node/http.rs `rebuild`) verified.

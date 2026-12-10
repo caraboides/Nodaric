@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   IconActivity,
+  IconChartHistogram,
   IconDatabase,
   IconMoon,
   IconRefresh,
@@ -12,6 +13,7 @@ import { StatusCards } from "./StatusCards";
 import { RebuildPanel } from "./RebuildPanel";
 import { BucketsPanel } from "./BucketsPanel";
 import { UsersPanel } from "./UsersPanel";
+import { MetricsPanel } from "./MetricsPanel";
 import { FileBrowser } from "./FileBrowser";
 import { LoginPanel } from "./LoginPanel";
 import { setUnauthorizedHandler } from "./ui-api";
@@ -21,7 +23,7 @@ import type { StatusResponse, UiBucket } from "./types";
 /** Navigation (Plan 4, Task 7): status and rebuild run without a UI session;
  *  buckets and users go behind the login gate (401 from ui-api flips to the
  *  panel; user management Task 7). */
-type Tab = "status" | "rebuild" | "buckets" | "users";
+type Tab = "status" | "rebuild" | "buckets" | "users" | "metrics";
 
 /** Sidebar entries (Tabler UI redesign): the old top tab row, now nav items. */
 const NAV_ENTRIES: readonly { id: Tab; label: string; Icon: typeof IconActivity }[] = [
@@ -29,6 +31,7 @@ const NAV_ENTRIES: readonly { id: Tab; label: string; Icon: typeof IconActivity 
   { id: "rebuild", label: "Rebuild", Icon: IconRefresh },
   { id: "buckets", label: "Buckets", Icon: IconDatabase },
   { id: "users", label: "Users", Icon: IconUsers },
+  { id: "metrics", label: "Metrics", Icon: IconChartHistogram },
 ];
 
 export function App() {
@@ -174,6 +177,15 @@ export function App() {
                 </h2>
                 <p className="text-secondary mb-4">S3 accounts and their secrets</p>
                 <UsersPanel />
+              </>
+            )}
+            {tab === "metrics" && (
+              <>
+                <h2 className="mb-2 d-flex align-items-center gap-2">
+                  <IconChartHistogram aria-hidden="true" size={20} /> Metrics
+                </h2>
+                <p className="text-secondary mb-4">S3 request counters per bucket</p>
+                <MetricsPanel />
               </>
             )}
           </main>

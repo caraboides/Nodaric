@@ -59,6 +59,7 @@ function shellRoutes(call: Call) {
   if (call.url === "/api/v1/rebuild") return jsonResponse({ coordinator: null, jobs: [], history: [] });
   if (call.url === "/v1/ui/buckets") return jsonResponse([]);
   if (call.url === "/v1/ui/users") return jsonResponse({ users: [], secrets: [] });
+  if (call.url === "/v1/ui/metrics") return jsonResponse({ since_ms: 0, buckets: [] });
   return undefined;
 }
 
@@ -93,9 +94,10 @@ describe("App shell", () => {
     expect(screen.getByRole("heading", { name: "Nodaric" })).toBeInTheDocument();
     expect(screen.getByText(/Node aaaa · Version 0\.1\.0 · Uptime 12s/)).toBeInTheDocument();
 
-    // Four nav entries (Status/Rebuild/Buckets/Users), each carrying an icon.
+    // Five nav entries (Status/Rebuild/Buckets/Users/Metrics), each carrying
+    // an icon.
     const buttons = navButtons();
-    expect(buttons).toHaveLength(4);
+    expect(buttons).toHaveLength(5);
     buttons.forEach((button) => expect(button.querySelector("svg")).not.toBeNull());
 
     // Status starts current.
@@ -121,6 +123,13 @@ describe("App shell", () => {
     await flush();
     expect(navButtons().find((b) => b.textContent === "Users")).toHaveAttribute("aria-current", "page");
     expect(screen.getByText(/No users/)).toBeInTheDocument();
+
+    // Metrics (design 2026-12-09, package B) switches the same way — the
+    // empty snapshot lands in the guidance empty state.
+    fireEvent.click(within(screen.getByRole("navigation", { name: "Views" })).getByRole("button", { name: "Metrics" }));
+    await flush();
+    expect(navButtons().find((b) => b.textContent === "Metrics")).toHaveAttribute("aria-current", "page");
+    expect(screen.getByText(/No S3 requests recorded yet/)).toBeInTheDocument();
   });
 
   it("theme_defaults_to_light_without_stored_choice", async () => {
@@ -198,7 +207,7 @@ describe("App shell", () => {
       expect(heading.querySelector("svg[aria-hidden='true']")).not.toBeNull();
     };
     expectHeaderIcon(); // Status (start view)
-    for (const label of ["Rebuild", "Buckets", "Users"]) {
+    for (const label of ["Rebuild", "Buckets", "Users", "Metrics"]) {
       const button = navButtons().find((b) => b.textContent?.includes(label));
       fireEvent.click(button!);
       await flush();
