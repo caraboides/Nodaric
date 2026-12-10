@@ -40,6 +40,10 @@ pub enum S3Error {
     /// list parameters (delimiter/max-keys/NUL in prefix/token); Task 12:
     /// malformed multipart query (uploadId/partNumber).
     InvalidRequest,
+    /// 400 — bucket name violates the S3 naming rules (Ceph s3-tests
+    /// expect this code, not InvalidRequest): 3-63 chars, [a-z0-9.-],
+    /// labels start/end alphanumeric, not IP-like.
+    InvalidBucketName,
     /// 400 — invalid argument value (Task 12: partNumber outside
     /// 1..=10000, uploadId with `/`/NUL/empty).
     InvalidArgument,
@@ -79,6 +83,7 @@ impl S3Error {
             S3Error::InvalidAccessKeyId => "InvalidAccessKeyId",
             S3Error::SignatureDoesNotMatch => "SignatureDoesNotMatch",
             S3Error::RequestTimeTooSkewed => "RequestTimeTooSkewed",
+            S3Error::InvalidBucketName => "InvalidBucketName",
             S3Error::InvalidRequest => "InvalidRequest",
             S3Error::InvalidArgument => "InvalidArgument",
             S3Error::InvalidPart => "InvalidPart",
@@ -103,7 +108,8 @@ impl S3Error {
             | S3Error::InvalidAccessKeyId
             | S3Error::SignatureDoesNotMatch
             | S3Error::RequestTimeTooSkewed => StatusCode::FORBIDDEN,
-            S3Error::InvalidRequest
+            S3Error::InvalidBucketName
+            | S3Error::InvalidRequest
             | S3Error::InvalidArgument
             | S3Error::InvalidPart
             | S3Error::EntityTooSmall
@@ -139,6 +145,7 @@ impl S3Error {
             S3Error::RequestTimeTooSkewed => {
                 "The difference between the request time and the current time is too large."
             }
+            S3Error::InvalidBucketName => "The specified bucket is not valid.",
             S3Error::InvalidRequest => "Invalid Request",
             S3Error::InvalidArgument => "Invalid Argument",
             S3Error::InvalidPart => {
@@ -207,6 +214,7 @@ mod tests {
             (S3Error::InvalidAccessKeyId, 403, "InvalidAccessKeyId"),
             (S3Error::SignatureDoesNotMatch, 403, "SignatureDoesNotMatch"),
             (S3Error::RequestTimeTooSkewed, 403, "RequestTimeTooSkewed"),
+            (S3Error::InvalidBucketName, 400, "InvalidBucketName"),
             (S3Error::InvalidRequest, 400, "InvalidRequest"),
             (S3Error::InvalidArgument, 400, "InvalidArgument"),
             (S3Error::InvalidPart, 400, "InvalidPart"),

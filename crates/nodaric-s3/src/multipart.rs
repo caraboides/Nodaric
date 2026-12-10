@@ -308,6 +308,8 @@ pub fn list_parts_xml(bucket: &str, key: &str, upload_id: &str, list: &PartsList
     ));
     s.push_str("  <IsTruncated>false</IsTruncated>\n");
     s.push_str("  <MaxParts>1000</MaxParts>\n");
+    // PartsCount (Ceph s3-tests read the key; S3 spec form).
+    s.push_str(&format!("  <PartsCount>{}</PartsCount>\n", list.parts.len()));
     s.push_str("  <StorageClass>STANDARD</StorageClass>\n");
     for p in &list.parts {
         s.push_str(&format!(
@@ -486,6 +488,8 @@ mod tests {
         };
         let xml = list_parts_xml("media", "x.bin", "0123456789abcdef", &list);
         assert!(xml.contains("<ListPartsResult>"), "{xml}");
+        // PartsCount (Ceph s3-tests read the key; S3 spec form).
+        assert!(xml.contains("<PartsCount>2</PartsCount>"), "{xml}");
         assert!(
             xml.contains("<NextPartNumberMarker>3</NextPartNumberMarker>"),
             "{xml}"

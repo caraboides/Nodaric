@@ -107,7 +107,8 @@ pub enum ByteRange {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListParams {
     pub prefix: String,
-    /// Only `'/'` or empty (like the meta API; other delimiters -> 400).
+    /// Any delimiter string (Ceph s3-tests: 'a', '%', ' ', '.', '\n');
+    /// NUL -> 400 (merge encoding).
     pub delimiter: Option<String>,
     /// 1..=1000 (0/missing = 1000; more -> 400 at the edge).
     pub max_keys: usize,
@@ -154,7 +155,10 @@ pub(crate) async fn object_put(
     let Some(backend) = state.backend() else {
         return S3Error::ServiceUnavailable.to_response();
     };
-    if !valid_bucket_name(&bucket) || !valid_object_key(&key) {
+    if !valid_bucket_name(&bucket) {
+        return S3Error::InvalidBucketName.to_response();
+    }
+    if !valid_object_key(&key) {
         return S3Error::InvalidRequest.to_response();
     }
     // aws-chunked (Task 13): decode chunk framing + trailers, so the
@@ -230,7 +234,10 @@ pub(crate) async fn object_get(
     let Some(backend) = state.backend() else {
         return S3Error::ServiceUnavailable.to_response();
     };
-    if !valid_bucket_name(&bucket) || !valid_object_key(&key) {
+    if !valid_bucket_name(&bucket) {
+        return S3Error::InvalidBucketName.to_response();
+    }
+    if !valid_object_key(&key) {
         return S3Error::InvalidRequest.to_response();
     }
     // ?uploadId= -> ListParts (Task 12); otherwise GetObject.
@@ -271,7 +278,10 @@ pub(crate) async fn object_head(
     let Some(backend) = state.backend() else {
         return S3Error::ServiceUnavailable.to_response();
     };
-    if !valid_bucket_name(&bucket) || !valid_object_key(&key) {
+    if !valid_bucket_name(&bucket) {
+        return S3Error::InvalidBucketName.to_response();
+    }
+    if !valid_object_key(&key) {
         return S3Error::InvalidRequest.to_response();
     }
     match backend.head_object(bucket, key).await {
@@ -292,7 +302,10 @@ pub(crate) async fn object_delete(
     let Some(backend) = state.backend() else {
         return S3Error::ServiceUnavailable.to_response();
     };
-    if !valid_bucket_name(&bucket) || !valid_object_key(&key) {
+    if !valid_bucket_name(&bucket) {
+        return S3Error::InvalidBucketName.to_response();
+    }
+    if !valid_object_key(&key) {
         return S3Error::InvalidRequest.to_response();
     }
     // ?uploadId= -> AbortMultipartUpload (Task 12); otherwise
@@ -382,7 +395,10 @@ async fn copy_object(
     let Some((src_bucket, src_key)) = decoded.split_once('/') else {
         return S3Error::InvalidRequest.to_response();
     };
-    if !valid_bucket_name(src_bucket) || !valid_object_key(src_key) {
+    if !valid_bucket_name(src_bucket) {
+        return S3Error::InvalidBucketName.to_response();
+    }
+    if !valid_object_key(src_key) {
         return S3Error::InvalidRequest.to_response();
     }
     match backend
@@ -672,6 +688,15 @@ pub fn list_objects_v2_xml(bucket: &str, params: &ListParams, out: &ListOutcome)
     if let Some(d) = &params.delimiter {
         s.push_str(&format!("  <Delimiter>{}</Delimiter>\n", xml_escape(d)));
     }
+    // Echo the request tokens (Ceph s3-tests read both keys; AWS form).
+    s.push_str(&format!(
+        "  <ContinuationToken>{}</ContinuationToken>\n",
+        xml_escape(params.continuation_token.as_deref().unwrap_or(""))
+    ));
+    s.push_str(&format!(
+        "  <StartAfter>{}</StartAfter>\n",
+        xml_escape(params.start_after.as_deref().unwrap_or(""))
+    ));
     s.push_str(&format!("  <MaxKeys>{}</MaxKeys>\n", params.max_keys));
     s.push_str(&format!(
         "  <KeyCount>{}</KeyCount>\n",
@@ -854,19 +879,25 @@ pub(crate) fn strict_param(raw_query: Option<&str>, want: &str) -> Result<Option
 }
 
 /// ListObjectsV2 parameters validated (border rules like the meta API +
-/// S3 spec): NUL in prefix/start-after/continuation-token -> 400 (T9
-/// edge — NUL would merge the meta key encoding); delimiter only `'/'`
-/// or empty; max-keys 1..=1000 (0/missing = 1000, more/junk -> 400).
+/// S3 spec): NUL in prefix/delimiter/start-after/continuation-token ->
+/// 400 (T9 edge — NUL would merge the meta key encoding); delimiter:
+/// any string (Ceph s3-tests); max-keys 1..=1000 (0/missing = 1000,
+/// more/junk -> 400).
 fn parse_list_params(raw_query: Option<&str>) -> Result<ListParams, ()> {
     let prefix = strict_param(raw_query, "prefix")?.unwrap_or_default();
     if prefix.contains('\0') {
         return Err(());
     }
     let delimiter = strict_param(raw_query, "delimiter")?.unwrap_or_default();
-    let delimiter = match delimiter.as_str() {
-        "" => None,
-        "/" => Some("/".to_string()),
-        _ => return Err(()),
+    // Any delimiter string (Ceph s3-tests list with 'a', '%', ' ', '.',
+    // '\n'); NUL rejected (merge encoding); empty -> None.
+    if delimiter.contains('\0') {
+        return Err(());
+    }
+    let delimiter = if delimiter.is_empty() {
+        None
+    } else {
+        Some(delimiter)
     };
     let start_after = strict_param(raw_query, "start-after")?;
     if start_after.as_deref().is_some_and(|s| s.contains('\0')) {
@@ -908,10 +939,15 @@ fn parse_list_params_v1(raw_query: Option<&str>) -> Result<ListParams, ()> {
         return Err(());
     }
     let delimiter = strict_param(raw_query, "delimiter")?.unwrap_or_default();
-    let delimiter = match delimiter.as_str() {
-        "" => None,
-        "/" => Some("/".to_string()),
-        _ => return Err(()),
+    // Any delimiter string (Ceph s3-tests list with 'a', '%', ' ', '.',
+    // '\n'); NUL rejected (merge encoding); empty -> None.
+    if delimiter.contains('\0') {
+        return Err(());
+    }
+    let delimiter = if delimiter.is_empty() {
+        None
+    } else {
+        Some(delimiter)
     };
     let marker = strict_param(raw_query, "marker")?;
     if marker.as_deref().is_some_and(|s| s.contains('\0')) {
@@ -1037,8 +1073,12 @@ mod tests {
         assert!(parse_list_params(Some("prefix=a%ff")).is_err());
         // NUL in prefix -> 400 (T9 edge).
         assert!(parse_list_params(Some("prefix=a%00b")).is_err());
-        // delimiter only '/' or empty.
-        assert!(parse_list_params(Some("delimiter=\\")).is_err());
+        // delimiter: any string (Ceph s3-tests); NUL -> 400 material.
+        assert_eq!(
+            parse_list_params(Some("delimiter=\\")).unwrap().delimiter.as_deref(),
+            Some("\\")
+        );
+        assert!(parse_list_params(Some("delimiter=%00")).is_err());
         // max-keys over the limit or junk -> 400; 0 = default.
         assert!(parse_list_params(Some("max-keys=1001")).is_err());
         assert!(parse_list_params(Some("max-keys=junk")).is_err());
@@ -1069,10 +1109,15 @@ mod tests {
         assert_eq!(p.prefix, "");
         assert_eq!(p.max_keys, 1000);
         assert_eq!(p.start_after, None);
-        // NUL in marker / junk max-keys / delimiter -> 400 material.
+        // NUL in marker / junk max-keys / NUL delimiter -> 400 material.
         assert!(parse_list_params_v1(Some("marker=a%00b")).is_err());
         assert!(parse_list_params_v1(Some("max-keys=1001")).is_err());
-        assert!(parse_list_params_v1(Some("delimiter=\\")).is_err());
+        assert!(parse_list_params_v1(Some("delimiter=%00")).is_err());
+        // Any delimiter string accepted (Ceph s3-tests).
+        assert_eq!(
+            parse_list_params_v1(Some("delimiter=\\")).unwrap().delimiter.as_deref(),
+            Some("\\")
+        );
         // prefix=...&delimiter=... combined (rclone form).
         let p = parse_list_params_v1(Some("prefix=a&delimiter=%2F")).unwrap();
         assert_eq!(p.prefix, "a");
@@ -1529,6 +1574,61 @@ mod tests {
             1,
             "the range slice is one fragment here"
         );
+    }
+
+    /// Delimiter: ANY string accepted (Ceph s3-tests list with 'a', '%',
+    /// ' ', '.', '\n'); NUL rejected (merge encoding); empty -> None.
+    /// Both list parsers (V1 + V2) share the rule.
+    #[test]
+    fn delimiter_any_string() {
+        let cases = [
+            ("delimiter=a", "a"),
+            ("delimiter=%25", "%"),
+            ("delimiter=%20", " "),
+            ("delimiter=.", "."),
+            ("delimiter=%0A", "\n"),
+        ];
+        for (q, want) in cases {
+            let p = parse_list_params(Some(q)).unwrap_or_else(|_| panic!("accepted: {q}"));
+            assert_eq!(p.delimiter.as_deref(), Some(want), "{q}");
+            let p1 = parse_list_params_v1(Some(q)).unwrap_or_else(|_| panic!("v1: {q}"));
+            assert_eq!(p1.delimiter.as_deref(), Some(want), "v1 {q}");
+        }
+        // empty -> None; NUL -> 400 material.
+        assert_eq!(parse_list_params(Some("delimiter=")).unwrap().delimiter, None);
+        assert!(parse_list_params(Some("delimiter=%00")).is_err());
+        assert!(parse_list_params_v1(Some("delimiter=%00")).is_err());
+    }
+
+    /// ListObjectsV2 echoes ContinuationToken + StartAfter (the Ceph
+    /// s3-tests read both keys; AWS includes them in the response).
+    #[test]
+    fn list_objects_v2_xml_echoes_tokens() {
+        let out = ListOutcome {
+            contents: vec![],
+            common_prefixes: vec![],
+            truncated: false,
+            next_token: None,
+        };
+        let params = ListParams {
+            prefix: String::new(),
+            delimiter: None,
+            max_keys: 1000,
+            start_after: Some("bar".into()),
+            continuation_token: Some("tok123".into()),
+        };
+        let xml = list_objects_v2_xml("media", &params, &out);
+        assert!(xml.contains("<ContinuationToken>tok123</ContinuationToken>"), "{xml}");
+        assert!(xml.contains("<StartAfter>bar</StartAfter>"), "{xml}");
+        // Absent params echo empty.
+        let params2 = ListParams {
+            continuation_token: None,
+            start_after: None,
+            ..params
+        };
+        let xml2 = list_objects_v2_xml("media", &params2, &out);
+        assert!(xml2.contains("<ContinuationToken></ContinuationToken>"), "{xml2}");
+        assert!(xml2.contains("<StartAfter></StartAfter>"), "{xml2}");
     }
 
     /// ListVersions XML (S3 spec form): ListVersionsResult root; every

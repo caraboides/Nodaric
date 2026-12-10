@@ -296,7 +296,7 @@ async fn bucket_get(
         return S3Error::ServiceUnavailable.to_response();
     };
     if !valid_bucket_name(&bucket) {
-        return S3Error::InvalidRequest.to_response();
+        return S3Error::InvalidBucketName.to_response();
     }
     if has_param(uri.query(), "location") {
         if !backend.bucket_exists(bucket).await {
@@ -353,7 +353,7 @@ async fn bucket_create(
         return S3Error::ServiceUnavailable.to_response();
     };
     if !valid_bucket_name(&bucket) {
-        return S3Error::InvalidRequest.to_response();
+        return S3Error::InvalidBucketName.to_response();
     }
     match backend.create_bucket(bucket, auth.access_key).await {
         Ok(()) => StatusCode::OK.into_response(),
@@ -371,7 +371,7 @@ async fn bucket_delete(
         return S3Error::ServiceUnavailable.to_response();
     };
     if !valid_bucket_name(&bucket) {
-        return S3Error::InvalidRequest.to_response();
+        return S3Error::InvalidBucketName.to_response();
     }
     match backend.delete_bucket(bucket).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -393,7 +393,7 @@ async fn bucket_post(
         return S3Error::ServiceUnavailable.to_response();
     };
     if !valid_bucket_name(&bucket) {
-        return S3Error::InvalidRequest.to_response();
+        return S3Error::InvalidBucketName.to_response();
     }
     if has_param(uri.query(), "delete") {
         return crate::objects::delete_objects(&backend, &bucket, body).await;
@@ -423,10 +423,34 @@ pub(crate) fn has_param(query: Option<&str>, name: &str) -> bool {
     })
 }
 
-/// Bucket name at the edge: not empty, no NUL byte (NUL would merge
-/// the meta key encoding `bucket\0path` — same limit as the meta API).
+/// Bucket name at the edge — S3/RGW naming rules (Ceph s3-tests + AWS
+/// docs): 3-63 chars; [a-z0-9.-] only; every dot-separated label starts
+/// and ends with [a-z0-9] (no leading/trailing dash or dot, no empty
+/// labels); not IP-like (digits+dots only — e.g. 192.168.5.123). NUL is
+/// excluded by the charset (it would merge the meta key encoding).
+///
+/// Plane note: the UI/config bucket plane validates emptiness only —
+/// non-S3-conform names created there are rejected here (S3 surface
+/// enforces S3 rules; the UI gap is reported separately).
 pub(crate) fn valid_bucket_name(name: &str) -> bool {
-    !name.is_empty() && !name.contains('\0')
+    if !(3..=63).contains(&name.len()) {
+        return false;
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-')
+    {
+        return false;
+    }
+    // IP-like: digits and dots only (with at least one dot).
+    if name.contains('.') && name.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return false;
+    }
+    // Every label starts and ends with [a-z0-9] (empty labels fail).
+    name.split('.').all(|label| {
+        label.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+            && label.ends_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+    })
 }
 
 /// Object key at the edge: not empty, no NUL byte (same
@@ -471,7 +495,9 @@ mod tests {
     #[test]
     fn bucket_name_limits() {
         assert!(valid_bucket_name("media"));
-        assert!(valid_bucket_name("a-b.c_d"));
+        assert!(valid_bucket_name("a-b.c.d"));
+        // Underscore is invalid (S3 charset; Ceph s3-tests naming rules).
+        assert!(!valid_bucket_name("a-b.c_d"));
         assert!(!valid_bucket_name(""));
         assert!(!valid_bucket_name("b\0ucket"));
     }
@@ -837,6 +863,37 @@ mod tests {
         assert_eq!(snap.buckets.len(), 1);
         assert_eq!(snap.buckets[0].bucket, "mybucket");
         assert_eq!(snap.buckets[0].by_op[&OpClass::HeadBucket].client_err, 1);
+    }
+
+    /// Bucket name rules (Ceph s3-tests + AWS docs): 3-63 chars;
+    /// [a-z0-9.-] only; every dot-separated label starts and ends with
+    /// [a-z0-9] (no leading/trailing dash or dot, no empty labels);
+    /// not IP-like (digits+dots only).
+    #[test]
+    fn bucket_name_rules() {
+        // invalid
+        assert!(!valid_bucket_name(""));
+        assert!(!valid_bucket_name("a"));
+        assert!(!valid_bucket_name("aa"));
+        assert!(!valid_bucket_name("foo_bar"));
+        assert!(!valid_bucket_name("foo-"));
+        assert!(!valid_bucket_name("foo..bar"));
+        assert!(!valid_bucket_name("foo.-bar"));
+        assert!(!valid_bucket_name("-foo"));
+        assert!(!valid_bucket_name(".foo"));
+        assert!(!valid_bucket_name("foo."));
+        assert!(!valid_bucket_name("MY-BUCKET"));
+        assert!(!valid_bucket_name("192.168.5.123"));
+        assert!(!valid_bucket_name(&"a".repeat(64)));
+        assert!(!valid_bucket_name("foo\0bar"));
+        // valid
+        assert!(valid_bucket_name("abc"));
+        assert!(valid_bucket_name("my-bucket"));
+        assert!(valid_bucket_name("my.bucket"));
+        assert!(valid_bucket_name("123bucket"));
+        assert!(valid_bucket_name("foo-bar"));
+        assert!(valid_bucket_name(&"a".repeat(63)));
+        assert!(valid_bucket_name("a.b-c.d"));
     }
 
     /// GET /{bucket}?versions = ListVersions (S3 spec form): the
