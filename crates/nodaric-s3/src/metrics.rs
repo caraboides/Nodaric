@@ -69,10 +69,21 @@ pub struct MetricsSnapshot {
     pub buckets: Vec<BucketMetrics>,
 }
 
+/// Cap on distinct buckets — unauthenticated requests (403s) must not be
+/// able to pin unbounded memory with client-chosen bucket names (final
+/// review, Important #1). Over the cap, new buckets are skipped; known
+/// buckets keep counting. RAM ceiling ≈ cap × ops × status classes.
+pub const MAX_BUCKETS: usize = 4096;
+
+struct Inner {
+    counters: HashMap<(String, OpClass, StatusClass), u64>,
+    buckets: std::collections::HashSet<String>,
+}
+
 /// RAM counter store: (bucket, op, status class) -> count.
 pub struct MetricsRegistry {
     since_ms: u64,
-    counters: Mutex<HashMap<(String, OpClass, StatusClass), u64>>,
+    inner: Mutex<Inner>,
 }
 
 impl MetricsRegistry {
@@ -83,19 +94,31 @@ impl MetricsRegistry {
             .unwrap_or(0);
         Self {
             since_ms,
-            counters: Mutex::new(HashMap::new()),
+            inner: Mutex::new(Inner {
+                counters: HashMap::new(),
+                buckets: std::collections::HashSet::new(),
+            }),
         }
     }
 
     pub fn record(&self, bucket: &str, op: OpClass, status: u16) {
-        let key = (bucket.to_string(), op, StatusClass::from(status));
-        *self.counters.lock().unwrap().entry(key).or_insert(0) += 1;
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.buckets.contains(bucket) {
+            if inner.buckets.len() >= MAX_BUCKETS {
+                return; // over the cap — skip unknown buckets
+            }
+            inner.buckets.insert(bucket.to_string());
+        }
+        *inner
+            .counters
+            .entry((bucket.to_string(), op, StatusClass::from(status)))
+            .or_insert(0) += 1;
     }
 
     pub fn snapshot(&self) -> MetricsSnapshot {
-        let guards = self.counters.lock().unwrap();
+        let guards = self.inner.lock().unwrap();
         let mut buckets: BTreeMap<String, (u64, BTreeMap<OpClass, OpCounts>)> = BTreeMap::new();
-        for ((bucket, op, status), count) in guards.iter() {
+        for ((bucket, op, status), count) in guards.counters.iter() {
             let entry = buckets.entry(bucket.clone()).or_default();
             entry.0 += count;
             let counts = entry.1.entry(*op).or_default();
@@ -157,5 +180,27 @@ mod tests {
         let snap = MetricsRegistry::new().snapshot();
         assert!(snap.buckets.is_empty());
         assert!(snap.since_ms > 0);
+    }
+
+    // Review Important #1: unauthenticated 403s must not pin unbounded
+    // memory — the registry caps distinct buckets; over the cap, new
+    // buckets are skipped while known ones keep counting.
+    #[test]
+    fn registry_caps_distinct_buckets() {
+        let reg = MetricsRegistry::new();
+        for i in 0..5000 {
+            reg.record(&format!("bucket-{i}"), OpClass::GetObject, 200);
+        }
+        let snap = reg.snapshot();
+        assert_eq!(snap.buckets.len(), 4096, "bounded at the cap");
+        // A known bucket keeps counting over the cap.
+        reg.record("bucket-0", OpClass::GetObject, 200);
+        let snap = reg.snapshot();
+        let b0 = snap
+            .buckets
+            .iter()
+            .find(|b| b.bucket == "bucket-0")
+            .expect("bucket-0 recorded");
+        assert_eq!(b0.total, 2);
     }
 }

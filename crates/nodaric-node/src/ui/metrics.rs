@@ -12,7 +12,6 @@ use axum::routing::get;
 use axum::{Json, Router};
 
 use crate::http::AppState;
-use nodaric_s3::metrics::MetricsSnapshot;
 
 /// The UI metrics routes as `Router<Arc<AppState>>` — [`crate::ui::ui_router`]
 /// merges them BEFORE the auth layer (pattern: buckets.rs / users.rs).
