@@ -753,6 +753,54 @@ pub fn list_objects_v1_xml(bucket: &str, params: &ListParams, out: &ListOutcome)
 // Wire parsing (range, list parameters)
 // ---------------------------------------------------------------------------
 
+/// ListVersions XML (S3 spec form): `ListVersionsResult` root; every
+/// current object surfaces as its single version (VersionId "null",
+/// IsLatest true) — the shape AWS/MinIO answer for non-versioned
+/// buckets. `KeyMarker` echoes the request start; `NextKeyMarker` /
+/// `NextVersionIdMarker` appear on truncation (the S3-form key cursor).
+/// No DeleteMarker entries (no versioning). Owner is omitted (boto3 and
+/// the s3-tests cleanup read Key/VersionId only).
+pub fn list_objects_versions_xml(bucket: &str, params: &ListParams, out: &ListOutcome) -> String {
+    let mut s = String::new();
+    s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    s.push_str("<ListVersionsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\n");
+    s.push_str(&format!("  <Name>{}</Name>\n", xml_escape(bucket)));
+    s.push_str(&format!(
+        "  <Prefix>{}</Prefix>\n",
+        xml_escape(&params.prefix)
+    ));
+    if let Some(m) = &params.start_after {
+        s.push_str(&format!(
+            "  <KeyMarker>{}</KeyMarker>\n  <VersionIdMarker>null</VersionIdMarker>\n",
+            xml_escape(m)
+        ));
+    }
+    s.push_str(&format!("  <MaxKeys>{}</MaxKeys>\n", params.max_keys));
+    s.push_str(&format!(
+        "  <IsTruncated>{}</IsTruncated>\n",
+        out.truncated
+    ));
+    if out.truncated {
+        if let Some(last) = out.contents.last() {
+            s.push_str(&format!(
+                "  <NextKeyMarker>{}</NextKeyMarker>\n  <NextVersionIdMarker>null</NextVersionIdMarker>\n",
+                xml_escape(&last.key)
+            ));
+        }
+    }
+    for c in &out.contents {
+        s.push_str(&format!(
+            "  <Version>\n    <Key>{}</Key>\n    <VersionId>null</VersionId>\n    <IsLatest>true</IsLatest>\n    <LastModified>{}</LastModified>\n    <ETag>\"{}\"</ETag>\n    <Size>{}</Size>\n    <StorageClass>STANDARD</StorageClass>\n  </Version>\n",
+            xml_escape(&c.key),
+            iso8601(c.mtime_ms / 1000),
+            xml_escape(&c.etag),
+            c.size
+        ));
+    }
+    s.push_str("</ListVersionsResult>\n");
+    s
+}
+
 /// Parse `Range: bytes=...`. Supports: `bytes=a-b` (both inclusive),
 /// `bytes=a-` (open), `bytes=-n` (suffix). Unparseable or multi-range
 /// (comma) -> `None` (whole content — documented shortcut).
@@ -886,6 +934,61 @@ fn parse_list_params_v1(raw_query: Option<&str>) -> Result<ListParams, ()> {
         start_after: marker,
         continuation_token: None,
     })
+}
+
+/// ListVersions request params: `prefix`, `key-marker` (exclusive start,
+/// S3 form), `max-keys` (1..=1000, 0/missing = 1000). `version-id-marker`
+/// is ignored (no versioning — one null version per key); a delimiter is
+/// not part of ListVersions and ignored like the marker.
+fn parse_list_params_versions(raw_query: Option<&str>) -> Result<ListParams, ()> {
+    let prefix = strict_param(raw_query, "prefix")?.unwrap_or_default();
+    if prefix.contains('\0') {
+        return Err(());
+    }
+    let key_marker = strict_param(raw_query, "key-marker")?;
+    if key_marker.as_deref().is_some_and(|s| s.contains('\0')) {
+        return Err(());
+    }
+    let max_keys = match strict_param(raw_query, "max-keys")?.as_deref() {
+        None | Some("") | Some("0") => 1000,
+        Some(s) => {
+            let n: usize = s.parse().map_err(|_| ())?;
+            if !(1..=1000).contains(&n) {
+                return Err(());
+            }
+            n
+        }
+    };
+    Ok(ListParams {
+        prefix,
+        delimiter: None,
+        max_keys,
+        start_after: key_marker,
+        continuation_token: None,
+    })
+}
+
+/// ListVersions (GET /{bucket}?versions): the bucket has no versioning —
+/// every current object surfaces as its single version (VersionId "null",
+/// IsLatest true), the shape AWS/MinIO answer for non-versioned buckets.
+/// S3 clients list through this operation (e.g. the Ceph s3-tests bucket
+/// cleanup); DeleteMarker entries never occur.
+pub(crate) async fn list_objects_versions(
+    backend: &Arc<dyn S3Backend>,
+    bucket: &str,
+    raw_query: Option<&str>,
+) -> Response {
+    let params = match parse_list_params_versions(raw_query) {
+        Ok(p) => p,
+        Err(()) => return S3Error::InvalidRequest.to_response(),
+    };
+    match backend
+        .list_objects_v2(bucket.to_string(), params.clone())
+        .await
+    {
+        Ok(outcome) => xml_response(list_objects_versions_xml(bucket, &params, &outcome)),
+        Err(e) => e.to_response(),
+    }
 }
 
 #[cfg(test)]
@@ -1426,5 +1529,53 @@ mod tests {
             1,
             "the range slice is one fragment here"
         );
+    }
+
+    /// ListVersions XML (S3 spec form): ListVersionsResult root; every
+    /// current object surfaces as its single version (VersionId "null",
+    /// IsLatest true) — the shape AWS/MinIO answer for non-versioned
+    /// buckets. NextKeyMarker only on truncation; no DeleteMarkers
+    /// (no versioning).
+    #[test]
+    fn list_objects_versions_xml_form() {
+        let params = ListParams {
+            prefix: String::new(),
+            delimiter: None,
+            max_keys: 1000,
+            start_after: None,
+            continuation_token: None,
+        };
+        let out = ListOutcome {
+            contents: vec![ListedObject {
+                key: "note.txt".into(),
+                size: 12,
+                etag: "abc123".into(),
+                mtime_ms: 1_700_000_000_000,
+            }],
+            common_prefixes: vec![],
+            truncated: false,
+            next_token: None,
+        };
+        let xml = list_objects_versions_xml("media", &params, &out);
+        assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"), "prolog");
+        assert!(xml.contains("<ListVersionsResult"), "root element");
+        assert!(xml.contains("<Name>media</Name>"));
+        assert!(xml.contains("<Version>"));
+        assert!(xml.contains("<Key>note.txt</Key>"));
+        assert!(xml.contains("<VersionId>null</VersionId>"));
+        assert!(xml.contains("<IsLatest>true</IsLatest>"));
+        assert!(xml.contains("<ETag>\"abc123\"</ETag>"));
+        assert!(xml.contains("<Size>12</Size>"));
+        assert!(!xml.contains("<DeleteMarker>"), "no versioning -> no markers");
+
+        // Truncation: NextKeyMarker = last key (the S3-form cursor).
+        let truncated = ListOutcome {
+            truncated: true,
+            ..out.clone()
+        };
+        let xml2 = list_objects_versions_xml("media", &params, &truncated);
+        assert!(xml2.contains("<IsTruncated>true</IsTruncated>"));
+        assert!(xml2.contains("<NextKeyMarker>note.txt</NextKeyMarker>"));
+        assert!(xml2.contains("<NextVersionIdMarker>null</NextVersionIdMarker>"));
     }
 }

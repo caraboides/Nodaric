@@ -105,6 +105,9 @@ pub fn classify(
             "HEAD" => OpClass::HeadBucket,
             "POST" if has_param(query, "delete") => OpClass::DeleteObjects,
             "GET" if has_param(query, "list-type") => OpClass::ListObjects,
+            // A versions listing IS a bucket listing (the OpClass enum
+            // has no versions variant — ListObjects is the honest bucket).
+            "GET" if has_param(query, "versions") => OpClass::ListObjects,
             "GET" => OpClass::HeadBucket,
             _ => OpClass::Other,
         };
@@ -306,6 +309,14 @@ async fn bucket_get(
     // of ListObjects V1 as fall-through (wrong form; runbook promise).
     if has_param(uri.query(), "uploads") {
         return S3Error::NotImplemented.to_response();
+    }
+    // GET /{bucket}?versions = ListVersions (S3 spec form): no
+    // versioning — every current object surfaces as its single version
+    // (VersionId "null"), the shape AWS/MinIO answer for non-versioned
+    // buckets. S3 clients list through this operation (Ceph s3-tests
+    // cleanup path). Before the list-type check: ?versions wins.
+    if has_param(uri.query(), "versions") {
+        return crate::objects::list_objects_versions(&backend, &bucket, uri.query()).await;
     }
     if is_list_type_2(uri.query()) {
         return crate::objects::list_objects_v2(&backend, &bucket, uri.query()).await;
@@ -826,5 +837,69 @@ mod tests {
         assert_eq!(snap.buckets.len(), 1);
         assert_eq!(snap.buckets[0].bucket, "mybucket");
         assert_eq!(snap.buckets[0].by_op[&OpClass::HeadBucket].client_err, 1);
+    }
+
+    /// GET /{bucket}?versions = ListVersions (S3 spec form): the
+    /// ListVersionsResult root — the Ceph s3-tests cleanup path lists
+    /// through this operation (no versioning: current objects surface
+    /// as their single version, VersionId "null").
+    #[tokio::test]
+    async fn list_versions_shape() {
+        use crate::metrics::{MetricsRegistry, OpClass};
+        const AK: &str = "ACTIVEACCESSKEY00001";
+        const SECRET: &str = "TESTSECRET0123456789TESTSECRET0123456789";
+        let mut users = BTreeMap::new();
+        users.insert(
+            AK.into(),
+            S3User {
+                access_key: AK.into(),
+                secret: SECRET.into(),
+                owner: String::new(),
+                status: SecretStatus::Active,
+                created_ms: 0,
+                label: String::new(),
+            },
+        );
+        let registry = Arc::new(MetricsRegistry::new());
+        let app = s3_router(Some(Arc::new(FakeAuthBackend { users })), registry.clone());
+
+        let sign = t_sign_at_now(
+            AK,
+            SECRET,
+            "GET",
+            "/mybucket",
+            "versions=",
+            &[("host", "nodaric.local"), ("x-amz-content-sha256", EMPTY_SHA256)],
+            &["host", "x-amz-content-sha256", "x-amz-date"],
+            EMPTY_SHA256,
+        );
+        let mut req = axum::extract::Request::get("/mybucket?versions")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        for (k, v) in sign {
+            req.headers_mut().insert(
+                k.parse::<axum::http::HeaderName>().unwrap(),
+                v.parse().unwrap(),
+            );
+        }
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            body.contains("<ListVersionsResult"),
+            "ListVersionsResult root: {body}"
+        );
+        assert!(body.contains("<IsTruncated>false</IsTruncated>"));
+
+        // A versions listing counts as ListObjects in the metrics (it IS
+        // a bucket listing; the OpClass enum has no versions variant).
+        let snap = registry.snapshot();
+        assert_eq!(
+            snap.buckets[0].by_op[&OpClass::ListObjects].ok, 1,
+            "the versions listing recorded as ListObjects: {snap:?}"
+        );
     }
 }
