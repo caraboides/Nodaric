@@ -4414,4 +4414,94 @@ mod tests {
         assert_eq!(body["buckets"][0]["total"], serde_json::json!(1));
         assert_eq!(body["buckets"][0]["by_op"]["put_object"]["ok"], serde_json::json!(1));
     }
+
+    /// GET /v1/ui/logs (design 2026-12-09, package C): gated by the
+    /// session; filters + order + limit; the answer never carries login
+    /// token material (security pin — the leak audit's contract on the
+    /// wire).
+    #[tokio::test]
+    async fn ui_logs_gated_and_filters() {
+        let (state, _dir) = raft_state().await;
+        let app = ui_test_app(state.clone());
+
+        // No session: 401 — generic like the middleware.
+        let res = app
+            .clone()
+            .oneshot(Request::get("/v1/ui/logs").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        let token = ui_test_token(&state).await;
+        let session = ui_login(&app, &token).await;
+
+        // Fresh ring: 200 + empty entries.
+        let res = app.clone().oneshot(ui_get("/v1/ui/logs", &session)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = json_of(res).await;
+        assert_eq!(body["entries"].as_array().unwrap().len(), 0);
+
+        // Push entries (newest pushed last; the API returns newest first).
+        use crate::logring::LogEntry;
+        let mk = |level: &str, msg: &str| LogEntry {
+            ts_ms: 1,
+            level: level.to_string(),
+            target: "test".to_string(),
+            message: msg.to_string(),
+            fields: String::new(),
+        };
+        state.log_ring.push(mk("INFO", "started"));
+        state.log_ring.push(mk("WARN", "UI login: rate-limit lockout active (429)"));
+        state.log_ring.push(mk("ERROR", "boom marker"));
+
+        // Default: all, newest first.
+        let res = app.clone().oneshot(ui_get("/v1/ui/logs", &session)).await.unwrap();
+        let body = json_of(res).await;
+        let entries = body["entries"].as_array().unwrap().clone();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0]["message"], serde_json::json!("boom marker"));
+        assert_eq!(entries[2]["message"], serde_json::json!("started"));
+
+        // level filter (case-insensitive).
+        let res = app.clone().oneshot(ui_get("/v1/ui/logs?level=warn", &session)).await.unwrap();
+        let body = json_of(res).await;
+        let entries = body["entries"].as_array().unwrap().clone();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["level"], serde_json::json!("WARN"));
+
+        // contains filter (case-insensitive).
+        let res = app
+            .clone()
+            .oneshot(ui_get("/v1/ui/logs?contains=MARKER", &session))
+            .await
+            .unwrap();
+        let body = json_of(res).await;
+        assert_eq!(body["entries"].as_array().unwrap().len(), 1);
+
+        // limit.
+        let res = app.clone().oneshot(ui_get("/v1/ui/logs?limit=1", &session)).await.unwrap();
+        let body = json_of(res).await;
+        assert_eq!(body["entries"].as_array().unwrap().len(), 1);
+
+        // Security pin: a failed login must not put the token into the
+        // ring — the answer never carries it.
+        let wrong = "f".repeat(64);
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/ui/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::json!({"token": wrong}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let res = app.oneshot(ui_get("/v1/ui/logs", &session)).await.unwrap();
+        let body = json_of(res).await;
+        assert!(
+            !body.to_string().contains(&wrong),
+            "the failed-login token never appears in the logs answer"
+        );
+    }
 }
