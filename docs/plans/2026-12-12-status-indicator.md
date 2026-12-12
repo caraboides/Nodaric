@@ -39,7 +39,7 @@
 - Consumes: nothing.
 - Produces: `ClusterStatus({ writable }: { writable: boolean })` — renders a flex row (`d-flex align-items-center gap-2`): Tabler status-indicator dot (three `status-indicator-circle` children, `aria-hidden`) + `fw-semibold` label. Task 2 imports it by this name and prop.
 
-- [ ] **Step 1: Write the failing test** — create `ui/src/ClusterStatus.test.tsx`:
+- [x] **Step 1: Write the failing test** — create `ui/src/ClusterStatus.test.tsx`:
 
 ```tsx
 import { render, screen } from "@testing-library/react";
@@ -68,12 +68,12 @@ describe("ClusterStatus", () => {
 });
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cd ui && npx vitest run src/ClusterStatus.test.tsx`
 Expected: FAIL — cannot resolve `./ClusterStatus`.
 
-- [ ] **Step 3: Implement `ui/src/ClusterStatus.tsx`**
+- [x] **Step 3: Implement `ui/src/ClusterStatus.tsx`**
 
 ```tsx
 import type { CSSProperties } from "react";
@@ -106,12 +106,12 @@ export function ClusterStatus({ writable }: { writable: boolean }) {
 }
 ```
 
-- [ ] **Step 4: Run test to verify it passes**
+- [x] **Step 4: Run test to verify it passes**
 
 Run: `cd ui && npx vitest run src/ClusterStatus.test.tsx`
 Expected: PASS (3 tests).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add ui/src/ClusterStatus.tsx ui/src/ClusterStatus.test.tsx
@@ -130,7 +130,7 @@ git commit -m "feat(ui): ClusterStatus — Tabler status indicator for cluster w
 - Consumes: `ClusterStatus({ writable }: { writable: boolean })` from Task 1.
 - Produces: nothing new (view-only change).
 
-- [ ] **Step 1: Update the tests to the new contract (RED)**
+- [x] **Step 1: Update the tests to the new contract (RED)**
 
 `ui/src/App.test.tsx`: line 92 `screen.getByText("Cluster writable")` → `screen.getByText("Writable")`; line 115 `screen.queryByText("Cluster writable")` → `screen.queryByText("Writable")`.
 `ui/src/StatusTable.test.tsx`: delete the whole test `it("shows the write lock when not writable", …)` — that behavior now lives in `ClusterStatus.test.tsx`.
@@ -138,7 +138,7 @@ git commit -m "feat(ui): ClusterStatus — Tabler status indicator for cluster w
 Run: `cd ui && npx vitest run src/App.test.tsx src/StatusTable.test.tsx`
 Expected: App.test FAILS on missing "Writable"; StatusTable.test passes.
 
-- [ ] **Step 2: Render ClusterStatus in the Status title row and delete the progress bar (`ui/src/App.tsx`)**
+- [x] **Step 2: Render ClusterStatus in the Status title row and delete the progress bar (`ui/src/App.tsx`)**
 
 Inside the status-view `<h2>` (the one with `IconActivity` + "Status"), after the "Status" text add:
 
@@ -150,22 +150,22 @@ Inside the status-view `<h2>` (the one with `IconActivity` + "Status"), after th
 
 Delete the entire `<div className="row mb-4">` block that holds the `progress` / `progress-bar` div (the one with `aria-label="Cluster writability"`). Add `import { ClusterStatus } from "./ClusterStatus";` next to the other panel imports.
 
-- [ ] **Step 3: Delete the writability badge in `ui/src/StatusTable.tsx`**
+- [x] **Step 3: Delete the writability badge in `ui/src/StatusTable.tsx`**
 
 Remove the `<span className={...badge...}>Writing allowed / Writing locked</span>` element (the first child of the returned fragment). Nothing else in the file changes.
 
-- [ ] **Step 4: Run the full UI suite**
+- [x] **Step 4: Run the full UI suite**
 
 Run: `cd ui && npx vitest run`
 Expected: all suites green, including App.test ("Writable" present in status view, absent after switching) and the new ClusterStatus tests.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add ui/src/App.tsx ui/src/App.test.tsx ui/src/StatusTable.tsx ui/src/StatusTable.test.tsx
 git commit -m "feat(ui): status indicator in the Status title row; drop progress bar and table badge"
 ```
 
-- [ ] **Step 6: Visual check (operator's pixel check)**
+- [x] **Step 6: Visual check (operator's pixel check)**
 
 Start the cluster: `./scripts/dev-cluster.sh` from the repo root (it rebuilds `ui/dist` automatically when frontend sources are newer). Open http://127.0.0.1:8091 (admin token printed in `/tmp/opencode/dev-cluster.log`). Check in light AND dark theme: pulsing green dot + "Writable" at the right of the Status title; no progress bar; no badge above the member table. Operator confirms; then stop the cluster on request.
