@@ -29,11 +29,6 @@ describe("StatusTable", () => {
     expect(screen.getAllByRole("row")).toHaveLength(4);
   });
 
-  it("shows the write lock when not writable", () => {
-    render(<StatusTable status={sample} />);
-    expect(screen.getByText("Writing locked")).toBeInTheDocument();
-  });
-
   it("shows member count and peer states", () => {
     render(<StatusTable status={sample} />);
     expect(screen.getByText("cccc")).toBeInTheDocument();

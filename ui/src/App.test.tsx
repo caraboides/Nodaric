@@ -89,7 +89,7 @@ describe("App shell", () => {
 
     // Starts in the status view: member table + writability bar.
     expect(screen.getByRole("table")).toBeInTheDocument();
-    expect(screen.getByText("Cluster writable")).toBeInTheDocument();
+    expect(screen.getByText("Writable")).toBeInTheDocument();
 
     // Sidebar brand + the node identity moved from the old page heading.
     expect(screen.getByRole("heading", { name: "Nodaric" })).toBeInTheDocument();
@@ -112,7 +112,7 @@ describe("App shell", () => {
     expect(navButtons().find((b) => b.textContent === "Status")).not.toHaveAttribute("aria-current");
     expect(screen.getByText("No rebuild active")).toBeInTheDocument();
     expect(screen.queryByRole("table")).toBeNull();
-    expect(screen.queryByText("Cluster writable")).toBeNull();
+    expect(screen.queryByText("Writable")).toBeNull();
 
     // Buckets and Users switch the same way.
     fireEvent.click(within(screen.getByRole("navigation", { name: "Views" })).getByRole("button", { name: "Buckets" }));

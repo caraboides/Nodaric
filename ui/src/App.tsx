@@ -11,6 +11,7 @@ import {
 } from "@tabler/icons-react";
 import { StatusTable } from "./StatusTable";
 import { StatusCards } from "./StatusCards";
+import { ClusterStatus } from "./ClusterStatus";
 import { RebuildPanel } from "./RebuildPanel";
 import { BucketsPanel } from "./BucketsPanel";
 import { UsersPanel } from "./UsersPanel";
@@ -127,28 +128,16 @@ export function App() {
           <main id="main-content" className="container-xl">
             {tab === "status" && (
               <>
-                <h2 className="mb-2 d-flex align-items-center gap-2">
-                  <IconActivity aria-hidden="true" size={20} /> Status
-                </h2>
+                <div className="d-flex align-items-center gap-2 mb-2">
+                  <h2 className="mb-0 d-flex align-items-center gap-2">
+                    <IconActivity aria-hidden="true" size={20} /> Status
+                  </h2>
+                  <span className="ms-auto">
+                    <ClusterStatus writable={status.writable} />
+                  </span>
+                </div>
                 <p className="text-secondary mb-4">Cluster health and member weights</p>
                 <StatusCards status={status} />
-                <div className="row mb-4">
-                  <div className="col-12 col-md-6">
-                    <div className="progress">
-                      <div
-                        className={`progress-bar ${status.writable ? "bg-success" : "bg-warning text-dark"}`}
-                        role="progressbar"
-                        aria-label="Cluster writability"
-                        aria-valuenow={status.writable ? 100 : 30}
-                        aria-valuemin={0}
-                        aria-valuemax={100}
-                        style={{ width: status.writable ? "100%" : "30%" }}
-                      >
-                        {status.writable ? "Cluster writable" : "Cluster read-only"}
-                      </div>
-                    </div>
-                  </div>
-                </div>
                 <StatusTable status={status} />
               </>
             )}

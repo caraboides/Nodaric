@@ -15,9 +15,6 @@ const STATE_BADGE: Record<StatusResponse["members"][number]["state"], string> = 
 export function StatusTable({ status }: { status: StatusResponse }) {
   return (
     <>
-      <span className={`badge ${status.writable ? "bg-success-lt" : "bg-warning-lt"}`}>
-        {status.writable ? "Writing allowed" : "Writing locked"}
-      </span>
       <table className="table table-striped">
         <thead>
           <tr>
