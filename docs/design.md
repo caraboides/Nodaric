@@ -141,7 +141,8 @@ same config area holds name, owner, and creation time.
 
 ### Data
 
-Chunks are addressed by their content hash (BLAKE3). Placement uses
+The manifest chunk is addressed by its content hash (BLAKE3); fragment
+chunks are keyed per object (see below). Placement uses
 the same keyspace token ring and the same membership, but its own policy:
 chunks go only to nodes with data weight, metadata only to nodes with metadata
 weight.
@@ -155,6 +156,23 @@ Chunk keys are formed per object, not globally over the content hash. There is
 no cross-object deduplication in version 1: that removes the refcount question, and
 deleting an object deletes exactly its chunks. `restic` deduplicates on the
 client side anyway.
+
+**The 16 MiB unit is a cap, not an allocation block.** A small object is
+stored whole, at its real size; only objects above 16 MiB are cut into 16-MiB
+fragments, the unit of replication, rebuild, and the PUT body bound. A
+small-file workload (for example CDN buckets where most objects are under
+64 KiB) therefore pays the per-object overhead (chunk file, manifest, r
+replicas, register entry) — that overhead is independent of the fragment
+size, and smaller fragments would not reduce it.
+
+**BLAKE3 roles, and what it does not do.** Object and chunk identity is not
+hash-derived: the chunk key is the full (bucket, key, fragment index) in the
+register. BLAKE3 serves two purposes: an 8-byte routing token (first 8 bytes
+of the digest, big-endian) as the ring start point — a collision only shifts
+placement, because owners are recorded in the manifest — and 256-bit
+integrity digests (part and manifest hashes). The digest space therefore does
+not cap the number of objects per bucket, and the default 256-bit output
+(32 bytes) is used, not the 512-bit maximum.
 
 The three owners of a chunk are recorded at placement time in the manifest and
 not recomputed from the ring on every access. The ring serves as a hint for
