@@ -110,6 +110,23 @@ fn default_bucket_factor() -> u16 {
     DEFAULT_BUCKET_FACTOR
 }
 
+/// Data protection of a bucket (ec-hybrid plan, Task 2): erasure coding
+/// (default) or replication. Node-count validation lives in the node layer
+/// (Task 7); the config plane only stores the choice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BucketProtection {
+    /// Erasure coding: k data shards + m parity shards.
+    Erasure { k: u8, m: u8 },
+    /// Replication with the given factor.
+    Replication { factor: u16 },
+}
+
+impl Default for BucketProtection {
+    fn default() -> Self {
+        BucketProtection::Erasure { k: 2, m: 1 }
+    }
+}
+
 /// Entry in the bucket register (Spec §7). The empty rule for delete (S3:
 /// 409 on a non-empty bucket) cannot be checked by THIS state machine —
 /// emptiness lives in the META group (different keyspace area). Ruling
@@ -125,6 +142,10 @@ pub struct BucketInfo {
     /// stay readable.
     #[serde(default = "default_bucket_factor")]
     pub factor: u16,
+    /// Data protection per bucket (ec-hybrid plan, Task 2). `serde(default)`
+    /// (EC(2,1)): older persisted states without the field stay readable.
+    #[serde(default)]
+    pub protection: BucketProtection,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -170,6 +191,13 @@ pub enum ConfigCmd {
     /// unknown bucket or invalid factor -> rejection.
     #[error("SetBucketFactor({name}, factor={factor})")]
     SetBucketFactor { name: String, factor: u16 },
+    /// Change the data protection of an existing bucket (ec-hybrid plan,
+    /// Task 2): unknown bucket -> rejection.
+    #[error("SetBucketProtection({name})")]
+    SetBucketProtection {
+        name: String,
+        protection: BucketProtection,
+    },
     #[error("RemoveBucket({name})")]
     RemoveBucket { name: String },
     /// S3 user (Plan 3, Task 8; lifecycle extended by user management):
@@ -366,6 +394,13 @@ pub fn rejection_code(cmd: &ConfigCmd, reason: &str) -> &'static str {
                 code::NOT_FOUND
             } else {
                 code::INVALID_FACTOR
+            }
+        }
+        ConfigCmd::SetBucketProtection { .. } => {
+            if reason.contains("missing") {
+                code::NOT_FOUND
+            } else {
+                code::INVALID
             }
         }
         ConfigCmd::AdminToken { .. } => {
@@ -679,6 +714,7 @@ impl StateMachineData {
                         owner: owner.clone(),
                         created_at: *created_at,
                         factor: DEFAULT_BUCKET_FACTOR,
+                        protection: BucketProtection::default(),
                     },
                 );
                 Ok(())
@@ -699,6 +735,7 @@ impl StateMachineData {
                         owner: owner.clone(),
                         created_at: *created_at,
                         factor: *factor,
+                        protection: BucketProtection::Replication { factor: *factor },
                     },
                 );
                 Ok(())
@@ -709,6 +746,13 @@ impl StateMachineData {
                     return Err(format!("bucket {name} missing"));
                 };
                 bucket.factor = *factor;
+                Ok(())
+            }
+            ConfigCmd::SetBucketProtection { name, protection } => {
+                let Some(bucket) = self.buckets.get_mut(name) else {
+                    return Err(format!("bucket {name} missing"));
+                };
+                bucket.protection = protection.clone();
                 Ok(())
             }
             ConfigCmd::RemoveBucket { name } => {
@@ -1807,6 +1851,62 @@ mod tests {
         })
         .unwrap();
         assert!(!sm.shard_map().contains_bucket("media"));
+    }
+
+    #[test]
+    fn default_protection_is_erasure_2_1() {
+        assert_eq!(
+            BucketProtection::default(),
+            BucketProtection::Erasure { k: 2, m: 1 }
+        );
+    }
+
+    #[test]
+    fn set_bucket_protection_applies() {
+        let mut sm = StateMachineData::default();
+        sm.apply(&ConfigCmd::AddBucket {
+            name: "media".into(),
+            owner: "alice".into(),
+            created_at: 7,
+        })
+        .unwrap();
+        // New buckets default to EC.
+        assert_eq!(
+            sm.shard_map().buckets["media"].protection,
+            BucketProtection::Erasure { k: 2, m: 1 }
+        );
+        sm.apply(&ConfigCmd::SetBucketProtection {
+            name: "media".into(),
+            protection: BucketProtection::Replication { factor: 3 },
+        })
+        .unwrap();
+        assert_eq!(
+            sm.shard_map().buckets["media"].protection,
+            BucketProtection::Replication { factor: 3 }
+        );
+        // Unknown bucket -> rejected.
+        assert!(sm
+            .apply(&ConfigCmd::SetBucketProtection {
+                name: "missing".into(),
+                protection: BucketProtection::default(),
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn old_bucket_info_without_protection_parses() {
+        let json = r#"{"owner":"alice","created_at":7,"factor":3}"#;
+        let info: BucketInfo = serde_json::from_str(json).unwrap();
+        assert_eq!(info.protection, BucketProtection::default());
+        assert_eq!(info.factor, 3);
+    }
+
+    #[test]
+    fn replication_variant_keeps_factor() {
+        let p = BucketProtection::Replication { factor: 3 };
+        let json = serde_json::to_string(&p).unwrap();
+        let back: BucketProtection = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, p);
     }
 
     #[test]
