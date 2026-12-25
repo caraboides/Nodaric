@@ -23,6 +23,7 @@
 //! `get`/`delete`/`inventory`/`size_on_disk` work synchronously — the
 //! files are small (fragments up to 16 MiB) and sit in the page cache.
 
+pub mod ec;
 pub mod http;
 pub mod multipart;
 pub mod placement;
