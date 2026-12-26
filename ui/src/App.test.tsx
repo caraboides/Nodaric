@@ -56,7 +56,7 @@ function stubFetch(routes: (call: Call) => { ok: boolean; status: number; json: 
 // unexpected URL (the panels fetch their own data on mount).
 function shellRoutes(call: Call) {
   if (call.url === "/api/v1/status") return jsonResponse(statusSample);
-  if (call.url === "/api/v1/rebuild") return jsonResponse({ coordinator: null, jobs: [], history: [] });
+  if (call.url === "/api/v1/rebuild") return jsonResponse({ coordinator: null, jobs: [], history: [], degraded_ec_no_target: [] });
   if (call.url === "/v1/ui/buckets") return jsonResponse([]);
   if (call.url === "/v1/ui/users") return jsonResponse({ users: [], secrets: [] });
   if (call.url === "/v1/ui/metrics") return jsonResponse({ since_ms: 0, buckets: [] });
