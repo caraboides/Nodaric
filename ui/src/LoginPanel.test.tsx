@@ -28,6 +28,7 @@ const statusSample: StatusResponse = {
   config_leader: null,
   meta_stats: null,
   gc_health: null,
+  chunk_bytes: null,
 };
 
 describe("LoginPanel", () => {

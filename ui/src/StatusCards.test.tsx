@@ -22,6 +22,7 @@ const FULL: StatusResponse = {
     last_error: null,
     last_success_ms: 1_700_000_000_000,
   },
+  chunk_bytes: 4096,
 };
 
 describe("StatusCards", () => {

@@ -20,6 +20,10 @@ export interface StatusResponse {
   config_leader: string | null;
   meta_stats: MetaStatEntry[] | null;
   gc_health: GcHealthStatus | null;
+  /** EC-hybrid plan, Task 11: physical chunk bytes on THIS node's disk
+   *  (chunk files only — tmp does not count). null without [raft] — no
+   *  local data plane (like the other raft-bound fields). */
+  chunk_bytes: number | null;
 }
 
 // /v1/status sub-structures — field by field against crates/nodaric-node/
@@ -32,6 +36,10 @@ export interface BucketStatus {
   owner: string;
   /** Epoch SECONDS (register writes seconds — x1000 for display). */
   created_at: number;
+  /** EC-hybrid plan, Task 7/11: data protection (externally tagged serde —
+   *  `{Erasure:{k,m}}` / `{Replication:{factor}}`); the Status view's
+   *  "Erasure coding" card derives tolerance + efficiency from it. */
+  protection: UiBucketProtection;
 }
 
 export interface MetaStatEntry {

@@ -210,6 +210,11 @@ pub struct StatusResponse {
     /// resets the counters. No
     /// secret material; error strings pass through unchanged.
     pub gc_health: Option<GcHealthStatus>,
+    /// EC-hybrid plan, Task 11: physical chunk bytes on THIS node's disk
+    /// (chunk files only — tmp files do not count), the "storage efficiency"
+    /// figure of the "Erasure coding" card. `null` without `[raft]` (no
+    /// local data plane), like the other raft-bound fields.
+    pub chunk_bytes: Option<u64>,
 }
 
 /// Snapshot of the chunk-GC health state (Task 5, Plan 5). `state`:
@@ -248,6 +253,11 @@ pub struct BucketStatus {
     pub factor: u16,
     pub owner: String,
     pub created_at: u64,
+    /// EC-hybrid plan, Task 11: data protection (externally tagged serde —
+    /// `{"Erasure":{"k":2,"m":1}}` / `{"Replication":{"factor":3}}`), the
+    /// same shape Task 7 put on the UI bucket list. The "Erasure coding"
+    /// card derives read tolerance + storage efficiency from it.
+    pub protection: nodaric_config::BucketProtection,
 }
 
 #[derive(Debug, Deserialize)]
@@ -370,6 +380,7 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
                         factor: b.factor,
                         owner: b.owner.clone(),
                         created_at: b.created_at,
+                        protection: b.protection.clone(),
                     })
                     .collect(),
                 // Task 5: gc_health is filled only by the config leader
@@ -406,6 +417,10 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
         }
         _ => None,
     };
+    // Task 11: physical chunk bytes on this node's disk — a local stat sweep
+    // (same pattern as the data inventory), no fan-out. null without [raft]:
+    // no local data plane.
+    let chunk_bytes = state.raft.as_ref().and_then(|v| v.chunks.size_on_disk().ok());
     Json(StatusResponse {
         node_id: state.self_entry.node_id.to_string(),
         cluster_id: state.config.cluster.id.clone(),
@@ -420,6 +435,7 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
         config_leader,
         meta_stats,
         gc_health,
+        chunk_bytes,
     })
 }
 
@@ -3559,6 +3575,8 @@ mod tests {
         assert_eq!(body["shards"], 0);
         assert_eq!(body["shard_map_version"], 0);
         assert!(body["config_leader"].is_null());
+        // Task 11: no local data plane without [raft] -> null physical bytes.
+        assert!(body["chunk_bytes"].is_null());
     }
 
     #[tokio::test]
@@ -3974,6 +3992,44 @@ mod tests {
         let b = &body["buckets"][0];
         assert_eq!(b["name"], serde_json::json!("media"));
         assert_eq!(b["protection"], serde_json::json!({"Erasure": {"k": 2, "m": 1}}));
+    }
+
+    /// EC-hybrid plan, Task 11: the "Erasure coding" card reads its inputs
+    /// from /v1/status — the physical chunk bytes of this node
+    /// (`chunk_bytes`) and the per-bucket protection (`buckets[].protection`).
+    /// The degraded-stripe count stays on /api/v1/rebuild (Task 5/6 signal —
+    /// one source of truth, no second detection path).
+    #[tokio::test]
+    async fn status_carries_chunk_bytes_and_bucket_protection() {
+        let (state, _dir) = raft_state().await;
+        seed_data_members(&state, 3).await;
+        // EC-default bucket through the real create route.
+        let rpc = rpc_app(state.clone());
+        let res = rpc
+            .oneshot(g1_post("/v1/config/buckets", serde_json::json!({"name": "media"})))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        // Sync the watcher copy (production: the runtime watcher, <= 2 s —
+        // here the one step it performs).
+        let view = state.raft.as_ref().unwrap();
+        view.set(&view.role.local_shard_map().await, Some(state.self_entry.node_id));
+        // One known-size chunk -> the card's physical-bytes figure.
+        let content = vec![0xA5u8; 1234];
+        let hash = *blake3::hash(&content).as_bytes();
+        view.chunks.put(&hash, content.as_slice()).await.unwrap();
+
+        let res = app(state)
+            .oneshot(Request::get("/v1/status").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = json_of(res).await;
+        assert_eq!(body["chunk_bytes"], serde_json::json!(1234));
+        assert_eq!(
+            body["buckets"][0]["protection"],
+            serde_json::json!({"Erasure": {"k": 2, "m": 1}})
+        );
     }
 
     /// Task 7: switch an existing bucket to `Replication { factor: 3 }` via

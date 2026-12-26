@@ -11,6 +11,7 @@ import {
 } from "@tabler/icons-react";
 import { StatusTable } from "./StatusTable";
 import { StatusCards } from "./StatusCards";
+import { EcStatusPanel } from "./EcStatusCard";
 import { ClusterStatus } from "./ClusterStatus";
 import { RebuildPanel } from "./RebuildPanel";
 import { BucketsPanel } from "./BucketsPanel";
@@ -138,6 +139,7 @@ export function App() {
                 </div>
                 <p className="text-secondary mb-4">Cluster health and member weights</p>
                 <StatusCards status={status} />
+                <EcStatusPanel status={status} />
                 <StatusTable status={status} />
               </>
             )}
