@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { uiFetch, uiJson } from "./ui-api";
-import type { UiBucket, UiDeleteJob, UiDeleteJobState } from "./types";
+import type { UiBucket, UiBucketProtection, UiDeleteJob, UiDeleteJobState } from "./types";
 import { timeAgo } from "./time";
 import {
   IconAlertTriangle,
@@ -165,6 +165,23 @@ export function DeleteJobView({
         )}
       </div>
     </div>
+  );
+}
+
+/**
+ * Task 7: the data protection of a bucket at a glance — a soft badge per
+ * row (design contract 2026-12-09: `bg-*-lt`, text label, never icon-only,
+ * simple English). EC reads "EC {k}+{m}" (the default), replication reads
+ * "Replication {factor}" (the explicit opt-in). Transparency -> trust: the
+ * operator sees what protects the bucket without opening anything.
+ */
+function ProtectionBadge({ protection }: { protection: UiBucketProtection }) {
+  if ("Erasure" in protection) {
+    const { k, m } = protection.Erasure;
+    return <span className="badge bg-info-lt">EC {k}+{m}</span>;
+  }
+  return (
+    <span className="badge bg-secondary-lt">Replication {protection.Replication.factor}</span>
   );
 }
 
@@ -436,7 +453,7 @@ export function BucketsPanel({
             <thead>
               <tr>
                 <th>Name</th>
-                <th>Factor</th>
+                <th>Protection</th>
                 <th>Owner</th>
                 <th>Created</th>
                 <th>Actions</th>
@@ -446,7 +463,9 @@ export function BucketsPanel({
               {buckets.map((b) => (
                 <tr key={b.name} data-testid={`bucket-row-${b.name}`}>
                   <td>{b.name}</td>
-                  <td>{b.factor}</td>
+                  <td>
+                    <ProtectionBadge protection={b.protection} />
+                  </td>
                   <td>{b.owner}</td>
                   <td title={new Date(b.created_at_ms).toISOString()}>{timeAgo(b.created_at_ms)}</td>
                   <td>

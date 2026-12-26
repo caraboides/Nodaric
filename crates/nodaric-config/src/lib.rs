@@ -746,6 +746,11 @@ impl StateMachineData {
                     return Err(format!("bucket {name} missing"));
                 };
                 bucket.factor = *factor;
+                // Task 7 scope note (c): factor and protection never
+                // disagree — a factor change IS a replication change (the
+                // node-layer alternative would need a second commit and
+                // leaves a window where the two fields diverge).
+                bucket.protection = BucketProtection::Replication { factor: *factor };
                 Ok(())
             }
             ConfigCmd::SetBucketProtection { name, protection } => {
@@ -753,6 +758,14 @@ impl StateMachineData {
                     return Err(format!("bucket {name} missing"));
                 };
                 bucket.protection = protection.clone();
+                // Task 7 scope note (c), reverse direction: switching to
+                // Replication updates the factor field the multipart path
+                // still reads — the two never disagree in either direction.
+                // (The node layer guards the value; the SM stays lenient
+                // like every apply path here.)
+                if let BucketProtection::Replication { factor } = protection {
+                    bucket.factor = *factor;
+                }
                 Ok(())
             }
             ConfigCmd::RemoveBucket { name } => {
@@ -1884,6 +1897,9 @@ mod tests {
             sm.shard_map().buckets["media"].protection,
             BucketProtection::Replication { factor: 3 }
         );
+        // Task 7 scope note (c), reverse direction: the factor field (which
+        // the multipart path reads) follows the replication switch.
+        assert_eq!(sm.shard_map().buckets["media"].factor, 3);
         // Unknown bucket -> rejected.
         assert!(sm
             .apply(&ConfigCmd::SetBucketProtection {
@@ -2401,6 +2417,9 @@ mod tests {
         .expect("SetBucketFactor");
         let b = &sm.shard_map().buckets["media"];
         assert_eq!((b.factor, b.owner.as_str(), b.created_at), (4, "alice", 7));
+        // Task 7 scope note (c): the factor change carries the protection —
+        // the two never disagree.
+        assert_eq!(b.protection, BucketProtection::Replication { factor: 4 });
         // Unknown bucket -> rejected, state unchanged.
         assert!(sm
             .apply(&ConfigCmd::SetBucketFactor {

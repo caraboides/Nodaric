@@ -13,8 +13,15 @@ const errorResponse = (status: number, body: { error: string; code: string }) =>
   json: async () => body,
 });
 
-// List exactly per the Task-4 contract (bare array, field by field).
-const BUCKET: UiBucket = { name: "media", factor: 3, owner: "admin", created_at_ms: 1796428800000 };
+// List exactly per the Task-4 contract (bare array, field by field) + the
+// Task-7 protection field (the badge reads it; the server always sends it).
+const BUCKET: UiBucket = {
+  name: "media",
+  factor: 3,
+  owner: "admin",
+  created_at_ms: 1796428800000,
+  protection: { Erasure: { k: 2, m: 1 } },
+};
 
 // Job shape exactly per the Task-6 contract (DeleteJob structure).
 const JOB_ID = "a1b2c3d4e5f60718";
@@ -91,13 +98,40 @@ describe("BucketsPanel", () => {
 
     const row = screen.getByTestId("bucket-row-media");
     expect(within(row).getByText("media")).toBeInTheDocument();
-    expect(within(row).getByText("3")).toBeInTheDocument(); // Factor
+    // Task 7: the Factor column is the protection badge now ("EC 2+1" for
+    // the EC-default fixture; a replication bucket reads "Replication {n}").
+    expect(within(row).getByText("EC 2+1")).toBeInTheDocument();
     expect(within(row).getByText("admin")).toBeInTheDocument(); // Owner
     // actions per row + create button (task-4/6 surfaces).
     expect(within(row).getByRole("button", { name: "Edit" })).toBeInTheDocument();
     expect(within(row).getByRole("button", { name: "Delete" })).toBeInTheDocument();
     expect(within(row).getByRole("button", { name: "Delete recursively" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Create bucket" })).toBeInTheDocument();
+  });
+
+  // Task 7: the protection of every bucket is legible at a glance — a soft
+  // badge per row (design contract 2026-12-09: `bg-*-lt`, text label, no
+  // icon-only), simple English.
+  it("shows the data protection (EC 2+1 / Replication 3) per bucket", async () => {
+    vi.useFakeTimers();
+    const backup: UiBucket = {
+      name: "backup",
+      factor: 3,
+      owner: "admin",
+      created_at_ms: BUCKET.created_at_ms,
+      protection: { Replication: { factor: 3 } },
+    };
+    stubFetch(listRoute([BUCKET, backup]));
+    render(<BucketsPanel />);
+    await flush();
+
+    const media = screen.getByTestId("bucket-row-media");
+    const rep = screen.getByTestId("bucket-row-backup");
+    expect(within(media).getByText("EC 2+1")).toBeInTheDocument();
+    expect(within(rep).getByText("Replication 3")).toBeInTheDocument();
+    // Soft badges (bg-*-lt) — never the solid variants.
+    expect(within(media).getByText("EC 2+1")).toHaveClass("badge", "bg-info-lt");
+    expect(within(rep).getByText("Replication 3")).toHaveClass("badge", "bg-secondary-lt");
   });
 
   it("create_dialog_sends_name_factor", async () => {

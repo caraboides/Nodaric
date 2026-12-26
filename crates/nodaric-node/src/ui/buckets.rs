@@ -25,7 +25,7 @@ use axum::routing::{get, patch};
 use axum::{Json, Router};
 use serde::Deserialize;
 
-use crate::http::{leader_addr, now_epoch_secs};
+use crate::http::{check_protection, data_member_count, leader_addr, now_epoch_secs};
 
 // UI's own stable codes (the config codes invalid_factor/invalid_owner/
 // not_found/already_exists/invalid come 1:1 from the SM or the
@@ -61,8 +61,10 @@ pub fn ui_routes() -> Router<Arc<crate::http::AppState>> {
         )
 }
 
-/// Body of `POST /v1/ui/buckets`: bucket name; factor optional (default 3,
-/// validated in the SM against the committed member register).
+/// Body of `POST /v1/ui/buckets`: bucket name; factor optional — WITHOUT
+/// factor the bucket is EC-by-default (Task 7 scope note (a):
+/// `Erasure { k: 2, m: 1 }`), with factor validated in the SM against the
+/// committed member register.
 #[derive(Debug, Deserialize)]
 pub(crate) struct BucketCreateRequest {
     pub name: String,
@@ -70,19 +72,25 @@ pub(crate) struct BucketCreateRequest {
     pub factor: Option<u16>,
 }
 
-/// Body of `PATCH /v1/ui/buckets/{name}`: factor and/or owner; both
-/// optional, mindestens eins.
+/// Body of `PATCH /v1/ui/buckets/{name}`: factor, owner and/or protection
+/// (Task 7); all optional, mindestens eins. Factor and protection are the
+/// same axis — if both are given, the protection wins (commits last).
 #[derive(Debug, Deserialize)]
 pub(crate) struct BucketPatchRequest {
     #[serde(default)]
     pub factor: Option<u16>,
     #[serde(default)]
     pub owner: Option<String>,
+    /// Task 7: switch the data protection (`SetBucketProtection`); guarded
+    /// at the edge like the G1 route ([`crate::http::check_protection`]).
+    #[serde(default)]
+    pub protection: Option<nodaric_config::BucketProtection>,
 }
 
 /// GET /v1/ui/buckets — locally applied config view (authoritative on the
 /// leader, lag ≤ 2 s on followers — like the S3-user list):
-/// `[{name, factor, owner, created_at_ms}]`.
+/// `[{name, factor, owner, created_at_ms, protection}]` (Task 7: the
+/// protection feeds the badge per bucket).
 async fn bucket_list(State(state): State<Arc<crate::http::AppState>>) -> Response {
     let Some(plane) = plane(&state) else {
         return ui_unavailable();
@@ -101,14 +109,18 @@ async fn bucket_list(State(state): State<Arc<crate::http::AppState>>) -> Respons
                 // on it); the UI contract names created_at_ms — honest conversion, all
                 // writers (G1/S3/UI) write seconds.
                 "created_at_ms": b.created_at.saturating_mul(1000),
+                "protection": b.protection,
             })
         })
         .collect();
     (StatusCode::OK, Json(serde_json::Value::Array(list))).into_response()
 }
 
-/// POST /v1/ui/buckets — 201 `{name, factor, owner:"admin"}`; Duplikat ->
-/// 409 `already_exists`; empty name -> 400 `invalid`. The factor is
+/// POST /v1/ui/buckets — 201 `{name, factor, owner:"admin", protection}`;
+/// Duplikat -> 409 `already_exists`; empty name -> 400 `invalid`. Task 7
+/// scope note (a): WITHOUT factor the bucket is EC-by-default
+/// (`Erasure { k: 2, m: 1 }`), guarded against the data member count
+/// (scope note (b)); an explicit factor stays the replication opt-in and is
 /// validated in the SM against the committed member register (>= 3, <=
 /// data members) — rejection 400 `invalid_factor`.
 async fn bucket_create(
@@ -121,42 +133,71 @@ async fn bucket_create(
     if req.name.is_empty() {
         return ui_error(StatusCode::BAD_REQUEST, CODE_INVALID, "name missing");
     }
-    let factor = req.factor.unwrap_or(nodaric_config::DEFAULT_BUCKET_FACTOR);
     let owner = UI_OWNER.to_string();
     // Register unit: seconds (like G1 create and S3 CreateBucket).
     let created_at = now_epoch_secs();
     let name = req.name;
+    // Task 7: the EC default needs >= k+m data members BEFORE the commit
+    // (the guard runs here AND on the leader — defense in depth).
+    let (cmd, protection, body) = match req.factor {
+        Some(factor) => (
+            nodaric_config::ConfigCmd::AddBucketWithFactor {
+                name: name.clone(),
+                owner: owner.clone(),
+                created_at,
+                factor,
+            },
+            nodaric_config::BucketProtection::Replication { factor },
+            serde_json::json!({"name": name, "owner": owner, "factor": factor}),
+        ),
+        None => {
+            let protection = nodaric_config::BucketProtection::default();
+            let data_members = data_member_count(&plane.role).await;
+            if let Err(reason) = check_protection(&protection, data_members) {
+                return ui_error(StatusCode::BAD_REQUEST, CODE_INVALID, &reason);
+            }
+            (
+                nodaric_config::ConfigCmd::AddBucket {
+                    name: name.clone(),
+                    owner: owner.clone(),
+                    created_at,
+                },
+                protection,
+                serde_json::json!({"name": name, "owner": owner}),
+            )
+        }
+    };
     match run_bucket_write(
         &plane,
-        nodaric_config::ConfigCmd::AddBucketWithFactor {
-            name: name.clone(),
-            owner: owner.clone(),
-            created_at,
-            factor,
-        },
+        cmd,
         reqwest::Method::POST,
         "/v1/config/buckets".to_string(),
-        Some(serde_json::json!({"name": name, "owner": owner, "factor": factor})),
+        Some(body),
     )
     .await
     {
         Ok(()) => (
             StatusCode::CREATED,
-            Json(serde_json::json!({"name": name, "factor": factor, "owner": owner})),
+            Json(serde_json::json!({
+                "name": name,
+                "factor": req.factor.unwrap_or(nodaric_config::DEFAULT_BUCKET_FACTOR),
+                "owner": owner,
+                "protection": protection,
+            })),
         )
             .into_response(),
         Err(r) => r,
     }
 }
 
-/// PATCH /v1/ui/buckets/{name} — change factor and/or owner; 204;
-/// unknown bucket -> 404 `not_found`; empty body -> 400 `invalid`.
+/// PATCH /v1/ui/buckets/{name} — change factor, owner and/or protection;
+/// 204; unknown bucket -> 404 `not_found`; empty body -> 400 `invalid`.
 ///
-/// Both fields are committed one AFTER the other (factor first): if the
-/// second part fails (e.g. race for the bucket), the first stays applied —
-/// the client sees the code of the rejected part. An empty owner is
-/// caught EARLY so the most common partial apply (factor yes, owner
-/// empty) never happens.
+/// The fields are committed one AFTER the other (factor first, protection
+/// last — if both were given, the protection wins): if a later part fails
+/// (e.g. race for the bucket), the earlier stay applied — the client sees
+/// the code of the rejected part. An empty owner and an invalid protection
+/// are caught EARLY so the most common partial applies never happen.
 async fn bucket_patch(
     State(state): State<Arc<crate::http::AppState>>,
     Path(name): Path<String>,
@@ -165,11 +206,11 @@ async fn bucket_patch(
     let Some(plane) = plane(&state) else {
         return ui_unavailable();
     };
-    if req.factor.is_none() && req.owner.is_none() {
+    if req.factor.is_none() && req.owner.is_none() && req.protection.is_none() {
         return ui_error(
             StatusCode::BAD_REQUEST,
             CODE_INVALID,
-            "neither factor nor owner given",
+            "neither factor, owner nor protection given",
         );
     }
     if req.owner.as_deref() == Some("") {
@@ -178,6 +219,15 @@ async fn bucket_patch(
             "invalid_owner",
             "owner must not be empty",
         );
+    }
+    // Task 7 scope note (b): the protection guard runs EARLY (like the
+    // empty-owner catch) — an invalid protection must not half-apply with
+    // the other fields. The leader runs the same guard again (authoritative).
+    if let Some(protection) = &req.protection {
+        let data_members = data_member_count(&plane.role).await;
+        if let Err(reason) = check_protection(protection, data_members) {
+            return ui_error(StatusCode::BAD_REQUEST, CODE_INVALID, &reason);
+        }
     }
     let patch_path = || format!("/v1/config/buckets/{}", pct_encode(&name));
     if let Some(factor) = req.factor {
@@ -206,6 +256,22 @@ async fn bucket_patch(
             reqwest::Method::PATCH,
             patch_path(),
             Some(serde_json::json!({"owner": owner})),
+        )
+        .await;
+        if let Err(resp) = r {
+            return resp;
+        }
+    }
+    if let Some(protection) = req.protection {
+        let r = run_bucket_write(
+            &plane,
+            nodaric_config::ConfigCmd::SetBucketProtection {
+                name: name.clone(),
+                protection: protection.clone(),
+            },
+            reqwest::Method::PATCH,
+            patch_path(),
+            Some(serde_json::json!({"protection": protection})),
         )
         .await;
         if let Err(resp) = r {

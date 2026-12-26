@@ -1291,11 +1291,13 @@ fn config_rejection(resp: &nodaric_config::ConfigResponse) -> Response {
         .into_response()
 }
 
-/// Request for `POST /v1/config/buckets` (Plan 3, Task 9): bucket name;
-/// factor optional (default 3; validated in the SM against the committed
-/// member register — T14 lesson: not the watcher copy). Owner defaults
-/// to "admin": the admin surface has no user context, the S3 level
-/// (Task 10) passes the real owner up.
+/// Request for `POST /v1/config/buckets` (Plan 3, Task 9; Task 7): bucket
+/// name; factor optional — WITHOUT factor the bucket is EC-by-default
+/// (`Erasure { k: 2, m: 1 }`, Task 7 scope note (a)), with factor the SM
+/// validates it against the committed member register (>= 3, <= data
+/// members — T14 lesson: not the watcher copy). Owner defaults to "admin":
+/// the admin surface has no user context, the S3 level (Task 10) passes the
+/// real owner up.
 #[derive(Debug, Deserialize)]
 pub(crate) struct BucketCreateRequest {
     pub name: String,
@@ -1344,11 +1346,70 @@ fn config_err_response(verb: &str, e: &nodaric_config::ConfigError) -> Response 
         .into_response()
 }
 
+/// Task 7 scope note (b): validation of a protection change at the HTTP
+/// edge, mirroring the SM's factor validation (`check_factor`): erasure
+/// needs k >= 1 and m >= 1 (an `Erasure { k: 0 }` would panic inside
+/// `ec::encode`) and the cluster needs >= k+m members with data weight;
+/// replication mirrors the factor rules (>= 3, <= data members). The data
+/// member count comes from the committed member register — the local view
+/// here (<= 2 s lag like every route read in this file; the SM stays the
+/// last Instanz). `Err(reason)` = reject with 400 `invalid`.
+pub(crate) fn check_protection(
+    protection: &nodaric_config::BucketProtection,
+    data_members: usize,
+) -> Result<(), String> {
+    use nodaric_config::BucketProtection;
+    match protection {
+        BucketProtection::Erasure { k, m } => {
+            if *k < 1 {
+                return Err("erasure needs at least 1 data shard (k >= 1)".into());
+            }
+            if *m < 1 {
+                return Err("erasure needs at least 1 parity shard (m >= 1)".into());
+            }
+            let need = (*k as usize) + (*m as usize);
+            if need > data_members {
+                return Err(format!(
+                    "erasure {k}+{m} needs at least {need} data members, the cluster has {data_members}"
+                ));
+            }
+            Ok(())
+        }
+        BucketProtection::Replication { factor } => {
+            if *factor < nodaric_config::DEFAULT_BUCKET_FACTOR {
+                return Err(format!(
+                    "factor must be at least {}",
+                    nodaric_config::DEFAULT_BUCKET_FACTOR
+                ));
+            }
+            if (*factor as usize) > data_members {
+                return Err(format!(
+                    "factor {factor} is greater than the {data_members} data members"
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Members with data weight > 0 — same source and filter as the SM's
+/// `data_members` (committed member register, local view).
+pub(crate) async fn data_member_count(role: &nodaric_config::ConfigRole) -> usize {
+    role.local_shard_map()
+        .await
+        .members
+        .values()
+        .filter(|p| p.data_weight > 0)
+        .count()
+}
+
 /// Create bucket (Plan 3, Task 9) behind G1 + config leadership (same
 /// gate like the split seams): 201 = created; 409 `already_exists`; 400
 /// `invalid_factor` / `invalid`. The factor is validated in the SM against the
 /// committed member register (>= 3, <= data weight minus
-/// glieder).
+/// glieder). Task 7 scope note (a): WITHOUT factor the bucket is EC-by-
+/// default (`AddBucket` -> `Erasure { k: 2, m: 1 }`, guarded against the
+/// data member count); an explicit factor stays the replication opt-in.
 async fn bucket_create(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1368,28 +1429,56 @@ async fn bucket_create(
         )
             .into_response();
     }
-    let factor = req.factor.unwrap_or(nodaric_config::DEFAULT_BUCKET_FACTOR);
     let owner = req.owner.unwrap_or_else(|| "admin".to_string());
     let created_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    match role
-        .execute(nodaric_config::ConfigCmd::AddBucketWithFactor {
-            name: req.name.clone(),
-            owner: owner.clone(),
-            created_at,
-            factor,
-        })
-        .await
-    {
+    // Task 7: the EC default needs >= k+m data members BEFORE the commit
+    // (scope note (b)) — the guard runs at the edge, the SM stays the last
+    // Instanz for the factor rules.
+    let (cmd, protection) = match req.factor {
+        Some(factor) => (
+            nodaric_config::ConfigCmd::AddBucketWithFactor {
+                name: req.name.clone(),
+                owner: owner.clone(),
+                created_at,
+                factor,
+            },
+            nodaric_config::BucketProtection::Replication { factor },
+        ),
+        None => {
+            let protection = nodaric_config::BucketProtection::default();
+            let data_members = data_member_count(&role).await;
+            if let Err(reason) = check_protection(&protection, data_members) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "code": nodaric_config::code::INVALID,
+                        "error": reason,
+                    })),
+                )
+                    .into_response();
+            }
+            (
+                nodaric_config::ConfigCmd::AddBucket {
+                    name: req.name.clone(),
+                    owner: owner.clone(),
+                    created_at,
+                },
+                protection,
+            )
+        }
+    };
+    match role.execute(cmd).await {
         Ok(resp) if resp.ok => (
             StatusCode::CREATED,
             Json(serde_json::json!({
                 "name": req.name,
-                "factor": factor,
+                "factor": req.factor.unwrap_or(nodaric_config::DEFAULT_BUCKET_FACTOR),
                 "owner": owner,
                 "created_at": created_at,
+                "protection": protection,
             })),
         )
             .into_response(),
@@ -1421,25 +1510,31 @@ async fn bucket_delete(
     }
 }
 
-/// Request for `PATCH /v1/config/buckets/{name}` (Plan 4, Task 4): factor
-/// and/or owner change; both fields optional, at least one.
+/// Request for `PATCH /v1/config/buckets/{name}` (Plan 4, Task 4; Task 7):
+/// factor, owner and/or protection change; all fields optional, at least
+/// one. Factor and protection are the same axis — if both are given, the
+/// protection wins (it commits last).
 #[derive(Debug, Deserialize)]
 pub(crate) struct BucketPatchRequest {
     #[serde(default)]
     pub factor: Option<u16>,
     #[serde(default)]
     pub owner: Option<String>,
+    /// Task 7: switch the data protection (`SetBucketProtection`); the
+    /// value is guarded at the edge ([`check_protection`]).
+    #[serde(default)]
+    pub protection: Option<nodaric_config::BucketProtection>,
 }
 
-/// Patch bucket factor/owner (Plan 4, Task 4): the UI bucket routes have
-/// no own consensus path on followers — this endpoint is their
-/// forward target (same `split_guard` order as create/delete: G1 +
-/// leadership). Both fields are committed one AFTER the other (factor
-/// first); if the second part fails, the first stays applied (partial
-/// apply — the client sees the code of the rejected part). An empty
-/// owner is caught EARLY so the most common partial apply (factor
-/// yes, owner empty) never happens; the SM stays the last
-/// Instanz (`invalid_owner`).
+/// Patch bucket factor/owner/protection (Plan 4, Task 4; Task 7): the UI
+/// bucket routes have no own consensus path on followers — this endpoint is
+/// their forward target (same `split_guard` order as create/delete: G1 +
+/// leadership). The fields are committed one AFTER the other (factor first,
+/// protection last — if both were given, the protection wins); if a later
+/// part fails, the earlier stay applied (partial apply — the client sees the
+/// code of the rejected part). An empty owner and an invalid protection are
+/// caught EARLY so the most common partial applies never happen; the SM
+/// stays the last Instanz (`invalid_owner`, the guard).
 async fn bucket_patch(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1450,12 +1545,12 @@ async fn bucket_patch(
         Ok(v) => v,
         Err(r) => return r,
     };
-    if req.factor.is_none() && req.owner.is_none() {
+    if req.factor.is_none() && req.owner.is_none() && req.protection.is_none() {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "code": nodaric_config::code::INVALID,
-                "error": "neither factor nor owner given",
+                "error": "neither factor, owner nor protection given",
             })),
         )
             .into_response();
@@ -1469,6 +1564,22 @@ async fn bucket_patch(
             })),
         )
             .into_response();
+    }
+    // Task 7 scope note (b): the protection guard runs EARLY (like the
+    // empty-owner catch) — an invalid protection must not half-apply with
+    // the other fields.
+    if let Some(protection) = &req.protection {
+        let data_members = data_member_count(&role).await;
+        if let Err(reason) = check_protection(protection, data_members) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "code": nodaric_config::code::INVALID,
+                    "error": reason,
+                })),
+            )
+                .into_response();
+        }
     }
     if let Some(factor) = req.factor {
         match role
@@ -1496,11 +1607,25 @@ async fn bucket_patch(
             Err(e) => return config_err_response("bucket patch owner", &e),
         }
     }
+    if let Some(protection) = req.protection {
+        match role
+            .execute(nodaric_config::ConfigCmd::SetBucketProtection {
+                name: name.clone(),
+                protection,
+            })
+            .await
+        {
+            Ok(resp) if resp.ok => {}
+            Ok(resp) => return bucket_rejection(&resp),
+            Err(e) => return config_err_response("bucket patch protection", &e),
+        }
+    }
     StatusCode::NO_CONTENT.into_response()
 }
 
-/// Bucket list (Plan 3, Task 9): name, factor, owner, created_at — from the
-/// locally applied config view (authoritative, like the S3-user list).
+/// Bucket list (Plan 3, Task 9; Task 7): name, factor, owner, created_at
+/// and the data protection — from the locally applied config view
+/// (authoritative, like the S3-user list).
 async fn bucket_list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
     let (_meta, role) = match split_guard(&state, &headers) {
         Ok(v) => v,
@@ -1516,6 +1641,7 @@ async fn bucket_list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
                 "factor": b.factor,
                 "owner": b.owner,
                 "created_at": b.created_at,
+                "protection": b.protection,
             })
         })
         .collect();
@@ -1822,19 +1948,29 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
         let role = self.role.clone();
         let secret_hex = self.secret_hex.clone();
         Box::pin(async move {
-            // S3 sends no factor: default 3 (the admin route sets the
-            // real factor). Owner = access key of the user (ledger H-b).
-            let cmd = nodaric_config::ConfigCmd::AddBucketWithFactor {
+            // Task 7 scope note (a): S3 CreateBucket has no protection
+            // parameter — the default is EC(2,1) (`AddBucket`), NOT
+            // replication. The EC default needs >= k+m data members
+            // (scope note (b)): the guard runs here (fail = InvalidRequest,
+            // the S3 contract for a bad parameter); the forward path lets
+            // the leader's G1 route apply the same default + guard.
+            // Owner = access key of the user (ledger H-b).
+            let protection = nodaric_config::BucketProtection::default();
+            let data_members = data_member_count(&role).await;
+            if check_protection(&protection, data_members).is_err() {
+                return Err(S3Error::InvalidRequest);
+            }
+            let cmd = nodaric_config::ConfigCmd::AddBucket {
                 name: name.clone(),
                 owner: owner.clone(),
                 created_at: now_epoch_secs(),
-                factor: nodaric_config::DEFAULT_BUCKET_FACTOR,
             };
             match role.execute(cmd).await {
                 Ok(resp) if resp.ok => Ok(()),
                 Ok(resp) => Err(config_rejection_to_s3(&resp)),
                 // Follower: exactly one forward to the G1-admin route of the
-                // leader (owner/factor built like locally — same semantics).
+                // leader (owner built like locally — same semantics; no
+                // factor: the leader's create route applies the EC default).
                 Err(nodaric_config::ConfigError::ForwardToLeader(Some(id))) => {
                     match leader_addr(&role, id).await {
                         Some(addr) => {
@@ -1846,7 +1982,6 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                                 Some(serde_json::json!({
                                     "name": name,
                                     "owner": owner,
-                                    "factor": nodaric_config::DEFAULT_BUCKET_FACTOR,
                                 })),
                             )
                             .await
@@ -3783,6 +3918,146 @@ mod tests {
             )
             .body(Body::empty())
             .unwrap()
+    }
+
+    /// PATCH with the G1 header + JSON body (config route tests).
+    fn g1_patch(path: &str, body: serde_json::Value) -> Request<Body> {
+        Request::patch(path)
+            .header("content-type", "application/json")
+            .header(
+                nodaric_raftbase::http::RAFT_AUTH_HEADER,
+                nodaric_raftbase::http::raft_secret_hex(&RAFT_SECRET),
+            )
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    /// Seed `n` members with data weight into the committed member register
+    /// (Task 7): the node runtime joins every node at startup, and the route
+    /// guards for the EC default read the same register (`data_members`).
+    /// The SM stores the wire as-is — distinct ids, data_weight 5000.
+    async fn seed_data_members(state: &Arc<AppState>, n: usize) {
+        let role = state.raft.as_ref().expect("raft view").role.clone();
+        for i in 0..n {
+            let wire = PeerWire {
+                node_id: format!("{:064x}", i + 1),
+                public_key: String::new(),
+                addr: format!("127.0.0.1:91{:02}", i),
+                metadata_weight: 5000,
+                data_weight: 5000,
+                generation: 1,
+            };
+            role.execute(nodaric_config::ConfigCmd::Join(wire))
+                .await
+                .expect("join commits");
+        }
+    }
+
+    /// Task 7 scope note (a): a create WITHOUT factor is EC-by-default —
+    /// the register entry carries `Erasure { k: 2, m: 1 }` (the S3/UI/S3
+    /// creation path lands here; an explicit factor stays the replication
+    /// opt-in). The EC default needs >= k+m = 3 data members (scope note
+    /// (b)) — seeded like the runtime joins.
+    #[tokio::test]
+    async fn bucket_create_defaults_to_ec() {
+        let (state, _dir) = raft_state().await;
+        seed_data_members(&state, 3).await;
+        let app = rpc_app(state);
+        let res = app
+            .clone()
+            .oneshot(g1_post("/v1/config/buckets", serde_json::json!({"name": "media"})))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let body = json_of(res).await;
+        assert_eq!(body["protection"], serde_json::json!({"Erasure": {"k": 2, "m": 1}}));
+        // The list carries the same protection (the UI badge reads it).
+        let res = app.oneshot(g1_get("/v1/config/buckets")).await.unwrap();
+        let body = json_of(res).await;
+        let b = &body["buckets"][0];
+        assert_eq!(b["name"], serde_json::json!("media"));
+        assert_eq!(b["protection"], serde_json::json!({"Erasure": {"k": 2, "m": 1}}));
+    }
+
+    /// Task 7: switch an existing bucket to `Replication { factor: 3 }` via
+    /// the PATCH route (`SetBucketProtection`) — the register entry updates
+    /// and the factor field stays in sync (scope note (c)). The guards of
+    /// scope note (b) reject: an `Erasure` that needs more data members than
+    /// the cluster has, and `k = 0` (it would panic inside `ec::encode`).
+    #[tokio::test]
+    async fn bucket_set_replication_switches() {
+        let (state, _dir) = raft_state().await;
+        seed_data_members(&state, 3).await;
+        let app = rpc_app(state);
+        // EC-default create first (the switch target is an EC bucket).
+        let res = app
+            .clone()
+            .oneshot(g1_post("/v1/config/buckets", serde_json::json!({"name": "media"})))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+
+        // Switch to Replication{3} -> 204; the list reads the new protection
+        // + the synced factor.
+        let res = app
+            .clone()
+            .oneshot(g1_patch(
+                "/v1/config/buckets/media",
+                serde_json::json!({"protection": {"Replication": {"factor": 3}}}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        let res = app
+            .clone()
+            .oneshot(g1_get("/v1/config/buckets"))
+            .await
+            .unwrap();
+        let body = json_of(res).await;
+        let b = &body["buckets"][0];
+        assert_eq!(b["protection"], serde_json::json!({"Replication": {"factor": 3}}));
+        assert_eq!(b["factor"], serde_json::json!(3), "factor stays in sync");
+
+        // Guard: Erasure{3,2} needs 5 data members — the cluster has 3 ->
+        // 400 invalid with a clear reason, the state stays Replication{3}.
+        let res = app
+            .clone()
+            .oneshot(g1_patch(
+                "/v1/config/buckets/media",
+                serde_json::json!({"protection": {"Erasure": {"k": 3, "m": 2}}}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let body = json_of(res).await;
+        assert_eq!(body["code"], serde_json::json!("invalid"));
+        assert!(
+            body["error"].as_str().unwrap().contains("data members"),
+            "reason: {}",
+            body["error"]
+        );
+
+        // Guard: k = 0 (panic inside ec::encode) -> 400.
+        let res = app
+            .clone()
+            .oneshot(g1_patch(
+                "/v1/config/buckets/media",
+                serde_json::json!({"protection": {"Erasure": {"k": 0, "m": 1}}}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // Unknown bucket -> 404 not_found (the SM rejection, like factor).
+        let res = app
+            .oneshot(g1_patch(
+                "/v1/config/buckets/ghost",
+                serde_json::json!({"protection": {"Replication": {"factor": 3}}}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        assert_eq!(json_of(res).await["code"], serde_json::json!("not_found"));
     }
 
     /// Response body as JSON (the tests assert the status themselves).

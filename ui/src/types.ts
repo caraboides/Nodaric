@@ -166,12 +166,21 @@ export interface RebuildReport {
 // ---------------------------------------------------------------------------
 
 /** Bucket row of the UI list (GET /v1/ui/buckets — bare array, sorted). */
+/** Task 7: data protection per bucket — the server sends the `BucketProtection`
+ *  serde shape (externally tagged enum): `{Erasure:{k,m}}` or
+ *  `{Replication:{factor}}`. */
+export type UiBucketProtection =
+  | { Erasure: { k: number; m: number } }
+  | { Replication: { factor: number } };
+
 export interface UiBucket {
   name: string;
   factor: number;
   owner: string;
   /** Epoch ms (register entry in seconds x 1000 — Task-4 decision). */
   created_at_ms: number;
+  /** Task 7: the list carries the protection (the badge reads it). */
+  protection: UiBucketProtection;
 }
 
 /** Kind of a delete job (serde snake_case: bucket_recursive | folder). */
