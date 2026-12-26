@@ -668,6 +668,8 @@ pub async fn complete_upload_with_session(
             len: p.len,
             hash: p.hash,
             owners: p.owners.clone(),
+            // Multipart is RF-only until the ec-hybrid Task 9 (EC parts).
+            ec: None,
         })
         .collect();
     let manifest = Manifest {

@@ -30,3 +30,6 @@ tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# Task 3 (ec-hybrid): the put_object test harness runs a real single-node
+# MetaService (nodaric-meta service.rs pattern) — Store::open is the entry.
+nodaric-store = { path = "../nodaric-store" }

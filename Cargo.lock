@@ -1203,6 +1203,7 @@ dependencies = [
  "md-5",
  "nodaric-config",
  "nodaric-meta",
+ "nodaric-store",
  "openraft",
  "reqwest",
  "serde",

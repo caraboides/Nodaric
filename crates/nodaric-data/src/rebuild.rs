@@ -962,6 +962,9 @@ fn build_v2_manifest(
                 len: e.len,
                 hash: e.hash,
                 owners,
+                // The EC descriptor survives the owner migration (Task 5
+                // refines shard-level migration; here the value stays).
+                ec: e.ec.clone(),
             });
             touched = true;
         } else {
@@ -1902,6 +1905,7 @@ mod tests {
                 len: 1024,
                 hash: [0xAA; 32],
                 owners,
+                ec: None,
             }],
         };
         let mh = *blake3::hash(&manifest_bytes(&m)).as_bytes();
@@ -2031,12 +2035,14 @@ mod tests {
                     len: 1024,
                     hash: [0xAA; 32],
                     owners: vec![node(1), node(2), node(3)],
+                    ec: None,
                 },
                 ManifestEntry {
                     offset: 1024,
                     len: 1024,
                     hash: [0xAA; 32],
                     owners: vec![node(1), node(2), node(3)],
+                    ec: None,
                 },
             ],
         };
@@ -2298,18 +2304,21 @@ mod tests {
                     len: 1024,
                     hash: [0xAA; 32],
                     owners: vec![node(1), node(2), node(3)],
+                    ec: None,
                 },
                 ManifestEntry {
                     offset: 1024,
                     len: 2048,
                     hash: [0xAA; 32], // same chunk — both entries move.
                     owners: vec![node(1), node(2)],
+                    ec: None,
                 },
                 ManifestEntry {
                     offset: 3072,
                     len: 10,
                     hash: [0xBB; 32], // other chunk — untouched.
                     owners: vec![node(1), node(9)],
+                    ec: None,
                 },
             ],
         };
@@ -2350,6 +2359,7 @@ mod tests {
                 len: 1024,
                 hash: [0xAA; 32],
                 owners: vec![node(4), node(2), node(3)],
+                ec: None,
             }],
         };
         assert!(
@@ -2445,6 +2455,7 @@ mod tests {
                 len: 100,
                 hash: chunk,
                 owners: vec![node(1), node(2)],
+                ec: None,
             }],
         };
         // M2 (object B, other content): entry(chunk, [n1, n3]) — affected
@@ -2459,12 +2470,14 @@ mod tests {
                     len: 50,
                     hash: [0xBB; 32],
                     owners: vec![node(2), node(3)],
+                    ec: None,
                 },
                 ManifestEntry {
                     offset: 50,
                     len: 100,
                     hash: chunk,
                     owners: vec![node(1), node(3)],
+                    ec: None,
                 },
             ],
         };
@@ -2477,6 +2490,7 @@ mod tests {
                 len: 10,
                 hash: [0xCC; 32],
                 owners: vec![node(1), node(2)],
+                ec: None,
             }],
         };
         // M4 (object D): chunk, but `missing` (n1) NOT owner — not affected.
@@ -2488,6 +2502,7 @@ mod tests {
                 len: 100,
                 hash: chunk,
                 owners: vec![node(2), node(3)],
+                ec: None,
             }],
         };
 

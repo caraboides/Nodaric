@@ -37,6 +37,32 @@ pub struct ObjectRegister {
     pub content_type: Option<String>,
 }
 
+/// One shard of an EC fragment (ec-hybrid plan, Task 3): the shard's own
+/// BLAKE3 (per-shard integrity) plus its recorded owner node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardRef {
+    /// BLAKE3 over the shard bytes (the shard is a chunk under this hash).
+    pub hash: [u8; 32],
+    /// Owner node of the shard (raftbase NodeId, serde = 32-digit hex;
+    /// byte-identical to `nodaric_data::placement::NodeId`).
+    pub owner: NodeId,
+}
+
+/// EC descriptor of a manifest entry (ec-hybrid plan, Task 3): the
+/// fragment is stored as k data shards + m parity shards (XOR single
+/// parity, m=1), every shard a chunk under its own BLAKE3. The entry's
+/// `hash` stays the BLAKE3 of the whole fragment (integrity after
+/// decode); `shards` is in order (data shards first, parity last).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EcDescriptor {
+    /// Number of data shards.
+    pub k: u8,
+    /// Number of parity shards (1 = XOR single parity).
+    pub m: u8,
+    /// The k+m shards (each with its own BLAKE3 and owner).
+    pub shards: Vec<ShardRef>,
+}
+
 /// One manifest entry: a fragment with fixed owners — held at placement
 /// (E13), not computed from the ring at runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,7 +75,14 @@ pub struct ManifestEntry {
     pub hash: [u8; 32],
     /// Owner nodes (raftbase NodeId, serde = 32-digit hex); the 16
     /// bytes are byte-identical to `nodaric_data::placement::NodeId`.
+    /// RF entries: the r replica owners. EC entries: the k+m shard
+    /// owners (E13: recorded at placement, in shard order).
     pub owners: Vec<NodeId>,
+    /// EC descriptor (ec-hybrid plan, Task 3): `None` = a plain
+    /// replicated fragment (V1 form). `serde(default)` keeps older
+    /// manifests parseable (Review Focus #6).
+    #[serde(default)]
+    pub ec: Option<EcDescriptor>,
 }
 
 /// Immutable manifest of an object. V1: `version = 1`, `prev = None`.
@@ -136,6 +169,7 @@ mod tests {
                     len: 16 * 1024 * 1024,
                     hash: [0x00; 32],
                     owners: vec![node(1), node(2), node(3)],
+                    ec: None,
                 },
                 ManifestEntry {
                     offset: 16 * 1024 * 1024,
@@ -146,6 +180,7 @@ mod tests {
                         0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0xFB, 0xFE,
                     ],
                     owners: vec![node(9)],
+                    ec: None,
                 },
             ],
         };
@@ -228,5 +263,80 @@ mod tests {
         );
         assert_eq!(crate::api::MetaKey::encode("b\0", "p"), None);
         assert_eq!(crate::api::MetaKey::encode("b", "p\0q"), None);
+    }
+
+    /// Task 3 (ec-hybrid): an EC manifest entry roundtrips through the
+    /// canonical bytes — `.ec` (k, m, shard hashes, shard owners) stays,
+    /// and the entry `hash` remains the BLAKE3 of the fragment.
+    #[test]
+    fn ec_manifest_entry_roundtrips() {
+        let entry = ManifestEntry {
+            offset: 0,
+            len: 12,
+            hash: [0xAA; 32],
+            owners: vec![node(1), node(2), node(3)],
+            ec: Some(EcDescriptor {
+                k: 2,
+                m: 1,
+                shards: vec![
+                    ShardRef {
+                        hash: [0x11; 32],
+                        owner: node(1),
+                    },
+                    ShardRef {
+                        hash: [0x22; 32],
+                        owner: node(2),
+                    },
+                    ShardRef {
+                        hash: [0x33; 32],
+                        owner: node(3),
+                    },
+                ],
+            }),
+        };
+        let m = Manifest {
+            version: 1,
+            prev: None,
+            entries: vec![entry.clone()],
+        };
+        let bytes = manifest_bytes(&m);
+        assert_eq!(parse_manifest(&bytes).unwrap(), m, "EC entry roundtrip");
+        // The descriptor really sits in the canonical bytes.
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let ec = &v["entries"][0]["ec"];
+        assert_eq!(ec["k"], 2);
+        assert_eq!(ec["m"], 1);
+        assert_eq!(ec["shards"].as_array().unwrap().len(), 3);
+    }
+
+    /// Task 3 (Review Focus #6): old/RF manifests still parse — an entry
+    /// without `.ec` (V1 bytes: field missing or null) parses as a plain
+    /// replicated fragment (`serde(default)` = None).
+    #[test]
+    fn rf_manifest_still_parses() {
+        let entry = ManifestEntry {
+            offset: 0,
+            len: 5,
+            hash: [0x77; 32],
+            owners: vec![node(1), node(2), node(3)],
+            ec: None,
+        };
+        let m = Manifest {
+            version: 1,
+            prev: None,
+            entries: vec![entry.clone()],
+        };
+        let bytes = manifest_bytes(&m);
+        assert_eq!(parse_manifest(&bytes).unwrap(), m, "null roundtrip");
+
+        // Legacy V1 form: the field is entirely missing -> None.
+        let mut v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        v["entries"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("ec");
+        let legacy = serde_json::to_vec(&v).unwrap();
+        let parsed = parse_manifest(&legacy).unwrap();
+        assert_eq!(parsed.entries, vec![entry], "missing .ec = None");
     }
 }

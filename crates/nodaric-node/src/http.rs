@@ -1577,7 +1577,9 @@ async fn object_ctx_for(
     bucket: &str,
 ) -> Option<ObjectCtx> {
     let map = role.local_shard_map().await;
-    let factor = map.buckets.get(bucket)?.factor;
+    let bucket_info = map.buckets.get(bucket)?;
+    let factor = bucket_info.factor;
+    let protection = bucket_info.protection.clone();
     let members: Vec<nodaric_data::write::RingMember> = map
         .members
         .values()
@@ -1592,6 +1594,7 @@ async fn object_ctx_for(
         .collect();
     Some(ObjectCtx {
         factor: factor as usize,
+        protection,
         ring: nodaric_data::write::RingInfo {
             cluster_id: cluster_id.to_string(),
             members,
@@ -1601,7 +1604,12 @@ async fn object_ctx_for(
 
 /// Context of an object operation (see `object_ctx_for`).
 struct ObjectCtx {
+    /// Bucket replication factor — multipart still uses it (Task 9 of the
+    /// ec-hybrid plan is the migration of the multipart path).
     factor: usize,
+    /// Bucket data protection (ec-hybrid plan, Task 3): the single-PUT
+    /// write branches on it (EC shards vs. replicated fragments).
+    protection: nodaric_config::BucketProtection,
     ring: nodaric_data::write::RingInfo,
 }
 
@@ -1942,8 +1950,9 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
     }
 
     // -- Object operations (Plan 3, Task 11) — against the Task-5/6-
-    // pipelines; the bucket FACTOR from the config map goes as
-    // `replication` into the pipeline (ledger H2).
+    // pipelines; the bucket protection from the config map goes into
+    // the single-PUT pipeline (ec-hybrid plan, Task 3; ledger H2
+    // lineage — the factor was the parameter before).
 
     fn put_object(
         &self,
@@ -1958,7 +1967,8 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
         let cluster_id = self.cluster_id.clone();
         let secret_hex = self.secret_hex.clone();
         Box::pin(async move {
-            // Bucket register: factor + existence (ledger H2) — one map read.
+            // Bucket register: protection + existence (ec-hybrid plan,
+            // Task 3; ledger H2 lineage) — one map read.
             let Some(ctx) = object_ctx_for(&role, &cluster_id, &bucket).await else {
                 return Err(S3Error::NoSuchBucket);
             };
@@ -1970,7 +1980,7 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                 &key,
                 reader,
                 content_type,
-                ctx.factor,
+                ctx.protection.clone(),
             )
             .await
             {

@@ -40,7 +40,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use md5::{Digest, Md5};
-use nodaric_config::{ConfigCmd, ShardWire};
+use nodaric_config::{BucketProtection, ConfigCmd, ShardWire};
 use nodaric_core::identity::ClusterKey;
 use nodaric_data::write::{
     delete_object, get_object, get_object_stream, head_object, put_object, DeleteError, ReadError,
@@ -291,7 +291,9 @@ async fn put_object_small_and_get_over_owners() {
         "dir/hello.txt",
         content.as_slice(),
         Some("text/plain".into()),
-        DEFAULT_REPLICATION,
+        BucketProtection::Replication {
+            factor: DEFAULT_REPLICATION as u16,
+        },
     )
     .await
     .expect("put succeeds on the leader");
@@ -388,7 +390,9 @@ async fn put_object_multi_chunk_replicates_all_r() {
         "large.bin",
         content.as_slice(),
         None,
-        DEFAULT_REPLICATION,
+        BucketProtection::Replication {
+            factor: DEFAULT_REPLICATION as u16,
+        },
     )
     .await
     .expect("put 40 MiB");
@@ -458,7 +462,9 @@ async fn get_object_stream_is_fragment_bounded() {
         "stream.bin",
         content.as_slice(),
         None,
-        DEFAULT_REPLICATION,
+        BucketProtection::Replication {
+            factor: DEFAULT_REPLICATION as u16,
+        },
     )
     .await
     .expect("put 40 MiB");
@@ -518,7 +524,9 @@ async fn put_object_503_when_replica_down() {
         "broken.bin",
         content.as_slice(),
         None,
-        DEFAULT_REPLICATION,
+        BucketProtection::Replication {
+            factor: DEFAULT_REPLICATION as u16,
+        },
     )
     .await
     .expect_err("dead data node -> error");
@@ -629,7 +637,9 @@ async fn delete_object_removes_register_keeps_chunks_for_gc() {
         "dir/delete-me.txt",
         content.as_slice(),
         None,
-        DEFAULT_REPLICATION,
+        BucketProtection::Replication {
+            factor: DEFAULT_REPLICATION as u16,
+        },
     )
     .await
     .expect("put on the leader");
@@ -763,7 +773,9 @@ async fn orphan_chunk_gc_collects_unreferenced() {
         "alive.txt",
         real.as_slice(),
         None,
-        DEFAULT_REPLICATION,
+        BucketProtection::Replication {
+            factor: DEFAULT_REPLICATION as u16,
+        },
     )
     .await
     .expect("put");
@@ -781,7 +793,9 @@ async fn orphan_chunk_gc_collects_unreferenced() {
         "freed.txt",
         freed.as_slice(),
         None,
-        DEFAULT_REPLICATION,
+        BucketProtection::Replication {
+            factor: DEFAULT_REPLICATION as u16,
+        },
     )
     .await
     .expect("put freed");
@@ -911,7 +925,7 @@ async fn ownership_gc_reclaims_non_owner_copy() {
     // (1) Object with r=1: the fragment entry lists exactly ONE owner —
     //     all other nodes are non-owner candidates.
     let content: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
-    put_object(&deps, "media", "class4.txt", content.as_slice(), None, 1)
+    put_object(&deps, "media", "class4.txt", content.as_slice(), None, BucketProtection::Replication { factor: 1 })
         .await
         .expect("put r=1");
     let obj = get_object(&deps, "media", "class4.txt", None)
@@ -1056,7 +1070,9 @@ async fn freezer_escalation_in_status_field() {
         "freezer.txt",
         content.as_slice(),
         None,
-        DEFAULT_REPLICATION,
+        BucketProtection::Replication {
+            factor: DEFAULT_REPLICATION as u16,
+        },
     )
     .await
     .expect("put");

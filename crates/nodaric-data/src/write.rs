@@ -27,10 +27,13 @@
 //! the `x-nodar-raft` header on every request (network.rs: "Task 5/8 build
 //! their clients with it"). There is deliberately no second data secret.
 //!
-//! Replication factor (ledger H2 — closed with Task 11): `put_object` takes
-//! the factor as the parameter `replication` — the public S3 layer passes
-//! the `factor` from the bucket register (`BucketInfo.factor`, Task 9)
-//! through; `DEFAULT_REPLICATION = 3` stays the documented default (tests,
+//! Data protection (ec-hybrid plan, Task 3): `put_object` takes the
+//! bucket protection as the parameter `protection` — `Replication{factor}`
+//! is the classic path (the public S3 layer passes the `factor` from the
+//! bucket register through, ledger H2 — closed with Task 11),
+//! `Erasure{k,m}` stores each fragment as k+m EC shards (all-confirm:
+//! every shard must fsync-ack, else 503). `DEFAULT_REPLICATION = 3` stays
+//! the documented default (RF buckets, the EC manifest chunk, tests,
 //! admin route). The read path (`get_object`) needs no factor: the
 //! manifest fetch is content-addressed (all nodes), the fragment owners
 //! are in the manifest (fixwave B1; Task 8 removed the unused param).
@@ -83,6 +86,8 @@ use futures::{
     AsyncRead, AsyncReadExt, StreamExt,
 };
 use md5::{Digest, Md5};
+use nodaric_config::BucketProtection;
+use nodaric_meta::object::{EcDescriptor, ShardRef};
 use nodaric_meta::{
     manifest_bytes, meta_group_key, object_key, parse_register, register_bytes, Manifest,
     ManifestEntry, MetaCmd, MetaService, NodeId, ObjectRegister,
@@ -96,10 +101,10 @@ use crate::ChunkStore;
 /// Fragment size: 16 MiB (design.md:49, binding).
 pub const FRAGMENT_SIZE: usize = 16 * 1024 * 1024;
 
-/// Documented default factor (design.md:164): 3. The real factor per
-/// object operation comes from the bucket register (ledger H2, Task 11:
-/// `put_object` parameter `replication`; the read path is factor-free,
-/// Task 8).
+/// Documented default factor (design.md:164): 3. RF buckets take the
+/// factor from the bucket register (ledger H2; the read path is
+/// factor-free, Task 8); EC buckets keep the MANIFEST chunk at this
+/// factor — cluster metadata default (design-ec-hybrid.md:104).
 pub const DEFAULT_REPLICATION: usize = 3;
 
 /// Single-request deadline against the data nodes (POST/GET): a hanging
@@ -234,9 +239,10 @@ pub enum WriteError {
     #[error("placement: {0}")]
     Placement(#[source] placement::PlacementError),
 
-    /// One of the r replicas failed/timed out (503 semantics: no partial
-    /// success; stored fragments/manifest stay — abandon, orphan GC Task 7
-    /// — the register commit was NOT executed).
+    /// One of the r replicas (RF path) or one of the k+m shards (EC
+    /// path) failed/timed out (503 semantics: no partial success; stored
+    /// fragments/shards/manifest stay — abandon, orphan GC Task 7 — the
+    /// register commit was NOT executed).
     #[error("replica unreachable: {0}")]
     ReplicaUnavailable(String),
 
@@ -292,19 +298,24 @@ fn fragment_chunk_key(bucket: &str, key: &str, index: u64) -> Vec<u8> {
     out
 }
 
-/// Streams `body` into ≤ 16-MiB fragments and replicates them; delivers
-/// the result of `put_object`. See the module doc for the flow.
-/// `replication`: factor from the bucket register (ledger H2, Task 11) —
-/// fragment AND manifest placement use the same value; the owners are in
+/// Streams `body` into ≤ 16-MiB fragments and stores them; delivers the
+/// result of `put_object`. See the module doc for the flow.
+/// `protection`: the bucket data protection (ec-hybrid plan, Task 3) —
+/// `Replication { factor }`: fragment AND manifest placement use the
+/// factor (the classic path, ledger H2); `Erasure { k, m }`: each
+/// fragment becomes k+m EC shards, every shard on its own node under its
+/// own BLAKE3 — ALL k+m must fsync-ack (all-confirm), else
+/// `ReplicaUnavailable`; the manifest chunk stays replicated (factor 3 —
+/// cluster metadata default, design-ec-hybrid.md:104). The owners are in
 /// the manifest and are fetched directly when reading (the read path does
-/// not need the factor, Task 8).
+/// not need the protection, Task 8).
 pub async fn put_object(
     deps: &WriteDeps,
     bucket: &str,
     key: &str,
     mut body: impl AsyncRead + Unpin,
     content_type: Option<String>,
-    replication: usize,
+    protection: BucketProtection,
 ) -> Result<PutResult, WriteError> {
     // NUL rule at the API edge (T9): object_key is only injective without
     // NUL bytes. The S3 layer validates additionally; the library rejects.
@@ -344,40 +355,113 @@ pub async fn put_object(
         hasher.update(frag);
         let hash = *hasher.finalize().as_bytes();
 
-        // (2) Placement per fragment (ring start point = object key + index).
-        // Conversion placement::NodeId -> raftbase NodeId via tuple field
+        // (2)+(3) Placement and storage per fragment — the branch is the
+        // bucket data protection (ec-hybrid plan, Task 3). Conversion
+        // placement::NodeId -> raftbase NodeId via tuple field
         // (byte-identical, T3 handoff).
         let chunk_key = fragment_chunk_key(bucket, key, index);
-        let owners: Vec<NodeId> = placement::place(&chunk_key, &candidates, replication)
-            .map_err(WriteError::Placement)?
-            .into_iter()
-            .map(|o| NodeId(o.0))
-            .collect();
+        match &protection {
+            BucketProtection::Replication { factor } => {
+                let owners: Vec<NodeId> =
+                    placement::place(&chunk_key, &candidates, *factor as usize)
+                        .map_err(WriteError::Placement)?
+                        .into_iter()
+                        .map(|o| NodeId(o.0))
+                        .collect();
 
-        // (3) In parallel to the r data nodes — all must fsync.
-        if let Err(e) = replicate_to_owners(client, &deps.ring, &hash, frag, &owners).await {
-            // Controller ruling (Task 5): failed puts leave their fragments
-            // in place (abandon); the orphan GC (Task 7) collects
-            // unreferenced chunks after the deadline. No DELETE here: the
-            // store is content-addressed and a sibling object can reference
-            // the same chunk (identical fragments from restic/rsync are
-            // normal).
-            return Err(WriteError::ReplicaUnavailable(format!(
-                "fragment {index}: {e}"
-            )));
+                // In parallel to the r data nodes — all must fsync.
+                if let Err(e) = replicate_to_owners(client, &deps.ring, &hash, frag, &owners).await
+                {
+                    // Controller ruling (Task 5): failed puts leave their
+                    // fragments in place (abandon); the orphan GC (Task 7)
+                    // collects unreferenced chunks after the deadline. No
+                    // DELETE here: the store is content-addressed and a
+                    // sibling object can reference the same chunk
+                    // (identical fragments from restic/rsync are normal).
+                    return Err(WriteError::ReplicaUnavailable(format!(
+                        "fragment {index}: {e}"
+                    )));
+                }
+                entries.push(ManifestEntry {
+                    offset: size,
+                    len: fill as u64,
+                    hash,
+                    owners,
+                    ec: None,
+                });
+            }
+            BucketProtection::Erasure { k, m } => {
+                // The EC shard group: k+m disjoint nodes for the fragment
+                // (same ring/key logic as RF, r -> n —
+                // design-ec-hybrid.md:100).
+                let n = (*k + *m) as usize;
+                let owners: Vec<NodeId> = placement::place(&chunk_key, &candidates, n)
+                    .map_err(WriteError::Placement)?
+                    .into_iter()
+                    .map(|o| NodeId(o.0))
+                    .collect();
+
+                // Encode: k data shards + m parity shards (m=1: XOR
+                // single parity). Each shard is stored under its OWN
+                // BLAKE3 on its own owner — ALL k+m must fsync-ack
+                // (all-confirm, design-ec-hybrid.md:102); any failure ->
+                // ReplicaUnavailable, no partial (the stored shards stay:
+                // abandon — the orphan GC ruling above).
+                let shards = crate::ec::encode(frag, *k as usize);
+                let shard_hashes: Vec<[u8; 32]> =
+                    shards.iter().map(|s| *blake3::hash(s).as_bytes()).collect();
+                let results = join_all((0..shards.len()).map(|i| {
+                    replicate_to_owners(
+                        client,
+                        &deps.ring,
+                        &shard_hashes[i],
+                        &shards[i],
+                        std::slice::from_ref(&owners[i]),
+                    )
+                }))
+                .await;
+                let failed: Vec<String> = results.into_iter().filter_map(|r| r.err()).collect();
+                if !failed.is_empty() {
+                    return Err(WriteError::ReplicaUnavailable(format!(
+                        "fragment {index}: {} of {} shards failed: {}",
+                        failed.len(),
+                        shard_hashes.len(),
+                        failed.join("; ")
+                    )));
+                }
+                let shard_refs: Vec<ShardRef> = shard_hashes
+                    .iter()
+                    .zip(&owners)
+                    .map(|(hash, owner)| ShardRef {
+                        hash: *hash,
+                        owner: *owner,
+                    })
+                    .collect();
+                entries.push(ManifestEntry {
+                    offset: size,
+                    len: fill as u64,
+                    // The fragment BLAKE3 stays the entry hash (integrity
+                    // after decode — design-ec-hybrid.md:126-128).
+                    hash,
+                    // E13: the shard owners are recorded at placement
+                    // (in shard order), not recomputed at read time.
+                    owners: owners.clone(),
+                    ec: Some(EcDescriptor {
+                        k: *k,
+                        m: *m,
+                        shards: shard_refs,
+                    }),
+                });
+            }
         }
-        entries.push(ManifestEntry {
-            offset: size,
-            len: fill as u64,
-            hash,
-            owners,
-        });
         size += fill as u64;
         index += 1;
     }
 
     // (4) Manifest (entries in offset order — the stream writes so) and
-    // its r-fold replication.
+    // its replication. RF buckets: the bucket factor; EC buckets: the
+    // manifest stays replicated — 3 = cluster metadata default
+    // (design-ec-hybrid.md:104, design.md:183).
     let manifest = Manifest {
         version: 1,
         prev: None,
@@ -386,7 +470,11 @@ pub async fn put_object(
     let manifest_content = manifest_bytes(&manifest);
     let manifest_hash = *blake3::hash(&manifest_content).as_bytes();
     let mkey = manifest_chunk_key(&manifest_hash);
-    let mowners: Vec<NodeId> = placement::place(&mkey, &candidates, replication)
+    let manifest_factor = match &protection {
+        BucketProtection::Replication { factor } => *factor as usize,
+        BucketProtection::Erasure { .. } => DEFAULT_REPLICATION,
+    };
+    let mowners: Vec<NodeId> = placement::place(&mkey, &candidates, manifest_factor)
         .map_err(WriteError::Placement)?
         .into_iter()
         .map(|o| NodeId(o.0))
@@ -1553,5 +1641,458 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(m, manifest);
+    }
+
+    // -----------------------------------------------------------------------
+    // Task 3 (ec-hybrid): put_object — EC(2,1) write path + RF regression
+    // guard.
+    //
+    // Harness: mock data nodes (real listeners that record the POSTed
+    // chunks and answer the applied report of the meta ack) + a
+    // single-node MetaService (nodaric-meta service.rs test pattern:
+    // sync_from with a shard of own node — a real group, a real register
+    // commit). The pipeline talks to the ring via HTTP, so the mock
+    // listeners ARE the chunk store for these tests.
+    // -----------------------------------------------------------------------
+
+    use nodaric_config::{PeerWire, ShardMap, ShardWire};
+    use nodaric_meta::{parse_manifest, GroupId};
+
+    /// Hex form of a test NodeId (the applied report of the mock carries
+    /// it — NodeId serde is a 32-digit hex string).
+    fn node_hex(n: u8) -> String {
+        NodeId([n; 16]).to_string()
+    }
+
+    /// Mock data node: records every POSTed chunk (storage hex -> bytes)
+    /// and answers the all-applied ack of the meta commit.
+    struct MockNode {
+        addr: String,
+        chunks: std::sync::Arc<
+            std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>,
+        >>,
+    }
+
+    impl MockNode {
+        async fn start(applied_node_hex: &str) -> Self {
+            let applied_node_hex = applied_node_hex.to_string();
+            let chunks: std::sync::Arc<
+                std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+            > = std::sync::Arc::default();
+            let rec = chunks.clone();
+            let app = axum::Router::new()
+                .route(
+                    "/v1/data/chunk/{hex}",
+                    axum::routing::post(
+                        move |axum::extract::Path(hex): axum::extract::Path<String>,
+                              body: axum::body::Bytes| {
+                            let rec = rec.clone();
+                            async move {
+                                let size = body.len();
+                                rec.lock().unwrap().insert(hex, body.to_vec());
+                                axum::Json(serde_json::json!({ "size": size }))
+                            }
+                        },
+                    ),
+                )
+                .route(
+                    "/raft/{group}/applied",
+                    axum::routing::get(move || {
+                        let hex = applied_node_hex.clone();
+                        async move {
+                            axum::Json(serde_json::json!({
+                                "node": hex,
+                                "applied_index": u64::MAX,
+                            }))
+                        }
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            Self { addr, chunks }
+        }
+
+        /// Does this node carry the chunk under the given hash?
+        fn has(&self, hash: &[u8; 32]) -> bool {
+            self.chunks
+                .lock()
+                .unwrap()
+                .contains_key(&crate::hash_hex(hash))
+        }
+    }
+
+    /// A bound-then-dropped port: connect fails immediately (dead node).
+    async fn dead_addr() -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        drop(l);
+        addr
+    }
+
+    /// Single-node meta service with one whole-keyspace shard — the
+    /// service.rs test pattern (replicas [me, me, me]: the node elects
+    /// itself and commits the register locally). The map member of `me`
+    /// carries the mock address: the all-applied ack polls it.
+    struct TestMeta {
+        _dir: tempfile::TempDir,
+        meta: std::sync::Arc<nodaric_meta::MetaService>,
+    }
+
+    impl TestMeta {
+        async fn start(applied_addr: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let store = std::sync::Arc::new(
+                nodaric_store::Store::open(&dir.path().join("meta.redb")).unwrap(),
+            );
+            let me = NodeId([1; 16]);
+            let meta = std::sync::Arc::new(nodaric_meta::MetaService::new(
+                me,
+                applied_addr.parse().unwrap(),
+                store,
+                [7u8; 32],
+            ));
+            let gid = GroupId(4242);
+            let mut map = ShardMap::default();
+            map.shards.insert(
+                gid,
+                ShardWire {
+                    id: gid,
+                    start: vec![],
+                    end: vec![],
+                    replicas: [me; 3],
+                    epoch: 1,
+                },
+            );
+            map.members.insert(
+                me.to_string(),
+                PeerWire {
+                    node_id: me.to_string(),
+                    public_key: "a2V5".into(),
+                    addr: applied_addr.into(),
+                    metadata_weight: 0,
+                    data_weight: 5,
+                    generation: 1,
+                },
+            );
+            meta.sync_from(&map).await.unwrap();
+            // Single-node founder: leadership after the short election.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let is_leader = loop {
+                let leader = match meta.pinned_group(gid).await {
+                    Some(g) => g.current_leader().await,
+                    None => None,
+                };
+                if leader == Some(me) || std::time::Instant::now() >= deadline {
+                    break leader == Some(me);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            };
+            assert!(is_leader, "single-node meta group elected no leader");
+            Self { _dir: dir, meta }
+        }
+    }
+
+    /// WriteDeps over the test meta + a ring of the given mock nodes
+    /// (node ids [1;16], [2;16], ... in list order; the chunk store field
+    /// stays unused by the pipeline — a temp dir keeps the constructor
+    /// honest).
+    fn deps_of(meta: &TestMeta, ring: &RingInfo) -> WriteDeps {
+        WriteDeps {
+            meta: meta.meta.clone(),
+            data: std::sync::Arc::new(
+                ChunkStore::open(&meta._dir.path().join("chunks")).unwrap(),
+            ),
+            ring: ring.clone(),
+        }
+    }
+
+    /// RingInfo over the mock nodes (order = node ids 1, 2, 3, ...).
+    fn ring_of(nodes: &[&MockNode]) -> RingInfo {
+        RingInfo {
+            cluster_id: "test".into(),
+            members: nodes
+                .iter()
+                .enumerate()
+                .map(|(i, n)| RingMember {
+                    node_id: NodeId([(i + 1) as u8; 16]),
+                    public_key: format!("pubkey-{i}"),
+                    addr: n.addr.clone(),
+                    data_weight: 5,
+                })
+                .collect(),
+        }
+    }
+
+    /// The first stored chunk that parses as a manifest (the manifest
+    /// chunk is the only manifest-shaped chunk of a put).
+    fn stored_manifest(nodes: &[&MockNode]) -> Manifest {
+        for n in nodes {
+            for bytes in n.chunks.lock().unwrap().values() {
+                if let Ok(m) = parse_manifest(bytes) {
+                    return m;
+                }
+            }
+        }
+        panic!("no manifest chunk stored");
+    }
+
+    /// Task 3: EC(2,1) bucket — one fragment lands as 3 shards on 3
+    /// distinct nodes (each shard under its own BLAKE3, on its recorded
+    /// owner), the manifest entry carries the EC descriptor, the entry
+    /// `hash` stays the BLAKE3 of the fragment, the raw fragment is never
+    /// stored, and the manifest chunk stays replicated (factor 3).
+    #[tokio::test]
+    async fn ec_write_stores_three_shards() {
+        let n1 = MockNode::start(&node_hex(1)).await;
+        let n2 = MockNode::start(&node_hex(2)).await;
+        let n3 = MockNode::start(&node_hex(3)).await;
+        let nodes = [&n1, &n2, &n3];
+        let meta = TestMeta::start(&n1.addr).await;
+        let ring = ring_of(&[&n1, &n2, &n3]);
+        let deps = deps_of(&meta, &ring);
+        let content = b"hello world!"; // 12 bytes -> one fragment -> 3 shards of 6 bytes
+        let res = put_object(
+            &deps,
+            "ecb",
+            "k",
+            content.as_slice(),
+            None,
+            BucketProtection::Erasure { k: 2, m: 1 },
+        )
+        .await
+        .expect("EC put");
+        assert_eq!(res.size, 12);
+
+        // Valid register: the commit ran and the row reads back.
+        let reg = head_object(&deps, "ecb", "k").await.unwrap();
+        assert_eq!(reg.size, 12);
+
+        // The raw fragment is NEVER stored (EC stores shards only).
+        let frag_hash = *blake3::hash(content).as_bytes();
+        for n in nodes {
+            assert!(!n.has(&frag_hash), "raw fragment must not be stored");
+        }
+
+        // The manifest entry carries the EC descriptor.
+        let manifest = stored_manifest(&nodes);
+        assert_eq!(manifest.entries.len(), 1);
+        let e = &manifest.entries[0];
+        assert_eq!(e.offset, 0);
+        assert_eq!(e.len, 12);
+        assert_eq!(e.hash, frag_hash, "fragment BLAKE3 stays the entry hash");
+        let ec = e.ec.as_ref().expect("EC descriptor");
+        assert_eq!((ec.k, ec.m), (2, 1));
+        assert_eq!(ec.shards.len(), 3);
+
+        // Placement (same ring/key logic as RF, r -> n = k+m): the shard
+        // owners are the placed owners, in shard order.
+        let placed = placement::place(&fragment_chunk_key("ecb", "k", 0), &ring.candidates(), 3)
+            .unwrap();
+        for (i, s) in ec.shards.iter().enumerate() {
+            let shard = &crate::ec::encode(content, 2)[i];
+            assert_eq!(
+                s.hash,
+                *blake3::hash(shard).as_bytes(),
+                "shard {i}: own BLAKE3"
+            );
+            assert_eq!(s.owner, NodeId(placed[i].0), "shard {i}: placed owner");
+            // The shard sits on exactly its recorded owner's node.
+            let owner_addr = ring.addr_of(s.owner).unwrap().to_string();
+            let carrier = nodes.iter().find(|n| n.addr == owner_addr).expect("ring member");
+            assert!(carrier.has(&s.hash), "shard {i} stored on its owner");
+        }
+        // 3 distinct owners (place is disjoint) and the entry owners
+        // record them (E13: fixed at placement).
+        let distinct: std::collections::HashSet<NodeId> =
+            ec.shards.iter().map(|s| s.owner).collect();
+        assert_eq!(distinct.len(), 3, "disjoint shard owners");
+        assert_eq!(
+            e.owners,
+            ec.shards.iter().map(|s| s.owner).collect::<Vec<_>>()
+        );
+
+        // The manifest chunk stays replicated: factor 3 (all nodes).
+        let manifest_hash = *blake3::hash(&manifest_bytes(&manifest)).as_bytes();
+        assert_eq!(
+            nodes.iter().filter(|n| n.has(&manifest_hash)).count(),
+            3,
+            "manifest chunk replicated factor 3"
+        );
+        assert_eq!(reg.manifest_hash, manifest_hash);
+    }
+
+    /// Task 3 (Review Focus #2): empty body -> 0 fragments, no panic,
+    /// valid register (manifest with 0 entries, commit applied).
+    #[tokio::test]
+    async fn ec_write_empty_object() {
+        let n1 = MockNode::start(&node_hex(1)).await;
+        let n2 = MockNode::start(&node_hex(2)).await;
+        let n3 = MockNode::start(&node_hex(3)).await;
+        let nodes = [&n1, &n2, &n3];
+        let meta = TestMeta::start(&n1.addr).await;
+        let deps = deps_of(&meta, &ring_of(&[&n1, &n2, &n3]));
+
+        let empty: &[u8] = b"";
+        let res = put_object(
+            &deps,
+            "ecb",
+            "empty",
+            empty,
+            None,
+            BucketProtection::Erasure { k: 2, m: 1 },
+        )
+        .await
+        .expect("empty EC put must not panic");
+        assert_eq!(res.size, 0);
+
+        // Valid register: the row reads back with size 0.
+        let reg = head_object(&deps, "ecb", "empty").await.unwrap();
+        assert_eq!(reg.size, 0);
+
+        // No shard chunks anywhere; the only stored chunks are the
+        // manifest copies (0 entries) — and they match the register.
+        for n in nodes {
+            let stored = n.chunks.lock().unwrap();
+            assert!(!stored.is_empty(), "manifest chunk stored");
+            for bytes in stored.values() {
+                let m: Manifest = serde_json::from_slice(bytes).unwrap();
+                assert!(m.entries.is_empty(), "0 fragments");
+                assert_eq!(*blake3::hash(bytes).as_bytes(), reg.manifest_hash);
+            }
+        }
+    }
+
+    /// Task 3: all-confirm — one shard owner unreachable ->
+    /// `ReplicaUnavailable` (503), NO register commit (object invisible),
+    /// no manifest chunk. The accepted shards stay behind (abandon — the
+    /// orphan GC collects them, same ruling as the RF path).
+    #[tokio::test]
+    async fn ec_write_all_confirm_failure_503() {
+        let n1 = MockNode::start(&node_hex(1)).await;
+        let n2 = MockNode::start(&node_hex(2)).await;
+        let dead = dead_addr().await;
+        let nodes = [&n1, &n2];
+        let meta = TestMeta::start(&n1.addr).await;
+        // k+m=3 owners, one of them a dead port: place() with 3 candidates
+        // and n=3 always includes it (deterministic ring).
+        let ring = RingInfo {
+            cluster_id: "test".into(),
+            members: vec![
+                RingMember {
+                    node_id: NodeId([1; 16]),
+                    public_key: "pubkey-0".into(),
+                    addr: n1.addr.clone(),
+                    data_weight: 5,
+                },
+                RingMember {
+                    node_id: NodeId([2; 16]),
+                    public_key: "pubkey-1".into(),
+                    addr: n2.addr.clone(),
+                    data_weight: 5,
+                },
+                RingMember {
+                    node_id: NodeId([3; 16]),
+                    public_key: "pubkey-2".into(),
+                    addr: dead,
+                    data_weight: 5,
+                },
+            ],
+        };
+        let deps = deps_of(&meta, &ring);
+
+        let err = put_object(
+            &deps,
+            "ecb",
+            "k",
+            b"all-confirm test content".as_slice(),
+            None,
+            BucketProtection::Erasure { k: 2, m: 1 },
+        )
+        .await
+        .expect_err("one shard owner down -> 503");
+        assert!(
+            matches!(err, WriteError::ReplicaUnavailable(_)),
+            "ReplicaUnavailable expected, got {err:?}"
+        );
+
+        // No partial: the register commit did NOT run — the object is
+        // invisible (404 semantics).
+        assert!(matches!(
+            head_object(&deps, "ecb", "k").await,
+            Err(ReadError::NotFound(_))
+        ));
+        // The manifest chunk was never placed (the write failed before
+        // step 4): no manifest-shaped chunk on the live nodes.
+        for n in nodes {
+            assert!(
+                !n.chunks
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .any(|b| parse_manifest(b).is_ok()),
+                "no manifest chunk after a failed EC write"
+            );
+        }
+    }
+
+    /// Task 3 (regression guard): `Replication { factor: 3 }` bucket —
+    /// the existing behavior is unchanged: the fragment (BLAKE3 of the
+    /// whole fragment) on the 3 placed owners, the manifest entry WITHOUT
+    /// `.ec`, the manifest chunk replicated 3-fold, register committed.
+    #[tokio::test]
+    async fn rf_write_unchanged() {
+        let n1 = MockNode::start(&node_hex(1)).await;
+        let n2 = MockNode::start(&node_hex(2)).await;
+        let n3 = MockNode::start(&node_hex(3)).await;
+        let nodes = [&n1, &n2, &n3];
+        let meta = TestMeta::start(&n1.addr).await;
+        let deps = deps_of(&meta, &ring_of(&[&n1, &n2, &n3]));
+
+        let content = b"hello world!";
+        let res = put_object(
+            &deps,
+            "rfb",
+            "k",
+            content.as_slice(),
+            None,
+            BucketProtection::Replication { factor: 3 },
+        )
+        .await
+        .expect("RF put");
+        assert_eq!(res.size, 12);
+        let reg = head_object(&deps, "rfb", "k").await.unwrap();
+        assert_eq!(reg.size, 12);
+
+        // The fragment chunk sits on all 3 placed owners.
+        let frag_hash = *blake3::hash(content).as_bytes();
+        let placed = placement::place(&fragment_chunk_key("rfb", "k", 0), &deps.ring.candidates(), 3)
+            .unwrap();
+        for o in &placed {
+            let addr = deps.ring.addr_of(NodeId(o.0)).unwrap().to_string();
+            let carrier = nodes.iter().find(|n| n.addr == addr).expect("ring member");
+            assert!(carrier.has(&frag_hash), "fragment on owner {o:?}");
+        }
+
+        // The manifest entry: no EC descriptor, placed owners, fragment hash.
+        let manifest = stored_manifest(&nodes);
+        let e = &manifest.entries[0];
+        assert_eq!(e.hash, frag_hash);
+        assert_eq!(e.ec, None, "RF entry stays plain");
+        assert_eq!(
+            e.owners,
+            placed.iter().map(|o| NodeId(o.0)).collect::<Vec<_>>()
+        );
+
+        // The manifest chunk stays replicated (factor = the bucket factor).
+        let manifest_hash = *blake3::hash(&manifest_bytes(&manifest)).as_bytes();
+        assert_eq!(
+            nodes.iter().filter(|n| n.has(&manifest_hash)).count(),
+            3,
+            "manifest chunk replicated factor 3"
+        );
+        assert_eq!(reg.manifest_hash, manifest_hash);
     }
 }

@@ -43,7 +43,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use nodaric_config::{ConfigCmd, ShardWire};
+use nodaric_config::{BucketProtection, ConfigCmd, ShardWire};
 use nodaric_core::identity::ClusterKey;
 use nodaric_data::placement;
 use nodaric_data::rebuild::{
@@ -320,7 +320,7 @@ async fn rebuild_detects_killed_node() {
     let li = meta_leader_idx(&handles).await;
     let deps = deps_of(&handles[li], ring.clone());
     let content: Vec<u8> = (0..100 * 1024).map(|i| (i % 251) as u8).collect();
-    put_object(&deps, "media", &key, content.as_slice(), None, 2)
+    put_object(&deps, "media", &key, content.as_slice(), None, BucketProtection::Replication { factor: 2 })
         .await
         .expect("put r=2 on the leader");
 
@@ -523,7 +523,7 @@ async fn rebuild_restores_replication() {
     let li = meta_leader_idx(&handles).await;
     let deps = deps_of(&handles[li], ring.clone());
     let content: Vec<u8> = (0..100 * 1024).map(|i| (i % 251) as u8).collect();
-    put_object(&deps, "media", &key, content.as_slice(), None, 2)
+    put_object(&deps, "media", &key, content.as_slice(), None, BucketProtection::Replication { factor: 2 })
         .await
         .expect("put r=2 on the leader");
     let obj = get_object(&deps, "media", &key, None)
@@ -668,7 +668,7 @@ async fn rebuild_survives_coordinator_restart() {
     let li = meta_leader_idx(&handles).await;
     let deps = deps_of(&handles[li], ring.clone());
     let content: Vec<u8> = (0..100 * 1024).map(|i| (i % 251) as u8).collect();
-    put_object(&deps, "media", &key, content.as_slice(), None, 2)
+    put_object(&deps, "media", &key, content.as_slice(), None, BucketProtection::Replication { factor: 2 })
         .await
         .expect("put r=2 on the leader");
     let obj = get_object(&deps, "media", &key, None)
@@ -807,7 +807,7 @@ async fn bandwidth_cap_respected() {
     let li = meta_leader_idx(&handles).await;
     let deps = deps_of(&handles[li], ring.clone());
     let content: Vec<u8> = (0..32 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
-    put_object(&deps, "media", &key, content.as_slice(), None, 2)
+    put_object(&deps, "media", &key, content.as_slice(), None, BucketProtection::Replication { factor: 2 })
         .await
         .expect("put r=2 on the leader");
     let obj = get_object(&deps, "media", &key, None)
@@ -990,7 +990,7 @@ async fn telemetry_visible_during_rebuild() {
     let li = meta_leader_idx(&handles).await;
     let deps = deps_of(&handles[li], ring.clone());
     let content: Vec<u8> = (0..16 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
-    put_object(&deps, "media", &key, content.as_slice(), None, 2)
+    put_object(&deps, "media", &key, content.as_slice(), None, BucketProtection::Replication { factor: 2 })
         .await
         .expect("put r=2 on the leader");
     let obj = get_object(&deps, "media", &key, None)
