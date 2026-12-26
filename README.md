@@ -125,15 +125,27 @@ MIT — see `LICENSE`.
 
 ## Documentation map
 
-- `docs/design.md` — system design: goals, architecture, decisions.
-- `docs/spec/README.md` — the specification (client-facing summary).
-- `docs/design-plan2-metadata.md` — metadata plane design.
-- `docs/design-plan3-object-s3-rebuild.md` — data plane, S3 surface, rebuild design.
-- `docs/design-plan4-admin-ui.md` — admin UI design.
-- `docs/design-plan5-restic-maintenance.md` — restic compatibility and maintenance design.
-- `docs/design-plan6-english-public.md` — simple English, backlog, README, public preparation.
+Current system docs:
+- `docs/design.md` — system design: goals, architecture, decisions (EC(2,1) default).
+- `docs/design-ec-hybrid.md` — EC(2,1) erasure coding, the default data protection.
 - `docs/runbook-dev-cluster.md` — operations runbook for the dev cluster.
+- `docs/spec/README.md` — the specification (planned index; no spec docs yet).
+
+Historical wave designs (point-in-time records; status lines say Implemented):
+- `docs/design-plan2-metadata.md` — metadata plane.
+- `docs/design-plan3-object-s3-rebuild.md` — data plane, S3 surface, rebuild.
+- `docs/design-plan4-admin-ui.md` — admin UI write surface.
+- `docs/design-plan5-restic-maintenance.md` — restic compatibility + maintenance.
+- `docs/design-plan6-english-public.md` — simple English, public preparation.
+- `docs/design-user-management.md` — admin UI user management.
+- `docs/design-tabler-ui.md` — Tabler UI redesign.
+- `docs/design-admin-ui-observability.md` — dashboard, metrics, logs.
+- `docs/design-status-indicator.md` — writability status indicator.
+
+Reference and ledger:
 - `docs/plans/` — step-by-step implementation plans, one per phase.
 - `docs/plan4-backlog.md` — backlog ledger with done pointers.
+- `docs/review-2026-12-01.md` — design review snapshot (2026-12-01).
+- `docs/publishing.md` — repo publishing / migration guide.
 - `docs/references.bib` — bibliographic references cited from `design.md`.
 - `docs/todo.md` — deferred ideas.

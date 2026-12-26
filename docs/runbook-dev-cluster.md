@@ -508,6 +508,38 @@ bugs):
   replay protection. That is the LAN-trust boundary (documented operator
   decision; revalidate before exposure outside the LAN).
 
+## Data protection: EC(2,1) default (erasure coding)
+
+Every bucket carries a data-protection mode. **New buckets default to
+EC(2,1)** (`Erasure { k: 2, m: 1 }`): each fragment is split into 2 data +
+1 parity shard (XOR single-parity) on 3 disjoint nodes — 1.5x storage overhead,
+doubling usable capacity vs replication's 3x. **Replication is the explicit
+opt-in**: creating a bucket with an explicit factor (>= 3) makes it
+`Replication { factor }`. The mode is visible per bucket in the UI (Buckets
+view, «Protection» column: `EC 2+1` or `Replication {factor}`). Writes are
+all-confirm: all k+m shards fsync before the 200, so a write that answers 200
+is readable afterwards (`design.md` §"Data protection per bucket",
+`design-ec-hybrid.md`).
+
+**Reading the «Erasure coding» card (Status view).** It reads two endpoints:
+`/api/v1/rebuild` for health, `/api/v1/status` for the rest. Health:
+`healthy` (all stripes intact), `repairing` (shards are rebuilding), or a red
+risk state ("{n} stripes are degraded — one more node failure loses data").
+Read tolerance: "EC(2,1): survives 1 node loss". Storage efficiency: "1.5x
+storage — saves 50% vs 3 copies" plus the physical bytes on this node
+(`chunk_bytes`).
+
+**The m=1 cliff — the one boundary operators must know.** One parity shard
+survives the loss of ONE node. A SECOND failure inside the degraded window
+loses data when no disjoint rebuild target exists: on a 3-node cluster a dead
+node leaves the two survivors both as sources, so there is no target until that
+node returns with its data intact, or a further node joins. The rebuild surface
+reports this as `degraded_ec_no_target` in `/api/v1/rebuild` (the card shows the
+red risk state). What to do: wait for the dead node to return (its data is
+intact) or add a 4th node — a disjoint target then always exists. See «Node
+death: the window until the rebuild» below for the no-target detection and the
+replace path.
+
 ## Node death: the window until the rebuild
 
 Sequence (constants in `crates/nodaric-node/src/runtime.rs`, failure model in
