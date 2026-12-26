@@ -150,6 +150,32 @@
 //! task. What the GC covers on return: chunks of deleted/overwritten
 //! objects (existing orphan model). Reasoning in the report.
 
+//! ---
+//!
+//! # Task 5 (ec-hybrid): shard-level EC rebuild
+//!
+//! An EC manifest entry (`entry.ec`) stores the fragment as k+m shards,
+//! each a chunk under its own BLAKE3 — the rebuild unit is the SHARD, not
+//! the fragment: a dead/missing shard owner produces a job whose chunk is
+//! the shard's own storage key, whose sources are the surviving shard
+//! owners, target by the same place()-minus rule. The worker
+//! (`execute_ec_job`) reconstructs the lost shard by decode (XOR of the
+//! surviving shards — [`crate::ec::reconstruct_shard`]) instead of copying,
+//! writes it to the target + confirms, and migrates the manifests through
+//! the SAME V2 path (`build_v2_manifest` moves the shard owner missing ->
+//! target in the descriptor + the owners list, E13 aligned).
+//!
+//! **The m=1 cliff:** on 3 nodes with one shard owner dead there is NO
+//! disjoint target (the 2 live nodes are both sources) — the existing
+//! "no job, warn" rule holds, and the degraded stripe is reported as
+//! [`DegradedEcNoTarget`] in [`DetectOutcome::degraded_ec_no_target`] (the
+//! alarm input for the status surface; design-ec-hybrid.md §Rebuild +
+//! alarm). The stripe stays degraded until the dead node rejoins (its copy
+//! is the recorded owner's) or a new node joins.
+//!
+//! The RF path is untouched: entries without `ec` keep the fragment-level
+//! detection + copy; the EC branch is additive.
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -158,6 +184,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nodaric_config::{ConfigRole, PeerWire, ShardMap};
 use nodaric_meta::gc_chunks::{data_node_addrs, fetch_manifest, scan_group_rows};
+use nodaric_meta::object::{EcDescriptor, ShardRef};
 use nodaric_meta::{
     manifest_bytes, parse_register, register_bytes, Manifest, ManifestEntry, MetaCmd, MetaService,
     NodeId, ObjectRegister, UPLOADS_PREFIX,
@@ -543,12 +570,14 @@ pub struct RebuildDeps<'a> {
 /// One detection pass on the config leader: scan the registers over all
 /// shard groups, load manifests content-addressed, enqueue missing/dead
 /// owners as jobs (dedupe via the persisted queue), and secure the queue
-/// atomically. Return: number of NEWLY enqueued jobs.
+/// atomically. Return: [`DetectOutcome`] — the number of NEWLY enqueued
+/// jobs + the degraded EC stripes without a rebuild target (the m=1 cliff,
+/// Task 6 alarm input).
 ///
 /// Error policy: warn, never panic — an unreachable group only shifts its
 /// jobs by one tick; an unreachable manifest skips the object (module
 /// doc).
-pub async fn detect_and_enqueue(deps: &mut RebuildDeps<'_>) -> usize {
+pub async fn detect_and_enqueue_full(deps: &mut RebuildDeps<'_>) -> DetectOutcome {
     let map = deps.role.local_shard_map().await;
     let ring = ring_from_map(&map, deps.cluster_id);
     let data_addrs = data_node_addrs(&map);
@@ -600,7 +629,7 @@ pub async fn detect_and_enqueue(deps: &mut RebuildDeps<'_>) -> usize {
         }
     }
 
-    let (drafts, no_target) = plan_rebuild_jobs(
+    let (drafts, no_target, degraded) = plan_rebuild_jobs(
         &registers,
         &manifests,
         &map.members,
@@ -611,6 +640,27 @@ pub async fn detect_and_enqueue(deps: &mut RebuildDeps<'_>) -> usize {
     if no_target > 0 {
         tracing::warn!(
             "rebuild: {no_target} entries without a disjoint target — replication is only recoverable with more nodes (data weight)"
+        );
+    }
+    if !degraded.is_empty() {
+        // Task 5 (ec-hybrid): the m=1 cliff — a degraded EC stripe with no
+        // rebuild target. The typed list rides in DetectOutcome (Task 6
+        // alarm); the warn is the operator-visible log form.
+        let detail: Vec<String> = degraded
+            .iter()
+            .map(|d| {
+                format!(
+                    "object {} shard {} owner {}",
+                    hex_encode(&d.object_key),
+                    crate::hash_hex(&d.shard),
+                    d.missing_owner
+                )
+            })
+            .collect();
+        tracing::warn!(
+            "rebuild: {} EC stripe shard(s) degraded with no rebuild target (m=1 cliff — a second node failure would lose data): {}",
+            degraded.len(),
+            detail.join("; ")
         );
     }
     let mut enqueued = 0usize;
@@ -644,7 +694,17 @@ pub async fn detect_and_enqueue(deps: &mut RebuildDeps<'_>) -> usize {
             );
         }
     }
-    enqueued
+    DetectOutcome {
+        enqueued,
+        degraded_ec_no_target: degraded,
+    }
+}
+
+/// One detection pass on the config leader — the enqueue count (the full
+/// outcome, incl. the degraded-EC-no-target list for the Task 6 alarm, is
+/// [`detect_and_enqueue_full`]).
+pub async fn detect_and_enqueue(deps: &mut RebuildDeps<'_>) -> usize {
+    detect_and_enqueue_full(deps).await.enqueued
 }
 
 /// RingInfo from the committed map (canonical runtime source, Task-5 doc:
@@ -682,6 +742,33 @@ struct JobDraft {
     bytes_total: u64,
 }
 
+/// One EC stripe shard whose owner is dead/missing and for which NO
+/// disjoint rebuild target exists — the m=1 cliff (design-ec-hybrid.md
+/// §Rebuild + alarm): the stripe is degraded (reads survive on the
+/// surviving shards) and stays degraded until the dead node rejoins or a
+/// new node joins. Alarm input for Task 6 (the status surface renders it).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DegradedEcNoTarget {
+    /// SM row key of the object (`bucket\0key`).
+    #[serde(with = "key_hex")]
+    pub object_key: Vec<u8>,
+    /// Storage key of the lost shard (BLAKE3 of the shard bytes).
+    #[serde(with = "chunk_hex")]
+    pub shard: [u8; 32],
+    /// The dead/missing shard owner (32-digit hex).
+    pub missing_owner: NodeId,
+}
+
+/// Result of a detection pass ([`detect_and_enqueue_full`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DetectOutcome {
+    /// Jobs newly enqueued.
+    pub enqueued: usize,
+    /// EC stripes degraded with no rebuild target (the m=1 cliff — the
+    /// Task 6 alarm reads this; deduped per (shard, missing owner)).
+    pub degraded_ec_no_target: Vec<DegradedEcNoTarget>,
+}
+
 /// An owner is missing if it is NOT in the committed membership ("missing
 /// owner") or the dead check reports it as dead ("dead owner"). The hex key
 /// is the map key form.
@@ -710,8 +797,15 @@ fn ring_order(chunk: &[u8; 32], ring: &RingInfo) -> Vec<NodeId> {
 
 /// Pure decision (unit-test foundation, pattern `plan_deletions`): from
 /// registers + loaded manifests + committed membership + ring + dead check +
-/// existing queue -> which jobs this pass may enqueue, and how many entries
-/// have no disjoint target.
+/// existing queue -> which jobs this pass may enqueue, how many entries
+/// have no disjoint target, and the degraded EC stripes without a target
+/// (the m=1 cliff — Task 6 alarm input).
+///
+/// Two entry forms (Task 5, ec-hybrid): a replicated entry (`ec` = None)
+/// detects dead/missing FRAGMENT owners (the RF path, Task 14); an EC entry
+/// detects dead/missing SHARD owners — the shard is the unit: the job's
+/// chunk is the shard's own storage key, its sources are the surviving
+/// shard owners.
 fn plan_rebuild_jobs(
     registers: &[(Vec<u8>, ObjectRegister)],
     manifests: &HashMap<[u8; 32], Manifest>,
@@ -719,9 +813,14 @@ fn plan_rebuild_jobs(
     ring: &RingInfo,
     dead: &dyn Fn(&str) -> bool,
     queue: &RebuildQueue,
-) -> (Vec<JobDraft>, usize) {
+) -> (Vec<JobDraft>, usize, Vec<DegradedEcNoTarget>) {
     let mut drafts = Vec::new();
     let mut no_target = 0usize;
+    // Task 5: the m=1 cliff entries (degraded EC stripe, no target),
+    // deduped per (shard, missing owner) — registers sharing one manifest
+    // must not report the same stripe twice.
+    let mut degraded = Vec::new();
+    let mut degraded_seen: HashSet<([u8; 32], NodeId)> = HashSet::new();
     // Targets already assigned per chunk in this pass (several missing
     // owners of the same chunk should not get the same target).
     let mut assigned: HashMap<[u8; 32], Vec<NodeId>> = HashMap::new();
@@ -737,63 +836,142 @@ fn plan_rebuild_jobs(
             continue;
         };
         for entry in &manifest.entries {
-            let missing: Vec<NodeId> = entry
-                .owners
-                .iter()
-                .filter(|o| owner_missing(o, committed, dead))
-                .copied()
-                .collect();
-            if missing.is_empty() {
-                continue;
-            }
-            // Sources = the remaining owners (committed + not dead) with
-            // their CURRENT address from the committed map.
-            let sources: Vec<String> = entry
-                .owners
-                .iter()
-                .filter(|o| !owner_missing(o, committed, dead))
-                .filter_map(|o| ring.addr_of(*o).map(str::to_string))
-                .collect();
-            for &mo in &missing {
-                if queue.has_job(&entry.hash, mo) || drafted.contains(&(entry.hash, mo)) {
-                    continue; // Dedupe (brief rule): queue or this pass.
-                }
-                // Blocked: all missing owners (no target on a dead/removed
-                // node) + sources + targets of existing jobs + assignments
-                // in this pass.
-                let mut blocked: HashSet<NodeId> = missing.iter().copied().collect();
-                blocked.extend(
-                    entry
+            match &entry.ec {
+                None => {
+                    // Replicated fragment — the RF path (Task 14).
+                    let missing: Vec<NodeId> = entry
                         .owners
                         .iter()
-                        .filter(|o| !owner_missing(o, committed, dead)),
-                );
-                blocked.extend(queue.targets_for_chunk(&entry.hash));
-                if let Some(ts) = assigned.get(&entry.hash) {
-                    blocked.extend(ts.iter().copied());
-                }
-                let target = ring_order(&entry.hash, ring)
-                    .into_iter()
-                    .find(|id| !blocked.contains(id));
-                match target {
-                    Some(t) => {
-                        drafted.insert((entry.hash, mo));
-                        assigned.entry(entry.hash).or_default().push(t);
-                        drafts.push(JobDraft {
-                            object_key: object_key.clone(),
-                            chunk: entry.hash,
-                            missing_owner: mo,
-                            sources: sources.clone(),
-                            target: t,
-                            bytes_total: entry.len,
-                        });
+                        .filter(|o| owner_missing(o, committed, dead))
+                        .copied()
+                        .collect();
+                    if missing.is_empty() {
+                        continue;
                     }
-                    None => no_target += 1,
+                    // Sources = the remaining owners (committed + not dead) with
+                    // their CURRENT address from the committed map.
+                    let sources: Vec<String> = entry
+                        .owners
+                        .iter()
+                        .filter(|o| !owner_missing(o, committed, dead))
+                        .filter_map(|o| ring.addr_of(*o).map(str::to_string))
+                        .collect();
+                    for &mo in &missing {
+                        if queue.has_job(&entry.hash, mo)
+                            || drafted.contains(&(entry.hash, mo))
+                        {
+                            continue; // Dedupe (brief rule): queue or this pass.
+                        }
+                        // Blocked: all missing owners (no target on a dead/removed
+                        // node) + sources + targets of existing jobs + assignments
+                        // in this pass.
+                        let mut blocked: HashSet<NodeId> = missing.iter().copied().collect();
+                        blocked.extend(
+                            entry
+                                .owners
+                                .iter()
+                                .filter(|o| !owner_missing(o, committed, dead)),
+                        );
+                        blocked.extend(queue.targets_for_chunk(&entry.hash));
+                        if let Some(ts) = assigned.get(&entry.hash) {
+                            blocked.extend(ts.iter().copied());
+                        }
+                        let target = ring_order(&entry.hash, ring)
+                            .into_iter()
+                            .find(|id| !blocked.contains(id));
+                        match target {
+                            Some(t) => {
+                                drafted.insert((entry.hash, mo));
+                                assigned.entry(entry.hash).or_default().push(t);
+                                drafts.push(JobDraft {
+                                    object_key: object_key.clone(),
+                                    chunk: entry.hash,
+                                    missing_owner: mo,
+                                    sources: sources.clone(),
+                                    target: t,
+                                    bytes_total: entry.len,
+                                });
+                            }
+                            None => no_target += 1,
+                        }
+                    }
+                }
+                Some(ec) => {
+                    // Task 5 (ec-hybrid): shard-level detection — a dead/
+                    // missing SHARD owner (not the fragment) produces the
+                    // job; the job's chunk is the shard's own storage key.
+                    let lost: Vec<&ShardRef> = ec
+                        .shards
+                        .iter()
+                        .filter(|s| owner_missing(&s.owner, committed, dead))
+                        .collect();
+                    if lost.is_empty() {
+                        continue;
+                    }
+                    // Sources = the SURVIVING shard owners with their CURRENT
+                    // address from the committed map (shard order).
+                    let sources: Vec<String> = ec
+                        .shards
+                        .iter()
+                        .filter(|s| !owner_missing(&s.owner, committed, dead))
+                        .filter_map(|s| ring.addr_of(s.owner).map(str::to_string))
+                        .collect();
+                    // The job moves the (k+m-1) surviving shard fetches:
+                    // bytes_total = the fetched bytes (telemetry basis —
+                    // the RF fragment size is the copy volume there).
+                    let shard_len = (entry.len as usize).div_ceil(ec.k.max(1) as usize);
+                    let bytes_total = (shard_len * ec.shards.len().saturating_sub(1)) as u64;
+                    for shard in &lost {
+                        if queue.has_job(&shard.hash, shard.owner)
+                            || drafted.contains(&(shard.hash, shard.owner))
+                        {
+                            continue; // Dedupe (brief rule): queue or this pass.
+                        }
+                        // Blocked: every shard owner (the missing ones take
+                        // no target, the survivors hold shards) + targets of
+                        // existing jobs + assignments in this pass.
+                        let mut blocked: HashSet<NodeId> =
+                            ec.shards.iter().map(|s| s.owner).collect();
+                        blocked.extend(queue.targets_for_chunk(&shard.hash));
+                        if let Some(ts) = assigned.get(&shard.hash) {
+                            blocked.extend(ts.iter().copied());
+                        }
+                        let target = ring_order(&shard.hash, ring)
+                            .into_iter()
+                            .find(|id| !blocked.contains(id));
+                        match target {
+                            Some(t) => {
+                                drafted.insert((shard.hash, shard.owner));
+                                assigned.entry(shard.hash).or_default().push(t);
+                                drafts.push(JobDraft {
+                                    object_key: object_key.clone(),
+                                    chunk: shard.hash,
+                                    missing_owner: shard.owner,
+                                    sources: sources.clone(),
+                                    target: t,
+                                    bytes_total,
+                                });
+                            }
+                            None => {
+                                no_target += 1;
+                                // The m=1 cliff (Task 5): a degraded EC
+                                // stripe with no rebuild target — reported
+                                // for the Task 6 alarm (deduped per shard).
+                                if degraded_seen.insert((shard.hash, shard.owner)) {
+                                    degraded.push(DegradedEcNoTarget {
+                                        object_key: object_key.clone(),
+                                        shard: shard.hash,
+                                        missing_owner: shard.owner,
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
-    (drafts, no_target)
+    (drafts, no_target, degraded)
 }
 
 // ---------------------------------------------------------------------------
@@ -939,6 +1117,12 @@ fn plan_claims(jobs: &[RebuildJob], max_parallel: usize) -> (Vec<u64>, Vec<u64>)
 /// predecessor bytes (V1 -> V2; a second migration on the same manifest ->
 /// V3, chain via prev). `None` = no entry needs migration (already migrated
 /// or `missing` never listed — idempotent repetition).
+///
+/// Two entry forms (Task 5, ec-hybrid): a replicated entry replaces the
+/// owner in the owners list; an EC entry replaces the owner of the shard
+/// whose storage key is `chunk` — the descriptor AND the owners list stay
+/// aligned (owners[i] is the owner of shard i, E13), the shard hash and
+/// the other shards stay untouched.
 fn build_v2_manifest(
     old: &Manifest,
     old_hash: &[u8; 32],
@@ -949,7 +1133,32 @@ fn build_v2_manifest(
     let mut entries = Vec::with_capacity(old.entries.len());
     let mut touched = false;
     for e in &old.entries {
-        if e.hash == *chunk && e.owners.contains(&missing) {
+        if let Some(ec) = &e.ec {
+            // EC entry (Task 5): the shard with this hash migrates owner
+            // missing -> target (descriptor + owners aligned).
+            if let Some(pos) = ec
+                .shards
+                .iter()
+                .position(|s| s.hash == *chunk && s.owner == missing)
+            {
+                let mut ec2 = ec.clone();
+                ec2.shards[pos].owner = target;
+                let mut owners = e.owners.clone();
+                if pos < owners.len() {
+                    owners[pos] = target;
+                }
+                entries.push(ManifestEntry {
+                    offset: e.offset,
+                    len: e.len,
+                    hash: e.hash,
+                    owners,
+                    ec: Some(ec2),
+                });
+                touched = true;
+            } else {
+                entries.push(e.clone());
+            }
+        } else if e.hash == *chunk && e.owners.contains(&missing) {
             let mut owners: Vec<NodeId> = Vec::with_capacity(e.owners.len());
             for o in &e.owners {
                 let n = if *o == missing { target } else { *o };
@@ -962,9 +1171,7 @@ fn build_v2_manifest(
                 len: e.len,
                 hash: e.hash,
                 owners,
-                // The EC descriptor survives the owner migration (Task 5
-                // refines shard-level migration; here the value stays).
-                ec: e.ec.clone(),
+                ec: None,
             });
             touched = true;
         } else {
@@ -1218,9 +1425,11 @@ async fn scan_affected_manifests(
 
 /// Pure (unit-test foundation): groups the affected (row key, register,
 /// manifest) triples per `manifest_hash`. A triple is affected if its
-/// manifest has an entry with `hash == chunk` that lists `missing` as
-/// owner — the obligation from Task 14: ALL manifests that reference the
-/// chunk (whatever object they carry), not just the job's. Several
+/// manifest has an entry that lists the chunk under the missing owner —
+/// replicated: `hash == chunk` with `missing` in the owners (Task 14
+/// obligation: ALL manifests that reference the chunk, whatever object they
+/// carry); EC (Task 5): the entry's `ec.shards` lists the shard's storage
+/// key under `missing` (the shard is the unit, not the fragment). Several
 /// registers may share ONE manifest (one AffectedManifest with several
 /// rows); different manifests yield separate entries.
 fn group_affected(
@@ -1230,11 +1439,15 @@ fn group_affected(
 ) -> Vec<AffectedManifest> {
     let mut by_hash: HashMap<[u8; 32], AffectedManifest> = HashMap::new();
     for (key, register, manifest) in triples {
-        if !manifest
-            .entries
-            .iter()
-            .any(|e| e.hash == *chunk && e.owners.contains(&missing))
-        {
+        let hits = manifest.entries.iter().any(|e| {
+            (e.hash == *chunk && e.owners.contains(&missing))
+                || e.ec.as_ref().is_some_and(|ec| {
+                    ec.shards
+                        .iter()
+                        .any(|s| s.hash == *chunk && s.owner == missing)
+                })
+        });
+        if !hits {
             continue;
         }
         by_hash
@@ -1634,11 +1847,166 @@ async fn migrate_manifest(
     Ok(())
 }
 
+/// The EC descriptor + lost-shard position of a job (Task 5): the first
+/// affected entry whose `ec.shards` lists the job's chunk under the missing
+/// owner. `None` = a replicated (RF) job — the copy path.
+fn find_ec_shard<'a>(
+    affected: &'a [AffectedManifest],
+    chunk: &[u8; 32],
+    missing: NodeId,
+) -> Option<(&'a EcDescriptor, usize)> {
+    for aff in affected {
+        for e in &aff.manifest.entries {
+            let Some(ec) = e.ec.as_ref() else {
+                continue;
+            };
+            if let Some(i) = ec
+                .shards
+                .iter()
+                .position(|s| s.hash == *chunk && s.owner == missing)
+            {
+                return Some((ec, i));
+            }
+        }
+    }
+    None
+}
+
+/// One EC shard job (Task 5, ec-hybrid): revalidate the target (the
+/// surviving shard owners block it, like the RF healthy sources), fetch
+/// EVERY surviving shard from its recorded owner (BLAKE3-verified, paced),
+/// rebuild the lost shard as the XOR of the survivors
+/// ([`crate::ec::reconstruct_shard`]) instead of copying, write it to the
+/// target + confirm, then migrate the manifests — the SAME V2 path
+/// (`build_v2_manifest` moves the shard owner missing -> target). A
+/// surviving shard that cannot be fetched fails the job (m=1: every
+/// survivor is needed — retry policy / next tick).
+async fn execute_ec_job<F, Fut>(
+    deps: &RebuildWorkerDeps<'_>,
+    job: &RebuildJob,
+    ring: &RingInfo,
+    map: &ShardMap,
+    affected: &[AffectedManifest],
+    ec: &EcDescriptor,
+    lost_index: usize,
+    progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    // (1) Revalidate the target: healthy = the SURVIVING shard owners
+    // (committed + alive) — the RF `healthy_sources` equivalent.
+    let healthy: HashSet<NodeId> = ec
+        .shards
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != lost_index)
+        .map(|(_, s)| s.owner)
+        .filter(|o| map.members.contains_key(&o.to_string()) && !(deps.dead)(&o.to_string()))
+        .collect();
+    let queue_targets: Vec<NodeId> = {
+        let q = deps.queue.lock().await;
+        q.targets_for_chunk(&job.chunk)
+            .into_iter()
+            .filter(|t| *t != job.target)
+            .collect()
+    };
+    let target = revalidate_target(deps, job, ring, map, &healthy, &queue_targets)?;
+    // (2) Book the runtime sources (surviving shard owners, current
+    // addresses) — telemetry `from` (ledger M1, like the RF path).
+    let sources: Vec<String> = ec
+        .shards
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != lost_index)
+        .filter_map(|(_, s)| ring.addr_of(s.owner).map(str::to_string))
+        .collect();
+    {
+        let mut q = deps.queue.lock().await;
+        if let Some(j) = q.job_mut(job.id) {
+            j.observed_sources = Some(sources.clone());
+        }
+    }
+    // (3) Fetch every surviving shard from its recorded owner (one source
+    // each — the shard's owner; BLAKE3-verified by the fetch), progress
+    // cumulative over the fetches.
+    let mut arr: Vec<Option<Vec<u8>>> = vec![None; ec.shards.len()];
+    let mut total = 0u64;
+    let mut prog = progress;
+    for (i, s) in ec.shards.iter().enumerate() {
+        if i == lost_index {
+            continue; // The lost shard: reconstructed, never fetched.
+        }
+        let addr = ring
+            .addr_of(s.owner)
+            .ok_or_else(|| {
+                format!(
+                    "shard {} owner {}: no address in the ring",
+                    crate::hash_hex(&s.hash),
+                    s.owner
+                )
+            })?
+            .to_string();
+        let base = total;
+        let prog = &mut prog;
+        let bytes = fetch_chunk_paced(
+            deps.meta.raft_client(),
+            std::slice::from_ref(&addr),
+            &s.hash,
+            deps.cap_mib_per_s,
+            move |n: u64| {
+                let t = base + n;
+                (*prog)(t)
+            },
+        )
+        .await
+        .map_err(|e| format!("surviving shard {}: {e}", crate::hash_hex(&s.hash)))?;
+        total += bytes.len() as u64;
+        arr[i] = Some(bytes);
+    }
+    // (4) Reconstruct the lost shard = XOR of the survivors (frag_len is
+    // unused by the codec — the shard length follows from the survivors).
+    let shard = crate::ec::reconstruct_shard(&arr, ec.k.max(1) as usize, lost_index, 0)
+        .map_err(|e| {
+            format!(
+                "EC reconstruct (k={} m={}, shard {}): {e:?}",
+                ec.k,
+                ec.m,
+                crate::hash_hex(&job.chunk)
+            )
+        })?;
+    // (5) Write to the target (fsync ack) + confirm (read-back).
+    let target_addr = ring
+        .addr_of(target)
+        .ok_or_else(|| format!("node {target}: no address in the ring"))?
+        .to_string();
+    replicate_to_owners(deps.meta.raft_client(), ring, &job.chunk, &shard, &[target])
+        .await
+        .map_err(|e| format!("target write {target_addr}: {e}"))?;
+    confirm_complete(
+        deps.meta.raft_client(),
+        &target_addr,
+        &job.chunk,
+        shard.len() as u64,
+    )
+    .await?;
+    // (6) Migration: the same V2 path — the shard owner moves missing ->
+    // target in every affected manifest (descriptor + owners aligned).
+    for aff in affected {
+        migrate_manifest(deps, ring, aff, &job.chunk, job.missing_owner, target).await?;
+    }
+    Ok(())
+}
+
 /// A claimed job (brief flow): scan -> revalidate target -> copy (paced GET
 /// + POST + target confirmation) -> migration. `Ok` = done; `Err` = failed
 /// (retry policy). Idempotent: a repetition after crash converges (chunk
 /// put idempotent, migration set semantics + re-check before every
 /// commit).
+///
+/// An EC shard job (Task 5) takes the reconstruct branch instead of the
+/// copy.
 async fn execute_job<F, Fut>(
     deps: &RebuildWorkerDeps<'_>,
     job: &RebuildJob,
@@ -1658,6 +2026,11 @@ where
     if affected.is_empty() {
         // Already migrated (re-admission) or object deleted — no-op.
         return Ok(());
+    }
+    // Task 5 (ec-hybrid): an EC shard job — the chunk is a shard of an
+    // affected entry: reconstruct by decode instead of copy.
+    if let Some((ec, lost_index)) = find_ec_shard(&affected, &job.chunk, job.missing_owner) {
+        return execute_ec_job(deps, job, ring, map, &affected, ec, lost_index, progress).await;
     }
     // (2) Healthy owners + revalidate target (membership could have
     // changed) + queue targets for the recomputation.
@@ -1934,7 +2307,7 @@ mod tests {
         let dead = |hex: &str| hex == node(1).to_string();
         let queue = RebuildQueue::load("/nonexistent/rebuild-queue.json");
 
-        let (drafts, no_target) =
+        let (drafts, no_target, _) =
             plan_rebuild_jobs(&registers, &manifests, &committed, &ring, &dead, &queue);
         assert_eq!(no_target, 0);
         assert_eq!(drafts.len(), 1, "one missing owner -> one job");
@@ -1974,7 +2347,7 @@ mod tests {
             finished_ms: None,
             observed_sources: None,
         });
-        let (drafts2, _) = plan_rebuild_jobs(&registers, &manifests, &committed, &ring, &dead, &q2);
+        let (drafts2, _, _) = plan_rebuild_jobs(&registers, &manifests, &committed, &ring, &dead, &q2);
         assert!(drafts2.is_empty(), "dedupe: job already exists");
     }
 
@@ -1992,7 +2365,7 @@ mod tests {
         let dead = |hex: &str| hex == node(1).to_string();
         let queue = RebuildQueue::load("/nonexistent/rebuild-queue.json");
 
-        let (drafts, no_target) =
+        let (drafts, no_target, _) =
             plan_rebuild_jobs(&registers, &manifests, &committed, &ring, &dead, &queue);
         assert_eq!(drafts.len(), 1, "one job for the first missing owner");
         assert_eq!(drafts[0].missing_owner, node(1));
@@ -2014,7 +2387,7 @@ mod tests {
         let dead = |_hex: &str| false;
         let queue = RebuildQueue::load("/nonexistent/rebuild-queue.json");
 
-        let (drafts, no_target) =
+        let (drafts, no_target, _) =
             plan_rebuild_jobs(&registers, &manifests, &committed, &ring, &dead, &queue);
         assert!(drafts.is_empty(), "healthy owners -> no job");
         assert_eq!(no_target, 0);
@@ -2066,7 +2439,7 @@ mod tests {
         let dead = |hex: &str| hex == node(1).to_string();
         let queue = RebuildQueue::load("/nonexistent/rebuild-queue.json");
 
-        let (drafts, no_target) =
+        let (drafts, no_target, _) =
             plan_rebuild_jobs(&registers, &manifests, &committed, &ring, &dead, &queue);
         assert_eq!(
             drafts.len(),
@@ -2777,5 +3150,653 @@ mod tests {
             1,
             "51_000 - 50_000 ms"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Task 5 (ec-hybrid): shard-level EC rebuild.
+    //
+    // Harness: the pattern of write.rs (mock data nodes + single-node meta
+    // service) plus a real single-node config role (committed membership +
+    // register shard), so the detection and worker passes run against a
+    // real map. Node ids [1;16] .. [N;16] in list order; node 1 also hosts
+    // the meta group (the register plane).
+    // -----------------------------------------------------------------------
+
+    use nodaric_config::{BucketProtection, ConfigCmd, NodeInfo, ShardWire};
+    use nodaric_meta::GroupId;
+    use crate::write::{get_object, put_object, WriteDeps};
+
+    /// Mock data node: records POSTed chunks, delivers them via GET,
+    /// confirms the worker's `/complete` with the stored size, answers the
+    /// applied report of the meta ack, and serves the G1 register route
+    /// (the migration re-check) from the meta service (the slot is filled
+    /// once the meta exists — shared with every node).
+    struct MockNode {
+        addr: String,
+        chunks: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl MockNode {
+        async fn start(
+            applied_node_hex: &str,
+            meta: Arc<tokio::sync::Mutex<Option<Arc<MetaService>>>>,
+        ) -> Self {
+            let applied_node_hex = applied_node_hex.to_string();
+            let chunks: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>> = Arc::default();
+            let rec = chunks.clone();
+            let rec_get = chunks.clone();
+            let rec_done = chunks.clone();
+            let rec_meta = meta.clone();
+            let app = axum::Router::new()
+                .route(
+                    "/v1/data/chunk/{hex}",
+                    axum::routing::post(
+                        move |axum::extract::Path(hex): axum::extract::Path<String>,
+                              body: axum::body::Bytes| {
+                            let rec = rec.clone();
+                            async move {
+                                let size = body.len();
+                                rec.lock().unwrap().insert(hex, body.to_vec());
+                                axum::Json(serde_json::json!({ "size": size }))
+                            }
+                        },
+                    )
+                    .get(move |axum::extract::Path(hex): axum::extract::Path<String>| {
+                        let rec = rec_get.clone();
+                        async move {
+                            match rec.lock().unwrap().get(&hex) {
+                                Some(bytes) => (axum::http::StatusCode::OK, bytes.clone()),
+                                None => (axum::http::StatusCode::NOT_FOUND, Vec::new()),
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    // The worker confirmation (read-back): the stored size.
+                    "/v1/data/chunk/{hex}/complete",
+                    axum::routing::post(move |axum::extract::Path(hex): axum::extract::Path<String>| {
+                        let rec = rec_done.clone();
+                        async move {
+                            match rec.lock().unwrap().get(&hex) {
+                                Some(bytes) => (
+                                    axum::http::StatusCode::OK,
+                                    axum::Json(serde_json::json!({ "size": bytes.len() })),
+                                ),
+                                None => (
+                                    axum::http::StatusCode::NOT_FOUND,
+                                    axum::Json(serde_json::json!({ "error": "absent" })),
+                                ),
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/raft/{group}/applied",
+                    axum::routing::get(move || {
+                        let hex = applied_node_hex.clone();
+                        async move {
+                            axum::Json(serde_json::json!({
+                                "node": hex,
+                                "applied_index": u64::MAX,
+                            }))
+                        }
+                    }),
+                )
+                .route(
+                    // The G1 register route (the migration re-check):
+                    // found + value_hex from the meta service.
+                    "/v1/object/register",
+                    axum::routing::get(move |axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>| {
+                        let rec_meta = rec_meta.clone();
+                        async move {
+                            let Some(meta) = rec_meta.lock().await.clone() else {
+                                return (
+                                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                    axum::Json(serde_json::json!({ "error": "meta not ready" })),
+                                );
+                            };
+                            let Some(kh) = params.get("key_hex") else {
+                                return (
+                                    axum::http::StatusCode::BAD_REQUEST,
+                                    axum::Json(serde_json::json!({ "error": "key_hex missing" })),
+                                );
+                            };
+                            let Some(key) = hex_decode(kh) else {
+                                return (
+                                    axum::http::StatusCode::BAD_REQUEST,
+                                    axum::Json(serde_json::json!({ "error": "key_hex invalid" })),
+                                );
+                            };
+                            match meta.linearizable_get(&key).await {
+                                Ok(Some(value)) => (
+                                    axum::http::StatusCode::OK,
+                                    axum::Json(serde_json::json!({
+                                        "found": true,
+                                        "value_hex": hex_encode(&value),
+                                    })),
+                                ),
+                                Ok(None) => (
+                                    axum::http::StatusCode::OK,
+                                    axum::Json(serde_json::json!({ "found": false })),
+                                ),
+                                Err(e) => (
+                                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                    axum::Json(serde_json::json!({ "error": e })),
+                                ),
+                            }
+                        }
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            Self {
+                addr,
+                chunks,
+                server,
+            }
+        }
+
+        /// Does this node carry the chunk under the given hash?
+        fn has(&self, hash: &[u8; 32]) -> bool {
+            self.chunks
+                .lock()
+                .unwrap()
+                .contains_key(&crate::hash_hex(hash))
+        }
+
+        /// The stored chunk bytes (test assertions).
+        fn get_chunk(&self, hash: &[u8; 32]) -> Option<Vec<u8>> {
+            self.chunks
+                .lock()
+                .unwrap()
+                .get(&crate::hash_hex(hash))
+                .cloned()
+        }
+
+        /// Stop the listener — the node is unreachable like a dead node
+        /// (connection refused on the data routes).
+        fn stop(&self) {
+            self.server.abort();
+        }
+    }
+
+    /// Single-node meta service with one whole-keyspace shard — the
+    /// service.rs test pattern (replicas [me, me, me]: the node elects
+    /// itself and commits the register locally). Node 1 hosts it.
+    struct TestMeta {
+        _dir: tempfile::TempDir,
+        meta: Arc<MetaService>,
+    }
+
+    impl TestMeta {
+        async fn start(applied_addr: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(nodaric_store::Store::open(&dir.path().join("meta.redb")).unwrap());
+            let me = NodeId([1; 16]);
+            let meta = Arc::new(MetaService::new(
+                me,
+                applied_addr.parse().unwrap(),
+                store,
+                [7u8; 32],
+            ));
+            let gid = GroupId(4242);
+            let mut map = ShardMap::default();
+            map.shards.insert(
+                gid,
+                ShardWire {
+                    id: gid,
+                    start: vec![],
+                    end: vec![],
+                    replicas: [me; 3],
+                    epoch: 1,
+                },
+            );
+            map.members.insert(
+                me.to_string(),
+                PeerWire {
+                    node_id: me.to_string(),
+                    public_key: "a2V5".into(),
+                    addr: applied_addr.into(),
+                    metadata_weight: 0,
+                    data_weight: 5,
+                    generation: 1,
+                },
+            );
+            meta.sync_from(&map).await.unwrap();
+            // Single-node founder: leadership after the short election.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let is_leader = loop {
+                let leader = match meta.pinned_group(gid).await {
+                    Some(g) => g.current_leader().await,
+                    None => None,
+                };
+                if leader == Some(me) || std::time::Instant::now() >= deadline {
+                    break leader == Some(me);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            };
+            assert!(is_leader, "single-node meta group elected no leader");
+            Self { _dir: dir, meta }
+        }
+    }
+
+    /// Real single-node config role: bootstrap (self leader), every mock
+    /// node Joins as a committed member (its address = the ring), and the
+    /// register shard (whole keyspace, replicas = the meta node) is added —
+    /// the committed map the detection and worker passes read.
+    async fn start_config(nodes: &[&MockNode], dir: &std::path::Path) -> ConfigRole {
+        let me = NodeId([1; 16]);
+        let members: BTreeMap<NodeId, NodeInfo> =
+            std::iter::once((me, NodeInfo { addr: nodes[0].addr.clone() })).collect();
+        let role = ConfigRole::start(
+            me,
+            "127.0.0.1:0".parse().unwrap(),
+            members,
+            &dir.join("cfg"),
+            [3u8; 32],
+        )
+        .await
+        .unwrap();
+        role.maybe_bootstrap(true).await.unwrap();
+        role.wait_leader(Duration::from_secs(10)).await.unwrap();
+        for (i, n) in nodes.iter().enumerate() {
+            let id = NodeId([(i + 1) as u8; 16]);
+            role.execute(ConfigCmd::Join(PeerWire {
+                node_id: id.to_string(),
+                public_key: format!("pubkey-{i}"),
+                addr: n.addr.clone(),
+                metadata_weight: 1,
+                data_weight: 5,
+                generation: 1,
+            }))
+            .await
+            .unwrap();
+        }
+        role.execute(ConfigCmd::AddShard {
+            shard: ShardWire {
+                id: GroupId(4242),
+                start: vec![],
+                end: vec![],
+                replicas: [me; 3],
+                epoch: 1,
+            },
+        })
+        .await
+        .unwrap();
+        role
+    }
+
+    /// The full harness: N mock data nodes + single-node meta + real
+    /// single-node config role + write deps. The dead-check seam is the
+    /// detection authority (an explicit set, like the unit tests).
+    struct EcHarness {
+        _dir: tempfile::TempDir,
+        nodes: Vec<MockNode>,
+        meta: TestMeta,
+        role: ConfigRole,
+        ring: RingInfo,
+        write_deps: WriteDeps,
+        dead: Arc<std::sync::Mutex<HashSet<String>>>,
+    }
+
+    impl EcHarness {
+        async fn new(n_nodes: usize) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let meta_slot: Arc<tokio::sync::Mutex<Option<Arc<MetaService>>>> = Default::default();
+            let mut nodes = Vec::new();
+            for i in 0..n_nodes {
+                nodes.push(MockNode::start(&node_hex((i + 1) as u8), meta_slot.clone()).await);
+            }
+            let refs: Vec<&MockNode> = nodes.iter().collect();
+            let meta = TestMeta::start(&refs[0].addr).await;
+            *meta_slot.lock().await = Some(meta.meta.clone());
+            let role = start_config(&refs, dir.path()).await;
+            let ring = ring_from_map(&role.local_shard_map().await, "test");
+            let write_deps = WriteDeps {
+                meta: meta.meta.clone(),
+                data: Arc::new(crate::ChunkStore::open(&dir.path().join("chunks")).unwrap()),
+                ring: ring.clone(),
+            };
+            Self {
+                _dir: dir,
+                nodes,
+                meta,
+                role,
+                ring,
+                write_deps,
+                dead: Arc::default(),
+            }
+        }
+
+        /// Mark a node dead (the detection authority) and optionally stop
+        /// its listener (the read path sees connection refused).
+        fn kill(&self, owner: NodeId, stop: bool) {
+            self.dead.lock().unwrap().insert(owner.to_string());
+            if stop {
+                let addr = self.ring.addr_of(owner).expect("addr").to_string();
+                self.nodes
+                    .iter()
+                    .find(|n| n.addr == addr)
+                    .expect("node in the ring")
+                    .stop();
+            }
+        }
+
+        /// A dead node rejoins (the seam clears).
+        fn revive(&self, owner: NodeId) {
+            self.dead.lock().unwrap().remove(&owner.to_string());
+        }
+
+        /// The node carrying the owner's ring address.
+        fn node_of(&self, owner: NodeId) -> &MockNode {
+            let addr = self.ring.addr_of(owner).expect("addr").to_string();
+            self.nodes
+                .iter()
+                .find(|n| n.addr == addr)
+                .expect("node in the ring")
+        }
+    }
+
+    /// Task 5 brief: EC object, a shard owner (A) is down -> the detection
+    /// queues a job for the LOST SHARD (chunk = the shard's own storage
+    /// key); A rejoins -> the queued job still runs: the shard is
+    /// reconstructed (XOR of the survivors) onto the disjoint target, the
+    /// manifest moves to V2 (the shard owner A -> target), the object reads
+    /// OK.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ec_rebuild_to_returned_node() {
+        let h = EcHarness::new(4).await;
+        let content: &[u8] = b"hello world!"; // 12 bytes -> 3 shards of 6
+        put_object(
+            &h.write_deps,
+            "ecb",
+            "k",
+            content,
+            None,
+            BucketProtection::Erasure { k: 2, m: 1 },
+        )
+        .await
+        .expect("EC put");
+
+        // The V1 manifest (read-back, all owners alive).
+        let v1 = get_object(&h.write_deps, "ecb", "k", None)
+            .await
+            .expect("read before the failure")
+            .manifest;
+        let v1_hash = *blake3::hash(&manifest_bytes(&v1)).as_bytes();
+        let ec = v1.entries[0].ec.as_ref().expect("EC descriptor");
+        assert_eq!(ec.shards.len(), 3);
+        let lost = &ec.shards[0]; // a DATA shard
+        let a = lost.owner;
+
+        // A is down (the dead seam — the detection authority).
+        h.kill(a, false);
+
+        let dead = |hex: &str| h.dead.lock().unwrap().contains(hex);
+        let mut queue = RebuildQueue::load("/nonexistent/rebuild-queue.json");
+        let outcome = detect_and_enqueue_full(&mut RebuildDeps {
+            role: &h.role,
+            meta: &h.meta.meta,
+            cluster_id: "test",
+            dead: &dead,
+            queue: &mut queue,
+        })
+        .await;
+        assert_eq!(outcome.enqueued, 1, "one lost shard -> one job");
+        assert!(
+            outcome.degraded_ec_no_target.is_empty(),
+            "4 nodes: a disjoint target exists"
+        );
+        let job = queue.jobs().remove(0);
+        assert_eq!(job.chunk, lost.hash, "chunk = the shard's storage key");
+        assert_eq!(job.missing_owner, a);
+        assert_ne!(job.target, a, "target != the missing owner (place-minus)");
+        let survivors: Vec<String> = ec.shards[1..]
+            .iter()
+            .map(|s| h.ring.addr_of(s.owner).unwrap().to_string())
+            .collect();
+        assert_eq!(job.sources, survivors, "sources = surviving shard owners");
+        assert_eq!(
+            job.bytes_total,
+            (content.len().div_ceil(2) * 2) as u64,
+            "the 2 surviving shard fetches"
+        );
+
+        // A rejoins — the queued job still runs (it was enqueued while A
+        // was dead; the worker revalidates the target, not the job).
+        h.revive(a);
+        let queue = Arc::new(tokio::sync::Mutex::new(queue));
+        let report = run_rebuild_pass(&RebuildWorkerDeps {
+            role: &h.role,
+            meta: &h.meta.meta,
+            cluster_id: "test",
+            dead: &dead,
+            queue: queue.clone(),
+            max_parallel: 2,
+            cap_mib_per_s: 0,
+            max_attempts: 3,
+            retry_backoff: Duration::from_secs(10),
+        })
+        .await;
+        assert_eq!(report.done, 1, "the job completed");
+
+        // The target holds the reconstructed shard = XOR of the survivors.
+        let expected = crate::ec::encode(content, 2);
+        let target_node = h.node_of(job.target);
+        assert!(target_node.has(&lost.hash));
+        assert_eq!(target_node.get_chunk(&lost.hash).unwrap(), expected[0]);
+        let xor: Vec<u8> = expected[1]
+            .iter()
+            .zip(&expected[2])
+            .map(|(x, y)| x ^ y)
+            .collect();
+        assert_eq!(expected[0], xor, "premise: d0 = d1 XOR d2");
+
+        // Manifest V2: the shard owner moved A -> target (descriptor +
+        // owners aligned), prev = V1; the object reads OK.
+        let obj = get_object(&h.write_deps, "ecb", "k", None)
+            .await
+            .expect("read after the rebuild");
+        assert_eq!(obj.bytes, content);
+        let v2 = &obj.manifest;
+        assert_eq!(v2.version, 2);
+        assert_eq!(v2.prev, Some(v1_hash));
+        let ec2 = v2.entries[0].ec.as_ref().expect("EC descriptor survives");
+        assert_eq!(ec2.shards[0].owner, job.target);
+        assert_eq!(ec2.shards[0].hash, lost.hash);
+        assert_eq!(ec2.shards[1..], ec.shards[1..], "survivors untouched");
+        assert_eq!(v2.entries[0].owners[0], job.target);
+        assert_eq!(v2.entries[0].owners[1..], v1.entries[0].owners[1..]);
+    }
+
+    /// Task 5 brief (Review Focus #4): the LOST shard is the PARITY shard
+    /// — the worker reconstructs it as the XOR of the k data shards and
+    /// writes it to the target. The lost owner is stopped (listener +
+    /// seam), so a copy attempt from it could not succeed either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ec_rebuild_reconstructs_parity() {
+        let h = EcHarness::new(4).await;
+        // A key whose PARITY shard owner is NOT the meta host (node 1):
+        // the lost owner is stopped, the register plane stays up. The
+        // placement is deterministic (the same ring/key logic as put).
+        let fkey = |k: &str| {
+            [nodaric_meta::object_key("ecb", k), 0u64.to_be_bytes().to_vec()].concat()
+        };
+        let candidates = h.ring.candidates();
+        let mut key = None;
+        for i in 0..20u32 {
+            let k = format!("parity-{i}");
+            let owners: Vec<NodeId> = placement::place(&fkey(&k), &candidates, 3)
+                .expect("4 nodes are enough for k+m=3")
+                .into_iter()
+                .map(|o| NodeId(o.0))
+                .collect();
+            if owners[2] != NodeId([1; 16]) {
+                key = Some(k);
+                break;
+            }
+        }
+        let key = key.expect("after 20 keys the parity owner is not the meta host");
+        let content: &[u8] = b"parity test!!"; // 13 bytes -> shards of 7
+        put_object(
+            &h.write_deps,
+            "ecb",
+            &key,
+            content,
+            None,
+            BucketProtection::Erasure { k: 2, m: 1 },
+        )
+        .await
+        .expect("EC put");
+
+        let manifest = get_object(&h.write_deps, "ecb", &key, None)
+            .await
+            .expect("read")
+            .manifest;
+        let ec = manifest.entries[0].ec.as_ref().expect("EC descriptor");
+        let parity = &ec.shards[2]; // the PARITY shard (index k)
+        let x = parity.owner;
+        assert_ne!(x, NodeId([1; 16]), "premise: not the meta host");
+
+        // X is down (seam + listener stopped).
+        h.kill(x, true);
+
+        let dead = |hex: &str| h.dead.lock().unwrap().contains(hex);
+        let mut queue = RebuildQueue::load("/nonexistent/rebuild-queue.json");
+        let outcome = detect_and_enqueue_full(&mut RebuildDeps {
+            role: &h.role,
+            meta: &h.meta.meta,
+            cluster_id: "test",
+            dead: &dead,
+            queue: &mut queue,
+        })
+        .await;
+        assert_eq!(outcome.enqueued, 1);
+        let job = queue.jobs().remove(0);
+        assert_eq!(job.chunk, parity.hash);
+        assert_eq!(job.missing_owner, x);
+
+        let queue = Arc::new(tokio::sync::Mutex::new(queue));
+        let report = run_rebuild_pass(&RebuildWorkerDeps {
+            role: &h.role,
+            meta: &h.meta.meta,
+            cluster_id: "test",
+            dead: &dead,
+            queue: queue.clone(),
+            max_parallel: 2,
+            cap_mib_per_s: 0,
+            max_attempts: 3,
+            retry_backoff: Duration::from_secs(10),
+        })
+        .await;
+        assert_eq!(report.done, 1);
+
+        // The target holds the reconstructed parity = XOR of the data shards.
+        let shards = crate::ec::encode(content, 2);
+        let target_node = h.node_of(job.target);
+        assert_eq!(target_node.get_chunk(&parity.hash).unwrap(), shards[2]);
+        let xor: Vec<u8> = shards[0]
+            .iter()
+            .zip(&shards[1])
+            .map(|(a, b)| a ^ b)
+            .collect();
+        assert_eq!(shards[2], xor, "premise: parity = d0 XOR d1");
+
+        // V2 + read OK (the read fetches the shards from the new owners).
+        let obj = get_object(&h.write_deps, "ecb", &key, None)
+            .await
+            .expect("read after the rebuild");
+        assert_eq!(obj.bytes, content);
+        let ec2 = obj.manifest.entries[0].ec.as_ref().expect("EC descriptor");
+        assert_eq!(ec2.shards[2].owner, job.target);
+        assert_eq!(ec2.shards[2].hash, parity.hash);
+        assert_eq!(ec2.shards[..2], ec.shards[..2]);
+    }
+
+    /// Task 5 brief (the m=1 cliff): 3 nodes, one shard owner down — the
+    /// 2 live nodes are both sources, NO disjoint target exists: no job,
+    /// the degraded stripe is reported (Task 6 alarm input), and the
+    /// object still reads (the lost shard is XOR-recovered).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ec_rebuild_no_target_warns() {
+        let h = EcHarness::new(3).await;
+        let content: &[u8] = b"cliff test!!";
+        put_object(
+            &h.write_deps,
+            "ecb",
+            "k",
+            content,
+            None,
+            BucketProtection::Erasure { k: 2, m: 1 },
+        )
+        .await
+        .expect("EC put");
+
+        let manifest = get_object(&h.write_deps, "ecb", "k", None)
+            .await
+            .expect("read")
+            .manifest;
+        let ec = manifest.entries[0].ec.as_ref().expect("EC descriptor");
+        let lost_owner = ec.shards[0].owner;
+
+        // The owner is down (seam + listener — the read path must recover).
+        h.kill(lost_owner, true);
+
+        let dead = |hex: &str| h.dead.lock().unwrap().contains(hex);
+        let mut queue = RebuildQueue::load("/nonexistent/rebuild-queue.json");
+        let outcome = detect_and_enqueue_full(&mut RebuildDeps {
+            role: &h.role,
+            meta: &h.meta.meta,
+            cluster_id: "test",
+            dead: &dead,
+            queue: &mut queue,
+        })
+        .await;
+        assert_eq!(outcome.enqueued, 0, "no job — no disjoint target");
+        assert!(queue.jobs().is_empty(), "the queue stays empty");
+        assert_eq!(
+            outcome.degraded_ec_no_target.len(),
+            1,
+            "the m=1 cliff is reported"
+        );
+        let d = &outcome.degraded_ec_no_target[0];
+        assert_eq!(d.shard, ec.shards[0].hash);
+        assert_eq!(d.missing_owner, lost_owner);
+        assert_eq!(d.object_key, nodaric_meta::object_key("ecb", "k"));
+
+        // No job -> the worker pass is a no-op.
+        let queue = Arc::new(tokio::sync::Mutex::new(queue));
+        let report = run_rebuild_pass(&RebuildWorkerDeps {
+            role: &h.role,
+            meta: &h.meta.meta,
+            cluster_id: "test",
+            dead: &dead,
+            queue: queue.clone(),
+            max_parallel: 2,
+            cap_mib_per_s: 0,
+            max_attempts: 3,
+            retry_backoff: Duration::from_secs(10),
+        })
+        .await;
+        assert_eq!(
+            (report.claimed, report.done, report.failed),
+            (0, 0, 0)
+        );
+
+        // The object still reads: the lost shard is XOR-recovered from the
+        // two survivors (degraded read, Task 4).
+        let obj = get_object(&h.write_deps, "ecb", "k", None)
+            .await
+            .expect("degraded read");
+        assert_eq!(obj.bytes, content);
+        assert_eq!(obj.manifest.version, 1, "no migration without a job");
+    }
+
+    fn node_hex(n: u8) -> String {
+        NodeId([n; 16]).to_string()
     }
 }
