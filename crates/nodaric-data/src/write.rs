@@ -839,12 +839,14 @@ struct FragmentStream {
 /// Task 9 (Plan-6 backlog — bounded memory): the fragments stream out one
 /// chunk per fragment (BLAKE3-verified via `fetch_chunk`, sliced across
 /// chunk boundaries like the old assembly) — the whole object is NEVER
-/// concatenated, so the memory stays bounded by `FRAGMENT_SIZE`. The
-/// eager part (manifest fetch + range resolution) keeps the 404/416/503
-/// errors synchronous — they surface before any response byte. An error
-/// mid-stream (a fragment turns unreachable while streaming) truncates
-/// the response — the inherent streaming trade-off (real S3 behaves the
-/// same: a broken stream truncates the download).
+/// concatenated, so the memory stays bounded by `FRAGMENT_SIZE`. EC entries
+/// (Task 4) resolve through `fetch_entry_fragment` instead: shard fetch +
+/// `ec::decode` (degraded read recovers one lost shard), then the same
+/// per-fragment slice. The eager part (manifest fetch + range resolution)
+/// keeps the 404/416/503 errors synchronous — they surface before any
+/// response byte. An error mid-stream (a fragment turns unreachable while
+/// streaming) truncates the response — the inherent streaming trade-off
+/// (real S3 behaves the same: a broken stream truncates the download).
 pub async fn get_object_stream(
     deps: &WriteDeps,
     register: ObjectRegister,
@@ -900,15 +902,11 @@ pub async fn get_object_stream(
             if entry.offset >= s.end || entry_end <= s.start {
                 continue; // Fragment does not lie in the range — no fetch.
             }
-            match fetch_chunk(
-                s.deps.meta.raft_client(),
-                &s.deps.ring,
-                &entry.hash,
-                &entry.hash,
-                &entry.owners,
-            )
-            .await
-            {
+            // Per entry: RF -> fetch_chunk (unchanged); EC -> shard fetch +
+            // decode (Task 4). The returned error is already a ReadError
+            // (ChunkUnavailable for the RF fetch, Corrupt/ChunkUnavailable
+            // for the EC path).
+            match fetch_entry_fragment(s.deps.meta.raft_client(), &s.deps.ring, &entry).await {
                 Ok(frag) => {
                     if frag.len() as u64 != entry.len {
                         s.failed = true;
@@ -929,7 +927,7 @@ pub async fn get_object_stream(
                 }
                 Err(e) => {
                     s.failed = true;
-                    return Some((Err(ReadError::ChunkUnavailable(e)), s));
+                    return Some((Err(e), s));
                 }
             }
         }
@@ -1227,6 +1225,101 @@ pub(crate) async fn fetch_chunk(
         "chunk {hex} unreachable on every owner: {}",
         errors.join("; ")
     ))
+}
+
+/// GETs ONE EC shard from its recorded owner (Task 4). `Ok(None)`: the
+/// owner cannot deliver (no address, connection failure, non-success,
+/// broken body) — the shard counts as LOST for this read (the degraded
+/// path recovers it, or the read fails with TooManyLost). `Ok(Some)`: the
+/// shard, BLAKE3-verified against its recorded `hash` (the storage key —
+/// the shard is stored under its own hash). `Err(ReadError::Corrupt)`:
+/// the shard arrived but does not match its hash — corrupt bytes are
+/// never delivered.
+pub(crate) async fn fetch_ec_shard(
+    client: &reqwest::Client,
+    ring: &RingInfo,
+    hash: &[u8; 32],
+    owner: NodeId,
+) -> Result<Option<Vec<u8>>, ReadError> {
+    let Some(addr) = ring.addr_of(owner) else {
+        return Ok(None);
+    };
+    let hex = crate::hash_hex(hash);
+    let res = match client
+        .get(format!("http://{addr}/v1/data/chunk/{hex}"))
+        .timeout(REPLICA_TIMEOUT)
+        .send()
+        .await
+    {
+        Ok(res) if res.status().is_success() => res,
+        // Owner unreachable (or answering with an error): the shard is
+        // lost for this read — availability problem, not corruption.
+        Ok(_) | Err(_) => return Ok(None),
+    };
+    let bytes = match res.bytes().await {
+        Ok(b) => b,
+        Err(_) => return Ok(None),
+    };
+    if *blake3::hash(&bytes).as_bytes() != *hash {
+        return Err(ReadError::Corrupt(format!(
+            "EC shard {hex} on owner {owner}: BLAKE3 mismatch"
+        )));
+    }
+    Ok(Some(bytes.to_vec()))
+}
+
+/// Reassembles ONE manifest entry into the full fragment bytes (Task 4 —
+/// the read-pipeline unit per entry). RF entry (`ec` = None):
+/// `fetch_chunk` exactly as before. EC entry: fetch every shard from its
+/// recorded owner (parallel; an unreachable owner -> lost shard, a
+/// wrong-hash shard -> Corrupt), then `ec::decode` — all shards present:
+/// the k data shards concatenated and trimmed to `entry.len`; one shard
+/// lost: XOR-recovered from the survivors (the degraded read). The
+/// reassembled fragment is verified against the entry hash (the fragment
+/// BLAKE3 recorded at write — integrity after decode). Range slicing
+/// happens AFTER this (the EC sub-layer is inside the fragment).
+pub(crate) async fn fetch_entry_fragment(
+    client: &reqwest::Client,
+    ring: &RingInfo,
+    entry: &ManifestEntry,
+) -> Result<Vec<u8>, ReadError> {
+    let Some(ec) = entry.ec.as_ref() else {
+        return fetch_chunk(client, ring, &entry.hash, &entry.hash, &entry.owners)
+            .await
+            .map_err(ReadError::ChunkUnavailable);
+    };
+    let fetched = join_all(ec.shards.iter().map(|s| async move {
+        fetch_ec_shard(client, ring, &s.hash, s.owner).await
+    }))
+    .await;
+    let mut shards: Vec<Option<Vec<u8>>> = Vec::with_capacity(fetched.len());
+    for f in fetched {
+        shards.push(f?);
+    }
+    let frag = crate::ec::decode(&shards, ec.k as usize, entry.len as usize).map_err(|e| {
+        let lost = shards.iter().filter(|s| s.is_none()).count();
+        match e {
+            crate::ec::EcError::TooManyLost => ReadError::ChunkUnavailable(format!(
+                "EC fragment at offset {}: {lost} of {} shard owners unreachable",
+                entry.offset,
+                shards.len()
+            )),
+            crate::ec::EcError::BadShardCount => ReadError::Corrupt(format!(
+                "EC fragment at offset {}: {} shards, manifest says k={} m={}",
+                entry.offset,
+                shards.len(),
+                ec.k,
+                ec.m
+            )),
+        }
+    })?;
+    if *blake3::hash(&frag).as_bytes() != entry.hash {
+        return Err(ReadError::Corrupt(format!(
+            "fragment at offset {}: BLAKE3 mismatch after EC decode",
+            entry.offset
+        )));
+    }
+    Ok(frag)
 }
 
 /// Manifest fetch for the READ path (fixwave B1, pattern Task 14 §2; Task
@@ -1680,6 +1773,7 @@ mod tests {
                 std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
             > = std::sync::Arc::default();
             let rec = chunks.clone();
+            let rec_get = chunks.clone();
             let app = axum::Router::new()
                 .route(
                     "/v1/data/chunk/{hex}",
@@ -1693,7 +1787,19 @@ mod tests {
                                 axum::Json(serde_json::json!({ "size": size }))
                             }
                         },
-                    ),
+                    )
+                    // Task 4 (read tests): GET delivers the stored chunk
+                    // (404 when absent) — the read path fetches via this
+                    // route.
+                    .get(move |axum::extract::Path(hex): axum::extract::Path<String>| {
+                        let rec = rec_get.clone();
+                        async move {
+                            match rec.lock().unwrap().get(&hex) {
+                                Some(bytes) => (axum::http::StatusCode::OK, bytes.clone()),
+                                None => (axum::http::StatusCode::NOT_FOUND, Vec::new()),
+                            }
+                        }
+                    }),
                 )
                 .route(
                     "/raft/{group}/applied",
@@ -2094,5 +2200,172 @@ mod tests {
             "manifest chunk replicated factor 3"
         );
         assert_eq!(reg.manifest_hash, manifest_hash);
+    }
+
+    // -----------------------------------------------------------------------
+    // Task 4 (ec-hybrid): read path — get_object_stream reads EC(2,1)
+    // objects: healthy (shards -> fragment), degraded (one shard owner down
+    // -> XOR decode), range (slice after reassembly), integrity (corrupt
+    // shard -> ReadError::Corrupt). RF regression: the existing read tests
+    // stay green (fetch_chunk path untouched).
+    // -----------------------------------------------------------------------
+
+    /// Task 4: EC(2,1) object — get_object_stream reassembles the fragment
+    /// from the k+m shards and returns the original bytes.
+    #[tokio::test]
+    async fn ec_read_roundtrip() {
+        let n1 = MockNode::start(&node_hex(1)).await;
+        let n2 = MockNode::start(&node_hex(2)).await;
+        let n3 = MockNode::start(&node_hex(3)).await;
+        let meta = TestMeta::start(&n1.addr).await;
+        let deps = deps_of(&meta, &ring_of(&[&n1, &n2, &n3]));
+        let content = b"hello world!";
+        put_object(
+            &deps,
+            "ecb",
+            "k",
+            content.as_slice(),
+            None,
+            BucketProtection::Erasure { k: 2, m: 1 },
+        )
+        .await
+        .expect("EC put");
+
+        // Stream read: register -> manifest -> shard fetch -> fragment.
+        let reg = head_object(&deps, "ecb", "k").await.unwrap();
+        let stream = get_object_stream(&deps, reg, None).await.unwrap();
+        let mut bytes = Vec::new();
+        let mut chunks = stream.chunks;
+        while let Some(chunk) = chunks.next().await {
+            bytes.extend_from_slice(&chunk.expect("read chunk"));
+        }
+        assert_eq!(bytes, content.to_vec());
+    }
+
+    /// Task 4: degraded read — the owner of a DATA shard is unreachable
+    /// (its ring address is a dead port: connection refused): the read
+    /// still returns the original bytes (ec::decode XOR-recovers the lost
+    /// shard from the survivors).
+    #[tokio::test]
+    async fn ec_read_degraded_one_owner_down() {
+        let n1 = MockNode::start(&node_hex(1)).await;
+        let n2 = MockNode::start(&node_hex(2)).await;
+        let n3 = MockNode::start(&node_hex(3)).await;
+        let nodes = [&n1, &n2, &n3];
+        let meta = TestMeta::start(&n1.addr).await;
+        let ring = ring_of(&[&n1, &n2, &n3]);
+        let deps = deps_of(&meta, &ring);
+        let content = b"hello world!";
+        put_object(
+            &deps,
+            "ecb",
+            "k",
+            content.as_slice(),
+            None,
+            BucketProtection::Erasure { k: 2, m: 1 },
+        )
+        .await
+        .expect("EC put");
+
+        // The owner of data shard 0 goes down: in the READ ring its address
+        // is a dead port — the shard fetch cannot deliver (the manifest
+        // chunk stays reachable: replicated factor 3 on the live nodes).
+        let manifest = stored_manifest(&nodes);
+        let dead_owner = manifest.entries[0].ec.as_ref().unwrap().shards[0].owner;
+        let dead = dead_addr().await;
+        let mut members = ring.members.clone();
+        for m in &mut members {
+            if m.node_id == dead_owner {
+                m.addr = dead.clone();
+            }
+        }
+        let read_deps = deps_of(
+            &meta,
+            &RingInfo {
+                cluster_id: "test".into(),
+                members,
+            },
+        );
+        let data = get_object(&read_deps, "ecb", "k", None)
+            .await
+            .expect("degraded read with one shard owner down");
+        assert_eq!(data.bytes, content.to_vec());
+    }
+
+    /// Task 4 (Review Focus #5): range GET — the EC sub-layer is INSIDE the
+    /// fragment: the whole fragment is reassembled, then the existing
+    /// per-fragment slice applies. A 30-byte fragment encodes to 15-byte
+    /// shards; the range [10,24] spans the shard 0/1 boundary.
+    #[tokio::test]
+    async fn ec_read_range() {
+        let n1 = MockNode::start(&node_hex(1)).await;
+        let n2 = MockNode::start(&node_hex(2)).await;
+        let n3 = MockNode::start(&node_hex(3)).await;
+        let meta = TestMeta::start(&n1.addr).await;
+        let deps = deps_of(&meta, &ring_of(&[&n1, &n2, &n3]));
+        let content: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUV"; // 30 bytes
+        put_object(
+            &deps,
+            "ecb",
+            "k",
+            content,
+            None,
+            BucketProtection::Erasure { k: 2, m: 1 },
+        )
+        .await
+        .expect("EC put");
+
+        let data = get_object(&deps, "ecb", "k", Some(ByteRange::FromTo(10, 24)))
+            .await
+            .expect("range read");
+        assert_eq!(data.bytes, content[10..25].to_vec());
+        assert_eq!(data.range, Some((10, 24)), "inclusive Content-Range ends");
+    }
+
+    /// Task 4: integrity — a shard's stored bytes are corrupted: the shard
+    /// BLAKE3 check rejects it (ReadError::Corrupt). Corrupt bytes are
+    /// never delivered, not even via decode.
+    #[tokio::test]
+    async fn ec_read_integrity() {
+        let n1 = MockNode::start(&node_hex(1)).await;
+        let n2 = MockNode::start(&node_hex(2)).await;
+        let n3 = MockNode::start(&node_hex(3)).await;
+        let nodes = [&n1, &n2, &n3];
+        let meta = TestMeta::start(&n1.addr).await;
+        let ring = ring_of(&[&n1, &n2, &n3]);
+        let deps = deps_of(&meta, &ring);
+        let content = b"hello world!";
+        put_object(
+            &deps,
+            "ecb",
+            "k",
+            content.as_slice(),
+            None,
+            BucketProtection::Erasure { k: 2, m: 1 },
+        )
+        .await
+        .expect("EC put");
+
+        // Corrupt the stored bytes of data shard 0 on its owner.
+        let manifest = stored_manifest(&nodes);
+        let s0 = &manifest.entries[0].ec.as_ref().unwrap().shards[0];
+        let owner_addr = ring.addr_of(s0.owner).unwrap().to_string();
+        let carrier = nodes
+            .iter()
+            .find(|n| n.addr == owner_addr)
+            .expect("ring member");
+        carrier
+            .chunks
+            .lock()
+            .unwrap()
+            .insert(crate::hash_hex(&s0.hash), b"corrupted!!".to_vec());
+
+        let err = get_object(&deps, "ecb", "k", None)
+            .await
+            .expect_err("corrupt shard must fail the read");
+        assert!(
+            matches!(err, ReadError::Corrupt(_)),
+            "ReadError::Corrupt expected, got {err:?}"
+        );
     }
 }
