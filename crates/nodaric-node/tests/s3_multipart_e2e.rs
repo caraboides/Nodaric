@@ -32,7 +32,7 @@ use std::time::Duration;
 // `Digest` is the same trait (re-export from `digest`) for MD5 and SHA256 —
 // imported once, both types get their `digest` methods.
 use md5::{Digest, Md5};
-use nodaric_config::{ConfigCmd, ShardWire};
+use nodaric_config::{BucketProtection, ConfigCmd, ShardWire};
 use nodaric_core::identity::ClusterKey;
 use nodaric_data::write::commit_register;
 use nodaric_meta::gc_chunks::{orphan_sweep, SweepDeps, UPLOAD_SWEEP_AGE};
@@ -745,6 +745,11 @@ async fn multipart_full_flow() {
 /// collects them, so the inventory witness "parts gone" stays (r=3
 /// means every chunk lies everywhere). The session row is gone and the
 /// Object does not exist.
+///
+/// Task 9 note: this scenario pins the RF path — the bucket default is
+/// now EC(2,1) (ec-hybrid plan, Task 2), so the test patches the bucket
+/// protection to Replication{3} before the part upload (the EC abort/GC
+/// story is Task 10/12 scope).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multipart_abort_removes_part_chunks() {
     let (dir, handles) = boot_3().await;
@@ -754,6 +759,31 @@ async fn multipart_abort_removes_part_chunks() {
     let leader_idx = meta_leader_idx(&handles).await;
     let s3 = handles[leader_idx].s3_addr.unwrap();
     create_bucket(&client, s3, &ak, &secret, "multipart").await;
+    // RF scenario (doc: "r=3 means every chunk lies everywhere") — the
+    // bucket default is EC(2,1) (ec-hybrid plan): patch the protection
+    // back to Replication{3} for this test.
+    let r = handles[l]
+        .config_role()
+        .expect("config role")
+        .execute(ConfigCmd::SetBucketProtection {
+            name: "multipart".into(),
+            protection: BucketProtection::Replication { factor: 3 },
+        })
+        .await
+        .expect("SetBucketProtection");
+    assert!(r.ok, "SetBucketProtection rejected: {:?}", r.reason);
+    // Propagation: the S3 node reads the protection from its local map.
+    wait_until(Duration::from_secs(30), || async {
+        let Some(role) = handles[leader_idx].config_role() else {
+            return false;
+        };
+        let map = role.local_shard_map().await;
+        map.buckets
+            .get("multipart")
+            .map(|b| b.protection == BucketProtection::Replication { factor: 3 })
+            .unwrap_or(false)
+    })
+    .await;
 
     let (status, upload_id) = initiate(&client, s3, &ak, &secret, "multipart", "abort.bin").await;
     assert_eq!(status, 200);
@@ -1253,6 +1283,7 @@ async fn sweeper_collects_stale_sessions() {
             md5: md5_raw(&part),
             size: part.len() as u64,
             owners,
+            ec: None,
         }],
     };
     let stale_key = session_key("multipart", "orphan.bin", "aabbccddeeff0011");
@@ -1332,6 +1363,7 @@ async fn sweeper_collects_stale_sessions() {
                 .iter()
                 .map(|h| RaftNodeId::from(&h.node_id))
                 .collect(),
+            ec: None,
         }],
     };
     let live_key = session_key("multipart", "alive.bin", "ff00112233445566");

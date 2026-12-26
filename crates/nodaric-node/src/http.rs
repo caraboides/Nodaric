@@ -1712,7 +1712,6 @@ async fn object_ctx_for(
 ) -> Option<ObjectCtx> {
     let map = role.local_shard_map().await;
     let bucket_info = map.buckets.get(bucket)?;
-    let factor = bucket_info.factor;
     let protection = bucket_info.protection.clone();
     let members: Vec<nodaric_data::write::RingMember> = map
         .members
@@ -1727,7 +1726,6 @@ async fn object_ctx_for(
         })
         .collect();
     Some(ObjectCtx {
-        factor: factor as usize,
         protection,
         ring: nodaric_data::write::RingInfo {
             cluster_id: cluster_id.to_string(),
@@ -1738,11 +1736,10 @@ async fn object_ctx_for(
 
 /// Context of an object operation (see `object_ctx_for`).
 struct ObjectCtx {
-    /// Bucket replication factor — multipart still uses it (Task 9 of the
-    /// ec-hybrid plan is the migration of the multipart path).
-    factor: usize,
-    /// Bucket data protection (ec-hybrid plan, Task 3): the single-PUT
-    /// write branches on it (EC shards vs. replicated fragments).
+    /// Bucket data protection (ec-hybrid plan, Task 3): the write paths
+    /// branch on it (EC shards vs. replicated fragments) — single-PUT and
+    /// multipart alike (Task 9 migrated the multipart path off the factor;
+    /// the factor lives on in the bucket register / UI only).
     protection: nodaric_config::BucketProtection,
     ring: nodaric_data::write::RingInfo,
 }
@@ -2457,7 +2454,7 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
             if row.phase != nodaric_meta::SessionPhase::Open {
                 return Err(S3Error::NoSuchUpload);
             }
-            // body -> chunk + part meta (replication; NO row commit
+            // body -> chunk + part meta (bucket protection; NO row commit
             // here — it sits atomically at the leader).
             let part = nodaric_data::multipart::stage_part(
                 &deps,
@@ -2466,7 +2463,7 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
                 &upload_id,
                 part_number,
                 AxumBodyReader::new(body),
-                ctx.factor,
+                ctx.protection.clone(),
             )
             .await
             .map_err(|e| upload_error_to_s3(&e))?;
@@ -2555,7 +2552,7 @@ impl nodaric_s3::S3Backend for S3NodeBackend {
             match row {
                 Some(r) if r.phase == nodaric_meta::SessionPhase::Open => {
                     match nodaric_data::multipart::complete_upload_with_session(
-                        &deps, r, &bucket, &key, &upload_id, &parts_req, ctx.factor,
+                        &deps, r, &bucket, &key, &upload_id, &parts_req, ctx.protection.clone(),
                     )
                     .await
                     {

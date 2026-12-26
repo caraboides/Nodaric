@@ -36,7 +36,7 @@
 use nodaric_raftbase::NodeId;
 use serde::{Deserialize, Serialize};
 
-use crate::object::UPLOADS_PREFIX;
+use crate::object::{EcDescriptor, UPLOADS_PREFIX};
 
 /// Phase of an upload session (S3: open -> completed | aborted).
 ///
@@ -86,8 +86,16 @@ pub struct PartMeta {
     /// Owner nodes of the placement (same form as
     /// `ManifestEntry::owners`) — the sweeper (orphan GC) deletes the
     /// part chunks via these owners (T2 route); Abort deletes only the
-    /// row (Ledger H1 — the parts are collected as orphans).
+    /// row (Ledger H1 — the parts are collected as orphans). EC parts:
+    /// the k+m shard owners (in shard order).
     pub owners: Vec<NodeId>,
+    /// EC descriptor (ec-hybrid plan, Task 9): `None` = a replicated part
+    /// (V1 form); `Some` = the part is stored as k+m EC shards (every
+    /// shard under its own BLAKE3 — `owners` above are the shard owners).
+    /// Mirrors `ManifestEntry.ec`. `serde(default)`: in-flight sessions
+    /// written before this field existed stay parseable.
+    #[serde(default)]
+    pub ec: Option<EcDescriptor>,
 }
 
 /// One upload session row (value of the meta SM under `session_key`).
@@ -135,9 +143,34 @@ pub fn parse_session(bytes: &[u8]) -> Result<SessionRow, serde_json::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::object::ShardRef;
 
     fn node(b: u8) -> NodeId {
         NodeId([b; 16])
+    }
+
+    /// Task 9 (ec-hybrid): the EC descriptor of a part — the same shape
+    /// the multipart staging writes (k+m shards, each with its own BLAKE3
+    /// and owner).
+    fn ec_descriptor() -> EcDescriptor {
+        EcDescriptor {
+            k: 2,
+            m: 1,
+            shards: vec![
+                ShardRef {
+                    hash: [0x11; 32],
+                    owner: node(1),
+                },
+                ShardRef {
+                    hash: [0x22; 32],
+                    owner: node(2),
+                },
+                ShardRef {
+                    hash: [0x33; 32],
+                    owner: node(3),
+                },
+            ],
+        }
     }
 
     /// Brief Step 1 (codec): roundtrip of all fields incl. binary hashes
@@ -152,7 +185,8 @@ mod tests {
         let bytes = session_bytes(&empty);
         assert_eq!(parse_session(&bytes).unwrap(), empty);
 
-        // Full row: all phase forms, parts with len/size parity.
+        // Full row: all phase forms, parts with len/size parity, the EC
+        // descriptor on one part (Task 9) and none on the other (RF).
         let row = SessionRow {
             phase: SessionPhase::Completed,
             created_at_ms: 42,
@@ -165,6 +199,7 @@ mod tests {
                     md5: [0xAB; 16],
                     size: 16 * 1024 * 1024,
                     owners: vec![node(1), node(2), node(3)],
+                    ec: Some(ec_descriptor()),
                 },
                 PartMeta {
                     part_number: 2,
@@ -174,6 +209,7 @@ mod tests {
                     md5: [0x01; 16],
                     size: 7,
                     owners: vec![node(9)],
+                    ec: None,
                 },
             ],
         };
@@ -185,6 +221,11 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(json["phase"], "completed");
         assert_eq!(json["parts"][0]["owners"][0].as_str().unwrap().len(), 32);
+        // The EC descriptor rides on the wire (Task 9): k/m + the shards.
+        assert_eq!(json["parts"][0]["ec"]["k"], 2);
+        assert_eq!(json["parts"][0]["ec"]["m"], 1);
+        assert_eq!(json["parts"][0]["ec"]["shards"].as_array().unwrap().len(), 3);
+        assert!(json["parts"][1]["ec"].is_null(), "RF part: ec null");
 
         // Strictness: trailing bytes, truncated, non-object -> Err.
         let mut garbage = bytes.clone();
@@ -194,6 +235,38 @@ mod tests {
         assert!(parse_session(&truncated).is_err());
         assert!(parse_session(b"").is_err());
         assert!(parse_session(b"null").is_err());
+    }
+
+    /// Task 9 (ec-hybrid): the `ec` field is `serde(default)` — an
+    /// in-flight session row written BEFORE the field existed (no `ec`
+    /// key at all) still parses, with `ec: None`.
+    #[test]
+    fn part_meta_ec_default_for_old_rows() {
+        let row = SessionRow {
+            phase: SessionPhase::Open,
+            created_at_ms: 42,
+            parts: vec![PartMeta {
+                part_number: 1,
+                offset: 0,
+                len: 5,
+                hash: [0xAA; 32],
+                md5: [0xBB; 16],
+                size: 5,
+                owners: vec![node(1)],
+                ec: None,
+            }],
+        };
+        // Drop the `ec` key like a row serialized before Task 9.
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&session_bytes(&row)).unwrap();
+        json["parts"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("ec");
+        let old_bytes = serde_json::to_vec(&json).unwrap();
+        let parsed = parse_session(&old_bytes).expect("old row without `ec`");
+        assert!(parsed.parts[0].ec.is_none());
+        assert_eq!(parsed.parts[0].hash, [0xAA; 32]);
     }
 
     /// Key form: `!uploads/{bucket}/{key}/{uploadId}`; NUL-free by

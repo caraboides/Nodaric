@@ -8,20 +8,27 @@
 //!
 //! **UploadPart** reuses the fragment machinery from Task 5: a part is ONE
 //! fragment <= 16 MiB (`PART_MAX_SIZE` == `FRAGMENT_SIZE`) — BLAKE3 +
-//! MD5 (part ETag; the multipart rule needs both), placement with the
-//! bucket FACTOR (ledger H2 — `replication` parameter), r-fold replication
-//! with fsync ack. The part chunk stays a normal content chunk (T2 store);
-//! its placement key is per (object, session, part number).
+//! MD5 (part ETag; the multipart rule needs both). Storage branches on the
+//! bucket data protection (ec-hybrid plan, Task 9 — the `protection`
+//! parameter, ledger H2 lineage): `Replication { factor }` places + r-fold
+//! replicates the part chunk with fsync ack (unchanged); `Erasure { k, m }`
+//! EC-encodes the part into k+m shards, every shard on its own node under
+//! its own BLAKE3 (all-confirm), recorded on `PartMeta.ec` — the raw part
+//! bytes are never stored. The part chunk stays a normal content chunk (T2
+//! store); its placement key is per (object, session, part number).
 //!
 //! **CompleteMultipartUpload** does NOT stream anew: the session count
 //! delivers part hashes/owners/MD5s — the manifest is built from the parts
-//! (offset accumulated, sorted by part_number), the manifest chunk is
-//! replicated r-fold, ONE `client_write` commits the register (ETag =
-//! `md5(concat of the part MD5s)-N` — S3 rule). Every part chunk is fetched
-//! from the owners beforehand and BLAKE3-verified (the chosen variant
-//! "check hash against chunk store" — a partial upload whose chunk vanished
-//! in the meantime fails here instead of committing a silent corrupt
-//! object).
+//! (offset accumulated, sorted by part_number; EC parts carry their
+//! descriptor onto the manifest entry, the entry `hash` stays the part
+//! BLAKE3), the manifest chunk is replicated (RF factor; EC buckets: 3 —
+//! cluster metadata default, design-ec-hybrid.md:104), ONE `client_write`
+//! commits the register (ETag = `md5(concat of the part MD5s)-N` — S3 rule;
+//! the part MD5s are over the PART bytes, not the shards). Every part is
+//! fetched from the owners beforehand and BLAKE3-verified (the chosen
+//! variant "check hash against chunk store" — a partial upload whose chunk
+//! vanished in the meantime fails here instead of committing a silent
+//! corrupt object; EC parts verify through the shard fetch + decode).
 //!
 //! **Part size rule (S3):** non-final parts must be >= 5 MiB
 //! (`PART_MIN_SIZE`), the last may be arbitrarily small (even 0 bytes) —
@@ -60,8 +67,10 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use futures::{AsyncRead, AsyncReadExt};
+use futures::{future::join_all, AsyncRead, AsyncReadExt};
 use md5::{Digest, Md5};
+use nodaric_config::BucketProtection;
+use nodaric_meta::object::{EcDescriptor, ShardRef};
 use nodaric_meta::{
     manifest_bytes, object_key, parse_session, register_bytes, session_bytes, session_key,
     Manifest, ManifestEntry, MetaCmd, NodeId, ObjectRegister, PartMeta, SessionPhase, SessionRow,
@@ -71,7 +80,7 @@ use openraft::{LinearizerOption, ReadPolicy};
 use crate::placement;
 use crate::write::{
     self, commit_register, fetch_chunk, manifest_chunk_key, md5_hex, replicate_to_owners,
-    WriteDeps, WriteError, FRAGMENT_SIZE,
+    WriteDeps, WriteError, DEFAULT_REPLICATION, FRAGMENT_SIZE,
 };
 
 /// Part size upper bound: 16 MiB — a part is ONE fragment (the Task-5
@@ -350,11 +359,12 @@ pub async fn create_upload(
     }
 }
 
-/// UploadPart: a part <= 16 MiB as ONE fragment (BLAKE3 + MD5, r-fold
-/// replication with fsync ack), then update the session row (same part
-/// number overwrites — S3 semantics; offsets recomputed).
-/// `replication`: bucket FACTOR (ledger H2 — part placement like the
-/// fragment pipeline).
+/// UploadPart: a part <= 16 MiB as ONE fragment (BLAKE3 + MD5), stored per
+/// the bucket data protection (RF: r-fold replication with fsync ack; EC:
+/// k+m shards, all-confirm — see `stage_part`), then update the session row
+/// (same part number overwrites — S3 semantics; offsets recomputed).
+/// `protection`: the bucket data protection (ec-hybrid plan, Task 9 —
+/// replaces the old `replication` FACTOR, ledger H2 lineage).
 pub async fn upload_part(
     deps: &WriteDeps,
     bucket: &str,
@@ -362,7 +372,7 @@ pub async fn upload_part(
     upload_id: &str,
     part_number: u32,
     body: impl AsyncRead + Unpin,
-    replication: usize,
+    protection: BucketProtection,
 ) -> Result<PartMeta, UploadError> {
     validate(bucket, key, upload_id)?;
     if !(PART_NUMBER_MIN..=PART_NUMBER_MAX).contains(&part_number) {
@@ -378,7 +388,7 @@ pub async fn upload_part(
     if row.phase != SessionPhase::Open {
         return Err(UploadError::NoSuchUpload);
     }
-    let part = stage_part(deps, bucket, key, upload_id, part_number, body, replication).await?;
+    let part = stage_part(deps, bucket, key, upload_id, part_number, body, protection).await?;
     apply_part_to_session(&mut row, &part);
     let cmd = MetaCmd::Put {
         key: session_key(bucket, key, upload_id),
@@ -397,8 +407,8 @@ pub async fn upload_part(
 }
 
 /// Body staging of a part (Task 13): read the body (<= 16 MiB),
-/// BLAKE3/MD5, placement + r-fold replication of the fragment chunks —
-/// WITHOUT session row commit.
+/// BLAKE3/MD5, then store per the bucket data protection — WITHOUT session
+/// row commit.
 ///
 /// Why separate: aws-cli uploads parts IN PARALLEL (s3transfer). The old
 /// path (read the row -> chunk -> commit the whole row) was a loose
@@ -407,6 +417,15 @@ pub async fn upload_part(
 /// staging here and commits the row afterwards atomically AT the leader
 /// (`apply_part_to_session` under leader mutex, route
 /// `/v1/object/session-part`).
+///
+/// `protection` (ec-hybrid plan, Task 9 — replaces the old `replication`
+/// FACTOR, ledger H2 lineage): `Replication { factor }` — placement +
+/// r-fold replication of the part chunk (unchanged); `Erasure { k, m }` —
+/// the part is EC-encoded into k+m shards (same logic as `put_object`,
+/// Task 3): every shard on its own node under its own BLAKE3, ALL k+m must
+/// fsync-ack (all-confirm), else `ReplicaUnavailable` (no partial — the
+/// stored shards stay: abandon, orphan GC ruling); the descriptor lands on
+/// `PartMeta.ec`, the raw part bytes are never stored.
 pub async fn stage_part(
     deps: &WriteDeps,
     bucket: &str,
@@ -414,7 +433,7 @@ pub async fn stage_part(
     upload_id: &str,
     part_number: u32,
     mut body: impl AsyncRead + Unpin,
-    replication: usize,
+    protection: BucketProtection,
 ) -> Result<PartMeta, UploadError> {
     validate(bucket, key, upload_id)?;
     if !(PART_NUMBER_MIN..=PART_NUMBER_MAX).contains(&part_number) {
@@ -438,7 +457,8 @@ pub async fn stage_part(
         }
     }
 
-    // BLAKE3 (chunk store) + MD5 (part ETag / multipart rule).
+    // BLAKE3 (chunk store) + MD5 (part ETag / multipart rule — over the
+    // PART bytes, never the shards).
     let mut md5 = Md5::new();
     md5.update(&buf);
     let md5_bytes: [u8; 16] = md5.finalize().into();
@@ -446,22 +466,87 @@ pub async fn stage_part(
     hasher.update(&buf);
     let hash = *hasher.finalize().as_bytes();
 
-    // Placement + r-fold replication (empty part: no chunk).
+    // Placement + storage — the branch is the bucket data protection
+    // (ec-hybrid plan, Task 9). Empty part: no chunk, no descriptor.
     let mut owners: Vec<NodeId> = Vec::new();
+    let mut ec: Option<EcDescriptor> = None;
     if !buf.is_empty() {
         let pkey = part_chunk_key(bucket, key, upload_id, part_number);
-        owners = placement::place(&pkey, &deps.ring.candidates(), replication)
-            .map_err(UploadError::Placement)?
-            .into_iter()
-            .map(|o| NodeId(o.0))
-            .collect();
-        let client = deps.meta.raft_client();
-        if let Err(e) = replicate_to_owners(client, &deps.ring, &hash, &buf, &owners).await {
-            // Controller ruling (Task 5): abandon instead of DELETE — the
-            // orphan GC (Task 7) collects unreferenced part chunks.
-            return Err(UploadError::ReplicaUnavailable(format!(
-                "part {part_number}: {e}"
-            )));
+        match &protection {
+            BucketProtection::Replication { factor } => {
+                // Placement + r-fold replication (unchanged, ledger H2).
+                owners = placement::place(&pkey, &deps.ring.candidates(), *factor as usize)
+                    .map_err(UploadError::Placement)?
+                    .into_iter()
+                    .map(|o| NodeId(o.0))
+                    .collect();
+                let client = deps.meta.raft_client();
+                if let Err(e) =
+                    replicate_to_owners(client, &deps.ring, &hash, &buf, &owners).await
+                {
+                    // Controller ruling (Task 5): abandon instead of DELETE — the
+                    // orphan GC (Task 7) collects unreferenced part chunks.
+                    return Err(UploadError::ReplicaUnavailable(format!(
+                        "part {part_number}: {e}"
+                    )));
+                }
+            }
+            BucketProtection::Erasure { k, m } => {
+                // The EC shard group: k+m disjoint nodes for the part
+                // (same ring/key logic as RF, r -> n —
+                // design-ec-hybrid.md:100).
+                let n = (*k + *m) as usize;
+                owners = placement::place(&pkey, &deps.ring.candidates(), n)
+                    .map_err(UploadError::Placement)?
+                    .into_iter()
+                    .map(|o| NodeId(o.0))
+                    .collect();
+
+                // Encode: k data shards + m parity shards (m=1: XOR
+                // single parity). Each shard is stored under its OWN
+                // BLAKE3 on its own owner — ALL k+m must fsync-ack
+                // (all-confirm, design-ec-hybrid.md:102); any failure ->
+                // ReplicaUnavailable, no partial (the stored shards stay:
+                // abandon — the orphan GC ruling above).
+                let shards = crate::ec::encode(&buf, *k as usize);
+                let shard_hashes: Vec<[u8; 32]> =
+                    shards.iter().map(|s| *blake3::hash(s).as_bytes()).collect();
+                let client = deps.meta.raft_client();
+                let results = join_all((0..shards.len()).map(|i| {
+                    replicate_to_owners(
+                        client,
+                        &deps.ring,
+                        &shard_hashes[i],
+                        &shards[i],
+                        std::slice::from_ref(&owners[i]),
+                    )
+                }))
+                .await;
+                let failed: Vec<String> = results.into_iter().filter_map(|r| r.err()).collect();
+                if !failed.is_empty() {
+                    return Err(UploadError::ReplicaUnavailable(format!(
+                        "part {part_number}: {} of {} shards failed: {}",
+                        failed.len(),
+                        shard_hashes.len(),
+                        failed.join("; ")
+                    )));
+                }
+                // E13: the shard owners are recorded at placement (in
+                // shard order); the part BLAKE3 (`hash`) stays the ETag/
+                // manifest basis — the raw part is NOT stored.
+                ec = Some(EcDescriptor {
+                    k: *k,
+                    m: *m,
+                    shards: shard_hashes
+                        .iter()
+                        .zip(&owners)
+                        .map(|(hash, owner)| ShardRef {
+                            hash: *hash,
+                            owner: *owner,
+                        })
+                        .collect(),
+                });
+            }
         }
     }
 
@@ -474,6 +559,7 @@ pub async fn stage_part(
         md5: md5_bytes,
         size: len,
         owners,
+        ec,
     })
 }
 
@@ -562,16 +648,39 @@ fn validate_complete_request(row: &SessionRow, parts: &[PartRequest]) -> Result<
     Ok(())
 }
 
-/// Fetch the part chunk from the owners and verify BLAKE3 against the
-/// session hash (shared with the read pipeline). A BLAKE3 deviant is
-/// corruption (`Corrupt`, 500); unreachability stays retryable
-/// (`ReplicaUnavailable`, 503) — the error message from `fetch_chunk`
-/// carries the difference in both cases ("BLAKE3 mismatch" vs. HTTP/error).
+/// Fetch the part bytes for the Complete verification. RF part: the part
+/// chunk under the part BLAKE3 (unchanged). EC part (Task 9): the raw part
+/// chunk does not exist — reassemble from the k+m shards via the read-path
+/// entry fetch (Task 4: shard fetch + `ec::decode`, a lost shard is
+/// XOR-recovered from the survivors), verified against the part BLAKE3
+/// after decode. A BLAKE3 deviant is corruption (`Corrupt`, 500);
+/// unreachability stays retryable (`ReplicaUnavailable`, 503).
 async fn fetch_part_chunk(deps: &WriteDeps, part: &PartMeta) -> Result<Vec<u8>, UploadError> {
     if part.len == 0 {
         return Ok(Vec::new()); // Empty part: no chunk.
     }
     let client = deps.meta.raft_client();
+    if let Some(ec) = part.ec.as_ref() {
+        // EC part: the shards are the stored bytes — reassemble exactly
+        // like the read path does (same descriptor, same owners).
+        let entry = ManifestEntry {
+            offset: part.offset,
+            len: part.len,
+            hash: part.hash,
+            owners: part.owners.clone(),
+            ec: Some(ec.clone()),
+        };
+        return match write::fetch_entry_fragment(client, &deps.ring, &entry).await {
+            Ok(bytes) => Ok(bytes),
+            Err(write::ReadError::Corrupt(e)) => {
+                Err(UploadError::Corrupt(format!("part {}: {e}", part.part_number)))
+            }
+            Err(e) => Err(UploadError::ReplicaUnavailable(format!(
+                "part {}: {e}",
+                part.part_number
+            ))),
+        };
+    }
     match fetch_chunk(client, &deps.ring, &part.hash, &part.hash, &part.owners).await {
         Ok(bytes) => Ok(bytes),
         Err(e) => {
@@ -586,17 +695,20 @@ async fn fetch_part_chunk(deps: &WriteDeps, part: &PartMeta) -> Result<Vec<u8>, 
 }
 
 /// CompleteMultipartUpload: read session -> check parts (count/numbers/
-/// ETags + 5-MiB rule for non-final) -> verify every part chunk -> build
-/// the manifest from the parts -> replicate the manifest r-fold -> ONE
-/// register commit (ETag `md5(concat)-N`) -> delete the session row.
-/// `replication`: bucket FACTOR (manifest placement, ledger H2).
+/// ETags + 5-MiB rule for non-final) -> verify every part (RF: chunk
+/// fetch; EC: shard fetch + decode — Task 9) -> build the manifest from
+/// the parts (EC parts carry their descriptor onto the entry) -> replicate
+/// the manifest -> ONE register commit (ETag `md5(concat)-N`) -> delete
+/// the session row.
+/// `protection`: the bucket data protection (ec-hybrid plan, Task 9 —
+/// manifest placement: RF factor / EC buckets: 3, design-ec-hybrid.md:104).
 pub async fn complete_upload(
     deps: &WriteDeps,
     bucket: &str,
     key: &str,
     upload_id: &str,
     parts: &[PartRequest],
-    replication: usize,
+    protection: BucketProtection,
 ) -> Result<CompleteResult, UploadError> {
     validate(bucket, key, upload_id)?;
     let row = match read_session(deps, bucket, key, upload_id).await? {
@@ -609,7 +721,7 @@ pub async fn complete_upload(
         Some(r) if r.phase == SessionPhase::Aborted => return Err(UploadError::NoSuchUpload),
         Some(r) => r,
     };
-    complete_upload_with_session(deps, row, bucket, key, upload_id, parts, replication).await
+    complete_upload_with_session(deps, row, bucket, key, upload_id, parts, protection).await
 }
 
 /// Like `complete_upload`, but with an already-read session row (Task 13
@@ -622,7 +734,7 @@ pub async fn complete_upload_with_session(
     key: &str,
     upload_id: &str,
     parts: &[PartRequest],
-    replication: usize,
+    protection: BucketProtection,
 ) -> Result<CompleteResult, UploadError> {
     if row.phase != SessionPhase::Open {
         return Err(UploadError::NoSuchUpload);
@@ -658,7 +770,9 @@ pub async fn complete_upload_with_session(
     // (3) Build the manifest from the parts (offset accumulated, sorted by
     // part_number — the row already carries the offsets). Empty parts have
     // no bytes: no manifest entry (a reader would otherwise fetch a
-    // non-existent chunk).
+    // non-existent chunk). EC parts carry their descriptor onto the entry
+    // (Task 9 — the entry `hash` stays the part BLAKE3, integrity after
+    // decode).
     let entries: Vec<ManifestEntry> = row
         .parts
         .iter()
@@ -668,8 +782,7 @@ pub async fn complete_upload_with_session(
             len: p.len,
             hash: p.hash,
             owners: p.owners.clone(),
-            // Multipart is RF-only until the ec-hybrid Task 9 (EC parts).
-            ec: None,
+            ec: p.ec.clone(),
         })
         .collect();
     let manifest = Manifest {
@@ -680,7 +793,14 @@ pub async fn complete_upload_with_session(
     let manifest_content = manifest_bytes(&manifest);
     let manifest_hash = *blake3::hash(&manifest_content).as_bytes();
     let mkey = manifest_chunk_key(&manifest_hash);
-    let mowners: Vec<NodeId> = placement::place(&mkey, &deps.ring.candidates(), replication)
+    // Manifest placement: RF buckets use the bucket factor (unchanged);
+    // EC buckets keep the manifest replicated — 3 = cluster metadata
+    // default (design-ec-hybrid.md:104, same as put_object).
+    let manifest_factor = match &protection {
+        BucketProtection::Replication { factor } => *factor as usize,
+        BucketProtection::Erasure { .. } => DEFAULT_REPLICATION,
+    };
+    let mowners: Vec<NodeId> = placement::place(&mkey, &deps.ring.candidates(), manifest_factor)
         .map_err(UploadError::Placement)?
         .into_iter()
         .map(|o| NodeId(o.0))
@@ -868,6 +988,7 @@ mod tests {
                 md5: [0; 16],
                 size: 5,
                 owners: vec![],
+                ec: None,
             },
             PartMeta {
                 part_number: 1,
@@ -877,6 +998,7 @@ mod tests {
                 md5: [0; 16],
                 size: 10,
                 owners: vec![],
+                ec: None,
             },
             PartMeta {
                 part_number: 2,
@@ -886,6 +1008,7 @@ mod tests {
                 md5: [0; 16],
                 size: 0,
                 owners: vec![],
+                ec: None,
             },
         ];
         recompute_offsets(&mut parts);
@@ -912,6 +1035,7 @@ mod tests {
             md5: [1; 16],
             size: 10,
             owners: vec![],
+            ec: None,
         };
         let p2 = PartMeta {
             part_number: 2,
@@ -921,6 +1045,7 @@ mod tests {
             md5: [2; 16],
             size: 5,
             owners: vec![],
+            ec: None,
         };
         apply_part_to_session(&mut row, &p1);
         apply_part_to_session(&mut row, &p2);
@@ -935,6 +1060,7 @@ mod tests {
             md5: [3; 16],
             size: 7,
             owners: vec![],
+            ec: None,
         };
         apply_part_to_session(&mut row, &p1b);
         assert_eq!(row.parts.len(), 2, "overwrite, not append");
@@ -986,6 +1112,7 @@ mod tests {
                     md5: [0xAB; 16],
                     size: 5 * 1024 * 1024,
                     owners: vec![],
+                    ec: None,
                 },
                 PartMeta {
                     part_number: 2,
@@ -995,6 +1122,7 @@ mod tests {
                     md5: [0xCD; 16],
                     size: 7,
                     owners: vec![],
+                    ec: None,
                 },
             ],
         };
@@ -1081,5 +1209,483 @@ mod tests {
             ]),
             "foreign number"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Task 9 (ec-hybrid): multipart EC — a part is one fragment: EC-encoded
+    // at staging, EC manifest entries at complete, read-back through the
+    // real read path (Review Focus #1). RF regression guard alongside.
+    //
+    // Harness: the write.rs Task 3/4 pattern — mock data nodes (real
+    // listeners that record the POSTed chunks and answer the all-applied
+    // ack of the meta commit) + a single-node MetaService (a real group,
+    // a real register commit). The pipeline talks to the ring via HTTP, so
+    // the mock listeners ARE the chunk store for these tests.
+    // -----------------------------------------------------------------------
+
+    use futures::StreamExt;
+    use nodaric_config::{BucketProtection, PeerWire, ShardMap, ShardWire};
+    use nodaric_meta::{parse_manifest, GroupId, MetaService};
+    use crate::write::{get_object_stream, head_object, RingInfo, RingMember};
+    use crate::ChunkStore;
+
+    /// Hex form of a test NodeId (the applied report of the mock carries
+    /// it — NodeId serde is a 32-digit hex string).
+    fn node_hex(n: u8) -> String {
+        NodeId([n; 16]).to_string()
+    }
+
+    /// Mock data node: records every POSTed chunk (storage hex -> bytes),
+    /// answers the all-applied ack of the meta commit, and GETs deliver
+    /// the stored chunks (the read path fetches via this route).
+    struct MockNode {
+        addr: String,
+        chunks: std::sync::Arc<
+            std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+        >,
+    }
+
+    impl MockNode {
+        async fn start(applied_node_hex: &str) -> Self {
+            let applied_node_hex = applied_node_hex.to_string();
+            let chunks: std::sync::Arc<
+                std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+            > = std::sync::Arc::default();
+            let rec = chunks.clone();
+            let rec_get = chunks.clone();
+            let app = axum::Router::new()
+                .route(
+                    "/v1/data/chunk/{hex}",
+                    axum::routing::post(
+                        move |axum::extract::Path(hex): axum::extract::Path<String>,
+                              body: axum::body::Bytes| {
+                            let rec = rec.clone();
+                            async move {
+                                let size = body.len();
+                                rec.lock().unwrap().insert(hex, body.to_vec());
+                                axum::Json(serde_json::json!({ "size": size }))
+                            }
+                        },
+                    )
+                    // GET delivers the stored chunk (404 when absent) —
+                    // the read path fetches via this route.
+                    .get(move |axum::extract::Path(hex): axum::extract::Path<String>| {
+                        let rec = rec_get.clone();
+                        async move {
+                            match rec.lock().unwrap().get(&hex) {
+                                Some(bytes) => (axum::http::StatusCode::OK, bytes.clone()),
+                                None => (axum::http::StatusCode::NOT_FOUND, Vec::new()),
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/raft/{group}/applied",
+                    axum::routing::get(move || {
+                        let hex = applied_node_hex.clone();
+                        async move {
+                            axum::Json(serde_json::json!({
+                                "node": hex,
+                                "applied_index": u64::MAX,
+                            }))
+                        }
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            Self { addr, chunks }
+        }
+
+        /// Does this node carry the chunk under the given hash?
+        fn has(&self, hash: &[u8; 32]) -> bool {
+            self.chunks
+                .lock()
+                .unwrap()
+                .contains_key(&crate::hash_hex(hash))
+        }
+    }
+
+    /// Single-node meta service with one whole-keyspace shard — the
+    /// write.rs test pattern (replicas [me, me, me]: the node elects
+    /// itself and commits the register locally). The map member of `me`
+    /// carries the mock address: the all-applied ack polls it.
+    struct TestMeta {
+        _dir: tempfile::TempDir,
+        meta: std::sync::Arc<MetaService>,
+    }
+
+    impl TestMeta {
+        async fn start(applied_addr: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let store = std::sync::Arc::new(
+                nodaric_store::Store::open(&dir.path().join("meta.redb")).unwrap(),
+            );
+            let me = NodeId([1; 16]);
+            let meta = std::sync::Arc::new(MetaService::new(
+                me,
+                applied_addr.parse().unwrap(),
+                store,
+                [7u8; 32],
+            ));
+            let gid = GroupId(4242);
+            let mut map = ShardMap::default();
+            map.shards.insert(
+                gid,
+                ShardWire {
+                    id: gid,
+                    start: vec![],
+                    end: vec![],
+                    replicas: [me; 3],
+                    epoch: 1,
+                },
+            );
+            map.members.insert(
+                me.to_string(),
+                PeerWire {
+                    node_id: me.to_string(),
+                    public_key: "a2V5".into(),
+                    addr: applied_addr.into(),
+                    metadata_weight: 0,
+                    data_weight: 5,
+                    generation: 1,
+                },
+            );
+            meta.sync_from(&map).await.unwrap();
+            // Single-node founder: leadership after the short election.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let is_leader = loop {
+                let leader = match meta.pinned_group(gid).await {
+                    Some(g) => g.current_leader().await,
+                    None => None,
+                };
+                if leader == Some(me) || std::time::Instant::now() >= deadline {
+                    break leader == Some(me);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            };
+            assert!(is_leader, "single-node meta group elected no leader");
+            Self { _dir: dir, meta }
+        }
+    }
+
+    /// WriteDeps over the test meta + a ring of the given mock nodes
+    /// (node ids [1;16], [2;16], ... in list order; the chunk store field
+    /// stays unused by the pipeline — a temp dir keeps the constructor
+    /// honest).
+    fn deps_of(meta: &TestMeta, ring: &RingInfo) -> WriteDeps {
+        WriteDeps {
+            meta: meta.meta.clone(),
+            data: std::sync::Arc::new(
+                ChunkStore::open(&meta._dir.path().join("chunks")).unwrap(),
+            ),
+            ring: ring.clone(),
+        }
+    }
+
+    /// RingInfo over the mock nodes (order = node ids 1, 2, 3, ...).
+    fn ring_of(nodes: &[&MockNode]) -> RingInfo {
+        RingInfo {
+            cluster_id: "test".into(),
+            members: nodes
+                .iter()
+                .enumerate()
+                .map(|(i, n)| RingMember {
+                    node_id: NodeId([(i + 1) as u8; 16]),
+                    public_key: format!("pubkey-{i}"),
+                    addr: n.addr.clone(),
+                    data_weight: 5,
+                })
+                .collect(),
+        }
+    }
+
+    /// The first stored chunk that parses as a manifest (the manifest
+    /// chunk is the only manifest-shaped chunk of a multipart complete).
+    fn stored_manifest(nodes: &[&MockNode]) -> Manifest {
+        for n in nodes {
+            for bytes in n.chunks.lock().unwrap().values() {
+                if let Ok(m) = parse_manifest(bytes) {
+                    return m;
+                }
+            }
+        }
+        panic!("no manifest chunk stored");
+    }
+
+    /// Task 9: EC(2,1) bucket — upload_part stores the part as k+m shards
+    /// (each shard under its OWN BLAKE3 on its recorded owner), the raw
+    /// part bytes are NEVER stored, and PartMeta.ec (and the session row)
+    /// carry the descriptor.
+    #[tokio::test]
+    async fn multipart_ec_part_stores_shards() {
+        let n1 = MockNode::start(&node_hex(1)).await;
+        let n2 = MockNode::start(&node_hex(2)).await;
+        let n3 = MockNode::start(&node_hex(3)).await;
+        let nodes = [&n1, &n2, &n3];
+        let meta = TestMeta::start(&n1.addr).await;
+        let ring = ring_of(&[&n1, &n2, &n3]);
+        let deps = deps_of(&meta, &ring);
+        let uid = "0123456789abcdef";
+        create_upload(&deps, "ecb", "k", uid)
+            .await
+            .expect("create session");
+        let content = b"hello world!"; // 12 bytes -> 3 shards of 6 bytes
+        let part = upload_part(
+            &deps,
+            "ecb",
+            "k",
+            uid,
+            1,
+            content.as_slice(),
+            BucketProtection::Erasure { k: 2, m: 1 },
+        )
+        .await
+        .expect("EC upload_part");
+
+        // PartMeta.ec set: EC(2,1), three shards.
+        let ec = part.ec.as_ref().expect("EC descriptor on the part");
+        assert_eq!((ec.k, ec.m), (2, 1));
+        assert_eq!(ec.shards.len(), 3);
+
+        // The raw part is NEVER stored (EC stores shards only).
+        let frag_hash = *blake3::hash(content).as_bytes();
+        for n in nodes {
+            assert!(!n.has(&frag_hash), "raw part must not be stored");
+        }
+
+        // Placement (same ring/key logic as RF, r -> n = k+m): the shard
+        // owners are the placed owners, in shard order; every shard sits
+        // under its own BLAKE3 on exactly its recorded owner.
+        let placed =
+            placement::place(&part_chunk_key("ecb", "k", uid, 1), &ring.candidates(), 3).unwrap();
+        for (i, s) in ec.shards.iter().enumerate() {
+            let shard = &crate::ec::encode(content, 2)[i];
+            assert_eq!(
+                s.hash,
+                *blake3::hash(shard).as_bytes(),
+                "shard {i}: own BLAKE3"
+            );
+            assert_eq!(s.owner, NodeId(placed[i].0), "shard {i}: placed owner");
+            let owner = nodes
+                .iter()
+                .find(|n| n.addr == ring.addr_of(s.owner).unwrap())
+                .expect("ring member");
+            assert!(owner.has(&s.hash), "shard {i} stored on its owner");
+        }
+
+        // The session row carries the part with the descriptor.
+        let row = read_session(&deps, "ecb", "k", uid)
+            .await
+            .unwrap()
+            .expect("session row");
+        assert_eq!(row.parts.len(), 1);
+        assert_eq!(row.parts[0].ec, part.ec);
+    }
+
+    /// Task 9: EC(2,1) bucket — complete_upload builds the manifest
+    /// entries from the parts' descriptors (each entry carries .ec, the
+    /// entry hash stays the part BLAKE3), the register commits, and the
+    /// session row is deleted. The ETag rule is unchanged (md5 of the
+    /// part MD5s - N over the PART bytes).
+    #[tokio::test]
+    async fn multipart_ec_complete_builds_ec_manifest() {
+        let n1 = MockNode::start(&node_hex(1)).await;
+        let n2 = MockNode::start(&node_hex(2)).await;
+        let n3 = MockNode::start(&node_hex(3)).await;
+        let nodes = [&n1, &n2, &n3];
+        let meta = TestMeta::start(&n1.addr).await;
+        let deps = deps_of(&meta, &ring_of(&[&n1, &n2, &n3]));
+        let uid = "0123456789abcdef";
+        create_upload(&deps, "ecb", "k", uid)
+            .await
+            .expect("create session");
+        let content = b"hello world!";
+        let part = upload_part(
+            &deps,
+            "ecb",
+            "k",
+            uid,
+            1,
+            content.as_slice(),
+            BucketProtection::Erasure { k: 2, m: 1 },
+        )
+        .await
+        .expect("EC upload_part");
+        let part_shards = part.ec.clone().expect("EC descriptor").shards;
+
+        let res = complete_upload(
+            &deps,
+            "ecb",
+            "k",
+            uid,
+            &[PartRequest {
+                part_number: 1,
+                etag: md5_digest_hex(&part.md5),
+            }],
+            BucketProtection::Erasure { k: 2, m: 1 },
+        )
+        .await
+        .expect("EC complete");
+
+        // Manifest: one EC entry — the descriptor rides onto the entry,
+        // the entry hash stays the part BLAKE3.
+        let manifest = stored_manifest(&nodes);
+        assert_eq!(manifest.entries.len(), 1);
+        let e = &manifest.entries[0];
+        assert_eq!(e.offset, 0);
+        assert_eq!(e.len, part.len);
+        assert_eq!(e.hash, part.hash, "part BLAKE3 stays the entry hash");
+        let ec = e.ec.as_ref().expect("EC descriptor on the entry");
+        assert_eq!((ec.k, ec.m), (2, 1));
+        assert_eq!(ec.shards, part_shards, "the part's descriptor rides on");
+
+        // Register committed (the object is visible) + the ETag rule
+        // unchanged (md5 of the concat of the part MD5 DIGESTS - N — the
+        // part MD5s are over the PART bytes, not the shards).
+        let reg = head_object(&deps, "ecb", "k").await.unwrap();
+        assert_eq!(reg.size, 12);
+        let mut em = Md5::new();
+        em.update(part.md5);
+        assert_eq!(reg.etag, format!("{}-1", md5_hex(em)));
+        assert_eq!(res.etag, reg.etag);
+        assert_eq!(res.size, 12);
+
+        // The session row is gone (the register is the truth).
+        assert!(read_session(&deps, "ecb", "k", uid)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    /// Task 9 / Review Focus #1: the end-to-end pin — a multipart-EC
+    /// object reads back to the original bytes through the REAL read path
+    /// (get_object_stream, Task 4: shard fetch + ec::decode).
+    #[tokio::test]
+    async fn multipart_ec_readback() {
+        let n1 = MockNode::start(&node_hex(1)).await;
+        let n2 = MockNode::start(&node_hex(2)).await;
+        let n3 = MockNode::start(&node_hex(3)).await;
+        let meta = TestMeta::start(&n1.addr).await;
+        let deps = deps_of(&meta, &ring_of(&[&n1, &n2, &n3]));
+        let uid = "0123456789abcdef";
+        create_upload(&deps, "ecb", "k", uid)
+            .await
+            .expect("create session");
+        let content = b"hello world!";
+        let part = upload_part(
+            &deps,
+            "ecb",
+            "k",
+            uid,
+            1,
+            content.as_slice(),
+            BucketProtection::Erasure { k: 2, m: 1 },
+        )
+        .await
+        .expect("EC upload_part");
+        complete_upload(
+            &deps,
+            "ecb",
+            "k",
+            uid,
+            &[PartRequest {
+                part_number: 1,
+                etag: md5_digest_hex(&part.md5),
+            }],
+            BucketProtection::Erasure { k: 2, m: 1 },
+        )
+        .await
+        .expect("EC complete");
+
+        // The real read path: register -> manifest -> shard fetch -> decode.
+        let reg = head_object(&deps, "ecb", "k").await.unwrap();
+        let stream = get_object_stream(&deps, reg, None).await.unwrap();
+        let mut bytes = Vec::new();
+        let mut chunks = stream.chunks;
+        while let Some(chunk) = chunks.next().await {
+            bytes.extend_from_slice(&chunk.expect("read chunk"));
+        }
+        assert_eq!(bytes, content.to_vec());
+    }
+
+    /// Task 9 regression guard: Replication{3} bucket — the part lands as
+    /// ONE chunk on the 3 placed owners (no EC descriptor), the manifest
+    /// entry stays plain (ec: None), the register commits, and the object
+    /// reads back unchanged (the existing RF behavior, end to end).
+    #[tokio::test]
+    async fn multipart_rf_unchanged() {
+        let n1 = MockNode::start(&node_hex(1)).await;
+        let n2 = MockNode::start(&node_hex(2)).await;
+        let n3 = MockNode::start(&node_hex(3)).await;
+        let nodes = [&n1, &n2, &n3];
+        let meta = TestMeta::start(&n1.addr).await;
+        let ring = ring_of(&[&n1, &n2, &n3]);
+        let deps = deps_of(&meta, &ring);
+        let uid = "0123456789abcdef";
+        create_upload(&deps, "rfb", "k", uid)
+            .await
+            .expect("create session");
+        let content = b"hello world!";
+        let part = upload_part(
+            &deps,
+            "rfb",
+            "k",
+            uid,
+            1,
+            content.as_slice(),
+            BucketProtection::Replication { factor: 3 },
+        )
+        .await
+        .expect("RF upload_part");
+
+        // No EC descriptor; the part chunk sits under the part BLAKE3 on
+        // the 3 placed owners (r-fold, unchanged).
+        assert!(part.ec.is_none());
+        let placed =
+            placement::place(&part_chunk_key("rfb", "k", uid, 1), &ring.candidates(), 3).unwrap();
+        assert_eq!(
+            part.owners,
+            placed.iter().map(|o| NodeId(o.0)).collect::<Vec<_>>()
+        );
+        for o in &part.owners {
+            let owner = nodes
+                .iter()
+                .find(|n| n.addr == ring.addr_of(*o).unwrap())
+                .expect("ring member");
+            assert!(owner.has(&part.hash), "part chunk on owner {o:?}");
+        }
+
+        // Complete: the manifest entry stays plain (ec: None), the
+        // register commits, the session row is gone.
+        complete_upload(
+            &deps,
+            "rfb",
+            "k",
+            uid,
+            &[PartRequest {
+                part_number: 1,
+                etag: md5_digest_hex(&part.md5),
+            }],
+            BucketProtection::Replication { factor: 3 },
+        )
+        .await
+        .expect("RF complete");
+        let manifest = stored_manifest(&nodes);
+        assert_eq!(manifest.entries.len(), 1);
+        assert!(manifest.entries[0].ec.is_none(), "RF entry stays plain");
+        assert_eq!(manifest.entries[0].hash, part.hash);
+
+        // Read-back through the real read path (RF fetch_chunk).
+        let reg = head_object(&deps, "rfb", "k").await.unwrap();
+        let stream = get_object_stream(&deps, reg, None).await.unwrap();
+        let mut bytes = Vec::new();
+        let mut chunks = stream.chunks;
+        while let Some(chunk) = chunks.next().await {
+            bytes.extend_from_slice(&chunk.expect("read chunk"));
+        }
+        assert_eq!(bytes, content.to_vec());
     }
 }
