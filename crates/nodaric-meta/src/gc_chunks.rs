@@ -21,8 +21,11 @@
 //!    - `manifest_hash` of every living register,
 //!    - `prev` of every loaded manifest (V2 reference to the
 //!      predecessor manifest; V1 is always `None`),
-//!    - all entry hashes of every loaded manifest (fragments). The
-//!      manifest chunk itself is caught via its `manifest_hash`
+//!    - all entry hashes of every loaded manifest (fragments) — and
+//!      for an EC entry every `ec.shards[].hash` (Task 10: the k+m
+//!      shards are the stored chunks, the entry hash is the fragment
+//!      BLAKE3, not a chunk), with the shard owners into the owner map.
+//!      The manifest chunk itself is caught via its `manifest_hash`
 //!      (its storage key); its placement key (`manifest_chunk_key`,
 //!      T5) is NOT a storage key and does not land in the reference set
 //!      — the chunk lies under the content hash.
@@ -137,7 +140,7 @@ use nodaric_raftbase::NodeId;
 use serde::{Deserialize, Serialize};
 
 use crate::meta_group_key;
-use crate::object::{parse_manifest, parse_register, Manifest, UPLOADS_PREFIX};
+use crate::object::{parse_manifest, parse_register, Manifest, ManifestEntry, UPLOADS_PREFIX};
 use crate::service::MetaService;
 use crate::sm::MetaCmd;
 use crate::uploads::{parse_session, SessionPhase, SessionRow};
@@ -354,10 +357,10 @@ struct LeaderListResp {
 #[derive(Debug, Default)]
 struct OwnershipModel {
     /// Hash (hex) -> addresses of the committed owners (union over
-    /// all manifest entries + part owners of living upload sessions
-    /// that list the hash). Present = the hash has owner relation;
-    /// EMPTY set = owners exist but none is committed (lock, rule
-    /// (c)).
+    /// all manifest entries + EC shard owners (Task 10) + part owners
+    /// of living upload sessions that list the hash). Present = the
+    /// hash has owner relation; EMPTY set = owners exist but none is
+    /// committed (lock, rule (c)).
     owner_addrs: HashMap<String, HashSet<String>>,
     /// Hashes without owner relation (`register.manifest_hash`,
     /// `manifest.prev`): locked, but for different reasons
@@ -411,6 +414,48 @@ impl OwnershipModel {
         self.carriers
             .get(hash_hex)
             .is_some_and(|cs| cs.iter().any(|addr| committed.contains(addr)))
+    }
+}
+
+/// Reference marking of ONE manifest entry (Task 10, pure decision —
+/// unit-test foundation like [`plan_deletions`]): the entry hash and
+/// its owner addresses, and — for an EC entry — EVERY shard hash with
+/// its shard owner. The k+m shards of an EC entry are the stored
+/// chunks; `entry.hash` is the fragment BLAKE3, not a chunk — without
+/// the shard marking they look unreferenced and fall after the grace
+/// (live EC objects corrupt). One path with the sweep's phase-1 scan
+/// (no second reference model); fail-closed stays upstream (an
+/// incomplete manifest set aborts the pass before any deletion).
+fn mark_entry_refs(
+    entry: &ManifestEntry,
+    map: &ShardMap,
+    referenced: &mut HashSet<String>,
+    owner_addrs: &mut HashMap<String, HashSet<String>>,
+) {
+    let hex = hex32(&entry.hash);
+    referenced.insert(hex.clone());
+    // Task 4: owner addresses per hash (union over all manifests that
+    // list the hash); a non-committed owner yields no address
+    // (member_addr -> None).
+    let owners = owner_addrs.entry(hex).or_default();
+    for o in &entry.owners {
+        if let Some(addr) = member_addr(map, *o) {
+            owners.insert(addr.to_string());
+        }
+    }
+    // Task 10 (data-loss critical): every shard hash is a reference,
+    // every shard owner feeds the ownership model exactly like an
+    // entry owner — a referenced shard is protected on its owner node;
+    // a non-owner copy stays reclaimable under the safety rule.
+    if let Some(ec) = &entry.ec {
+        for shard in &ec.shards {
+            let shex = hex32(&shard.hash);
+            referenced.insert(shex.clone());
+            let sowners = owner_addrs.entry(shex).or_default();
+            if let Some(addr) = member_addr(map, shard.owner) {
+                sowners.insert(addr.to_string());
+            }
+        }
     }
 }
 
@@ -529,19 +574,7 @@ pub async fn orphan_sweep(deps: &SweepDeps<'_>) -> SweepReport {
                                 ownerless.insert(ph);
                             }
                             for entry in &manifest.entries {
-                                let hex = hex32(&entry.hash);
-                                referenced.insert(hex.clone());
-                                // Task 4: owner addresses per hash
-                                // (union over all manifests that list
-                                // the hash); a non-committed owner
-                                // yields no address (member_addr ->
-                                // None).
-                                let owners = owner_addrs.entry(hex).or_default();
-                                for o in &entry.owners {
-                                    if let Some(addr) = member_addr(&map, *o) {
-                                        owners.insert(addr.to_string());
-                                    }
-                                }
+                                mark_entry_refs(entry, &map, &mut referenced, &mut owner_addrs);
                             }
                         }
                         Err(e) => {
@@ -1033,6 +1066,8 @@ fn epoch_now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::object::{EcDescriptor, ShardRef};
+    use nodaric_config::PeerWire;
 
     fn stat(hex: &str, size: u64, mtime_ms: u64) -> ChunkStatWire {
         ChunkStatWire {
@@ -1429,5 +1464,192 @@ mod tests {
         // Recovery: a successful pass resets -> no longer frozen.
         h.record_pass(&SweepReport::default(), GC_FROZEN_AFTER + 1);
         assert!(!h.is_frozen());
+    }
+
+    // -------------------------------------------------------------------------
+    // Task 10 (ec-hybrid plan): GC-EC integration — the reference scan
+    // protects the shard chunks of EC entries. entry.hash of an EC entry
+    // is the fragment BLAKE3, NOT a stored chunk (the k+m shards are,
+    // each under its own hash) — without the marking the shards look
+    // unreferenced and fall after the grace (live EC objects corrupt).
+    // -------------------------------------------------------------------------
+
+    /// One committed member of the test map (address resolves via
+    /// `member_addr` like in the sweep).
+    fn peer(node_id_hex: &str, addr: &str) -> PeerWire {
+        PeerWire {
+            node_id: node_id_hex.to_string(),
+            public_key: String::new(),
+            addr: addr.to_string(),
+            metadata_weight: 1,
+            data_weight: 1,
+            generation: 1,
+        }
+    }
+
+    /// Test map: three committed members (node IDs 01/02/03 -> a:1,
+    /// b:1, c:1).
+    fn test_map() -> ShardMap {
+        let mut members = BTreeMap::new();
+        members.insert("01".repeat(16), peer(&"01".repeat(16), "a:1"));
+        members.insert("02".repeat(16), peer(&"02".repeat(16), "b:1"));
+        members.insert("03".repeat(16), peer(&"03".repeat(16), "c:1"));
+        ShardMap {
+            members,
+            ..Default::default()
+        }
+    }
+
+    /// EC(2,1) entry: fragment hash aa.. (NOT a stored chunk), shards
+    /// b1/b2/b3 owned by nodes 01/02/03 (a:1/b:1/c:1).
+    fn ec_entry() -> ManifestEntry {
+        ManifestEntry {
+            offset: 0,
+            len: 3,
+            hash: [0xaa; 32],
+            owners: vec![NodeId([1; 16]), NodeId([2; 16]), NodeId([3; 16])],
+            ec: Some(EcDescriptor {
+                k: 2,
+                m: 1,
+                shards: vec![
+                    ShardRef {
+                        hash: [0xb1; 32],
+                        owner: NodeId([1; 16]),
+                    },
+                    ShardRef {
+                        hash: [0xb2; 32],
+                        owner: NodeId([2; 16]),
+                    },
+                    ShardRef {
+                        hash: [0xb3; 32],
+                        owner: NodeId([3; 16]),
+                    },
+                ],
+            }),
+        }
+    }
+
+    /// Task 10 (data-loss critical): the reference scan marks EVERY
+    /// shard hash of an EC entry (not just the first) — the shards are
+    /// the stored chunks. On each owner node the shard survives even
+    /// when ancient (the reference argument beats the grace); the shard
+    /// owners feed the ownership model like entry owners: a non-owner
+    /// copy falls under the safety rule (verified carrier), an owner
+    /// copy never. A plain entry marks exactly as before.
+    #[test]
+    fn gc_keeps_ec_shard_chunks() {
+        let entry = ec_entry();
+        let map = test_map();
+        let mut referenced = HashSet::new();
+        let mut owner_addrs = HashMap::new();
+        mark_entry_refs(&entry, &map, &mut referenced, &mut owner_addrs);
+
+        // Every shard hash is marked + the fragment hash stays marked
+        // (mirrors the existing entry handling).
+        let frag = hex32(&[0xaa; 32]);
+        let shards = [
+            hex32(&[0xb1; 32]),
+            hex32(&[0xb2; 32]),
+            hex32(&[0xb3; 32]),
+        ];
+        for h in [&frag, &shards[0], &shards[1], &shards[2]] {
+            assert!(referenced.contains(h), "reference scan marks {h}");
+        }
+
+        // Carrier map: a/b/c carry their shard in this pass.
+        let mut carriers: HashMap<String, HashSet<String>> = HashMap::new();
+        for (i, h) in shards.iter().enumerate() {
+            let addr = ["a:1", "b:1", "c:1"][i];
+            carriers.insert(h.clone(), HashSet::from([addr.to_string()]));
+        }
+        let ownership = OwnershipModel {
+            owner_addrs,
+            ownerless: HashSet::new(),
+            carriers,
+        };
+        let grace = Duration::from_secs(3600);
+
+        // On each shard's owner node: referenced + ancient -> stays.
+        // (The bug: without the shard marking these are unreferenced
+        // orphans and fall after the grace.)
+        for (node, h) in [("a:1", &shards[0]), ("b:1", &shards[1]), ("c:1", &shards[2])] {
+            let stats = [stat(h, 3, 0)];
+            let (doomed, kept_ref, kept_fresh) =
+                plan_deletions(&referenced, &ownership, node, &stats, grace, u64::MAX);
+            assert!(doomed.is_empty(), "shard {h} on its owner stays");
+            assert_eq!((kept_ref, kept_fresh), (1, 0));
+        }
+
+        // Shard owners feed can_reclaim: a non-owner copy on d:1
+        // (verified carrier a:1) falls after grace — like entry owners.
+        let stats = [stat(&shards[0], 3, 0)];
+        let (doomed, _, _) =
+            plan_deletions(&referenced, &ownership, "d:1", &stats, grace, u64::MAX);
+        assert_eq!(
+            doomed,
+            vec![(shards[0].clone(), 3)],
+            "non-owner shard copy reclaims"
+        );
+
+        // A plain (non-EC) entry marks exactly as before: entry hash +
+        // owners, no shard path.
+        let plain = ManifestEntry {
+            offset: 0,
+            len: 3,
+            hash: [0xcc; 32],
+            owners: vec![NodeId([1; 16])],
+            ec: None,
+        };
+        let mut referenced2 = HashSet::new();
+        let mut owner_addrs2 = HashMap::new();
+        mark_entry_refs(&plain, &map, &mut referenced2, &mut owner_addrs2);
+        let plain_hex = hex32(&[0xcc; 32]);
+        assert!(referenced2.contains(&plain_hex));
+        assert_eq!(
+            owner_addrs2.get(&plain_hex),
+            Some(&HashSet::from(["a:1".to_string()]))
+        );
+    }
+
+    /// Task 10 flip side (carried from Task 9): an ORPHANED EC shard —
+    /// e.g. of an aborted multipart upload, the session row gone and NO
+    /// living manifest references the shard — stays unreferenced and
+    /// falls after the grace (orphan path). The fix marks only the
+    /// shards of LIVING manifests: GC neither over-deletes (live
+    /// shards) nor under-deletes (orphaned shards leak space).
+    #[test]
+    fn gc_collects_orphaned_ec_shard() {
+        let entry = ec_entry();
+        let map = test_map();
+        let mut referenced = HashSet::new();
+        let mut owner_addrs = HashMap::new();
+        mark_entry_refs(&entry, &map, &mut referenced, &mut owner_addrs);
+        let ownership = OwnershipModel {
+            owner_addrs,
+            ownerless: HashSet::new(),
+            carriers: HashMap::new(),
+        };
+
+        // The orphan shard (aborted upload): no living reference —
+        // the marking of the living entry does not reach it.
+        let orphan = hex32(&[0xd4; 32]);
+        assert!(
+            !referenced.contains(&orphan),
+            "orphaned shard stays unreferenced"
+        );
+
+        let grace = Duration::from_secs(3600);
+        // Ripe orphan -> collected (orphan path, node-independent).
+        let stats = [stat(&orphan, 3, 0)];
+        let (doomed, kept_ref, kept_fresh) =
+            plan_deletions(&referenced, &ownership, "z:1", &stats, grace, u64::MAX);
+        assert_eq!(doomed, vec![(orphan.clone(), 3)], "ripe orphan falls");
+        assert_eq!((kept_ref, kept_fresh), (0, 0));
+
+        // Young orphan: the grace stays (in-flight protection).
+        let (doomed, _, kept_fresh) =
+            plan_deletions(&referenced, &ownership, "z:1", &stats, grace, 1_000);
+        assert!(doomed.is_empty());
+        assert_eq!(kept_fresh, 1);
     }
 }
