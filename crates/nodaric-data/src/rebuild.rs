@@ -1840,12 +1840,23 @@ async fn migrate_manifest(
     let content = manifest_bytes(&v2);
     let new_hash = *blake3::hash(&content).as_bytes();
     // r from the owner count of the migrated entry: the placement at write
-    // used the same factor for fragment and manifest (Task 5).
+    // used the same factor for fragment and manifest (Task 5). EC jobs:
+    // `chunk` is the SHARD's own storage key — the entry hash (the fragment
+    // BLAKE3) never matches it, so match the entry whose `ec.shards` lists
+    // the shard under the missing owner (C1: otherwise the lookup falls
+    // through to r=1 and the successor manifest lands on ONE node).
     let r = aff
         .manifest
         .entries
         .iter()
-        .find(|e| e.hash == *chunk)
+        .find(|e| {
+            e.hash == *chunk
+                || e.ec.as_ref().is_some_and(|ec| {
+                    ec.shards
+                        .iter()
+                        .any(|s| s.hash == *chunk && s.owner == missing)
+                })
+        })
         .map(|e| e.owners.len().max(1))
         .unwrap_or(1);
     let mkey = manifest_chunk_key(&new_hash);
@@ -1857,13 +1868,11 @@ async fn migrate_manifest(
         .filter(|o| !(deps.dead)(&o.to_string()))
         .collect();
     if mowners.is_empty() {
-        // The placement picked only dead owners. The EC successor manifest
-        // is placed with r=1 (the `find(e.hash == chunk)` lookup above does
-        // not match an EC entry — `chunk` is the SHARD's own key, not the
-        // fragment hash), so the single pick can be the dead shard owner —
-        // and the placement is deterministic (same hash + membership), so a
-        // retry picks the same dead node and can never recover. The manifest
-        // must land on a node a reader can fetch it from (content-addressed
+        // The placement picked only dead owners — deterministic (same
+        // hash + membership), so a retry picks the same dead nodes and
+        // can never recover. Reachable when the dead set covers the whole
+        // placement (e.g. several nodes down at once). The manifest must
+        // land on a node a reader can fetch it from (content-addressed
         // over all data nodes): fall back to healthy committed candidates
         // before giving up. The `Err` below then only fires when there is
         // genuinely no healthy carrier left.

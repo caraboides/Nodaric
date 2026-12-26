@@ -563,6 +563,31 @@ async fn ec_full_lifecycle() {
         }
     }
 
+    // C1 pin: the V2 SUCCESSOR manifest is replicated at the EC entry's
+    // owner count (r=3 — k+m owners), NOT r=1: count the nodes carrying
+    // the V2 manifest hash (the register's manifest_hash = BLAKE3 of the
+    // successor bytes). Node A is committed but DEAD: the deterministic
+    // placement may pick A, and the healthy filter then leaves 2 — the
+    // physical maximum with one node down (the `mowners.len() < r` warn
+    // covers that case); otherwise all three of B/C/D carry it. Either
+    // way >= 2 — the r=1 bug placed exactly ONE copy (silent permanent
+    // loss when that single carrier dies).
+    let v2_manifest_hash = obj3.register.manifest_hash;
+    let carriers = handles
+        .iter()
+        .filter(|h| {
+            h.chunks()
+                .expect("chunk-store")
+                .inventory()
+                .unwrap()
+                .contains(&v2_manifest_hash)
+        })
+        .count();
+    assert!(
+        carriers >= 2,
+        "step 3: the V2 successor manifest is replicated r=3 (the dead node may drop it to 2) — found {carriers} carriers"
+    );
+
     // The alarm cleared: the healthy pass re-derives an empty degraded list.
     wait_until(Duration::from_secs(30), || async {
         for h in handles.iter() {
