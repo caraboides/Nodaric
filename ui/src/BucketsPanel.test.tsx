@@ -162,6 +162,41 @@ describe("BucketsPanel", () => {
     expect(calls.filter((c) => c.url === "/v1/ui/buckets" && (c.init?.method ?? "GET") === "GET")).toHaveLength(2);
   });
 
+  // Task 7 follow-up (EC-by-default): creating WITHOUT touching the Factor
+  // field must yield an EC bucket — the body carries no factor, so the
+  // route issues AddBucket (the EC(2,1) default; pinned Rust-side by
+  // bucket_create_defaults_to_ec). Transparency -> trust: the dialog SEES
+  // the default (the hint), never a hidden replication prefill.
+  it("create_dialog_defaults_to_ec", async () => {
+    vi.useFakeTimers();
+    const calls = stubFetch((call) => {
+      if (call.url === "/v1/ui/buckets" && call.init?.method === "POST") {
+        return jsonResponse(
+          { name: "fresh", factor: 3, owner: "admin", protection: { Erasure: { k: 2, m: 1 } } },
+          201,
+        );
+      }
+      return listRoute()(call);
+    });
+    render(<BucketsPanel />);
+    await flush();
+
+    fireEvent.click(screen.getByRole("button", { name: "Create bucket" }));
+    const dialog = screen.getByTestId("create-dialog");
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "fresh" } });
+    // The Factor field starts EMPTY (an empty number input reads as null
+    // to jest-dom) and the EC default is visible.
+    expect(within(dialog).getByLabelText("Factor")).toHaveValue(null);
+    expect(within(dialog).getByText(/EC \(2\+1\) default/)).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+    await flush();
+
+    const post = calls.find((c) => c.url === "/v1/ui/buckets" && c.init?.method === "POST");
+    expect(post).toBeDefined();
+    // No factor in the body -> the route takes the EC path (AddBucket).
+    expect(JSON.parse(String(post?.init?.body))).toEqual({ name: "fresh" });
+  });
+
   it("patch_dialog_sends_factor_or_owner", async () => {
     vi.useFakeTimers();
     const calls = stubFetch((call) => {

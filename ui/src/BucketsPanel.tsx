@@ -185,7 +185,13 @@ function ProtectionBadge({ protection }: { protection: UiBucketProtection }) {
   );
 }
 
-/** Create-Dialog (Task 4): POST /v1/ui/buckets {"name", "factor"?}. */
+/**
+ * Create-Dialog (Task 4; Task 7 follow-up): POST /v1/ui/buckets
+ * {"name", "factor"?}. Factor EMPTY (the default) = the EC(2,1) default —
+ * the body carries no factor, so the route issues AddBucket; a factor is
+ * the explicit replication opt-in. Transparency -> trust: the dialog SEES
+ * the default (the hint below the field), it is never hidden in a prefill.
+ */
 function CreateDialog({
   onClose,
   onSubmit,
@@ -196,7 +202,9 @@ function CreateDialog({
   error: string | null;
 }) {
   const [name, setName] = useState("");
-  const [factor, setFactor] = useState("3");
+  // Empty = EC(2,1) default (Task 7): the untouched dialog creates an EC
+  // bucket — never a hidden replication prefill.
+  const [factor, setFactor] = useState("");
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
@@ -230,8 +238,12 @@ function CreateDialog({
               type="number"
               min={3}
               value={factor}
+              aria-describedby="create-factor-hint"
               onChange={(e) => setFactor(e.target.value)}
             />
+            <div id="create-factor-hint" className="form-text">
+              Empty = EC (2+1) default; a factor switches the bucket to replication.
+            </div>
           </div>
           {error && <p className="text-danger">{error}</p>}
           <button

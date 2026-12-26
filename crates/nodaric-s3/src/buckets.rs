@@ -39,8 +39,10 @@ pub trait S3Backend: Send + Sync + 'static {
     /// Local S3 users (SigV4 lookup, Task-8 register).
     fn s3_users(&self) -> BoxFuture<'static, BTreeMap<String, S3User>>;
 
-    /// CreateBucket: config `client_write` (`AddBucketWithFactor`, factor
-    /// default 3 — S3 sends no factor, the admin route sets the real one).
+    /// CreateBucket: config `client_write` (`AddBucket` — the EC(2,1)
+    /// default per the ec-hybrid plan, Task 7; S3 sends no protection
+    /// parameter — replication stays the explicit opt-in via the admin
+    /// route's factor).
     fn create_bucket(&self, name: String, owner: String)
         -> BoxFuture<'static, Result<(), S3Error>>;
 
