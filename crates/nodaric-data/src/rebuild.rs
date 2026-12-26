@@ -1851,11 +1851,28 @@ async fn migrate_manifest(
     let mkey = manifest_chunk_key(&new_hash);
     let order = placement::place(&mkey, &ring.candidates(), r)
         .map_err(|e| format!("manifest placement: {e}"))?;
-    let mowners: Vec<NodeId> = order
+    let mut mowners: Vec<NodeId> = order
         .into_iter()
         .map(|o| NodeId(o.0))
         .filter(|o| !(deps.dead)(&o.to_string()))
         .collect();
+    if mowners.is_empty() {
+        // The placement picked only dead owners. The EC successor manifest
+        // is placed with r=1 (the `find(e.hash == chunk)` lookup above does
+        // not match an EC entry — `chunk` is the SHARD's own key, not the
+        // fragment hash), so the single pick can be the dead shard owner —
+        // and the placement is deterministic (same hash + membership), so a
+        // retry picks the same dead node and can never recover. The manifest
+        // must land on a node a reader can fetch it from (content-addressed
+        // over all data nodes): fall back to healthy committed candidates
+        // before giving up. The `Err` below then only fires when there is
+        // genuinely no healthy carrier left.
+        mowners = ring_order(&new_hash, &ring)
+            .into_iter()
+            .filter(|o| !(deps.dead)(&o.to_string()))
+            .take(r.max(1))
+            .collect();
+    }
     if mowners.is_empty() {
         return Err(format!(
             "manifest chunk {}: no healthy placement owner",
