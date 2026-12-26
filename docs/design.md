@@ -178,25 +178,42 @@ The three owners of a chunk are recorded at placement time in the manifest and
 not recomputed from the ring on every access. The ring serves as a hint for
 repair and replacement.
 
-### Replication factor per bucket
+### Data protection per bucket
 
-The replication factor for data is part of the bucket metadata, default 3. It applies
-to chunks; metadata replication stays cluster-wide at 3. Any value from 3
-up to the number of nodes with data weight is allowed. r=2 is rejected: its quorum
-is 2, so no single node failure survives. The quorum is the majority of r.
+Each bucket carries a data-protection mode in its metadata. **The default is
+erasure coding EC(2,1)** (`Erasure { k: 2, m: 1 }`): every fragment is split into
+k=2 data shards plus m=1 parity shard (byte-wise XOR single-parity) placed on
+k+m=3 disjoint nodes. Storage overhead is (k+m)/k = 1.5x against replication's 3x,
+which doubles usable capacity on a 3-node cluster. The write stays all-confirm —
+all k+m shards are fsync-confirmed before the register commit and the 200 — so the
+invariant holds: a write that answers 200 is readable afterwards, and a degraded
+read recovers a missing shard from the survivors. Full design and rationale:
+`design-ec-hybrid.md`.
 
-The replicas of one object sit on disjoint nodes; no node holds two replicas
-of the same chunk. As soon as rack or zone information exists, a
-failure-domain rule follows from it: one replica per domain, where possible.
+**The m=1 cliff.** One parity shard means the cluster survives the loss of one
+node, but a second failure inside the degraded window loses data when no disjoint
+rebuild target exists — on a 3-node cluster a dead node leaves the two survivors
+both as sources, so there is no target until that node returns with its data intact
+or a further node joins. The rebuild surface raises a loud alarm when an EC stripe
+is degraded with no rebuild target. Adding a 4th node removes the deadlock: a
+disjoint target then always exists.
 
-A bucket with factor r can only be created if enough nodes with data weight
-exist. If the number falls below it, existing objects stay readable and new
-writes report an error instead of silently under-replicating.
+**Replication is the explicit opt-in** (`Replication { factor }`, the former
+default). It applies to chunks; any value from 3 up to the number of nodes with
+data weight is allowed; r=2 is rejected (quorum 2, so no single node failure
+survives). Replicas of one object sit on disjoint nodes — no node holds two
+replicas of the same chunk — and a rack/zone failure-domain rule (one replica per
+domain) follows once that information exists. A bucket can be created only if
+enough nodes with data weight exist; if the number falls below it, existing objects
+stay readable and new writes report an error instead of silently under-replicating.
+`PutObject` answers 200 as soon as all r chunks are fsync-confirmed; if one replica
+is unreachable the write path answers `503`. Repair runs in the background.
 
-`PutObject` answers 200 as soon as all r chunks are fsync-confirmed. If one replica
-is unreachable, the write path answers `503`; it does not write under-replicated.
-Repair runs in the background. The reply path may wait for a commit,
-but never breaks off with success before all replicas have confirmed.
+**The metadata plane is unchanged** by the bucket mode: the object register, the
+manifest chunk, and the shard Raft groups stay replicated cluster-wide at 3. Only
+object data uses EC or replication. Creating a bucket defaults to EC; switching a
+bucket between EC and replication is an admin action guarded by validation (EC needs
+k>=1, m>=1 and at least k+m nodes with data weight).
 
 A shard split quiescies the area, catches up the log, then switches over. The
 area is briefly unwritable during that, in the millisecond range.
