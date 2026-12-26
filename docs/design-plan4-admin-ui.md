@@ -1,6 +1,6 @@
 # Nodaric Plan 4: Admin UI as a Write Surface
 
-- **Status:** Implemented (approved + landed 2026-12-06; see `docs/plans/2026-12-06-admin-ui.md`)
+- **Status:** Implemented (approved + landed 2026-12-06)
 - **Scope:** one plan; follow-up plan "Plan 5" carries the old Plan-3 backlog (restic + 8 maintenance points, `docs/plan4-backlog.md` → renamed/taken over at Plan-5 start)
 - **Basis:** `docs/design.md` (operations surface, amendment see below), `docs/design-plan3-object-s3-rebuild.md`, merged state `main` = `2cdf654`
 

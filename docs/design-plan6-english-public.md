@@ -1,6 +1,6 @@
 # Nodaric Plan 6: Simple English, Backlog, README, Public Preparation
 
-- **Status:** Implemented (approved + landed; see `docs/plans/2026-12-07-english-public.md`)
+- **Status:** Implemented (approved + landed)
 - **Scope:** One plan. The operator wants to make the project public. Plan 6 does four things:
   (1) converts all project text to simple English, (2) works off the remaining backlog,
   (3) writes the README, (4) rewrites the git history so the work-email disappears.

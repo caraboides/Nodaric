@@ -143,7 +143,6 @@ Historical wave designs (point-in-time records; status lines say Implemented):
 - `docs/design-status-indicator.md` — writability status indicator.
 
 Reference and ledger:
-- `docs/plans/` — step-by-step implementation plans, one per phase.
 - `docs/plan4-backlog.md` — backlog ledger with done pointers.
 - `docs/review-2026-12-01.md` — design review snapshot (2026-12-01).
 - `docs/publishing.md` — repo publishing / migration guide.

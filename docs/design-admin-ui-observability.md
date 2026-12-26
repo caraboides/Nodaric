@@ -1,6 +1,6 @@
 # Admin UI: Observability & Polish — Design
 
-Date: 2026-12-09. Status: Implemented (approved by the operator 2026-12-09; see `docs/plans/2026-12-09-admin-ui-observability.md`).
+Date: 2026-12-09. Status: Implemented (approved by the operator 2026-12-09).
 Location note: the repo convention is `docs/design-*.md` (see `design-user-management.md`,
 `design-tabler-ui.md`), so this spec lives there instead of `docs/superpowers/specs/`.
 

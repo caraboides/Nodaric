@@ -1,6 +1,6 @@
 # Status indicator design — cluster writability
 
-Status: Implemented (see `docs/plans/2026-12-12-status-indicator.md`).
+Status: Implemented.
 
 ## Intent
 

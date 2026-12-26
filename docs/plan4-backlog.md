@@ -4,20 +4,18 @@ As of: 2026-12-07. This file holds what was ledgered out of Plan 3 and later dem
 the operator, until the Plan-4 brainstorming turns it into a spec.
 
 **Update 2026-12-06:** The UI write-surface requirement is transferred and implemented
-in Plan 4 — Spec: `docs/design-plan4-admin-ui.md`, Plan: `docs/plans/2026-12-06-admin-ui.md`
+in Plan 4 — Spec: `docs/design-plan4-admin-ui.md`
 (branch feat/admin-ui; landed: admin login with token CLI, bucket management, file browser
 with upload/download/delete and recursive delete jobs — see runbook section «Admin UI»).
 The remaining backlog (points 1–9: restic + 8 maintenance points) becomes **Plan 5**; operator
 requirement on restic scope: **backup and restore** both in scope. This file stays the
 collection point until Plan 5 has a spec.
 
-**Update 2026-12-07:** Plan 5 has landed (Spec: `docs/design-plan5-restic-maintenance.md`,
-Plan: `docs/plans/2026-12-07-restic-maintenance.md`; branch feat/restic-maintenance) — points 1–9
+**Update 2026-12-07:** Plan 5 has landed (Spec: `docs/design-plan5-restic-maintenance.md`; branch feat/restic-maintenance) — points 1–9
 below are done (pointer per point). This file stays the collection point for the open
 candidates (Plan-6 section below).
 
-**Update 2026-12-08:** Plan 6 has landed (Plan: `docs/plans/2026-12-07-english-public.md`;
-branch feat/english-public) — all six remaining candidates below are done (pointer per
+**Update 2026-12-08:** Plan 6 has landed (branch feat/english-public) — all six remaining candidates below are done (pointer per
 point, Tasks 6–11). No open candidates remain in this file.
 
 ## From the Plan-4 backlog (deferred minors + explicit deferrals)
@@ -61,7 +59,7 @@ point, Tasks 6–11). No open candidates remain in this file.
 ## New operator requirement: admin UI becomes a write surface (2026-12-06)
 
 **Status: transferred and implemented in Plan 4 (2026-12-06).** Spec:
-`docs/design-plan4-admin-ui.md`; Plan: `docs/plans/2026-12-06-admin-ui.md`;
+`docs/design-plan4-admin-ui.md`;
 ops doc: `docs/runbook-dev-cluster.md`, section «Admin UI».
 
 **Operator decision: the "UI is read-only" rule from `design.md` (operations surface) is
