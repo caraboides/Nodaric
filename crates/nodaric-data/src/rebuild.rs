@@ -388,6 +388,13 @@ pub struct RebuildQueue {
     /// unnoticed until the restart, although the warn "next tick retries"
     /// promises). Runtime flag, not persisted.
     dirty: std::cell::Cell<bool>,
+    /// Latest degraded EC stripes without a rebuild target (m=1 cliff,
+    /// Task 6 alarm). RUNTIME ONLY — not part of [`QueueFile`]: the list
+    /// is re-derived by every detection pass ([`detect_and_enqueue_full`]
+    /// parks it here), so a restart shows it again after the first tick.
+    /// Rendezvous for the HTTP handler: it reads the queue under the same
+    /// lock as the jobs — no second scan.
+    degraded_ec_no_target: Vec<DegradedEcNoTarget>,
 }
 
 impl RebuildQueue {
@@ -402,6 +409,7 @@ impl RebuildQueue {
             jobs: Vec::new(),
             next_id: 1,
             dirty: std::cell::Cell::new(false),
+            degraded_ec_no_target: Vec::new(),
         };
         let Ok(bytes) = std::fs::read(&path) else {
             return empty();
@@ -437,6 +445,7 @@ impl RebuildQueue {
             jobs: file.jobs,
             next_id,
             dirty: std::cell::Cell::new(false),
+            degraded_ec_no_target: Vec::new(),
         }
     }
 
@@ -444,6 +453,14 @@ impl RebuildQueue {
     /// coordinator task can keep working undisturbed during the scan.
     pub fn jobs(&self) -> Vec<RebuildJob> {
         self.jobs.clone()
+    }
+
+    /// Snapshot of the latest degraded EC stripes without a rebuild target
+    /// (m=1 cliff, Task 6 alarm). Written by [`detect_and_enqueue_full`]
+    /// (same pass, same writer); read by the HTTP handler under the same
+    /// lock as [`jobs`](Self::jobs) — no second scan.
+    pub fn degraded_ec_no_target(&self) -> Vec<DegradedEcNoTarget> {
+        self.degraded_ec_no_target.clone()
     }
 
     /// One job by id (seam for Task 15).
@@ -637,6 +654,10 @@ pub async fn detect_and_enqueue_full(deps: &mut RebuildDeps<'_>) -> DetectOutcom
         deps.dead,
         deps.queue,
     );
+    // Task 6 (alarm): park the CURRENT degraded list in the queue's alarm
+    // slot — the HTTP handler reads it under the same lock as the jobs
+    // (no second scan). Runtime only: re-derived by this pass, every tick.
+    deps.queue.degraded_ec_no_target = degraded.clone();
     if no_target > 0 {
         tracing::warn!(
             "rebuild: {no_target} entries without a disjoint target — replication is only recoverable with more nodes (data weight)"
@@ -1294,24 +1315,33 @@ pub struct HistoryEntry {
 /// Telemetry report (Task 16): `coordinator` = address of the config
 /// leader (None without [raft]); `jobs` = active jobs (queued/running);
 /// `history` = the last [`REBUILD_HISTORY_LIMIT`] done/failed jobs (newest
-/// first).
+/// first); `degraded_ec_no_target` = EC stripes degraded with no rebuild
+/// target (m=1 cliff — the Task 6 alarm; empty when none).
 #[derive(Debug, Clone, Serialize)]
 pub struct RebuildReport {
     pub coordinator: Option<String>,
     pub jobs: Vec<JobReport>,
     pub history: Vec<HistoryEntry>,
+    /// EC stripes whose shard owner is dead/missing and for which NO
+    /// disjoint rebuild target exists (Task 5 signal, Task 6 alarm): the
+    /// stripe stays degraded until the dead node rejoins or a new node
+    /// joins — one more node failure would lose data.
+    pub degraded_ec_no_target: Vec<DegradedEcNoTarget>,
 }
 
 /// Builds the telemetry report (Task 16, pure — unit-test foundation):
 /// active jobs (queued/running) into `jobs`, the last
 /// [`REBUILD_HISTORY_LIMIT`] done/failed jobs (newest first) into
-/// `history`. A failed job in retry backoff therefore appears twice — once
-/// in the history (as failed) and, once the retry fires, again in `jobs`
-/// (as queued): the honest view, errors and success both visible.
+/// `history`, and the degraded-EC-no-target list (Task 6 alarm — from the
+/// queue's alarm slot, [`RebuildQueue::degraded_ec_no_target`]) into
+/// `degraded_ec_no_target`. A failed job in retry backoff therefore appears
+/// twice — once in the history (as failed) and, once the retry fires, again
+/// in `jobs` (as queued): the honest view, errors and success both visible.
 pub fn build_report(
     jobs: &[RebuildJob],
     coordinator: Option<String>,
     now_ms: u64,
+    degraded_ec_no_target: Vec<DegradedEcNoTarget>,
 ) -> RebuildReport {
     let active: Vec<JobReport> = jobs
         .iter()
@@ -1337,6 +1367,7 @@ pub fn build_report(
         coordinator,
         jobs: active,
         history,
+        degraded_ec_no_target,
     }
 }
 
@@ -2989,7 +3020,7 @@ mod tests {
         done.finished_ms = Some(3_000_000);
 
         let jobs = vec![running, queued, done];
-        let report = build_report(&jobs, Some("127.0.0.1:9004".into()), now);
+        let report = build_report(&jobs, Some("127.0.0.1:9004".into()), now, Vec::new());
         assert_eq!(report.coordinator.as_deref(), Some("127.0.0.1:9004"));
         assert_eq!(report.jobs.len(), 2, "queued + running are active");
         assert_eq!(report.history.len(), 1, "done enters the history");
@@ -2997,6 +3028,8 @@ mod tests {
         let v = serde_json::to_value(&report).unwrap();
         assert!(v["coordinator"].is_string());
         assert!(v["jobs"].is_array() && v["history"].is_array());
+        // Task 6 alarm field (wire contract for ui/src/types.ts).
+        assert!(v["degraded_ec_no_target"].is_array());
 
         // Job field names (contract for Task 17).
         let jr = &v["jobs"][0];
@@ -3094,10 +3127,10 @@ mod tests {
         j.bytes_total = 100;
         j.started_ms = Some(0);
         j.bytes_done = 80;
-        let r1 = build_report(&[j.clone()], None, 1_000);
+        let r1 = build_report(&[j.clone()], None, 1_000, Vec::new());
         assert_eq!(r1.jobs[0].pct, 80);
         j.bytes_done = 30; // source fallback: regression.
-        let r2 = build_report(&[j], None, 1_000);
+        let r2 = build_report(&[j], None, 1_000, Vec::new());
         assert_eq!(
             r2.jobs[0].pct, 30,
             "regression: clamped actual state, never negative"
@@ -3122,7 +3155,7 @@ mod tests {
         for id in 26..=28u64 {
             jobs.push(job(id, JobState::Running));
         }
-        let report = build_report(&jobs, None, 100_000);
+        let report = build_report(&jobs, None, 100_000, Vec::new());
         assert_eq!(REBUILD_HISTORY_LIMIT, 20);
         assert_eq!(report.history.len(), REBUILD_HISTORY_LIMIT);
         assert_eq!(report.jobs.len(), 3, "running stay active");
@@ -3139,7 +3172,7 @@ mod tests {
         let mut f = job(29, JobState::Failed);
         f.started_ms = Some(50_000);
         f.last_attempt_ms = Some(51_000);
-        let report2 = build_report(&[jobs.clone(), vec![f]].concat(), None, 100_000);
+        let report2 = build_report(&[jobs.clone(), vec![f]].concat(), None, 100_000, Vec::new());
         assert_eq!(
             report2.history.first().unwrap().job.id,
             29,
@@ -3794,6 +3827,74 @@ mod tests {
             .expect("degraded read");
         assert_eq!(obj.bytes, content);
         assert_eq!(obj.manifest.version, 1, "no migration without a job");
+    }
+
+    /// Task 6 (m=1 cliff alarm): an EC stripe degraded with NO rebuild
+    /// target must reach the operator surface. The SAME detection pass
+    /// that enqueues parks the degraded list in the queue's alarm slot
+    /// (the rendezvous for the HTTP handler — no second scan), and
+    /// `build_report` carries it into the `RebuildReport`. A healthy pass
+    /// keeps the alarm empty (no false alarm).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn report_flags_degraded_no_target() {
+        let h = EcHarness::new(3).await;
+        let content: &[u8] = b"cliff alarm!!";
+        put_object(
+            &h.write_deps,
+            "ecb",
+            "k",
+            content,
+            None,
+            BucketProtection::Erasure { k: 2, m: 1 },
+        )
+        .await
+        .expect("EC put");
+
+        let manifest = get_object(&h.write_deps, "ecb", "k", None)
+            .await
+            .expect("read")
+            .manifest;
+        let ec = manifest.entries[0].ec.as_ref().expect("EC descriptor");
+        let lost = &ec.shards[0];
+        h.kill(lost.owner, false);
+
+        let dead = |hex: &str| h.dead.lock().unwrap().contains(hex);
+        let mut queue = RebuildQueue::load("/nonexistent/rebuild-queue.json");
+        let outcome = detect_and_enqueue_full(&mut RebuildDeps {
+            role: &h.role,
+            meta: &h.meta.meta,
+            cluster_id: "test",
+            dead: &dead,
+            queue: &mut queue,
+        })
+        .await;
+        assert_eq!(outcome.enqueued, 0, "premise: m=1 cliff — no disjoint target");
+
+        // The detection pass parks the degraded stripe in the queue's
+        // alarm slot (what the handler reads under the same lock).
+        assert_eq!(queue.degraded_ec_no_target().len(), 1, "alarm slot filled");
+
+        // The report path carries it into the RebuildReport (Task 6 alarm).
+        let report = build_report(&queue.jobs(), None, now_ms(), queue.degraded_ec_no_target());
+        assert_eq!(report.degraded_ec_no_target.len(), 1, "the report flags the cliff");
+        let d = &report.degraded_ec_no_target[0];
+        assert_eq!(d.shard, lost.hash);
+        assert_eq!(d.missing_owner, lost.owner);
+        assert_eq!(d.object_key, nodaric_meta::object_key("ecb", "k"));
+
+        // Healthy pass: no degraded stripe -> the alarm stays empty.
+        h.revive(lost.owner);
+        let mut queue2 = RebuildQueue::load("/nonexistent/rebuild-queue.json");
+        detect_and_enqueue_full(&mut RebuildDeps {
+            role: &h.role,
+            meta: &h.meta.meta,
+            cluster_id: "test",
+            dead: &dead,
+            queue: &mut queue2,
+        })
+        .await;
+        let report2 = build_report(&queue2.jobs(), None, now_ms(), queue2.degraded_ec_no_target());
+        assert!(report2.degraded_ec_no_target.is_empty(), "no false alarm");
     }
 
     fn node_hex(n: u8) -> String {

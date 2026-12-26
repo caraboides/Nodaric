@@ -129,17 +129,34 @@ export interface RebuildHistoryEntry extends RebuildJob {
 }
 
 /**
+ * One EC stripe degraded with no rebuild target (m=1 cliff — Task 6 alarm,
+ * serde `DegradedEcNoTarget`): a shard owner is dead/missing and no
+ * disjoint target exists — the stripe stays degraded until the dead node
+ * rejoins or a new node joins. `object_key`/`shard` hex, `missing_owner`
+ * the 32-char hex node id.
+ */
+export interface DegradedEcNoTarget {
+  object_key: string;
+  shard: string;
+  missing_owner: string;
+}
+
+/**
  * Telemetry report: `coordinator` = address of the config leader (null without
  * [raft]); `jobs` = only active (queued/running); `history` = the last 20
  * done/failed, newest first. On followers the pointer pattern:
  * `coordinator` set, `jobs`/`history` empty. The same job id can reappear
  * in `jobs` after a failed history entry (retry) — never
  * simultaneously in both lists (ledger M3, Task-16 review).
+ * `degraded_ec_no_target` = the m=1 cliff alarm (Task 6): EC stripes with a
+ * missing shard and no rebuild target — non-empty means the system is
+ * vulnerable (one more node failure loses data).
  */
 export interface RebuildReport {
   coordinator: string | null;
   jobs: RebuildJob[];
   history: RebuildHistoryEntry[];
+  degraded_ec_no_target: DegradedEcNoTarget[];
 }
 
 // ---------------------------------------------------------------------------

@@ -436,19 +436,26 @@ async fn rebuild(State(state): State<Arc<AppState>>) -> Json<RebuildReport> {
             coordinator: None,
             jobs: Vec::new(),
             history: Vec::new(),
+            degraded_ec_no_target: Vec::new(),
         });
     };
     if view.role.is_leader().await {
         // Coordinator: live state of the queue (snapshot under the lock; the
-        // coordinator task stays the only writer).
-        let jobs = match &state.rebuild_queue {
-            Some(q) => q.lock().await.jobs(),
-            None => Vec::new(),
+        // coordinator task stays the only writer). Jobs + the m=1 cliff
+        // alarm slot (Task 6) in ONE lock grab — the detection pass writes
+        // both, no second scan.
+        let (jobs, degraded) = match &state.rebuild_queue {
+            Some(q) => {
+                let q = q.lock().await;
+                (q.jobs(), q.degraded_ec_no_target())
+            }
+            None => (Vec::new(), Vec::new()),
         };
         return Json(build_report(
             &jobs,
             Some(state.self_entry.addr.to_string()),
             now_ms(),
+            degraded,
         ));
     }
     // Pointer: leader address from the committed membership (watcher view) —
@@ -461,6 +468,7 @@ async fn rebuild(State(state): State<Arc<AppState>>) -> Json<RebuildReport> {
         coordinator,
         jobs: Vec::new(),
         history: Vec::new(),
+        degraded_ec_no_target: Vec::new(),
     })
 }
 

@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { IconAlertTriangle } from "@tabler/icons-react";
 import type { MemberInfo, RebuildHistoryEntry, RebuildJob, RebuildJobState, RebuildReport } from "./types";
 import { timeAgo } from "./time";
 import "./rebuild.css";
@@ -195,6 +196,34 @@ function HistoryTable({ history }: { history: RebuildHistoryEntry[] }) {
 }
 
 /**
+ * m=1 cliff alarm (Task 6): EC stripes whose shard owner is dead/missing and
+ * for which NO rebuild target exists — the system is vulnerable right now
+ * (one more node failure loses data). Loud, plain, honest: what is degraded,
+ * why there is no rebuild target, and the risk. Soft warning badge per the
+ * design contract (bg-warning-lt, decorative icon with a text label, 8px
+ * rhythm). Shown only while the report carries degraded stripes.
+ */
+function EcCliffWarning({ count }: { count: number }) {
+  return (
+    <div
+      className="bg-warning-lt rounded d-flex align-items-start gap-2 p-3 mb-2"
+      role="alert"
+      data-testid="ec-cliff-warning"
+    >
+      <IconAlertTriangle aria-hidden="true" size={18} className="text-warning flex-shrink-0" />
+      <div>
+        <p className="mb-1 fw-semibold">
+          EC degraded — {count} {count === 1 ? "stripe is" : "stripes are"} missing a shard.
+        </p>
+        <p className="mb-0">
+          No rebuild target — a separate node is needed. Risk: one more node failure loses data.
+        </p>
+      </div>
+    </div>
+  );
+}
+
+/**
  * Pure rendering: ring + flow table + history + pointer/empty states.
  * Without fetch — for tests directly playable with report+members.
  */
@@ -207,6 +236,9 @@ export function RebuildView({ report, members }: { report: RebuildReport; member
   return (
     <div className="card">
       <div className="card-body">
+        {report.degraded_ec_no_target.length > 0 && (
+          <EcCliffWarning count={report.degraded_ec_no_target.length} />
+        )}
         {report.coordinator !== null && (
           <p className="text-secondary mb-2">Coordinator: {report.coordinator}</p>
         )}

@@ -30,7 +30,12 @@ const runningJob: RebuildJob = {
   sources_observed: true,
 };
 
-const emptyReport: RebuildReport = { coordinator: null, jobs: [], history: [] };
+const emptyReport: RebuildReport = {
+  coordinator: null,
+  jobs: [],
+  history: [],
+  degraded_ec_no_target: [],
+};
 
 const jsonResponse = (report: RebuildReport) => ({
   ok: true,
@@ -46,7 +51,14 @@ describe("RebuildPanel (polling container)", () => {
   it("renders ring with nodes and flow (2 nodes, 1 running job)", async () => {
     vi.stubGlobal(
       "fetch",
-      vi.fn().mockResolvedValue(jsonResponse({ coordinator: "127.0.0.1:9001", jobs: [runningJob], history: [] })),
+      vi.fn().mockResolvedValue(
+        jsonResponse({
+          coordinator: "127.0.0.1:9001",
+          jobs: [runningJob],
+          history: [],
+          degraded_ec_no_target: [],
+        }),
+      ),
     );
     render(<RebuildPanel members={members} />);
 
@@ -117,13 +129,53 @@ describe("RebuildView (rendering)", () => {
     render(<RebuildView report={emptyReport} members={members} />);
     expect(screen.getByText("No rebuild active")).toBeInTheDocument();
     expect(screen.queryByText(/Coordinator:/)).toBeNull();
+    // No degraded stripes -> no m=1 cliff warning (Task 6).
+    expect(screen.queryByTestId("ec-cliff-warning")).toBeNull();
   });
 
   it("shows the coordinator pointer on follower responses (jobs/history empty)", () => {
-    const pointer: RebuildReport = { coordinator: "127.0.0.1:9001", jobs: [], history: [] };
+    const pointer: RebuildReport = {
+      coordinator: "127.0.0.1:9001",
+      jobs: [],
+      history: [],
+      degraded_ec_no_target: [],
+    };
     render(<RebuildView report={pointer} members={members} />);
     expect(screen.getByText(/Coordinator: 127\.0\.0\.1:9001/)).toBeInTheDocument();
     expect(screen.getByText("No rebuild active")).toBeInTheDocument();
+  });
+
+  it("renders the m=1 cliff warning when degraded EC stripes have no target", () => {
+    // Task 6 alarm: the report carries EC stripes whose shard owner is
+    // dead/missing and for which NO rebuild target exists — the panel must
+    // show a loud, plain warning (the system is vulnerable right now).
+    const report: RebuildReport = {
+      coordinator: "127.0.0.1:9001",
+      jobs: [],
+      history: [],
+      degraded_ec_no_target: [
+        { object_key: "6275636b6574006b", shard: "aa".repeat(32), missing_owner: NODE_A },
+        { object_key: "6275636b6574006c", shard: "bb".repeat(32), missing_owner: NODE_B },
+      ],
+    };
+    render(<RebuildView report={report} members={members} />);
+
+    const warning = screen.getByTestId("ec-cliff-warning");
+    // Simple English: what is degraded, why there is no rebuild, the risk.
+    expect(
+      within(warning).getByText(/EC degraded — 2 stripes are missing a shard/),
+    ).toBeInTheDocument();
+    expect(
+      within(warning).getByText(/No rebuild target — a separate node is needed/),
+    ).toBeInTheDocument();
+    expect(
+      within(warning).getByText(/Risk: one more node failure loses data/),
+    ).toBeInTheDocument();
+    // Design contract: soft-colored warning badge, decorative icon
+    // (aria-hidden, never icon-only — the text label carries the message),
+    // 8px rhythm.
+    expect(warning).toHaveClass("bg-warning-lt");
+    expect(warning.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
   });
 
   it("renders the history section with duration and state badges", () => {
@@ -144,7 +196,12 @@ describe("RebuildView (rendering)", () => {
       duration_s: 0,
       finished_ms: 1733470001000,
     };
-    const report: RebuildReport = { coordinator: "127.0.0.1:9001", jobs: [], history: [done, failed] };
+    const report: RebuildReport = {
+      coordinator: "127.0.0.1:9001",
+      jobs: [],
+      history: [done, failed],
+      degraded_ec_no_target: [],
+    };
     render(<RebuildView report={report} members={members} />);
     expect(screen.getByTestId("rebuild-history-2")).toBeInTheDocument();
     expect(screen.getByTestId("rebuild-history-3")).toBeInTheDocument();
@@ -161,6 +218,7 @@ describe("RebuildView (rendering)", () => {
       coordinator: "127.0.0.1:9001",
       jobs: [],
       history: [{ ...runningJob, id: 7, state: "failed", attempts: 1, duration_s: 5, finished_ms: 1733470000000 }],
+      degraded_ec_no_target: [],
     };
     // Snapshot 2 (next poll): job 7 re-queued — back in `jobs`,
     // no longer in the history (ledger M3: never in both at once).
@@ -168,6 +226,7 @@ describe("RebuildView (rendering)", () => {
       coordinator: "127.0.0.1:9001",
       jobs: [{ ...runningJob, id: 7, state: "queued", attempts: 2, mb_per_s: 0, pct: 0, eta_s: 0 }],
       history: [],
+      degraded_ec_no_target: [],
     };
 
     const { rerender } = render(<RebuildView report={failedInHistory} members={members} />);
