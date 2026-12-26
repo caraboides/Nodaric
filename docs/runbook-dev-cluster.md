@@ -535,12 +535,15 @@ read path has been drift-tolerant since fix wave B1 (manifest fetch content-
 addressed from all data nodes); open remains solely this
 «manifest gone everywhere» case.
 
-**Boundary: 3 nodes + default factor 3 (r=3).** A chunk has three owners;
-if one falls out, the remaining two are the sources — there is no
-fourth, disjoint target node. Detection then logs
-`entries without a disjoint target` (no_target) and enqueues NOTHING:
-replication is only recoverable with more nodes. In the 3-node
-cluster the rebuild job appears via the **replace path** (section
+**Boundary: 3 nodes, no disjoint rebuild target.** A bucket's data sits on
+three nodes — EC(2,1) default (2 data + 1 parity shard) or replication r=3
+(the explicit opt-in, three copies). If one node falls out, the remaining two
+hold the data, but there is no fourth, disjoint target node to rebuild onto.
+Detection then logs `entries without a disjoint target` (no_target) and
+enqueues NOTHING: the data is only recoverable once that node returns (data
+intact) or a further node joins. An EC stripe degraded with no target raises
+the m=1-cliff alarm (`design.md` §"Data protection per bucket"). In the
+3-node cluster the rebuild job appears via the **replace path** (section
 «Replace crash window»): the replacement node is a candidate, but not an owner —
 it becomes the target, and the worker fills it.
 
@@ -699,7 +702,7 @@ instead of the jobs. Tab **Rebuild**.
 ## Admin UI: login, tokens, and write surface (Plan 4)
 
 Since Plan 4 the web UI is a write surface behind an admin login
-(spec: `docs/design-plan4-admin-ui.md`, amendment in `docs/design.md`). The
+(spec: `docs/design-plan4-admin-ui.md`; see `docs/design.md` §Operations surface). The
 public status area (status/rebuild endpoints) stays readable
 without login — only the `/v1/ui/*` routes are write-side behind the login.
 
@@ -748,8 +751,9 @@ done
 - **Login gate:** on 401 the app flips to the login panel. Status and
   rebuild tabs stay visible without a session (their endpoints need no
   auth); the gate comes reactively when a UI route returns 401.
-- **Buckets:** list with name, factor, and owner. Actions: create (name +
-  factor), patch factor/owner, delete — empty immediately (confirm), not empty
+- **Buckets:** list with name, data protection (EC or replication badge), and
+  owner. Actions: create (name + optional factor — empty creates the EC(2,1)
+  default), patch factor/owner, delete — empty immediately (confirm), not empty
   recursively: the confirmation dialog first shows the dry-run key count,
   then a delete job runs with polling (`deleted_keys`/`total_keys`, bar
   clamped, raw numbers honest); cancel between the batches is possible
@@ -795,8 +799,9 @@ is running»), `ui/dist` built (`cd ui && npm install && npm run build`), port
    expectation: login succeeds, bucket list visible (empty initially).
    Counter-check: wrong token → error message; 10× wrong → locked out; the 11th
    attempt → 429 (60 s lock).
-3. **Create bucket:** name `ui-smoke`, factor 3 — expectation: row appears
-   with owner `admin`; the same name again → error `already_exists` in the dialog.
+3. **Create bucket:** name `ui-smoke`, leave the factor field empty —
+   expectation: row appears with owner `admin` and protection `EC 2+1` (empty =
+   EC default); the same name again → error `already_exists` in the dialog.
 4. **Upload file:** open «Browser», pick a small file (e.g.
    `/tmp/smoke.txt`) — expectation: progress bar runs to
    100 %, then the listing shows the file with size/timestamp.

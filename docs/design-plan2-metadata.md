@@ -1,6 +1,6 @@
 # Nodaric — Design Plan 2: Metadata Plane
 
-- **Status:** Draft for approval
+- **Status:** Implemented (approved + landed; see `docs/plans/2026-12-02-metadata-plane.md`)
 - **Date:** 2026-12-02
 - **Template:** `docs/design.md` (system design), built on Plan 1 (`main`)
 

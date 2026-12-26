@@ -1,7 +1,7 @@
 # Nodaric — Design
 
-- **Status:** Draft after review
-- **Date:** 2026-12-01
+- **Status:** Current — describes the system as of the EC(2,1) wave
+- **Date:** 2026-12-01 (initial) · last updated 2026-12-26
 - **Scope:** project (not a small change)
 
 ## Purpose and why
@@ -31,7 +31,7 @@ the points Nodaric should solve differently:
 - 256 partitions limit distribution to large clusters.
 
 Nodaric does the opposite: ordered range shards, manifest as its own chunk, replicated
-consensus per shard, separate replication factors, and no fixed partition count.
+consensus per shard, per-bucket data protection (EC or replication), and no fixed partition count.
 
 ## Goals
 
@@ -85,7 +85,7 @@ Users (aws cli, rclone, restic, s3fs)
        v                v
   Metadata DHT      Data placement
   Keyspace ranges   Chunk key -> token ring
-  Multi-Raft/shard  r replicas (bucket)
+  Multi-Raft/shard  replicas or EC shards (bucket)
        |                |
        +-------+--------+
                |
@@ -159,10 +159,10 @@ client side anyway.
 
 **The 16 MiB unit is a cap, not an allocation block.** A small object is
 stored whole, at its real size; only objects above 16 MiB are cut into 16-MiB
-fragments, the unit of replication, rebuild, and the PUT body bound. A
+fragments, the unit of data protection, rebuild, and the PUT body bound. A
 small-file workload (for example CDN buckets where most objects are under
 64 KiB) therefore pays the per-object overhead (chunk file, manifest, r
-replicas, register entry) — that overhead is independent of the fragment
+replicas or k+m EC shards, register entry) — that overhead is independent of the fragment
 size, and smaller fragments would not reduce it.
 
 **BLAKE3 roles, and what it does not do.** Object and chunk identity is not
@@ -260,32 +260,29 @@ ETag: MD5 for single-part objects, `md5-N` for multipart, as in the S3 standard.
 
 ### Operations surface
 
-Every node offers a web interface on its own port, default 8090. It is
-read-only and shows the local view of the cluster:
+Every node offers a web interface on its own port, default 8090. It shows the
+local view of the cluster:
 
 - members with health, weights, and dead-node cache
+- an erasure-coding card: stripe health, read tolerance, storage efficiency
 - shard map, leader per shard, replication lags
-- buckets with replication factor and object count (from shard counters,
-  approximate while repair runs)
+- buckets with data protection (an EC or replication badge) and object count
+  (from shard counters, approximate while repair runs)
 - capacity per node and cluster: used, free, chunk count
 - repair backlog, rebucket progress, recent errors
 - version, uptime, S3 requests and error rates per operation
 
-The page is a React SPA with CoreUI, built with Vite. The node serves the built
+The page is a React SPA with Tabler, built with Vite. The node serves the built
 files as static assets under `/` and the data as JSON under `/api/v1/...`.
-That lets Prometheus or a custom dashboard dock on later.
 
-Access: by default reachable from the LAN, optionally protected with an admin
-token. The interface offers no write actions.
-
-**Amendment (Plan 4, 2026-12-06):** This rule is lifted. Since
-Plan 4 the web UI is a write surface behind an admin login: admin tokens are
-managed by the CLI (`nodaric admin-token create|list|revoke`), the login sets a
-session cookie (`nodaric_ui_session`, TTL 12 h with sliding refresh; revocation
-kills running sessions at once). The UI offers bucket management (create, change
-factor and owner, delete — empty or recursive as a job) and a file browser with
-upload, download, delete, and folders. Read-only stays only the public
-status area (status and rebuild endpoints without login). Details: spec
+Access: the public status area (status and rebuild) is readable from the LAN
+without login. Since Plan 4 the rest is a write surface behind an admin login:
+admin tokens are managed by the CLI (`nodaric admin-token create|list|revoke`),
+and the login sets a session cookie (`nodaric_ui_session`, TTL 12 h with sliding
+refresh; revocation kills running sessions at once). The UI offers bucket
+management (create with the EC(2,1) default or an explicit replication factor,
+change owner, delete — empty or recursive as a job) and a file browser with
+upload, download, delete, and folders. Details: spec
 `docs/design-plan4-admin-ui.md`, runbook section «Admin UI».
 
 ## Considered alternatives
@@ -327,12 +324,12 @@ rebuild.
 | 14 | Reply only after r of r fsync; commit needs majority | No writing into an under-replicated state |
 | 15 | Upload and multipart state linearizable | `restic` and `rclone` would otherwise break on resume |
 | 16 | `CopyObject` above 5 MiB internally as multipart | No large value in one step |
-| 17 | Replication factor per bucket, default 3, minimum 3 | Different durability per dataset; r=2 offers no failure protection |
+| 17 | Data protection per bucket: EC(2,1) default, replication factor (>= 3) explicit opt-in | 1.5x overhead doubles usable capacity on 3 nodes; r=2 offers no failure protection |
 | 18 | Replicas on disjoint nodes, reads need majority of r | One node failure must not lose an object |
 | 19 | Membership via T-Man + Cyclon and dead-node cache | Ring repair after partitions is documented |
 | 20 | Minimum size 3 nodes, no dev mode with 1–2 nodes | No feigned durability |
-| 21 | Web interface per node on port 8090, read-only, plus JSON API — since Plan 4 writable behind admin login (amendment in operations surface) | Operational state visible without extra tooling |
-| 22 | Surface as React SPA with CoreUI | Quick to build, familiar components |
+| 21 | Web interface per node on port 8090, plus JSON API — writable behind admin login since Plan 4; public status area read-only | Operational state visible without extra tooling |
+| 22 | Surface as React SPA with Tabler | Operator chose the current Tabler dashboard look (2026-12-09); sidebar nav, light/dark |
 | 23 | Dependency injection via Shaku | Services swappable, tests without network |
 | 24 | With 2 reachable nodes: reads yes, writes 503 | Availability without under-replication |
 | 25 | E2E with three node instances, without Docker | Fast tests without container dependency |

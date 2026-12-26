@@ -1,6 +1,6 @@
 # Design: EC(2,1) Hybrid for 3-Node Clusters
 
-Date: 2026-12-25. Status: DRAFT — awaiting operator approval.
+Date: 2026-12-25. Status: Accepted — implemented (operator chose EC-by-default; landed on main 2026-12-26).
 Location note: the repo convention is `docs/design-*.md` (see
 `design-status-indicator.md`), so this spec lives there.
 

@@ -1,6 +1,6 @@
 # Nodaric Plan 5: restic Backup/Restore + Maintenance Backlog
 
-- **Status:** Draft (brainstorming with operator, 2026-12-07)
+- **Status:** Implemented (approved + landed; see `docs/plans/2026-12-07-restic-maintenance.md`)
 - **Scope:** one plan with two blocks: (A) restic compatibility driven by acceptance, (B) the 8 maintenance points from the Plan-3 backlog
 - **Basis:** `docs/plan4-backlog.md` (collection point), `docs/design.md`, merged state main (Plan 3 = `2cdf654`), Plan-3 ledger findings
 - **Order:** Plan 5 starts after the merge of Plan 4 (avoid code conflicts; branch `feat/restic-maintenance` from main after the Plan-4 merge)

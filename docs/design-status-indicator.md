@@ -1,5 +1,7 @@
 # Status indicator design — cluster writability
 
+Status: Implemented (see `docs/plans/2026-12-12-status-indicator.md`).
+
 ## Intent
 
 The Status view shows writability twice and both look broken: a Bootstrap

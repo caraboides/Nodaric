@@ -1,6 +1,6 @@
 # Design — Tabler UI Redesign (admin console)
 
-Date: 2026-12-09 · Status: proposed (awaiting approval) · Scope: frontend only (`ui/`)
+Date: 2026-12-09 · Status: Implemented (see `docs/plans/2026-12-09-tabler-ui.md`) · Scope: frontend only (`ui/`)
 
 ## Intent and why
 

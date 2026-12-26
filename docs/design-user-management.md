@@ -1,6 +1,6 @@
 # Design: Admin-UI User Management (S3 accounts with multiple secrets)
 
-Status: draft (builder-check done; pending operator approval) · 2026-12-08 · simple English
+Status: Implemented (approved + landed; see `docs/plans/2026-12-08-user-management.md`) · 2026-12-08 · simple English
 
 ## Intent and why
 
