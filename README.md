@@ -5,17 +5,37 @@ nodes join together into one cluster and make their storage available through
 an S3-compatible API. There is no central controller: every node can hold
 metadata and data, and a cluster needs at least 3 nodes.
 
+```mermaid
+flowchart TB
+    subgraph CLUSTER["One cluster — equal peers, no central controller"]
+        N1["Node 1<br/>S3 gateway · metadata · chunks · membership"]
+        N2["Node 2<br/>S3 gateway · metadata · chunks · membership"]
+        N3["Node 3<br/>S3 gateway · metadata · chunks · membership"]
+        N1 -- "membership gossip" --- N2
+        N2 -- "data + rebuild traffic" --- N3
+        N3 -- "requests forwarded" --- N1
+    end
+    AWS["aws cli"] --> N1
+    RC["rclone"] --> N2
+    RS["restic · s3fs"] --> N3
+```
+
+*Equal peers replace a central server: any node accepts any client, nodes join
+with a signed token, gossip keeps membership alive.*
+
 ## Features
 
 - S3-compatible API: SigV4 authentication, buckets, object put/get/head/delete/
   copy (with range reads), ListObjectsV2 with prefix and delimiter, multipart
   uploads.
 - Strong consistency per object: metadata lives in Raft groups; a write commits
-  when a majority confirms, and the client only gets an answer after all
-  replicas confirmed.
+  when a majority confirms, and the client only gets an answer after every copy
+  confirmed (all replicas, or all EC shards for object data).
 - Ordered keyspace: prefix scans hit one range shard, not the whole cluster.
 - Data plane: object data is stored as content-addressed (BLAKE3) chunks of
-  16 MiB; the replication factor is set per bucket (default 3, minimum 3).
+  16 MiB. Each bucket carries a data-protection mode: EC(2,1) erasure coding
+  by default (1.5x overhead — double the usable capacity on a 3-node cluster),
+  replication (factor >= 3) as the explicit opt-in.
 - Membership gossip (Cyclon peer sampling + T-Man ring topology) with failure
   detection and a dead-node cache.
 - Web UI per node behind an admin login: cluster status, bucket management,
@@ -34,6 +54,18 @@ hash; the ordered chunk list is itself an immutable manifest chunk, so object
 registers stay small even for large objects. Writes answer only after all
 replicas fsync-confirmed; with too few reachable nodes, reads stay possible
 and writes answer 503 instead of under-replicating.
+
+```mermaid
+flowchart LR
+    OBJ["Object<br/>photos/holiday.jpg"] --> FRAG["Fragment ≤ 16 MiB"]
+    FRAG -- "EC(2,1): split + XOR parity" --- D1["Node 1<br/>data shard 1"]
+    FRAG -- "data" --- D2["Node 2<br/>data shard 2"]
+    FRAG -- "parity" --- P1["Node 3<br/>parity shard"]
+```
+
+*Default protection: 2 data + 1 parity shard on three disjoint nodes — 1.5x
+storage, double the usable capacity. Lose any one node and the object stays
+readable. Replication (factor >= 3) is the explicit opt-in.*
 
 | Crate | Role |
 |---|---|
